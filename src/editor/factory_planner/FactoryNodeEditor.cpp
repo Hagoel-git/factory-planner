@@ -289,11 +289,14 @@ ImVec4 evalStatusColor(gamedata::EvalStatus st) {
 }
 
 FactoryNodeEditor::FactoryNodeEditor(const GameData& game_data, const std::filesystem::path &projectFilePath, std::string title)
+    : FactoryNodeEditor(FactoryGraph::makeSharedGameData(game_data), projectFilePath, std::move(title)) {}
+
+FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, const std::filesystem::path &projectFilePath, std::string title)
     : m_editorName(std::move(title)), m_projectFilePath(projectFilePath), m_selectedPortId(static_cast<uint64_t>(-1)), m_contextNodeId(0), m_contextPinId(0),
       m_contextLinkId(0), m_undoRedoManager(SettingsManager::instance().getSettings().maxUndoHistory) {
     try {
         VLOG(1) << "Initializing FactoryNodeEditor for project: " << projectFilePath;
-        m_graph = std::make_unique<FactoryGraph>(game_data);
+        m_graph = std::make_unique<FactoryGraph>(std::move(game_data));
         m_solver = std::make_unique<FactorySolver>();
 
         m_nextAutosaveTime = std::chrono::steady_clock::now() +

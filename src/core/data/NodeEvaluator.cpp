@@ -949,7 +949,7 @@ ResolvedGlobals resolveProjectGlobals(
     const std::unordered_map<std::string, ParamValue>& storedGlobals,
     const std::unordered_set<std::string>& invalidRawGlobalIds) {
     ResolvedGlobals result;
-    expr::EvalEnv env = pkg.base_eval_env;
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
 
     for (const std::string& gid : pkg.global_eval_order) {
         const ParameterDef* gdef = pkg.findGlobal(gid);
@@ -1009,7 +1009,7 @@ std::unordered_map<std::string, ParamValue> resolveInitialNodeParams(
         globals = &defaultGlobals;
     }
 
-    expr::EvalEnv env = pkg.base_eval_env;
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineAndRecipeEnv(*machine, *recipe, env);
     env.globals = globals->eval_values;
 
@@ -1139,7 +1139,7 @@ NodeEval evaluateNode(
     }
     const CompiledRecipeProfile& crp = crpIt->second;
 
-    expr::EvalEnv env = pkg.base_eval_env;
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineAndRecipeEnv(*machine, *recipe, env);
     env.globals = globals.eval_values;
 
@@ -1663,7 +1663,7 @@ NodeMetricsResult evaluateNodeMetrics(
     auto ensurePostSolveEnv = [&]() {
         if (envInitialized) return;
         envInitialized = true;
-        env = pkg.base_eval_env;
+        env.base = &pkg.base_eval_env;
         if (machine != nullptr && recipe != nullptr) {
             populateMachineAndRecipeEnv(*machine, *recipe, env);
         }
@@ -1897,7 +1897,7 @@ EntityVisibility evaluateEntityVisibility(
     vis.machine_visible.assign(pkg.machines.size(), 1);
     vis.recipe_visible.assign(pkg.recipes.size(), 1);
 
-    expr::EvalEnv env = pkg.base_eval_env;
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     env.globals = globals.eval_values;
 
     // 1. Evaluate machine visibility: profile.visible_if && machine.visible_if
@@ -2037,7 +2037,7 @@ bool isMachineVisibleForRecipe(
     if (rec == nullptr) {
         return true;
     }
-    expr::EvalEnv env = pkg.base_eval_env;
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     env.globals = globals.eval_values;
     populateRecipeEnv(*rec, env);
     return evalVisibilityBoolExpr(prof->recipe_visible_if, globals, env);

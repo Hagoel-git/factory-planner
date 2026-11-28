@@ -3499,6 +3499,114 @@ TEST(FactoryGraphV4Test, EntityVisibilityTracksGlobalsPrefersVisibleMachineAndPr
     EXPECT_EQ(g.getNodeEval(nSrc)->status, gamedata::EvalStatus::OK);
 }
 
+TEST(FactoryGraphPerfTest, SharedGameDataZeroCopyDeserializeAndNonNullDefault) {
+    // Null shared_ptr initializes to a non-null default empty package with built-in default profile.
+    FactoryGraph emptyGraph(std::shared_ptr<const GameData>{});
+    ASSERT_NE(emptyGraph.getGameDataShared(), nullptr);
+    EXPECT_NE(emptyGraph.getGameData().findProfile("default"), nullptr);
+
+    const std::string manifest = R"({
+      "schema_version": 4,
+      "game": { "id": "shared-gd-test", "name": "Shared GD Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt", "machines": ["smelter"], "time": 2.0,
+          "in": [["ore", 1]], "out": [["ingot", 1]] }
+      ]
+    })";
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, *pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    gamedata::ensureBuiltInDefaultProfile(*pkg);
+    std::shared_ptr<const GameData> sharedPkg = pkg;
+
+    FactoryGraph g(sharedPkg);
+    EXPECT_EQ(&g.getGameData(), sharedPkg.get());
+    const uint64_t nid = g.addNode("Smelter", "smelt");
+    ASSERT_NE(g.getNode(nid), nullptr);
+    const nlohmann::json serialized = g.serialize();
+
+    // Shared deserialize preserves exact pointer identity (zero copy).
+    FactoryGraph g2(std::shared_ptr<const GameData>{});
+    ASSERT_TRUE(g2.deserialize(serialized, sharedPkg));
+    EXPECT_EQ(&g2.getGameData(), sharedPkg.get());
+    EXPECT_EQ(g2.getNodes().size(), 1u);
+
+    // Self-deserialize via const GameData& overload preserves pointer identity (no self-copy).
+    ASSERT_TRUE(g2.deserialize(serialized, g2.getGameData()));
+    EXPECT_EQ(&g2.getGameData(), sharedPkg.get());
+    EXPECT_EQ(g2.getNodes().size(), 1u);
+}
+
+TEST(FactoryGraphPerfTest, VisibilityHotPathDoesNotCopyLargeResourceTable) {
+    const std::string manifest = R"({
+      "schema_version": 4,
+      "game": { "id": "vis-perf-test", "name": "Vis Perf Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "recipe": { "tier": { "type": "number", "default": 1 } }
+      },
+      "globals": {
+        "max_tier": { "type": "int", "min": 1, "max": 10, "default": 2 }
+      },
+      "profiles": {
+        "tiered": {
+          "recipe_visible_if": "recipe.tier <= global.max_tier"
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "speed": 1.0, "profile": "tiered" }
+      ],
+      "recipes": [
+        { "id": "smelt_t1", "name": "Smelt T1", "machines": ["smelter"], "time": 2.0,
+          "attrs": { "tier": 1 }, "in": [["ore", 1]], "out": [["ingot", 1]] },
+        { "id": "smelt_t5", "name": "Smelt T5", "machines": ["smelter"], "time": 2.0,
+          "attrs": { "tier": 5 }, "in": [["ore", 1]], "out": [["ingot", 1]] }
+      ]
+    })";
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, *pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    gamedata::ensureBuiltInDefaultProfile(*pkg);
+
+    // Populate 50k resources into base_eval_env (mirroring GTNH's ~57k resources).
+    pkg->base_eval_env.resources.reserve(50000);
+    for (int i = 0; i < 50000; ++i) {
+        expr::ResourceEvalData rd;
+        rd.tags.insert("item");
+        pkg->base_eval_env.resources.emplace("res_" + std::to_string(i), std::move(rd));
+    }
+
+    FactoryGraph g{std::shared_ptr<const GameData>(pkg)};
+    ASSERT_TRUE(g.isMachineVisibleForRecipe("smelter", "smelt_t1"));
+    ASSERT_FALSE(g.isMachineVisibleForRecipe("smelter", "smelt_t5"));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    int visibleCount = 0;
+    for (int i = 0; i < 2000; ++i) {
+        if (g.isMachineVisibleForRecipe("smelter", (i & 1) ? "smelt_t1" : "smelt_t5")) {
+            ++visibleCount;
+        }
+    }
+    const double elapsedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(visibleCount, 1000);
+    EXPECT_LT(elapsedMs, 500.0) << "2000 visibility checks took " << elapsedMs << " ms";
+}
+
 
 
 

@@ -119,7 +119,7 @@ private:
     void saveSession();
     void reopenLastClosedEditor();
 
-    std::optional<GameData> loadGameDataForNewEditor(const std::filesystem::path& path);
+    std::shared_ptr<const GameData> loadGameDataForNewEditor(const std::filesystem::path& path);
 
     bool saveActiveEditorAs(const std::filesystem::path &newFilePath, SaveAsMode mode);
     bool saveEditorAs(FactoryNodeEditor* editor, const std::filesystem::path &newFilePath, SaveAsMode mode);

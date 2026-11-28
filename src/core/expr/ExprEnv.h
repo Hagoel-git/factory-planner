@@ -190,6 +190,22 @@ struct OptionSetEvalData {
 };
 
 struct EvalEnv {
+    // Optional non-owning pointer to an immutable pack-level EvalEnv. When set,
+    // ExprEvaluator reads pack-level tables (game_ticks_per_second, game_attrs,
+    // *_attr_defaults, resources, option_sets, array_tables, object_tables)
+    // from *base instead of copying them into per-evaluation EvalEnv instances.
+    const EvalEnv* base = nullptr;
+
+    const EvalEnv& packEnv() const {
+        return base != nullptr ? *base : *this;
+    }
+
+    static EvalEnv withBase(const EvalEnv& baseEnv) {
+        EvalEnv env;
+        env.base = &baseEnv;
+        return env;
+    }
+
     double game_ticks_per_second = 20.0;
     std::unordered_map<std::string, EvalValue> game_attrs;
 

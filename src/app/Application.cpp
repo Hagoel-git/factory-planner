@@ -1558,10 +1558,10 @@ bool Application::validateNewEditor(const std::string &name, const std::filesyst
     return true;
 }
 
-std::optional<GameData> Application::loadGameDataForNewEditor(const std::filesystem::path &path) {
+std::shared_ptr<const GameData> Application::loadGameDataForNewEditor(const std::filesystem::path &path) {
     if (path.empty()) {
         VLOG(1) << "Game data path is empty.";
-        return GameData(); // Empty GameData -> load GameData from save file
+        return FactoryGraph::defaultEmptyGameData(); // Empty GameData -> load GameData from save file
     }
 
     VLOG(1) << "Game data path: " << path;
@@ -1573,11 +1573,11 @@ std::optional<GameData> Application::loadGameDataForNewEditor(const std::filesys
         NotificationManager::instance().addNotification("Error Loading Game Data",
             "Failed to load game data: " + (errorMessage.empty() ? "Unknown error" : errorMessage),
             NotificationType::Error);
-        return std::nullopt;
+        return nullptr;
     }
 
     LOG(INFO) << "Game data loaded successfully.";
-    return initDataManager.current();
+    return initDataManager.currentShared();
 }
 
 void Application::createNewEditor(const std::filesystem::path &gameDataFilePath, const std::filesystem::path &location,
@@ -1587,13 +1587,13 @@ void Application::createNewEditor(const std::filesystem::path &gameDataFilePath,
     }
 
     auto gameData = loadGameDataForNewEditor(gameDataFilePath);
-    if (!gameData.has_value()) {
+    if (!gameData) {
         return;
     }
 
     LOG(INFO) << "Creating new editor '" << name << "'";
 
-    auto newEditor = std::make_unique<FactoryNodeEditor>(std::move(*gameData), location, name);
+    auto newEditor = std::make_unique<FactoryNodeEditor>(std::move(gameData), location, name);
     if (!newEditor->isLoadedSuccessfully()) {
         return;
     }

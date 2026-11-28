@@ -863,6 +863,47 @@ TEST(GameDataToolStatsTest, Synthetic50kPackageLoadAndReportTiming) {
               << " ms, compile=" << compileMs << " ms, json=" << gen.total_json_bytes << " bytes)\n";
 }
 
+TEST(GameDataToolStatsTest, Synthetic200kPackageLoadAndReportTiming) {
+    TempDirGuard tmp("stats_200k");
+    test_helpers::SyntheticPackageConfig cfg;
+    cfg.game_id = "synthetic-200k";
+    cfg.game_name = "Synthetic 200k Benchmark";
+#ifdef NDEBUG
+    cfg.resource_count = 50000;
+    cfg.machine_count = 200;
+    cfg.recipe_count = 200000;
+    cfg.shard_count = 40;
+#else
+    cfg.resource_count = 5000;
+    cfg.machine_count = 200;
+    cfg.recipe_count = 20000;
+    cfg.shard_count = 10;
+#endif
+
+    auto gen = test_helpers::writeSyntheticPackage(tmp.path(), cfg);
+    ASSERT_TRUE(gen.ok) << gen.error;
+    EXPECT_EQ(gen.files_written, cfg.shard_count + 3u);
+
+    auto st = runCli({"stats", pathToUtf8(tmp.path()), "--timing", "--repeat", "1", "--json"});
+    ASSERT_EQ(st.code, kExitOk) << st.err;
+
+    nlohmann::json j = nlohmann::json::parse(st.out);
+    EXPECT_EQ(j["counts"]["resources"], cfg.resource_count);
+    EXPECT_EQ(j["counts"]["machines"], cfg.machine_count);
+    EXPECT_EQ(j["counts"]["recipes"], cfg.recipe_count);
+
+    const double totalMs = j["timing_ms"]["total"].get<double>();
+    const double parseMs = j["timing_ms"]["parse"].get<double>();
+    const double compileMs = j["timing_ms"]["compile"].get<double>();
+    RecordProperty("synthetic_200k_total_ms", std::to_string(totalMs));
+    RecordProperty("synthetic_200k_parse_ms", std::to_string(parseMs));
+    RecordProperty("synthetic_200k_compile_ms", std::to_string(compileMs));
+    std::cout << "[Benchmark] Synthetic " << cfg.recipe_count << " recipes / "
+              << cfg.resource_count << " resources load: total=" << totalMs
+              << " ms (parse=" << parseMs << " ms, compile=" << compileMs
+              << " ms, json=" << gen.total_json_bytes << " bytes)\n";
+}
+
 // ============================================================================
 // 6. `guide` command (embedded authoring docs, §2.7)
 // ============================================================================

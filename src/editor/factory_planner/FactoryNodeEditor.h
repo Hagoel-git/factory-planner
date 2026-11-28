@@ -71,7 +71,8 @@ class FactoryNodeEditor {
     friend class ApplicationLifecycleTest;
 public:
 
-    FactoryNodeEditor(const GameData& game_data, const std::filesystem::path& projectFilePath, std::string  title );
+    FactoryNodeEditor(std::shared_ptr<const GameData> game_data, const std::filesystem::path& projectFilePath, std::string title);
+    FactoryNodeEditor(const GameData& game_data, const std::filesystem::path& projectFilePath, std::string title);
 
     ~FactoryNodeEditor();
 

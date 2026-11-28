@@ -331,7 +331,7 @@ void FactoryGraph::clear() {
     m_lastLoadError.clear();
     m_loadWarnings.clear();
     m_warnedUnresolvedParam = false;
-    m_rateUnit = m_gameData.units.default_rate;
+    m_rateUnit = m_gameData->units.default_rate;
     m_nextPortId = 0;
     m_nextNodeId = 0;
     m_nextConnectionId = 0;
@@ -369,7 +369,7 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
 
     refreshResolvedGlobals();
     gamedata::NodeEval eval = gamedata::evaluateNode(
-        m_gameData, node->machine_key, node->selected_recipe_key,
+        *m_gameData, node->machine_key, node->selected_recipe_key,
         node->params, m_resolvedGlobals, node->name);
 
     if (!node->invalid_param_raw.empty()) {
@@ -463,16 +463,16 @@ bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, c
         return false;
     }
 
-    const gamedata::Machine* machine = m_gameData.findMachine(node->machine_key);
+    const gamedata::Machine* machine = m_gameData->findMachine(node->machine_key);
     const gamedata::Profile* profile =
-        machine ? m_gameData.findProfile(machine->profile) : m_gameData.findProfile("default");
+        machine ? m_gameData->findProfile(machine->profile) : m_gameData->findProfile("default");
     if (!profile) {
         return false;
     }
     if (std::find(profile->params.begin(), profile->params.end(), param_id) == profile->params.end()) {
         return false;
     }
-    if (m_gameData.findParameter(param_id) == nullptr) {
+    if (m_gameData->findParameter(param_id) == nullptr) {
         return false;
     }
 
@@ -501,7 +501,7 @@ std::optional<gamedata::ParamValue> FactoryGraph::getNodeParam(uint64_t node_id,
 }
 
 bool FactoryGraph::setGlobalParam(const std::string& id, const gamedata::ParamValue& value) {
-    const gamedata::ParameterDef* def = m_gameData.findGlobal(id);
+    const gamedata::ParameterDef* def = m_gameData->findGlobal(id);
     if (!def) {
         return false;
     }
@@ -515,7 +515,7 @@ bool FactoryGraph::setGlobalParam(const std::string& id, const gamedata::ParamVa
 }
 
 bool FactoryGraph::clearGlobalParam(const std::string& id) {
-    const gamedata::ParameterDef* def = m_gameData.findGlobal(id);
+    const gamedata::ParameterDef* def = m_gameData->findGlobal(id);
     if (!def) {
         return false;
     }
@@ -534,7 +534,7 @@ const gamedata::EntityVisibility& FactoryGraph::getEntityVisibility() const {
     if (m_visibilityDirty) {
         ++m_visibilityRevision;
         m_entityVisibility = gamedata::evaluateEntityVisibility(
-            m_gameData, m_resolvedGlobals, m_visibilityRevision);
+            *m_gameData, m_resolvedGlobals, m_visibilityRevision);
         m_visibilityDirty = false;
     }
     return m_entityVisibility;
@@ -542,7 +542,7 @@ const gamedata::EntityVisibility& FactoryGraph::getEntityVisibility() const {
 
 bool FactoryGraph::isMachineVisibleForRecipe(std::string_view machineId, std::string_view recipeId) const {
     return gamedata::isMachineVisibleForRecipe(
-        m_gameData, getEntityVisibility(), m_resolvedGlobals, machineId, recipeId);
+        *m_gameData, getEntityVisibility(), m_resolvedGlobals, machineId, recipeId);
 }
 
 void FactoryGraph::refreshResolvedGlobals() {
@@ -552,7 +552,7 @@ void FactoryGraph::refreshResolvedGlobals() {
             invalidRawGlobalIds.insert(it.key());
         }
     }
-    m_resolvedGlobals = gamedata::resolveProjectGlobals(m_gameData, m_globals, invalidRawGlobalIds);
+    m_resolvedGlobals = gamedata::resolveProjectGlobals(*m_gameData, m_globals, invalidRawGlobalIds);
 }
 
 std::optional<gamedata::ParamValue> FactoryGraph::getGlobalParam(const std::string& id) const {
@@ -571,15 +571,15 @@ void FactoryGraph::migrateNodeParams(Node& node, const std::string& /*oldMachine
                                      const std::string& oldRecipeKey,
                                      const std::string& newMachineKey,
                                      const std::string& newRecipeKey) const {
-    auto defaults = gamedata::resolveInitialNodeParams(m_gameData, newMachineKey, newRecipeKey, &m_resolvedGlobals);
+    auto defaults = gamedata::resolveInitialNodeParams(*m_gameData, newMachineKey, newRecipeKey, &m_resolvedGlobals);
     if (oldRecipeKey.empty() && node.params.empty() && node.invalid_param_raw.empty()) {
         node.params = std::move(defaults);
         return;
     }
 
-    const gamedata::Machine* newMachine = m_gameData.findMachine(newMachineKey);
+    const gamedata::Machine* newMachine = m_gameData->findMachine(newMachineKey);
     const gamedata::Profile* newProfile =
-        newMachine ? m_gameData.findProfile(newMachine->profile) : m_gameData.findProfile("default");
+        newMachine ? m_gameData->findProfile(newMachine->profile) : m_gameData->findProfile("default");
 
     std::unordered_map<std::string, gamedata::ParamValue> migrated;
     nlohmann::json prunedInvalidRaw = nlohmann::json::object();
@@ -596,7 +596,7 @@ void FactoryGraph::migrateNodeParams(Node& node, const std::string& /*oldMachine
             }
             if (node.invalid_param_raw.is_object() &&
                 node.invalid_param_raw.contains(pid) &&
-                m_gameData.findParameter(pid) != nullptr) {
+                m_gameData->findParameter(pid) != nullptr) {
                 prunedInvalidRaw[pid] = node.invalid_param_raw[pid];
             }
         }
@@ -612,7 +612,7 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
     if (!node) {
         return false;
     }
-    const gamedata::Recipe* recipe = m_gameData.findRecipe(recipe_key);
+    const gamedata::Recipe* recipe = m_gameData->findRecipe(recipe_key);
     if (!recipe) {
         return false;
     }
@@ -667,9 +667,9 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
         node->input_ports.push_back(port_id);
     }
 
-    const gamedata::Machine* machine = m_gameData.findMachine(node->machine_key);
+    const gamedata::Machine* machine = m_gameData->findMachine(node->machine_key);
     const gamedata::MachineProfile* profile =
-        machine ? m_gameData.findProfile(machine->profile) : m_gameData.findProfile("default");
+        machine ? m_gameData->findProfile(machine->profile) : m_gameData->findProfile("default");
 
     if (profile) {
         for (const auto& ep : profile->extra_ports) {
@@ -714,12 +714,12 @@ bool FactoryGraph::changeMachine(uint64_t node_id, const std::string& machine_ke
         return false;
     }
 
-    const gamedata::Recipe* recipe = m_gameData.findRecipe(node->selected_recipe_key);
+    const gamedata::Recipe* recipe = m_gameData->findRecipe(node->selected_recipe_key);
     if (!recipe) {
         return false;
     }
 
-    if (!m_gameData.canMachineRunRecipe(machine_key, node->selected_recipe_key)) {
+    if (!m_gameData->canMachineRunRecipe(machine_key, node->selected_recipe_key)) {
         return false;
     }
 
@@ -778,9 +778,9 @@ bool FactoryGraph::changeMachine(uint64_t node_id, const std::string& machine_ke
         }
     };
 
-    const gamedata::Machine* newMachine = m_gameData.findMachine(machine_key);
+    const gamedata::Machine* newMachine = m_gameData->findMachine(machine_key);
     const gamedata::MachineProfile* newProfile =
-        newMachine ? m_gameData.findProfile(newMachine->profile) : m_gameData.findProfile("default");
+        newMachine ? m_gameData->findProfile(newMachine->profile) : m_gameData->findProfile("default");
 
     std::vector<uint64_t> newInputPorts;
     for (size_t i = 0; i < recipe->in.size(); ++i) {
@@ -948,8 +948,8 @@ nlohmann::json FactoryGraph::serialize() const {
     nlohmann::json j;
 
     j["game"] = {
-        {"id", m_gameData.game.id},
-        {"data_version", m_gameData.game.data_version}
+        {"id", m_gameData->game.id},
+        {"data_version", m_gameData->game.data_version}
     };
     j["rate_unit"] = gamedata::rateUnitToString(m_rateUnit);
     j["display_precision"] = numfmt::displayPrecisionToString(m_displayPrecision);
@@ -1082,29 +1082,37 @@ nlohmann::json FactoryGraph::serializePortConstraintModes(const Node& node) cons
 }
 
 bool FactoryGraph::deserialize(const nlohmann::json& j, const GameData& game_data) {
+    if (&game_data == m_gameData.get()) {
+        return deserialize(j, m_gameData);
+    }
+    return deserialize(j, makeSharedGameData(game_data));
+}
+
+bool FactoryGraph::deserialize(const nlohmann::json& j, std::shared_ptr<const GameData> game_data) {
+    std::shared_ptr<const GameData> sharedGameData = ensureSharedGameData(std::move(game_data));
+
     // §8.2 Check game.id compatibility before mutating state
     if (j.contains("game") && j["game"].is_object()) {
         std::string projGameId = j["game"].value("id", "");
-        if (!projGameId.empty() && !game_data.game.id.empty() && projGameId != game_data.game.id) {
+        if (!projGameId.empty() && !sharedGameData->game.id.empty() && projGameId != sharedGameData->game.id) {
             m_lastLoadError = "Project game '" + projGameId +
-                              "' does not match loaded game package '" + game_data.game.id + "'.";
+                              "' does not match loaded game package '" + sharedGameData->game.id + "'.";
             LOG(ERROR) << m_lastLoadError;
             return false;
         }
     }
 
     clear();
-    this->m_gameData = game_data;
-    gamedata::ensureBuiltInDefaultProfile(this->m_gameData);
-    m_rateUnit = m_gameData.units.default_rate;
+    this->m_gameData = std::move(sharedGameData);
+    m_rateUnit = m_gameData->units.default_rate;
     m_displayPrecision = numfmt::DisplayPrecision::Auto;
 
     if (j.contains("game") && j["game"].is_object()) {
         std::string projVer = j["game"].value("data_version", "");
-        if (!projVer.empty() && !m_gameData.game.data_version.empty() &&
-            projVer != m_gameData.game.data_version) {
+        if (!projVer.empty() && !m_gameData->game.data_version.empty() &&
+            projVer != m_gameData->game.data_version) {
             std::string warnMsg = "Project was saved against game data version '" + projVer +
-                                  "' and is being opened with version '" + m_gameData.game.data_version + "'.";
+                                  "' and is being opened with version '" + m_gameData->game.data_version + "'.";
             LOG(WARNING) << warnMsg;
             m_loadWarnings.push_back(std::move(warnMsg));
         }
@@ -1139,7 +1147,7 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, const GameData& game_dat
         for (auto it = j["globals"].begin(); it != j["globals"].end(); ++it) {
             const std::string& key = it.key();
             const nlohmann::json& val = it.value();
-            const gamedata::ParameterDef* gdef = m_gameData.findGlobal(key);
+            const gamedata::ParameterDef* gdef = m_gameData->findGlobal(key);
             if (!gdef) {
                 m_unresolvedGlobals[key] = val;
                 if (!m_warnedUnresolvedParam) {
@@ -1183,7 +1191,7 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, const GameData& game_dat
 
     if (j.contains("nodes") && j["nodes"].is_array()) {
         for (const auto& node_json : j["nodes"]) {
-            deserializeNode(node_json, m_gameData);
+            deserializeNode(node_json, *m_gameData);
         }
     }
 

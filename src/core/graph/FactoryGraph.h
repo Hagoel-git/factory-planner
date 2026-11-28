@@ -1,6 +1,7 @@
 #ifndef FACTORYGRAPH_H
 #define FACTORYGRAPH_H
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,27 +45,27 @@ public:
     numfmt::DisplayPrecision getDisplayPrecision() const { return m_displayPrecision; }
     void setDisplayPrecision(numfmt::DisplayPrecision precision) { m_displayPrecision = precision; }
     double toDisplayRate(double canonicalPerSec) const {
-        return m_gameData.toDisplayRate(canonicalPerSec, m_rateUnit);
+        return m_gameData->toDisplayRate(canonicalPerSec, m_rateUnit);
     }
     double fromDisplayRate(double displayVal) const {
-        return m_gameData.fromDisplayRate(displayVal, m_rateUnit);
+        return m_gameData->fromDisplayRate(displayVal, m_rateUnit);
     }
     double toResourceDisplayRate(std::string_view resource_id, double canonicalPerSec) const {
-        const double base = m_gameData.isResourceRateInvariant(resource_id)
+        const double base = m_gameData->isResourceRateInvariant(resource_id)
             ? canonicalPerSec
             : toDisplayRate(canonicalPerSec);
-        return base * m_gameData.resourceDisplayScale(resource_id);
+        return base * m_gameData->resourceDisplayScale(resource_id);
     }
     double fromResourceDisplayRate(std::string_view resource_id, double displayVal) const {
-        const double scale = m_gameData.resourceDisplayScale(resource_id);
+        const double scale = m_gameData->resourceDisplayScale(resource_id);
         const double unscaled = (scale > 0.0) ? (displayVal / scale) : displayVal;
-        return m_gameData.isResourceRateInvariant(resource_id)
+        return m_gameData->isResourceRateInvariant(resource_id)
             ? unscaled
             : fromDisplayRate(unscaled);
     }
     std::string formatResourceRateSuffix(std::string_view resource_id) const {
-        const std::string kindUnit = m_gameData.resourceDisplayUnit(resource_id);
-        if (m_gameData.isResourceRateInvariant(resource_id)) {
+        const std::string kindUnit = m_gameData->resourceDisplayUnit(resource_id);
+        if (m_gameData->isResourceRateInvariant(resource_id)) {
             return kindUnit;
         }
         const std::string rateSuffix = gamedata::rateUnitSuffix(m_rateUnit);
@@ -121,6 +122,7 @@ public:
     void clear();
 
     nlohmann::json serialize() const;
+    bool deserialize(const nlohmann::json& j, std::shared_ptr<const GameData> game_data);
     bool deserialize(const nlohmann::json& j, const GameData& game_data);
 
     const std::string& getLastLoadError() const { return m_lastLoadError; }
@@ -128,20 +130,50 @@ public:
     const std::vector<std::string>& getLastLoadWarnings() const { return m_loadWarnings; }
 
     const GameData& getGameData() const {
+        return *m_gameData;
+    }
+
+    std::shared_ptr<const GameData> getGameDataShared() const {
         return m_gameData;
     }
 
-    explicit FactoryGraph(GameData game_data)
-        : m_gameData(std::move(game_data)) {
-        gamedata::ensureBuiltInDefaultProfile(m_gameData);
-        m_rateUnit = m_gameData.units.default_rate;
+    static std::shared_ptr<const GameData> defaultEmptyGameData() {
+        static const std::shared_ptr<const GameData> kEmpty = []() {
+            auto gd = std::make_shared<GameData>();
+            gamedata::ensureBuiltInDefaultProfile(*gd);
+            return std::shared_ptr<const GameData>(std::move(gd));
+        }();
+        return kEmpty;
+    }
+
+    static std::shared_ptr<const GameData> makeSharedGameData(GameData game_data) {
+        gamedata::ensureBuiltInDefaultProfile(game_data);
+        return std::make_shared<const GameData>(std::move(game_data));
+    }
+
+    static std::shared_ptr<const GameData> ensureSharedGameData(std::shared_ptr<const GameData> game_data) {
+        if (!game_data) {
+            return defaultEmptyGameData();
+        }
+        if (game_data->findProfile("default") != nullptr) {
+            return game_data;
+        }
+        return makeSharedGameData(*game_data);
+    }
+
+    explicit FactoryGraph(std::shared_ptr<const GameData> game_data)
+        : m_gameData(ensureSharedGameData(std::move(game_data))) {
+        m_rateUnit = m_gameData->units.default_rate;
         refreshResolvedGlobals();
     }
+
+    explicit FactoryGraph(GameData game_data)
+        : FactoryGraph(makeSharedGameData(std::move(game_data))) {}
 
     ~FactoryGraph() = default;
 
 private:
-    GameData m_gameData;
+    std::shared_ptr<const GameData> m_gameData;
     gamedata::RateUnit m_rateUnit = gamedata::RateUnit::PerMin;
     numfmt::DisplayPrecision m_displayPrecision = numfmt::DisplayPrecision::Auto;
     std::unordered_map<std::string, gamedata::ParamValue> m_globals;

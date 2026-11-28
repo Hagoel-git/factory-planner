@@ -1816,18 +1816,24 @@ private:
         }
         bool ok = true;
         std::vector<std::string> candidates;
-        candidates.reserve(declared_attrs.size());
-        for (const auto& [k, _] : declared_attrs) {
-            candidates.push_back(k);
-        }
-        std::sort(candidates.begin(), candidates.end());
+        bool candidates_built = false;
+        auto ensureCandidates = [&]() -> const std::vector<std::string>& {
+            if (!candidates_built) {
+                candidates_built = true;
+                candidates.reserve(declared_attrs.size());
+                for (const auto& [k, _] : declared_attrs) {
+                    candidates.push_back(k);
+                }
+                std::sort(candidates.begin(), candidates.end());
+            }
+            return candidates;
+        };
 
         for (auto it = attrs_json.begin(); it != attrs_json.end(); ++it) {
             const std::string& attr_name = it.key();
             if (attr_name == "notes" && it.value().is_string()) {
                 continue;
             }
-            std::string attr_ptr = ptr + "/" + attr_name;
             auto decl_it = declared_attrs.find(attr_name);
             if (decl_it == declared_attrs.end()) {
                 if (failed_attrs_for_kind.count(attr_name)) {
@@ -1846,19 +1852,19 @@ private:
                     inferred_def = "\"\"";
                 }
                 std::string msg = "undeclared " + entity_kind + " attribute '" + attr_name + "' (";
-                auto sug = expr::findBestSuggestion(attr_name, candidates, &m_suggestionBudget);
+                auto sug = expr::findBestSuggestion(attr_name, ensureCandidates(), &m_suggestionBudget);
                 if (sug.has_value()) {
                     msg += "did you mean '" + *sug + "'? Or ";
                 }
                 msg += "declare it under " + decl_path_prefix + ": \"" + attr_name +
                        "\": { \"type\": \"" + inferred_type + "\", \"default\": " + inferred_def + " })";
-                addError("V-ATTR-1", file, attr_ptr, std::move(msg), 0, 0, attr_name);
+                addError("V-ATTR-1", file, ptr + "/" + attr_name, std::move(msg), 0, 0, attr_name);
                 ok = false;
                 continue;
             }
 
             expr::EvalValue eval_val;
-            if (!parseTypedAttrValue(decl_it->second.type, it.value(), file, attr_ptr, eval_val)) {
+            if (!parseTypedAttrValue(decl_it->second.type, it.value(), file, ptr + "/" + attr_name, eval_val)) {
                 ok = false;
                 continue;
             }
@@ -1876,6 +1882,9 @@ private:
             "attrs", "id", "kind", "name", "notes", "tags"
         };
         std::unordered_map<std::string, std::pair<std::string, std::string>> first_seen_res;
+        first_seen_res.reserve(m_rawResources.size());
+        m_pkg.resources.reserve(m_rawResources.size());
+        m_pkg.resource_index.reserve(m_rawResources.size());
 
         for (const RawArrayItem& item : m_rawResources) {
             if (!item.value.is_object()) {
@@ -4862,9 +4871,11 @@ private:
             return res_candidates;
         };
 
+        out_ports.reserve(out_ports.size() + ports_j.size());
+
         for (size_t i = 0; i < ports_j.size(); ++i) {
             const json& pj = ports_j[i];
-            std::string pptr = base_ptr + "/" + std::to_string(i);
+            auto makePptr = [&]() { return base_ptr + "/" + std::to_string(i); };
             RecipePort port;
             port.dir = dir;
             port.index = i;
@@ -4873,18 +4884,18 @@ private:
             if (pj.is_array()) {
                 // Short tuple form: [resource, amount] or [resource, amount, chance]
                 if (pj.size() != 2 && pj.size() != 3) {
-                    addError("V-STRUCT-2", file, pptr,
+                    addError("V-STRUCT-2", file, makePptr(),
                              "port tuple must have 2 or 3 elements [resource, amount[, chance]]");
                     ok = false;
                     continue;
                 }
                 if (!pj[0].is_string()) {
-                    addError("V-STRUCT-2", file, pptr + "/0",
+                    addError("V-STRUCT-2", file, makePptr() + "/0",
                              "expected resource id string, got " + jsonTypeName(pj[0]));
                     ok = false;
                     continue;
                 }
-                std::string rid = pj[0].get<std::string>();
+                const std::string& rid = pj[0].get_ref<const std::string&>();
                 if (m_pkg.findResource(rid) == nullptr) {
                     if (m_failedResources.count(rid)) {
                         setCause(out_cascade_root, "resource:" + rid);
@@ -4894,7 +4905,7 @@ private:
                     std::string msg = "unknown resource '" + rid + "'";
                     auto sug = expr::findBestSuggestion(rid, ensureResCandidates(), &m_suggestionBudget);
                     if (sug.has_value()) msg += " (did you mean '" + *sug + "'?)";
-                    addError("V-REF-1", file, pptr, std::move(msg), 0, 0, rid);
+                    addError("V-REF-1", file, makePptr(), std::move(msg), 0, 0, rid);
                     ok = false;
                 } else {
                     port.res = rid;
@@ -4902,13 +4913,13 @@ private:
                 }
 
                 if (!pj[1].is_number()) {
-                    addError("V-STRUCT-2", file, pptr + "/1",
+                    addError("V-STRUCT-2", file, makePptr() + "/1",
                              "expected number for port amount, got " + jsonTypeName(pj[1]));
                     ok = false;
                 } else {
                     double amt = pj[1].get<double>();
                     if (!std::isfinite(amt) || amt <= 0.0) {
-                        addError("V-NUM-2", file, pptr,
+                        addError("V-NUM-2", file, makePptr(),
                                  "amount must be > 0 (use 'setup' for items that are not consumed)");
                         ok = false;
                     } else {
@@ -4918,13 +4929,13 @@ private:
 
                 if (pj.size() == 3) {
                     if (!pj[2].is_number()) {
-                        addError("V-STRUCT-2", file, pptr + "/2",
+                        addError("V-STRUCT-2", file, makePptr() + "/2",
                                  "expected number for port chance, got " + jsonTypeName(pj[2]));
                         ok = false;
                     } else {
                         double ch = pj[2].get<double>();
                         if (!std::isfinite(ch) || ch <= 0.0 || ch > 1.0) {
-                            addError("V-NUM-3", file, pptr,
+                            addError("V-NUM-3", file, makePptr(),
                                      "chance " + std::to_string(ch) + " outside (0, 1]");
                             ok = false;
                         } else {
@@ -4934,6 +4945,7 @@ private:
                 }
             } else if (pj.is_object()) {
                 // Long form
+                const std::string pptr = makePptr();
                 if (!checkAllowedKeys(pj, file, pptr, kLongPortKeys)) {
                     ok = false;
                 }
@@ -5096,7 +5108,7 @@ private:
                     }
                 }
             } else {
-                addError("V-STRUCT-2", file, pptr,
+                addError("V-STRUCT-2", file, makePptr(),
                          "expected tuple array or object for recipe port, got " + jsonTypeName(pj));
                 ok = false;
                 continue;
@@ -5608,7 +5620,16 @@ private:
             }
         }
 
+        first_seen_rec.reserve(m_rawRecipes.size());
+        m_pkg.recipes.reserve(m_rawRecipes.size());
+        m_pkg.recipe_index.reserve(m_rawRecipes.size());
+
+        std::unordered_set<std::string> seen_resource_params_on_recipe;
+        std::unordered_set<std::string> recipe_formula_params;
+
         for (const RawArrayItem& item : m_rawRecipes) {
+            seen_resource_params_on_recipe.clear();
+            recipe_formula_params.clear();
             if (!item.value.is_object()) {
                 addError("V-STRUCT-2", item.file, item.json_pointer,
                          "expected object for recipe, got " + jsonTypeName(item.value));
@@ -5829,7 +5850,6 @@ private:
             }
 
             // in and out ports
-            std::unordered_set<std::string> seen_resource_params_on_recipe;
             if (rj.contains("in")) {
                 if (!parseRecipePortList(
                         rj["in"], rec.id, "in", item.file, item.json_pointer + "/in",
@@ -6099,7 +6119,6 @@ private:
             }
 
             // Compile overrides and port formulas against each unique compatible profile (§2.9 item 2)
-            std::unordered_set<std::string> recipe_formula_params;
             if (ok && cascade_root.empty()) {
                 for (const std::string& prof_id : rec.compatible_profile_ids) {
                     const Profile* prof_ptr = m_pkg.findProfile(prof_id);

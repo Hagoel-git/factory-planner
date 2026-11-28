@@ -9,25 +9,29 @@ GameDataManager::GameDataManager() {
 }
 
 const GameData& GameDataManager::current() const {
-    return m_data;
+    return *m_data;
 }
 
 GameData& GameDataManager::current() {
+    return *m_data;
+}
+
+std::shared_ptr<const GameData> GameDataManager::currentShared() const {
     return m_data;
 }
 
 void GameDataManager::clear() {
-    m_data = {};
+    m_data = std::make_shared<GameData>();
     m_lastReport = {};
-    gamedata::ensureBuiltInDefaultProfile(m_data);
+    gamedata::ensureBuiltInDefaultProfile(*m_data);
 }
 
 bool GameDataManager::loadFromFile(const std::filesystem::path& path, std::string& outError, bool ignoreErrors) {
     outError.clear();
     m_lastReport = {};
 
-    GameData loaded;
-    if (!gamedata::loadGamePackage(path, loaded, m_lastReport, ignoreErrors)) {
+    auto loaded = std::make_shared<GameData>();
+    if (!gamedata::loadGamePackage(path, *loaded, m_lastReport, ignoreErrors)) {
         if (!m_lastReport.errors.empty()) {
             for (size_t i = 0; i < m_lastReport.errors.size(); ++i) {
                 if (i > 0) outError += "\n";
@@ -40,6 +44,7 @@ bool GameDataManager::loadFromFile(const std::filesystem::path& path, std::strin
         return false;
     }
 
+    gamedata::ensureBuiltInDefaultProfile(*loaded);
     m_data = std::move(loaded);
     LOG(INFO) << "GameData v4 loaded successfully from: " << path;
     return true;

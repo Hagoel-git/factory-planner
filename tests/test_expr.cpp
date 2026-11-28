@@ -967,3 +967,33 @@ TEST(ExprWorkedExamplesTest, EvaluatesAllFiveSpecExamplesExactly) {
     cenv.context = ExprContext::PreSolveAfterCraftTime;
     EXPECT_NEAR(evalNum("machine.power * energy", cenv, eenv), 3.802386, 1e-5);
 }
+
+TEST(ExprEvalTest, EvalEnvWithBaseDelegatesPackTablesWithoutCopying) {
+    CompileEnv cenv = makeStandardCompileEnv();
+    EvalEnv base = makeStandardEvalEnv();
+
+    EvalEnv env = EvalEnv::withBase(base);
+    EXPECT_TRUE(env.resources.empty());
+    EXPECT_TRUE(env.option_sets.empty());
+    EXPECT_TRUE(env.array_tables.empty());
+    EXPECT_TRUE(env.object_tables.empty());
+    EXPECT_TRUE(env.game_attrs.empty());
+
+    env.machine.id = "m1";
+    env.machine.speed = 2.0;
+    env.recipe.id = "r1";
+    env.recipe.time = 4.0;
+    env.port.resource = std::string("coal");
+    env.params["voltage_tier"] = EvalValue::option("gt_tiers", "hv");
+
+    cenv.context = ExprContext::RecipePortFormula;
+    EXPECT_DOUBLE_EQ(evalNum("game.ticks_per_second", cenv, env), base.game_ticks_per_second);
+    EXPECT_DOUBLE_EQ(evalNum("game.beacon_efficiency", cenv, env), 1.5);
+    EXPECT_DOUBLE_EQ(evalNum("machine.max_tier", cenv, env), 14.0);
+    EXPECT_DOUBLE_EQ(evalNum("port.resource.fuel_value", cenv, env), 4.0);
+    EXPECT_TRUE(evalBool("has_tag(port.resource, \"fuel\")", cenv, env));
+    EXPECT_FALSE(evalBool("has_tag(port.resource, \"ore\")", cenv, env));
+    EXPECT_DOUBLE_EQ(evalNum("param.voltage_tier.v", cenv, env), 512.0);
+    EXPECT_DOUBLE_EQ(evalNum("lookup(\"gt_voltage\", 2)", cenv, env), 128.0);
+    EXPECT_DOUBLE_EQ(evalNum("lookup(\"coil_heat\", \"cupronickel\")", cenv, env), 1801.0);
+}

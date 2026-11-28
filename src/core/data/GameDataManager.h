@@ -2,6 +2,7 @@
 #define GAMEDATAMANAGER_H
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,13 +18,14 @@ public:
 
     const GameData& current() const;
     GameData& current();
+    std::shared_ptr<const GameData> currentShared() const;
 
     const gamedata::LoadReport& lastReport() const { return m_lastReport; }
 
     void clear();
 
 private:
-    GameData m_data;
+    std::shared_ptr<GameData> m_data;
     gamedata::LoadReport m_lastReport;
 };
 

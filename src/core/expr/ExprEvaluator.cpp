@@ -63,8 +63,9 @@ EvalValue lookupOptionAttr(
     const std::string& option_key,
     const std::string& attr_name,
     const ExprType& fallback_type) {
-    auto set_it = env.option_sets.find(option_set_id);
-    if (set_it != env.option_sets.end()) {
+    const EvalEnv& pack = env.packEnv();
+    auto set_it = pack.option_sets.find(option_set_id);
+    if (set_it != pack.option_sets.end()) {
         auto opt_it = set_it->second.option_attrs.find(option_key);
         if (opt_it != set_it->second.option_attrs.end()) {
             auto attr_it = opt_it->second.find(attr_name);
@@ -115,10 +116,11 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
             return EvalResult::success(*env.option_value);
         }
         case ResolvedAccessKind::GameTicksPerSecond:
-            return checkedNumber(env.game_ticks_per_second, "non-finite game.ticks_per_second");
+            return checkedNumber(env.packEnv().game_ticks_per_second, "non-finite game.ticks_per_second");
         case ResolvedAccessKind::GameAttr: {
-            auto it = env.game_attrs.find(node.resolved_key);
-            if (it != env.game_attrs.end()) {
+            const EvalEnv& pack = env.packEnv();
+            auto it = pack.game_attrs.find(node.resolved_key);
+            if (it != pack.game_attrs.end()) {
                 if (it->second.isNumber()) {
                     return checkedNumber(it->second.asNumber(), "non-finite game attribute");
                 }
@@ -142,7 +144,7 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
             return checkedNumber(env.machine.speed, "non-finite machine.speed");
         case ResolvedAccessKind::MachineAttr: {
             EvalValue val = lookupAttrWithDefault(
-                env.machine.attrs, env.machine_attr_defaults, node.resolved_key, node.resolved_type);
+                env.machine.attrs, env.packEnv().machine_attr_defaults, node.resolved_key, node.resolved_type);
             if (val.isNumber()) {
                 return checkedNumber(val.asNumber(), "non-finite machine attribute");
             }
@@ -164,7 +166,7 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
             return checkedNumber(env.recipe.output_fluids_total, "non-finite recipe.output_fluids_total");
         case ResolvedAccessKind::RecipeAttr: {
             EvalValue val = lookupAttrWithDefault(
-                env.recipe.attrs, env.recipe_attr_defaults, node.resolved_key, node.resolved_type);
+                env.recipe.attrs, env.packEnv().recipe_attr_defaults, node.resolved_key, node.resolved_type);
             if (val.isNumber()) {
                 return checkedNumber(val.asNumber(), "non-finite recipe attribute");
             }
@@ -196,7 +198,7 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
             return EvalResult::success(EvalValue::resource(env.port.resource));
         case ResolvedAccessKind::PortAttr: {
             EvalValue val = lookupAttrWithDefault(
-                env.port.attrs, env.port_attr_defaults, node.resolved_key, node.resolved_type);
+                env.port.attrs, env.packEnv().port_attr_defaults, node.resolved_key, node.resolved_type);
             if (val.isNumber()) {
                 return checkedNumber(val.asNumber(), "non-finite port attribute");
             }
@@ -257,16 +259,17 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
                 return EvalResult::failure(
                     "cannot access '." + node.resolved_key + "' on unset (null) resource");
             }
-            auto res_it = env.resources.find(*rv.id);
+            const EvalEnv& pack = env.packEnv();
+            auto res_it = pack.resources.find(*rv.id);
             const std::unordered_map<std::string, EvalValue>* res_attrs = nullptr;
-            std::unordered_map<std::string, EvalValue> empty_attrs;
-            if (res_it != env.resources.end()) {
+            static const std::unordered_map<std::string, EvalValue> kEmptyAttrs;
+            if (res_it != pack.resources.end()) {
                 res_attrs = &res_it->second.attrs;
             } else {
-                res_attrs = &empty_attrs;
+                res_attrs = &kEmptyAttrs;
             }
             EvalValue val = lookupAttrWithDefault(
-                *res_attrs, env.resource_attr_defaults, node.resolved_key, node.resolved_type);
+                *res_attrs, pack.resource_attr_defaults, node.resolved_key, node.resolved_type);
             if (val.isNumber()) {
                 return checkedNumber(val.asNumber(), "non-finite resource attribute");
             }
@@ -496,8 +499,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
                     formatNumberForError(key) + "): index must be an integer");
             }
             long long idx = std::llround(key);
-            auto tbl_it = env.array_tables.find(node.resolved_key);
-            if (tbl_it != env.array_tables.end() &&
+            const EvalEnv& pack = env.packEnv();
+            auto tbl_it = pack.array_tables.find(node.resolved_key);
+            if (tbl_it != pack.array_tables.end() &&
                 idx >= 0 &&
                 static_cast<size_t>(idx) < tbl_it->second.size()) {
                 return checkedNumber(
@@ -534,8 +538,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
                 key_str = *rv.id;
             }
 
-            auto tbl_it = env.object_tables.find(node.resolved_key);
-            if (tbl_it != env.object_tables.end()) {
+            const EvalEnv& pack = env.packEnv();
+            auto tbl_it = pack.object_tables.find(node.resolved_key);
+            if (tbl_it != pack.object_tables.end()) {
                 auto val_it = tbl_it->second.find(key_str);
                 if (val_it != tbl_it->second.end()) {
                     return checkedNumber(
@@ -559,8 +564,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
                 return EvalResult::failure("has_tag(): resource argument is unset (null)");
             }
             const std::string& tag = tag_arg.value.asString();
-            auto res_it = env.resources.find(*rv.id);
-            bool found = (res_it != env.resources.end()) &&
+            const EvalEnv& pack = env.packEnv();
+            auto res_it = pack.resources.find(*rv.id);
+            bool found = (res_it != pack.resources.end()) &&
                          (res_it->second.tags.find(tag) != res_it->second.tags.end());
             return EvalResult::success(EvalValue::boolean(found));
         }

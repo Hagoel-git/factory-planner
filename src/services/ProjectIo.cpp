@@ -317,14 +317,14 @@ bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &fac
                         outError);
                 }
 
-                if (!factoryGraph.deserialize(graphDataJson, game_data_manager.current())) {
+                if (!factoryGraph.deserialize(graphDataJson, game_data_manager.currentShared())) {
                     const std::string errMsg = factoryGraph.getLastLoadError().empty()
                         ? "Failed to deserialize graph data."
                         : factoryGraph.getLastLoadError();
                     return failProjectLoad("", errMsg, outError);
                 }
             } else {
-                if (!factoryGraph.deserialize(graphDataJson, factoryGraph.getGameData())) {
+                if (!factoryGraph.deserialize(graphDataJson, factoryGraph.getGameDataShared())) {
                     const std::string errMsg = factoryGraph.getLastLoadError().empty()
                         ? "Failed to deserialize graph data."
                         : factoryGraph.getLastLoadError();
