@@ -26,6 +26,12 @@ target_link_libraries(
         gamedata_tool_lib
 )
 
+target_compile_definitions(
+        factory_planner_tests
+        PRIVATE
+        FP_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
+)
+
 if(WIN32)
     add_custom_command(TARGET factory_planner_tests POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -47,4 +53,17 @@ gtest_discover_tests(factory_planner_tests
         DISCOVERY_MODE PRE_TEST
         PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_SOURCE_DIR}/external/or-tools/lib"
 )
+
+add_test(
+        NAME gamedata_tool_smoke
+        COMMAND ${CMAKE_COMMAND}
+                -DTOOL_EXE=$<TARGET_FILE:gamedata_tool>
+                -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/gamedata_tool_smoke_tmp
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/gamedata_tool_smoke.cmake
+)
+if(UNIX AND NOT APPLE)
+    set_tests_properties(gamedata_tool_smoke PROPERTIES
+            ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_SOURCE_DIR}/external/or-tools/lib"
+    )
+endif()
 

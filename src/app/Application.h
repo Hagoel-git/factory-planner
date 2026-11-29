@@ -52,6 +52,8 @@ public:
     bool isUnsavedChangesDialogOpen() const { return m_showUnsavedChangesDialog; }
     bool isSaveDialogOpen() const { return m_showSaveDialog; }
     bool isResetLayoutRequested() const { return m_resetLayoutRequested; }
+    bool hasGameDataPackages() const { return !m_cachedGameDataPackages.empty(); }
+    bool shouldShowNoGameDataNotice() const { return m_editors.empty() && m_cachedGameDataPackages.empty(); }
     bool hasActiveAnimations() const;
     bool hasRunningDialog() const;
     bool saveActiveEditor();

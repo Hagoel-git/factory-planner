@@ -323,6 +323,31 @@ add_custom_command(
         COMMENT "Copying runtime data and assets to output directory..."
 )
 
+# Optional local packs directory copied next to the executable at build time.
+set(_DEFAULT_FP_PACKS_DIR "")
+if(EXISTS "${CMAKE_SOURCE_DIR}/../factory-planner-packs/packs")
+    get_filename_component(_DEFAULT_FP_PACKS_DIR "${CMAKE_SOURCE_DIR}/../factory-planner-packs/packs" ABSOLUTE)
+endif()
+set(FP_PACKS_DIR "${_DEFAULT_FP_PACKS_DIR}" CACHE PATH
+        "Optional path to a game-data packs directory (default: ../factory-planner-packs/packs if it exists)")
+
+if(NOT "${FP_PACKS_DIR}" STREQUAL "")
+    if(EXISTS "${FP_PACKS_DIR}")
+        message(STATUS "FP_PACKS_DIR = ${FP_PACKS_DIR} (will copy to <bin>/game_data post-build)")
+        add_custom_command(
+                TARGET factory_planner POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${FP_PACKS_DIR}"
+                "$<TARGET_FILE_DIR:factory_planner>/game_data"
+                COMMENT "Copying game-data packs from FP_PACKS_DIR to output directory..."
+        )
+    else()
+        message(WARNING "FP_PACKS_DIR is set to '${FP_PACKS_DIR}', which does not exist; skipping game_data copy.")
+    endif()
+else()
+    message(STATUS "FP_PACKS_DIR not set; skipping game_data post-build copy (pass -DFP_PACKS_DIR=... or --game_data_dir=... at runtime).")
+endif()
+
 if(WIN32)
     add_custom_command(TARGET factory_planner POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_directory

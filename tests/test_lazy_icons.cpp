@@ -149,30 +149,14 @@ DecodedIcon makeDecodedPixel(uint8_t tag, bool fromFallback = false) {
     return d;
 }
 
-std::filesystem::path findRepoDataDir(const std::string& subPath) {
-    const std::vector<std::filesystem::path> candidates = {
-        std::filesystem::current_path() / "data" / "game_data" / subPath,
-        std::filesystem::current_path().parent_path() / "data" / "game_data" / subPath,
-        std::filesystem::current_path().parent_path().parent_path() / "data" / "game_data" / subPath,
-    };
-    for (const auto& c : candidates) {
-        std::error_code ec;
-        if (std::filesystem::exists(c, ec)) {
-            return c;
-        }
+std::filesystem::path findTestDataDir(const std::string& subPath) {
+#ifdef FP_TEST_DATA_DIR
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::path(FP_TEST_DATA_DIR) / subPath;
+    if (std::filesystem::exists(p, ec)) {
+        return p;
     }
-    if (auto exeDir = getExecutableDirectory()) {
-        std::filesystem::path cur = *exeDir;
-        for (int i = 0; i < 5; ++i) {
-            std::filesystem::path p = cur / "data" / "game_data" / subPath;
-            std::error_code ec;
-            if (std::filesystem::exists(p, ec)) {
-                return p;
-            }
-            if (!cur.has_parent_path() || cur == cur.parent_path()) break;
-            cur = cur.parent_path();
-        }
-    }
+#endif
     return {};
 }
 
@@ -1126,8 +1110,8 @@ TEST(IconFallbackSettingsTest, SettingsManagerJsonRoundTrip) {
 TEST(RecipeSearchIndexTest, MatchesLegacyLinearFilterOnRealFixtures) {
     const std::vector<std::string> fixtures = {"satisfactory", "mindustry"};
     for (const auto& name : fixtures) {
-        const std::filesystem::path dir = findRepoDataDir(name);
-        ASSERT_FALSE(dir.empty()) << "Could not locate fixture data/game_data/" << name;
+        const std::filesystem::path dir = findTestDataDir(name);
+        ASSERT_FALSE(dir.empty()) << "Could not locate frozen fixture in FP_TEST_DATA_DIR/" << name;
 
         gamedata::GamePackage pkg;
         gamedata::LoadReport report;

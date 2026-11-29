@@ -1,6 +1,7 @@
 #ifndef SETTINGSMANAGER_H
 #define SETTINGSMANAGER_H
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,11 @@ public:
 
     void setSettings(const AppSettings& settings);
 
+    // Session-only override (e.g. from --game_data_dir CLI flag). Applies to
+    // getSettings().gameDataPath without overwriting app_settings.json on save.
+    void setGameDataPathOverride(std::optional<std::filesystem::path> overridePath);
+    bool hasGameDataPathOverride() const { return m_gameDataPathOverride.has_value(); }
+
 private:
     SettingsManager();
     ~SettingsManager() = default;
@@ -66,6 +72,8 @@ private:
     void loadAppSettings();
     void saveAppSettings() const;
     AppSettings m_settings;
+    std::filesystem::path m_persistedGameDataPath = m_settings.gameDataPath;
+    std::optional<std::filesystem::path> m_gameDataPathOverride;
 
 };
 

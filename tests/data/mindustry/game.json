@@ -1,0 +1,249 @@
+{
+  "schema_version": 4,
+  "game": {
+    "id": "mindustry",
+    "name": "Mindustry",
+    "data_version": "build-154-3"
+  },
+  "icon_root": "icons",
+  "units": {
+    "recipe_time": "s",
+    "default_rate": "s"
+  },
+  "resource_kinds": {
+    "item": {
+      "label": "Item",
+      "display_unit": "",
+      "display_scale": 1
+    },
+    "fluid": {
+      "label": "Fluid",
+      "display_unit": "",
+      "display_scale": 1
+    }
+  },
+  "parameters": {
+    "overdrive": {
+      "label": "Overdrive",
+      "type": "number",
+      "default": 100,
+      "min": 100,
+      "max": 250,
+      "unit": "%",
+      "step": 50,
+      "tooltip": "Overdrive speed multiplier (100% = None, 150% = Projector, 250% = Dome).",
+      "ui": {
+        "widget": "slider",
+        "format": "%.0f%%",
+        "group": "Speed",
+        "placement": "panel"
+      }
+    },
+    "efficiency": {
+      "label": "Efficiency",
+      "type": "number",
+      "default": 100,
+      "min": 1,
+      "max": 300,
+      "unit": "%",
+      "step": 5,
+      "tooltip": "Building efficiency (tile yield, water boost, or heat input ratio).",
+      "ui": {
+        "widget": "slider",
+        "format": "%.0f%%",
+        "group": "Speed",
+        "placement": "panel"
+      }
+    }
+  },
+  "profiles": {
+    "mindustry_production": {
+      "params": [
+        "overdrive",
+        "efficiency"
+      ],
+      "craft_time": "recipe.time / (machine.speed * (param.overdrive / 100) * (param.efficiency / 100))"
+    }
+  },
+  "resources": [
+    {
+      "id": "coal",
+      "name": "Coal",
+      "kind": "item"
+    },
+    {
+      "id": "copper",
+      "name": "Copper",
+      "kind": "item"
+    },
+    {
+      "id": "cryofluid",
+      "name": "Cryofluid",
+      "kind": "fluid"
+    },
+    {
+      "id": "sand",
+      "name": "Sand",
+      "kind": "item"
+    },
+    {
+      "id": "silicon",
+      "name": "Silicon",
+      "kind": "item"
+    },
+    {
+      "id": "titanium",
+      "name": "Titanium",
+      "kind": "item"
+    },
+    {
+      "id": "water",
+      "name": "Water",
+      "kind": "fluid"
+    }
+  ],
+  "machines": [
+    {
+      "id": "airblast-drill",
+      "name": "Airblast Drill",
+      "profile": "mindustry_production",
+      "speed": 3.428
+    },
+    {
+      "id": "cryofluid-mixer",
+      "name": "Cryofluid Mixer",
+      "profile": "mindustry_production"
+    },
+    {
+      "id": "impulse-pump",
+      "name": "Impulse Pump",
+      "profile": "mindustry_production",
+      "speed": 118.799
+    },
+    {
+      "id": "laser-drill",
+      "name": "Laser Drill",
+      "profile": "mindustry_production",
+      "speed": 1.928
+    },
+    {
+      "id": "mechanical-drill",
+      "name": "Mechanical Drill",
+      "profile": "mindustry_production",
+      "speed": 0.4
+    },
+    {
+      "id": "mechanical-pump",
+      "name": "Mechanical Pump",
+      "profile": "mindustry_production",
+      "speed": 7.0
+    },
+    {
+      "id": "pneumatic-drill",
+      "name": "Pneumatic Drill",
+      "profile": "mindustry_production",
+      "speed": 0.6
+    },
+    {
+      "id": "rotary-pump",
+      "name": "Rotary Pump",
+      "profile": "mindustry_production",
+      "speed": 48.0
+    },
+    {
+      "id": "silicon-smelter",
+      "name": "Silicon Smelter",
+      "profile": "mindustry_production"
+    },
+    {
+      "id": "water-extractor",
+      "name": "Water Extractor",
+      "profile": "mindustry_production",
+      "speed": 6.6
+    }
+  ],
+  "recipes": [
+    {
+      "id": "copper",
+      "name": "Copper",
+      "time": 1.179,
+      "machines": [
+        "airblast-drill",
+        "laser-drill",
+        "mechanical-drill",
+        "pneumatic-drill"
+      ],
+      "out": [
+        [
+          "copper",
+          1.0
+        ]
+      ]
+    },
+    {
+      "id": "cryofluid-mixer",
+      "name": "Cryofluid Mixer",
+      "time": 2.0,
+      "machines": [
+        "cryofluid-mixer"
+      ],
+      "in": [
+        [
+          "titanium",
+          1.0
+        ],
+        [
+          "water",
+          24.0
+        ]
+      ],
+      "out": [
+        [
+          "cryofluid",
+          24.0
+        ]
+      ]
+    },
+    {
+      "id": "silicon-smelter",
+      "name": "Silicon Smelter",
+      "time": 0.6666,
+      "machines": [
+        "silicon-smelter"
+      ],
+      "in": [
+        [
+          "coal",
+          1.0
+        ],
+        [
+          "sand",
+          2.0
+        ]
+      ],
+      "out": [
+        [
+          "silicon",
+          1.0
+        ]
+      ]
+    },
+    {
+      "id": "water",
+      "name": "Water",
+      "time": 1.0,
+      "machines": [
+        "water-extractor",
+        "rotary-pump",
+        "impulse-pump",
+        "mechanical-pump"
+      ],
+      "out": [
+        [
+          "water",
+          1.0
+        ]
+      ]
+    }
+  ]
+}

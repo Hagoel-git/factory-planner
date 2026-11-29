@@ -78,6 +78,29 @@ void SettingsManager::setSettings(const AppSettings &settings) {
     if (m_settings.navigationButtonIndex != 1 && m_settings.navigationButtonIndex != 2) {
         m_settings.navigationButtonIndex = 2;
     }
+    if (m_gameDataPathOverride.has_value()) {
+        if (m_settings.gameDataPath != *m_gameDataPathOverride) {
+            m_gameDataPathOverride.reset();
+            m_persistedGameDataPath = m_settings.gameDataPath;
+        }
+    } else {
+        m_persistedGameDataPath = m_settings.gameDataPath;
+    }
+}
+
+void SettingsManager::setGameDataPathOverride(std::optional<std::filesystem::path> overridePath) {
+    if (overridePath.has_value() && !overridePath->empty()) {
+        if (!m_gameDataPathOverride.has_value()) {
+            m_persistedGameDataPath = m_settings.gameDataPath;
+        }
+        m_gameDataPathOverride = std::move(*overridePath);
+        m_settings.gameDataPath = *m_gameDataPathOverride;
+    } else {
+        if (m_gameDataPathOverride.has_value()) {
+            m_settings.gameDataPath = m_persistedGameDataPath;
+            m_gameDataPathOverride.reset();
+        }
+    }
 }
 
 SettingsManager::SettingsManager() = default;
@@ -181,13 +204,20 @@ void SettingsManager::loadAppSettings() {
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to parse settings file: " << e.what();
     }
+    m_persistedGameDataPath = m_settings.gameDataPath;
+    if (m_gameDataPathOverride.has_value()) {
+        m_settings.gameDataPath = *m_gameDataPathOverride;
+    }
     LOG(INFO) << "App settings loaded successfully.";
 }
 
 void SettingsManager::saveAppSettings() const {
     VLOG(2) << "Saving app settings to file.";
     json j;
-    j["gameDataPath"] = pathToUtf8(m_settings.gameDataPath);
+    const auto& pathToSave = m_gameDataPathOverride.has_value()
+        ? m_persistedGameDataPath
+        : m_settings.gameDataPath;
+    j["gameDataPath"] = pathToUtf8(pathToSave);
     j["defaultProjectPath"] = pathToUtf8(m_settings.defaultProjectPath);
     j["restorePreviousSession"] = m_settings.restorePreviousSession;
     j["themeName"] = m_settings.themeName;

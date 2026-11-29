@@ -2,37 +2,30 @@
 
 This document holds the user-facing changelog that is also used in release notes.
 
-## Unreleased
+## v0.12-alpha 2026-Nov-29
 
 ### Added
-- Added a per-project **Precision** selector (`Auto`, `0–4` decimals, saved in `.fpp` and undoable) in **Summary & Inspector**: `Auto` trims trailing zeros and uses adaptive significant digits so small active machine counts and flows (`< 0.01`) no longer display as `0.00`.
-- Added automatic SI unit scaling (`W / kW / MW / GW / TW` and `J / kJ / MJ / GJ / TJ`) for power/energy metrics and `rate_invariant` power/heat resources, including scaled unit labels on canvas pins and optional SI suffix input (e.g. `500 kW`, `1.2 GW`) in the Pin Context Menu.
-- Added GameData v4 `resource_kinds.<kind>.rate_invariant` (for power/heat resources that should stay in units like `MW` without multiplying by 60 when switching `/s` ↔ `/min`), custom `positive_label`/`negative_label` overrides on `split_sign: true` metrics in Graph Totals (e.g. `Emitted (+)` / `Absorbed (-)`), and option-level `"tooltip"` hover text on `option_sets` items in dropdowns, slot pickers, filled slot chips, and closed enum combos.
-- Added Project Global-driven picker visibility (`visible_if` on profiles, machines, and recipes, plus `recipe_visible_if` on profiles) so packs can hide debug/sandbox, planet, or tier-gated entries from the recipe browser and machine selector without affecting already-placed nodes.
-- Added shardable `"waive_warnings"` support in GameData v4 (e.g. via a dedicated `waivers.json` shard in `"include"`) to locally waive warning rules (`V-W-1`, `V-W-2`, `V-W-3`, `V-PAR-5`) by glob pattern, treating waived `V-W-1` icons as optional and summarizing waived counts as non-fatal info notes in `gamedata_tool validate`, `check-icons`, and `stats`.
-- Added option icon rendering (`options/<option_set>/<option_key>`) for GameData v4 `Enum` and `Slots` parameters in dropdowns, closed combo previews, node-body selectors, slot rows, and Project Globals (text-only options continue rendering without placeholders).
-- Added a **Project Globals** section to the **Summary & Inspector** side panel so GameData v4 `"globals"` (`Number`, `Int`, `Bool`, `Enum`, `ResourceChoice`, and `Slots`) are editable with `ui.group` sections, dynamic `visible_if`/`allowed_if`/bounds, live re-evaluation and solving, per-global validation diagnostics, an undoable **Reset to Defaults** action, and full undo/redo support.
-- Added asynchronous lazy icon loading (`IconCache` / `IconLoader`) with `icons.pak` support (`<package_root>/icons.pak` → `<icon_root>/icons.pak` → loose PNGs), "no icons" mode, capped per-frame GPU texture uploads, and LRU texture eviction instead of eager startup loading.
-- Added a cross-pack icon fallback setting (disabled by default) and Settings UI under **Appearance → Icons** to resolve missing icons from other installed game packs by exact ID or display name in a user-ordered priority list.
-- Added an explicit `format_version` (`1`) to `.fpp` project files and reject missing, unknown, or newer format versions with a clear error notification.
-- Added schema-driven node parameter widgets (`Number`, `Int`, `Bool`, `Enum`, `ResourceChoice`, and `Slots`) generated from GameData v4 parameter definitions, respecting dynamic ranges, `visible_if`, `allowed_if`, and `ui` hints (`widget`, `format`, `group`, `placement`, `unit`, `step`, `tooltip`) with full undo/redo support.
+- **GameData v4 engine & dynamic UI:** Replaced the static game-data format with the formula-driven GameData v4 schema supporting schema-defined node parameters (`Number`, `Int`, `Bool`, `Enum`, `ResourceChoice`, `Slots` with option icons and tooltips), **Project Globals** (with global-driven recipe/machine visibility), post-solve node & graph metrics (including `split_sign` `+`/`-`/`Net` breakdowns), node evaluation status borders/badges/tooltips (`WARNING`, `BLOCKED`, `ERROR`, `UNRESOLVED`), recipe setup items, and connection state coloring (`INVALID`, `INACTIVE`).
+- **New official game packs:** Bundled validated GameData v4 packs for **Factorio (`2.1.25`)**, **Mindustry (`160.8`)**, **Minecraft: GregTech New Horizons (`2.9.2`)**, and **Satisfactory (`1.2.4.0`)** from `factory-planner-packs`.
+- **Summary & Inspector side panel:** Added a collapsible side panel with **Graph Totals**, **Node Properties**, **Project Globals** (with undoable **Reset to Defaults**), a project **Rate Unit** selector (`/tick`, `/s`, `/min`, `/h`), and a per-project **Precision** selector (`Auto`, `0–4` decimals, saved in `.fpp` and undoable).
+- **Automatic SI unit scaling:** Power/energy metrics and rate-invariant resources automatically scale across SI prefixes (`W`–`TW`, `J`–`TJ`) on pins, links, and totals, with optional SI suffix input (e.g. `500 kW`, `1.2 GW`) in the Pin Context Menu.
+- **Asynchronous lazy icon loading & `icons.pak`:** Replaced eager startup texture loading with background-decoded lazy icon loading, packed `icons.pak` containers, "no icons" mode, capped per-frame GPU texture uploads, and LRU texture eviction.
+- **Cross-pack icon fallback:** Added an opt-in setting under **Appearance → Icons** to resolve missing icons from other installed game packs by exact ID or display name in a user-ordered priority list.
+- **`gamedata_tool` CLI:** Bundled the standalone `gamedata_tool` CLI (`init`, `validate`, `eval`, `stats`, `check-icons`, `prune-icons`, `pack-icons`, `guide`) in release archives for authoring, validating, evaluating, and packing GameData v4 packages.
+- **`--game_data_dir` flag & empty-pack notice:** Added a session-only `--game_data_dir` command-line flag (without modifying `app_settings.json`) and a **No game data found** notice with quick **Open Settings** and **Rescan** actions when no packs are available.
+- **Project format versioning:** Added an explicit `format_version` (`1`) to `.fpp` project files and reject missing, unknown, or newer format versions with a clear error notification.
 
 ### Changed
-- Indexed recipe search (`RecipeSearchIndex` with incremental query narrowing and direct resource-context lookup) and virtualized (`ImGuiListClipper`) the recipe, machine, resource-choice, enum, and slot pickers for smooth scrolling on 50k-recipe game packs.
-- Converted the bundled Satisfactory (`1.1`) and Mindustry (`build-154-3`) game data packages to GameData v4 (`game.json`), adding fluid unit formatting (`m³`), Satisfactory Clock Speed (`1–250%`), Somersloops amplification, Power Shards, and Power (`MW`) metrics, plus Mindustry Overdrive and Efficiency speed parameters.
-- Replaced the hardcoded node context menu parameters with dynamic GameData v4 profile parameter controls supporting live editing and undoable commits.
-- Updated pin rate labels, pin/link hover tooltips, and Pin Context Menu constraint input and flow readouts to display and parse values in the active project rate unit (`/tick`, `/s`, `/min`, `/h`).
+- **High-scale pickers (50k+ recipes):** Indexed recipe search and virtualized the recipe, machine, resource-choice, enum, and slot pickers for smooth scrolling and fast filtering on large game packs.
+- **Dynamic node controls & rate units:** Replaced hardcoded clock speed and production multiplier controls with schema-driven profile parameters, and updated pin/link rate labels, tooltips, and Pin Context Menu inputs to display and parse in the active project rate unit.
+- **External game-data packs:** Split official game-data packs into the separate `factory-planner-packs` repository and switched releases to validated all-in-one archives with packed `icons.pak` files.
 
 ### Fixed
-- Fixed severe performance bottlenecks on large game packs (100k+ recipes / 50k+ resources): eliminated per-frame `EvalEnv` resource-table copies during node popup visibility checks and node evaluation, shared loaded `GamePackage` data across `FactoryGraph` and `GameDataManager` without deep-copying on project load, and reduced pack-load allocations in attribute and recipe port validation.
 - Fixed shared upstream producers feeding a `TARGET` branch starving connected multi-input consumers of other `TARGET`s (instead of automatically supplying both in `Auto` mode) and leaking `~1e-6` phantom flow into idle branches via lexicographic stage-lock tolerances.
 - Fixed a GLOP numerical stability issue where high-rate constraints (`>= 1,200/s` or `>= 1 GW`), multi-output raw sources, or bottlenecked goals at large/small scales could fail with a solver error (`ABNORMAL`/`INFEASIBLE`) or silently solve to zero flow.
-- Fixed the Mindustry `silicon-smelter` recipe machine mapping to reference `silicon-smelter` instead of `silicon-crucible`.
 - Fixed the Link Context Menu reading deleted or swapped link debug info after clicking "Delete Link" when debug info is enabled.
 - Fixed node-creation popup coordinates being captured in canvas space instead of screen space when opening the canvas context menu, preventing misaligned node placement.
 - Fixed active Pin Context Menu constraint edits not marking the project dirty (bypassing unsaved-changes prompts) and not committing before Save, Save As, Copy, Undo, or Redo.
-- Added post-solve GameData v4 metric rendering on node cards (`body`), in node hover tooltips (`tooltip`), and in a collapsible side panel (`Graph Totals` and `Node Properties`) featuring `split_sign` breakdowns (`+` / `-` / `Net`) and a project rate-unit selector.
-- Added node evaluation status borders and badges (`WARNING`, `BLOCKED`, `ERROR`, `UNRESOLVED`), recipe `setup` item display, diagnostic hover tooltips, and connection state coloring (`INVALID`, `INACTIVE`).
 
 ## v0.11-alpha 2026-Nov-1
 

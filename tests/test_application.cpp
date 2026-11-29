@@ -4378,4 +4378,91 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_DisplayPrecisionAndSiAutoScal
     EXPECT_EQ(graph->getDisplayPrecision(), numfmt::DisplayPrecision::Fixed0);
 }
 
+TEST_F(ApplicationLifecycleTest, SettingsManager_GameDataPathOverrideIsSessionOnly) {
+    const fs::path settingsPath =
+        getExecutableDirectory().value_or(fs::current_path()) / "app_settings.json";
+    std::optional<std::string> origFileContent;
+    if (fs::exists(settingsPath)) {
+        std::ifstream f(settingsPath, std::ios::binary);
+        origFileContent = std::string((std::istreambuf_iterator<char>(f)),
+                                      std::istreambuf_iterator<char>());
+    }
+    const AppSettings orig = SettingsManager::instance().getSettings();
+    struct Guard {
+        AppSettings origSettings;
+        fs::path path;
+        std::optional<std::string> origContent;
+        ~Guard() {
+            SettingsManager::instance().setGameDataPathOverride(std::nullopt);
+            SettingsManager::instance().setSettings(origSettings);
+            std::error_code ec;
+            if (origContent.has_value()) {
+                atomicWriteFile(path, *origContent);
+            } else {
+                fs::remove(path, ec);
+            }
+        }
+    } guard{orig, settingsPath, origFileContent};
+
+    const fs::path persistedDir = tempRoot / "persisted_game_data";
+    const fs::path cliOverrideDir = tempRoot / "cli_override_packs";
+
+    AppSettings s = orig;
+    s.gameDataPath = persistedDir;
+    SettingsManager::instance().setSettings(s);
+    SettingsManager::instance().save();
+
+    SettingsManager::instance().setGameDataPathOverride(cliOverrideDir);
+    EXPECT_TRUE(SettingsManager::instance().hasGameDataPathOverride());
+    EXPECT_EQ(SettingsManager::instance().getSettings().gameDataPath, cliOverrideDir);
+
+    // Saving while override is active must preserve the persisted path on disk.
+    SettingsManager::instance().save();
+
+    SettingsManager::instance().setGameDataPathOverride(std::nullopt);
+    EXPECT_FALSE(SettingsManager::instance().hasGameDataPathOverride());
+    EXPECT_EQ(SettingsManager::instance().getSettings().gameDataPath, persistedDir);
+
+    SettingsManager::instance().load();
+    EXPECT_EQ(SettingsManager::instance().getSettings().gameDataPath, persistedDir);
+}
+
+TEST_F(ApplicationLifecycleTest, Application_ShowsNoGameDataNoticeWhenEmptyAndClearsWithPacks) {
+    const fs::path emptyPacksDir = tempRoot / "empty_packs";
+    fs::create_directories(emptyPacksDir);
+
+    const AppSettings orig = SettingsManager::instance().getSettings();
+    struct Guard {
+        AppSettings origSettings;
+        ~Guard() {
+            SettingsManager::instance().setGameDataPathOverride(std::nullopt);
+            SettingsManager::instance().setSettings(origSettings);
+        }
+    } guard{orig};
+
+    AppSettings s = orig;
+    s.restorePreviousSession = false;
+    SettingsManager::instance().setSettings(s);
+    SettingsManager::instance().setGameDataPathOverride(emptyPacksDir);
+
+    Application app;
+    EXPECT_FALSE(app.hasGameDataPackages());
+    EXPECT_TRUE(app.shouldShowNoGameDataNotice());
+
+    ImGui::NewFrame();
+    app.draw();
+    ImGui::EndFrame();
+    EXPECT_NE(ImGui::FindWindowByName("No game data found###NoGameDataNotice"), nullptr);
+
+#ifdef FP_TEST_DATA_DIR
+    SettingsManager::instance().setGameDataPathOverride(fs::path(FP_TEST_DATA_DIR));
+    ImGui::NewFrame();
+    app.draw();
+    ImGui::EndFrame();
+    EXPECT_TRUE(app.hasGameDataPackages());
+    EXPECT_FALSE(app.shouldShowNoGameDataNotice());
+#endif
+}
+
+
 

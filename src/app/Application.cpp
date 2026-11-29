@@ -249,6 +249,37 @@ void Application::draw() {
     }
     ImGui::DockSpace(dockspace_id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
 
+    if (shouldShowNoGameDataNotice()) {
+        ImVec2 centerPos = viewport->GetWorkCenter();
+        ImGui::SetNextWindowPos(centerPos, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(520.0f, 0.0f), ImGuiCond_Always);
+        ImGuiWindowFlags noticeFlags =
+            ImGuiWindowFlags_NoDocking |
+            ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_AlwaysAutoResize;
+        if (ImGui::Begin("No game data found###NoGameDataNotice", nullptr, noticeFlags)) {
+            ImGui::TextWrapped("No game data found in:");
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", pathToUtf8(m_currentGameDataPath).c_str());
+            ImGui::Spacing();
+            ImGui::TextWrapped(
+                "Place game-data packs in this directory, launch with --game_data_dir=<path>, "
+                "or update the Game Data Path in Settings.");
+            ImGui::Spacing();
+            if (ImGui::Button("Open Settings")) {
+                m_settingsEditor.setOpen(true);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Rescan")) {
+                syncIconCacheWithSettings(/*forceRescan=*/true);
+            }
+        }
+        ImGui::End();
+    }
+
     std::vector<int> editorsToClose;
     for (int i = 0; i < static_cast<int>(m_editors.size()); ++i) {
         auto &editor = m_editors[i];
@@ -972,7 +1003,9 @@ void Application::drawNewProjectDialog() {
     ImGui::BeginChild("GameSelection", ImVec2(0, 180), true);
 
     if (m_cachedGameDataPackages.empty()) {
-        ImGui::TextDisabled("No game configuration files found.");
+        ImGui::TextDisabled("No game data found.");
+        ImGui::TextWrapped("Searched: %s", pathToUtf8(m_currentGameDataPath).c_str());
+        ImGui::TextWrapped("Place packs there, launch with --game_data_dir=<path>, or set Game Data Path in Settings.");
         selectedGameDataFile = -1;
     } else {
         // Helper structs for sorting

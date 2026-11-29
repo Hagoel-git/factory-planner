@@ -1668,29 +1668,21 @@ TEST(GameDataV4ValidationTest, FilesystemPackageLoadAndGlobDeduplication) {
 
 namespace fs = std::filesystem;
 
-static fs::path locateRepoGameDataDir() {
+static fs::path locateTestDataDir() {
+#ifdef FP_TEST_DATA_DIR
     std::error_code ec;
-    fs::path cur = fs::current_path(ec);
-    for (int i = 0; i < 6 && !cur.empty(); ++i) {
-        fs::path cand = cur / "data" / "game_data";
-        if (fs::exists(cand / "satisfactory" / "game.json", ec) &&
-            fs::exists(cand / "mindustry" / "game.json", ec)) {
-            return cand;
-        }
-        cand = cur / "game_data";
-        if (fs::exists(cand / "satisfactory" / "game.json", ec) &&
-            fs::exists(cand / "mindustry" / "game.json", ec)) {
-            return cand;
-        }
-        if (!cur.has_parent_path() || cur == cur.parent_path()) break;
-        cur = cur.parent_path();
+    const fs::path dir(FP_TEST_DATA_DIR);
+    if (fs::exists(dir / "satisfactory" / "game.json", ec) &&
+        fs::exists(dir / "mindustry" / "game.json", ec)) {
+        return dir;
     }
+#endif
     return {};
 }
 
 TEST(GameDataV4ValidationTest, ProductionPackagesScanWithoutLegacyGdFiles) {
-    const fs::path gameDataDir = locateRepoGameDataDir();
-    ASSERT_FALSE(gameDataDir.empty()) << "Could not locate data/game_data directory";
+    const fs::path gameDataDir = locateTestDataDir();
+    ASSERT_FALSE(gameDataDir.empty()) << "Could not locate frozen test fixtures in FP_TEST_DATA_DIR";
 
     std::error_code ec;
     EXPECT_FALSE(fs::exists(gameDataDir / "satisfactory" / "game_datas", ec));
@@ -1700,11 +1692,12 @@ TEST(GameDataV4ValidationTest, ProductionPackagesScanWithoutLegacyGdFiles) {
     bool foundSatisfactory = false;
     bool foundMindustry = false;
     for (const auto& pkg : scanned) {
-        if (pkg.uuid == "satisfactory") {
+        const std::string dirName = pkg.dataFilePath.parent_path().filename().string();
+        if (pkg.uuid == "satisfactory" && dirName == "satisfactory") {
             foundSatisfactory = true;
             EXPECT_EQ(pkg.gameName, "Satisfactory");
             EXPECT_EQ(pkg.dataVersion, "1.1");
-        } else if (pkg.uuid == "mindustry") {
+        } else if (pkg.uuid == "mindustry" && dirName == "mindustry") {
             foundMindustry = true;
             EXPECT_EQ(pkg.gameName, "Mindustry");
             EXPECT_EQ(pkg.dataVersion, "build-154-3");
@@ -1715,7 +1708,7 @@ TEST(GameDataV4ValidationTest, ProductionPackagesScanWithoutLegacyGdFiles) {
 }
 
 TEST(GameDataV4ValidationTest, SatisfactoryProductionPackageValidatesAndEvaluates) {
-    const fs::path gameDataDir = locateRepoGameDataDir();
+    const fs::path gameDataDir = locateTestDataDir();
     ASSERT_FALSE(gameDataDir.empty());
 
     GamePackage pkg;
@@ -1727,15 +1720,11 @@ TEST(GameDataV4ValidationTest, SatisfactoryProductionPackageValidatesAndEvaluate
     EXPECT_TRUE(report.warnings.empty())
         << (report.warnings.empty() ? "" : report.warnings.front().formatted);
 
-    checkMissingIcons(pkg, report);
-    EXPECT_TRUE(report.warnings.empty())
-        << (report.warnings.empty() ? "" : report.warnings.front().formatted);
-
     EXPECT_EQ(pkg.game.id, "satisfactory");
     EXPECT_EQ(pkg.units.default_rate, RateUnit::PerMinute);
-    EXPECT_EQ(pkg.resources.size(), 152u);
-    EXPECT_EQ(pkg.machines.size(), 22u);
-    EXPECT_EQ(pkg.recipes.size(), 308u);
+    EXPECT_EQ(pkg.resources.size(), 12u);
+    EXPECT_EQ(pkg.machines.size(), 8u);
+    EXPECT_EQ(pkg.recipes.size(), 8u);
 
     const Resource* water = pkg.findResource("water");
     ASSERT_NE(water, nullptr);
@@ -1839,7 +1828,7 @@ TEST(GameDataV4ValidationTest, SatisfactoryProductionPackageValidatesAndEvaluate
 }
 
 TEST(GameDataV4ValidationTest, MindustryProductionPackageValidatesAndEvaluates) {
-    const fs::path gameDataDir = locateRepoGameDataDir();
+    const fs::path gameDataDir = locateTestDataDir();
     ASSERT_FALSE(gameDataDir.empty());
 
     GamePackage pkg;
@@ -1851,15 +1840,11 @@ TEST(GameDataV4ValidationTest, MindustryProductionPackageValidatesAndEvaluates) 
     EXPECT_TRUE(report.warnings.empty())
         << (report.warnings.empty() ? "" : report.warnings.front().formatted);
 
-    checkMissingIcons(pkg, report);
-    EXPECT_TRUE(report.warnings.empty())
-        << (report.warnings.empty() ? "" : report.warnings.front().formatted);
-
     EXPECT_EQ(pkg.game.id, "mindustry");
     EXPECT_EQ(pkg.units.default_rate, RateUnit::PerSecond);
-    EXPECT_EQ(pkg.resources.size(), 84u);
-    EXPECT_EQ(pkg.machines.size(), 75u);
-    EXPECT_EQ(pkg.recipes.size(), 119u);
+    EXPECT_EQ(pkg.resources.size(), 7u);
+    EXPECT_EQ(pkg.machines.size(), 10u);
+    EXPECT_EQ(pkg.recipes.size(), 4u);
 
     const Resource* cryo = pkg.findResource("cryofluid");
     ASSERT_NE(cryo, nullptr);
