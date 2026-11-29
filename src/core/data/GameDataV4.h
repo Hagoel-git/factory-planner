@@ -1050,6 +1050,10 @@ using MachineProfile = Profile;
 // 6. NodeEval & Post-Solve Metric Structures (§4.5, §6, §7.1, §7.6)
 // ============================================================================
 
+#ifdef ERROR
+#undef ERROR
+#endif
+
 enum class EvalStatus {
     OK,
     WARNING,

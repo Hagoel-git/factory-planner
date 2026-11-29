@@ -47,6 +47,9 @@ find_package(ortools REQUIRED)
 
 # Define a project-wide compile definition (equivalent to -DOR_PROTO_DLL=)
 add_compile_definitions(OR_PROTO_DLL=)
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 set(EXTERNAL_DIR ${CMAKE_SOURCE_DIR}/external)
 message(STATUS "EXTERNAL_DIR = ${EXTERNAL_DIR}")
 
