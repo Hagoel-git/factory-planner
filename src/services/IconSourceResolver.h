@@ -62,6 +62,12 @@ struct WorkerPakStreams {
     uint64_t epoch = 0;
     std::unordered_map<std::string, std::ifstream> streams;
 
+    WorkerPakStreams() = default;
+    WorkerPakStreams(const WorkerPakStreams&) = delete;
+    WorkerPakStreams& operator=(const WorkerPakStreams&) = delete;
+    WorkerPakStreams(WorkerPakStreams&&) noexcept = default;
+    WorkerPakStreams& operator=(WorkerPakStreams&&) noexcept = default;
+
     std::ifstream* getOrOpen(const std::filesystem::path& pakPath, uint64_t currentEpoch);
     void clear();
 };
