@@ -1,29 +1,91 @@
 #ifndef FACTORYGRAPH_H
 #define FACTORYGRAPH_H
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
-#include <unordered_map>
 #include <absl/log/log.h>
+#include <nlohmann/json.hpp>
 
 #include "Connection.h"
 #include "Node.h"
 #include "Port.h"
+#include "common/NumberFormat.h"
 #include "core/data/GameData.h"
-#include <nlohmann/json.hpp>
+#include "core/data/GameDataLoader.h"
+#include "core/data/NodeEvaluator.h"
 
 class FactoryGraph {
 public:
     uint64_t addNode(const std::string& name, std::string recipe_key);
     void restoreNode(const Node& node, const std::vector<Port>& ports);
     bool removeNode(uint64_t node_id);
-    bool setNodeRecipe(uint64_t node_id, const std::string& recipe_key);
-    bool setNodeClockSpeed(uint64_t node_id, double speed);
-    bool setProductionMultiplier(uint64_t node_id, double multiplier);
-    bool changeMachine(uint64_t node_id, const std::string& machine_key);
+    bool setNodeRecipe(uint64_t node_id, const std::string& recipe_key,
+                       const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {});
+    bool changeMachine(uint64_t node_id, const std::string& machine_key,
+                       const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {});
+
+    bool setNodeParam(uint64_t node_id, const std::string& param_id, const gamedata::ParamValue& value);
+    std::optional<gamedata::ParamValue> getNodeParam(uint64_t node_id, const std::string& param_id) const;
+
+    bool setGlobalParam(const std::string& id, const gamedata::ParamValue& value);
+    bool clearGlobalParam(const std::string& id);
+    std::optional<gamedata::ParamValue> getGlobalParam(const std::string& id) const;
+    const std::unordered_map<std::string, gamedata::ParamValue>& getGlobals() const { return m_globals; }
+    const gamedata::ResolvedGlobals& getResolvedGlobals() const { return m_resolvedGlobals; }
+    const gamedata::EntityVisibility& getEntityVisibility() const;
+    bool isMachineVisibleForRecipe(std::string_view machineId, std::string_view recipeId) const;
+
+    gamedata::RateUnit getRateUnit() const { return m_rateUnit; }
+    void setRateUnit(gamedata::RateUnit unit) { m_rateUnit = unit; }
+    numfmt::DisplayPrecision getDisplayPrecision() const { return m_displayPrecision; }
+    void setDisplayPrecision(numfmt::DisplayPrecision precision) { m_displayPrecision = precision; }
+    double toDisplayRate(double canonicalPerSec) const {
+        return m_gameData->toDisplayRate(canonicalPerSec, m_rateUnit);
+    }
+    double fromDisplayRate(double displayVal) const {
+        return m_gameData->fromDisplayRate(displayVal, m_rateUnit);
+    }
+    double toResourceDisplayRate(std::string_view resource_id, double canonicalPerSec) const {
+        const double base = m_gameData->isResourceRateInvariant(resource_id)
+            ? canonicalPerSec
+            : toDisplayRate(canonicalPerSec);
+        return base * m_gameData->resourceDisplayScale(resource_id);
+    }
+    double fromResourceDisplayRate(std::string_view resource_id, double displayVal) const {
+        const double scale = m_gameData->resourceDisplayScale(resource_id);
+        const double unscaled = (scale > 0.0) ? (displayVal / scale) : displayVal;
+        return m_gameData->isResourceRateInvariant(resource_id)
+            ? unscaled
+            : fromDisplayRate(unscaled);
+    }
+    std::string formatResourceRateSuffix(std::string_view resource_id) const {
+        const std::string kindUnit = m_gameData->resourceDisplayUnit(resource_id);
+        if (m_gameData->isResourceRateInvariant(resource_id)) {
+            return kindUnit;
+        }
+        const std::string rateSuffix = gamedata::rateUnitSuffix(m_rateUnit);
+        return kindUnit.empty() ? rateSuffix : (kindUnit + rateSuffix);
+    }
+    std::string formatResourceRateSpacedSuffix(std::string_view resource_id) const {
+        std::string suffix = formatResourceRateSuffix(resource_id);
+        if (!suffix.empty() && suffix.front() != '/') {
+            return " " + suffix;
+        }
+        return suffix;
+    }
+
+    void evaluateNode(uint64_t node_id);
+    void evaluateAllNodes();
+    void updateWireStates();
+    const gamedata::NodeEval* getNodeEval(uint64_t node_id) const;
+
     Node* getNode(uint64_t id);
-
-    const Node *getNode(uint64_t id) const;
-
+    const Node* getNode(uint64_t id) const;
     [[nodiscard]] const std::vector<Node>& getNodes() const;
 
     bool isValidConnection(uint64_t from_port, uint64_t to_port);
@@ -33,16 +95,20 @@ public:
     bool removeConnection(uint64_t conn_id);
     bool removeConnection(uint64_t from_port, uint64_t to_port);
     Connection* getConnection(uint64_t id);
-    const Connection *getConnection(uint64_t id) const;
+    const Connection* getConnection(uint64_t id) const;
     Connection* getConnection(uint64_t from_port, uint64_t to_port);
     const Connection* getConnection(uint64_t from_port, uint64_t to_port) const;
     std::vector<Connection*> getConnectionsForPort(uint64_t id);
     [[nodiscard]] const std::vector<Connection>& getConnections() const;
 
-    uint64_t addPort(const std::string& resource_key, uint64_t node_id);
+    uint64_t addPort(const std::string& resource_key, uint64_t node_id,
+                     const std::string& slot_key = "",
+                     std::optional<uint64_t> preassigned_id = std::nullopt);
     bool removePort(uint64_t port_id);
     Port* getPort(uint64_t id);
     const Port* getPort(uint64_t id) const;
+    Port* getPortBySlot(uint64_t node_id, const std::string& slot_key);
+    const Port* getPortBySlot(uint64_t node_id, const std::string& slot_key) const;
     [[nodiscard]] const std::vector<Port>& getPorts() const;
     bool setPortConstraint(uint64_t port_id, double demand);
     bool setPortConstraint(uint64_t port_id, double demand, ConstraintMode mode);
@@ -56,22 +122,72 @@ public:
     void clear();
 
     nlohmann::json serialize() const;
+    bool deserialize(const nlohmann::json& j, std::shared_ptr<const GameData> game_data);
+    bool deserialize(const nlohmann::json& j, const GameData& game_data);
 
-    void deserialize(const nlohmann::json &j, const GameData &game_data);
+    const std::string& getLastLoadError() const { return m_lastLoadError; }
+    const std::vector<std::string>& getLoadWarnings() const { return m_loadWarnings; }
+    const std::vector<std::string>& getLastLoadWarnings() const { return m_loadWarnings; }
 
     const GameData& getGameData() const {
+        return *m_gameData;
+    }
+
+    std::shared_ptr<const GameData> getGameDataShared() const {
         return m_gameData;
     }
 
-
-    explicit FactoryGraph(GameData game_data) {
-        this->m_gameData = std::move(game_data);
+    static std::shared_ptr<const GameData> defaultEmptyGameData() {
+        static const std::shared_ptr<const GameData> kEmpty = []() {
+            auto gd = std::make_shared<GameData>();
+            gamedata::ensureBuiltInDefaultProfile(*gd);
+            return std::shared_ptr<const GameData>(std::move(gd));
+        }();
+        return kEmpty;
     }
+
+    static std::shared_ptr<const GameData> makeSharedGameData(GameData game_data) {
+        gamedata::ensureBuiltInDefaultProfile(game_data);
+        return std::make_shared<const GameData>(std::move(game_data));
+    }
+
+    static std::shared_ptr<const GameData> ensureSharedGameData(std::shared_ptr<const GameData> game_data) {
+        if (!game_data) {
+            return defaultEmptyGameData();
+        }
+        if (game_data->findProfile("default") != nullptr) {
+            return game_data;
+        }
+        return makeSharedGameData(*game_data);
+    }
+
+    explicit FactoryGraph(std::shared_ptr<const GameData> game_data)
+        : m_gameData(ensureSharedGameData(std::move(game_data))) {
+        m_rateUnit = m_gameData->units.default_rate;
+        refreshResolvedGlobals();
+    }
+
+    explicit FactoryGraph(GameData game_data)
+        : FactoryGraph(makeSharedGameData(std::move(game_data))) {}
 
     ~FactoryGraph() = default;
 
 private:
-    GameData m_gameData;
+    std::shared_ptr<const GameData> m_gameData;
+    gamedata::RateUnit m_rateUnit = gamedata::RateUnit::PerMin;
+    numfmt::DisplayPrecision m_displayPrecision = numfmt::DisplayPrecision::Auto;
+    std::unordered_map<std::string, gamedata::ParamValue> m_globals;
+    nlohmann::json m_unresolvedGlobals = nlohmann::json::object();
+    nlohmann::json m_invalidGlobalRaw = nlohmann::json::object();
+    gamedata::ResolvedGlobals m_resolvedGlobals;
+    mutable gamedata::EntityVisibility m_entityVisibility;
+    mutable bool m_visibilityDirty = true;
+    mutable uint64_t m_visibilityRevision = 0;
+    std::unordered_map<uint64_t, gamedata::NodeEval> m_nodeEvals;
+
+    std::string m_lastLoadError;
+    std::vector<std::string> m_loadWarnings;
+    bool m_warnedUnresolvedParam = false;
 
     std::vector<Node> m_nodes;
     std::vector<Port> m_ports;
@@ -82,14 +198,13 @@ private:
     std::unordered_map<uint64_t, size_t> m_portIdToIndex;
     std::unordered_map<uint64_t, size_t> m_connectionIdToIndex;
 
-    std::unordered_multimap<uint64_t, uint64_t> m_connectionsByPort; // Maps port_id to connection_id for quick access
-    std::vector<std::string> m_preferredMachines; // Ordered list of preferred machine keys
+    std::unordered_multimap<uint64_t, uint64_t> m_connectionsByPort;
+    std::vector<std::string> m_preferredMachines;
 
     uint64_t m_nextNodeId = 0;
     uint64_t m_nextPortId = 0;
     uint64_t m_nextConnectionId = 0;
 
-    // Helper methods to maintain hash maps
     void addNodeToIndex(uint64_t id, size_t index) { m_nodeIdToIndex[id] = index; }
     void addPortToIndex(uint64_t id, size_t index) { m_portIdToIndex[id] = index; }
     void addConnectionToIndex(uint64_t id, size_t index) { m_connectionIdToIndex[id] = index; }
@@ -97,31 +212,20 @@ private:
     void removePortFromIndex(uint64_t id) { m_portIdToIndex.erase(id); }
     void removeConnectionFromIndex(uint64_t id) { m_connectionIdToIndex.erase(id); }
 
+    void refreshResolvedGlobals();
+    void migrateNodeParams(Node& node, const std::string& oldMachineKey,
+                           const std::string& oldRecipeKey,
+                           const std::string& newMachineKey,
+                           const std::string& newRecipeKey) const;
+
     nlohmann::json serializePortConstraints(const Node& node) const;
     nlohmann::json serializePortConstraintModes(const Node& node) const;
 
-    void deserializeNode(const nlohmann::json &node_json, const GameData &game_data);
-    void processPorts(const std::vector<RecipePort> &recipePorts, const nlohmann::json &savedPortsJson,
-                      std::vector<uint64_t> &nodePortList, const nlohmann::json &constraints,
-                      const nlohmann::json &constraintModes, uint64_t nodeId);
-    void deserializeConnection(const nlohmann::json &conn_json);
-
-    template<typename TMap>
-    std::string resolveLegacyKey(std::string key, const std::string &prefix,
-                                 const TMap &primaryMap,
-                                 const auto &aliasMap) {
-        if (key.empty()) return "";
-
-        // Direct match
-        if (primaryMap.find(key) != primaryMap.end()) return key;
-
-        // Alias lookup
-        auto it = aliasMap.find(prefix + key);
-        if (it != aliasMap.end() && primaryMap.find(it->second) != primaryMap.end()) return it->second;
-
-        LOG(ERROR) << "Unknown key: " << key << " (prefix: " << prefix << ")";
-        return ""; // Empty string indicates failure
-    }
+    void deserializeNode(const nlohmann::json& node_json, const GameData& game_data);
+    void applyStoredPortConstraints(Port& p, const std::string& originalIdStr,
+                                    const nlohmann::json& constraints,
+                                    const nlohmann::json& constraintModes);
+    void deserializeConnection(const nlohmann::json& conn_json);
 };
 
 #endif //FACTORYGRAPH_H

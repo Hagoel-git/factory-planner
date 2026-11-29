@@ -3,9 +3,13 @@
 #include "imgui_node_editor.h"
 #include "services/UndoRedoSystem.h"
 #include "pvigier/Quadtree.h"
+#include "core/data/RecipeSearchIndex.h"
 #include "core/graph/FactorySolver.h"
 #include "core/graph/FactoryGraph.h"
 #include <GLFW/glfw3.h>
+#include <optional>
+#include <string>
+#include <vector>
 
 struct CopyBuffer;
 namespace ed = ax::NodeEditor;
@@ -24,7 +28,11 @@ struct NodeQuadtreeData {
     NodeQuadtreeData(uint64_t id, const ImVec2& pos, const ImVec2& sz)
         : nodeId(id), position(pos), size(sz) {}
 
-    bool operator==(const NodeQuadtreeData &) const = default;
+    bool operator==(const NodeQuadtreeData& other) const {
+        return nodeId == other.nodeId &&
+               position.x == other.position.x && position.y == other.position.y &&
+               size.x == other.size.x && size.y == other.size.y;
+    }
 };
 
 // Functor to get bounding box for quadtree
@@ -63,7 +71,8 @@ class FactoryNodeEditor {
     friend class ApplicationLifecycleTest;
 public:
 
-    FactoryNodeEditor(const GameData& game_data, const std::filesystem::path& projectFilePath, std::string  title );
+    FactoryNodeEditor(std::shared_ptr<const GameData> game_data, const std::filesystem::path& projectFilePath, std::string title);
+    FactoryNodeEditor(const GameData& game_data, const std::filesystem::path& projectFilePath, std::string title);
 
     ~FactoryNodeEditor();
 
@@ -93,7 +102,7 @@ public:
 
     bool isFocused() const { return m_isFocused; }
 
-    bool isDirty() const { return m_isDirty; }
+    bool isDirty() const { return m_isDirty || hasPendingParamEdit() || hasPendingPinConstraintEdit(); }
     void setDirty(bool dirty) { m_isDirty = dirty; }
 
     bool isAutosaveSuspended() const { return m_autosaveSuspended; }
@@ -110,16 +119,45 @@ public:
     const DebugInfo& getDebugInfo() const { return m_debugInfo; }
 
     const std::string& getName() const { return m_editorName; }
+    const std::string& getIconPackageId() const { return m_iconPackageId; }
     const std::filesystem::path& getProjectFilePath() const { return m_projectFilePath; }
     void setName(const std::string& newName) { m_editorName = newName; }
     bool isLoadedSuccessfully() const { return m_loadedSuccessfully; }
     bool getQuadtreeNeedsRebuild() const { return m_quadtreeNeedsRebuild; }
     FactoryGraph* getGraph() { return m_graph.get(); }
     const FactoryGraph* getGraph() const { return m_graph.get(); }
+    FactorySolver* getSolver() { return m_solver.get(); }
+    const FactorySolver* getSolver() const { return m_solver.get(); }
+    bool isSidePanelOpen() const { return m_showSidePanel; }
+    void setSidePanelOpen(bool open) { m_showSidePanel = open; }
     std::chrono::time_point<std::chrono::steady_clock> getNextAutosaveTime() const { return m_nextAutosaveTime; }
     void setNextAutosaveTime(std::chrono::time_point<std::chrono::steady_clock> t) { m_nextAutosaveTime = t; }
 
     static bool segmentIntersectsAABB(ImVec2 p1, ImVec2 p2, ImVec2 boxMin, ImVec2 boxMax);
+    static gamedata::EvaluatedParamUi resolveEffectiveParamUi(
+        const GameData& gameData,
+        const gamedata::NodeEval* eval,
+        const gamedata::ParameterDef& pdef);
+    static gamedata::EvaluatedParamUi resolveEffectiveGlobalUi(
+        const GameData& gameData,
+        const gamedata::ResolvedGlobals& resolvedGlobals,
+        const gamedata::ParameterDef& gdef);
+    static std::string formatSplitSignRowLabel(
+        std::string_view customLabel,
+        std::string_view defaultLabel,
+        std::string_view signTag);
+    static std::string buildEnumComboTooltipText(
+        const gamedata::ParameterDef& pdef,
+        const gamedata::OptionSet* optionSet,
+        const std::optional<std::string>& selectedKey);
+    static std::string buildSlotChipTooltipText(
+        const gamedata::ParameterDef& pdef,
+        const gamedata::OptionSet* optionSet,
+        const std::optional<std::string>& slotKey);
+    static std::string formatMetricValue(
+        const gamedata::MetricDef& mdef,
+        double canonicalVal,
+        const FactoryGraph& graph);
 private:
     std::unique_ptr<FactoryGraph> m_graph;
     std::unique_ptr<FactorySolver> m_solver;
@@ -149,12 +187,16 @@ private:
     bool m_isContextMenuInitialized = false;
 
     char m_recipeSearchBuffer[128] = "";
+    std::string m_iconPackageId;
+    gamedata::RecipeSearchIndex m_recipeSearchIndex;
+    gamedata::RecipeSearchState m_recipeSearchState;
+    size_t m_lastRecipePickerDrawnRows = 0;
 
     bool m_showFitViewConfirmation = false;
 
     ed::LinkId m_contextLinkId;
 
-    ImVec2 m_storedPopupPosition;
+    ImVec2 m_storedPopupPosition = ImVec2(0.0f, 0.0f);
     ImVec2 m_windowPos;
     ImVec2 m_windowSize;
     std::string m_editorName;
@@ -168,6 +210,60 @@ private:
     bool m_quadtreeNeedsRebuild = true;
 
     void updateDebugInfo();
+
+    struct ActiveParamEdit {
+        bool active = false;
+        bool isGlobal = false;
+        uint64_t nodeId = 0;
+        std::string paramId;
+        std::optional<gamedata::ParamValue> originalStoredValue;
+        gamedata::ParamValue currentValue;
+        bool dirty = false;
+    };
+
+    struct PendingParamPopup {
+        bool shouldOpen = false;
+        uint64_t nodeId = 0;
+        std::string paramId;
+        int slotIndex = -1;
+        ImVec2 anchorPos = ImVec2(0, 0);
+    };
+
+    ActiveParamEdit m_activeParamEdit;
+    PendingParamPopup m_pendingBodyParamPopup;
+    PendingParamPopup m_activeBodyParamPopup;
+    bool m_isNodeContextMenuInitialized = false;
+    bool m_showSidePanel = true;
+    uint64_t m_lastInspectedNodeId = static_cast<uint64_t>(-1);
+
+    bool hasPendingParamEdit() const;
+    bool hasPendingPinConstraintEdit() const;
+    void commitActiveParamEdit();
+    void commitActivePinConstraintEdit();
+    void commitPendingEdits();
+    void applyLiveParamValue(uint64_t nodeId, const std::string& paramId, const gamedata::ParamValue& value);
+    void applyLiveGlobalValue(const std::string& paramId, const gamedata::ParamValue& value);
+    void executeParamChangeCommand(uint64_t nodeId, const std::string& paramId, const gamedata::ParamValue& newValue);
+    void executeGlobalChangeCommand(const std::string& paramId, const gamedata::ParamValue& newValue);
+    void resetProjectGlobals();
+
+    void drawNodeParameters(uint64_t nodeId, bool onlyBodyPlacement, bool inNodeBody, float itemWidth, std::string* hoveredTooltipOut);
+    void drawParameterWidget(bool isGlobal, uint64_t nodeId, const gamedata::ParameterDef& pdef,
+                             const gamedata::EvaluatedParamUi& rawUi, bool inNodeBody,
+                             float itemWidth, std::string* hoveredTooltipOut);
+    void drawSingleParameterWidget(const Node& node, const gamedata::ParameterDef& pdef,
+                                   const gamedata::EvaluatedParamUi& ui, bool inNodeBody,
+                                   float itemWidth, std::string* hoveredTooltipOut);
+    void drawDeferredBodyParamPopup();
+    void drawSidePanel(const ImVec2& panelSize, const std::vector<uint64_t>& selectedNodeIds);
+    void drawGraphTotalsSection();
+    void drawProjectGlobalsSection();
+    void drawNodePropertiesSection(uint64_t nodeId);
+    std::string buildNodeTooltipText(const Node& node, const gamedata::NodeEval* nodeEval,
+                                     const gamedata::NodeMetricsResult* nodeMetrics) const;
+    std::string formatPinRateText(const Port& port) const;
+    std::string buildPinTooltipText(const Port& port, const Resource& res, bool hasExcess) const;
+    std::string formatLinkRateText(const Connection& connection) const;
 
     void drawNodes();
     void drawConnections();

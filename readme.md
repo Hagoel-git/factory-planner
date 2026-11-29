@@ -4,8 +4,9 @@
 production lines for factory simulation games. Built with **C++20** and **Google OR-Tools**, it calculates optimal flow
 rates and machine counts using linear programming, allowing you to visualize complex production chains effortlessly.
 
-While it currently supports only Satisfactory, the architecture is designed to be game-agnostic, with support for
-additional titles planned for the future.
+Factory Planner is game-agnostic via the formula-driven **GameData v4** schema. Official game-data packs live in
+[`factory-planner-packs`](https://github.com/Hagoel-git/factory-planner-packs) and are bundled into all-in-one GitHub
+Releases alongside the `gamedata_tool` CLI.
 
 ---
 
@@ -196,6 +197,21 @@ cmake --build .
 ```bash
 ./bin/factory_planner
 ```
+
+### Game Data Packs & `gamedata_tool`
+
+This repository contains C++ source code only; official game-data packs live in
+[`factory-planner-packs`](https://github.com/Hagoel-git/factory-planner-packs) and are pinned for releases via
+`packs.ref`.
+
+When building from source locally:
+* **Auto-copy at build time:** clone `factory-planner-packs` alongside this repo (`../factory-planner-packs`) or pass
+  `-DFP_PACKS_DIR=/path/to/factory-planner-packs/packs` to CMake to copy packs into `build/bin/game_data/` post-build.
+* **Runtime override:** pass `--game_data_dir=/path/to/packs` when launching `factory_planner` to load packs (including
+  loose PNG icons during authoring) for a single session without overwriting `app_settings.json`.
+* **Pack authoring CLI:** `build/bin/gamedata_tool` provides `init`, `validate`, `eval`, `stats`, `check-icons`,
+  `prune-icons`, `pack-icons`, and `guide` (`gamedata_tool guide reference` / `gamedata_tool guide prompt`). See
+  [`docs/gamedata-v4.md`](docs/gamedata-v4.md) for the full schema reference.
 
 ---
 

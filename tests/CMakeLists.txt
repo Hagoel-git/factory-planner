@@ -8,8 +8,14 @@ add_executable(
         test_factory_solver.cpp
         test_undo_redo_system.cpp
         test_frame_pacer.cpp
+        test_number_format.cpp
         test_application.cpp
         test_golden.cpp
+        test_expr.cpp
+        test_gamedata_v4.cpp
+        test_gamedata_tool.cpp
+        test_gamedata_icons.cpp
+        test_lazy_icons.cpp
 )
 
 target_link_libraries(
@@ -17,6 +23,13 @@ target_link_libraries(
         PRIVATE
         gtest_main
         factory_planner_lib
+        gamedata_tool_lib
+)
+
+target_compile_definitions(
+        factory_planner_tests
+        PRIVATE
+        FP_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
 )
 
 if(WIN32)
@@ -40,4 +53,17 @@ gtest_discover_tests(factory_planner_tests
         DISCOVERY_MODE PRE_TEST
         PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_SOURCE_DIR}/external/or-tools/lib"
 )
+
+add_test(
+        NAME gamedata_tool_smoke
+        COMMAND ${CMAKE_COMMAND}
+                -DTOOL_EXE=$<TARGET_FILE:gamedata_tool>
+                -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/gamedata_tool_smoke_tmp
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/gamedata_tool_smoke.cmake
+)
+if(UNIX AND NOT APPLE)
+    set_tests_properties(gamedata_tool_smoke PROPERTIES
+            ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_SOURCE_DIR}/external/or-tools/lib"
+    )
+endif()
 

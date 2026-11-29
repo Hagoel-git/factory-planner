@@ -1,0 +1,439 @@
+{
+  "schema_version": 4,
+  "game": {
+    "id": "satisfactory",
+    "name": "Satisfactory",
+    "data_version": "1.1"
+  },
+  "icon_root": "icons",
+  "units": {
+    "recipe_time": "s",
+    "default_rate": "min"
+  },
+  "resource_kinds": {
+    "item": {
+      "label": "Item",
+      "display_unit": "",
+      "display_scale": 1
+    },
+    "fluid": {
+      "label": "Fluid",
+      "display_unit": "m³",
+      "display_scale": 1
+    }
+  },
+  "attributes": {
+    "machine": {
+      "power": {
+        "type": "number",
+        "default": 0
+      },
+      "somersloop_slots": {
+        "type": "number",
+        "default": 0
+      }
+    },
+    "recipe": {
+      "power": {
+        "type": "number",
+        "default": 0
+      }
+    }
+  },
+  "parameters": {
+    "clock": {
+      "label": "Clock Speed",
+      "type": "number",
+      "default": 100,
+      "min": 1,
+      "max": 250,
+      "unit": "%",
+      "step": 5,
+      "tooltip": "Clock speed from 1% to 250% (overclocking requires Power Shards).",
+      "ui": {
+        "widget": "slider",
+        "format": "%.0f%%",
+        "group": "Overclocking",
+        "placement": "panel"
+      }
+    },
+    "somersloops": {
+      "label": "Somersloops",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": "machine.somersloop_slots",
+      "visible_if": "machine.somersloop_slots > 0",
+      "tooltip": "Somersloops installed in production amplification slots.",
+      "ui": {
+        "widget": "stepper",
+        "group": "Overclocking",
+        "placement": "panel"
+      }
+    }
+  },
+  "metrics": {
+    "power": {
+      "label": "Power",
+      "unit": "MW",
+      "format": "%.1f",
+      "aggregate": "sum",
+      "split_sign": true,
+      "display": [
+        "tooltip",
+        "totals"
+      ]
+    },
+    "shards": {
+      "label": "Power Shards",
+      "unit": "",
+      "format": "%.0f",
+      "aggregate": "sum",
+      "display": [
+        "tooltip",
+        "totals"
+      ]
+    },
+    "sloops": {
+      "label": "Somersloops",
+      "unit": "",
+      "format": "%.0f",
+      "aggregate": "sum",
+      "display": [
+        "tooltip",
+        "totals"
+      ]
+    }
+  },
+  "profiles": {
+    "sf_production": {
+      "params": [
+        "clock",
+        "somersloops"
+      ],
+      "let": {
+        "c": "param.clock / 100",
+        "amp": "if(machine.somersloop_slots > 0, 1 + param.somersloops / machine.somersloop_slots, 1)",
+        "base_power": "if(recipe.power > 0, recipe.power, machine.power)"
+      },
+      "craft_time": "recipe.time / (machine.speed * c)",
+      "output_amount": "port.amount * port.chance * amp",
+      "metrics": {
+        "power": {
+          "per_machine": "base_power * amp ^ 2 * c ^ 1.321928"
+        },
+        "shards": {
+          "value": "ceil(node.machines) * max(0, ceil((param.clock - 100) / 50))"
+        },
+        "sloops": {
+          "value": "ceil(node.machines) * param.somersloops",
+          "enabled": "machine.somersloop_slots > 0"
+        }
+      }
+    },
+    "sf_generator": {
+      "params": [
+        "clock"
+      ],
+      "let": {
+        "c": "param.clock / 100"
+      },
+      "craft_time": "recipe.time / (machine.speed * c)",
+      "metrics": {
+        "power": {
+          "per_machine": "-machine.power * c"
+        },
+        "shards": {
+          "value": "ceil(node.machines) * max(0, ceil((param.clock - 100) / 50))"
+        }
+      }
+    }
+  },
+  "resources": [
+    {
+      "id": "coal",
+      "name": "Coal",
+      "kind": "item"
+    },
+    {
+      "id": "copper-ingot",
+      "name": "Copper Ingot",
+      "kind": "item"
+    },
+    {
+      "id": "copper-ore",
+      "name": "Copper Ore",
+      "kind": "item"
+    },
+    {
+      "id": "copper-powder",
+      "name": "Copper Powder",
+      "kind": "item"
+    },
+    {
+      "id": "diamonds",
+      "name": "Diamonds",
+      "kind": "item"
+    },
+    {
+      "id": "iron-ingot",
+      "name": "Iron Ingot",
+      "kind": "item"
+    },
+    {
+      "id": "iron-ore",
+      "name": "Iron Ore",
+      "kind": "item"
+    },
+    {
+      "id": "iron-plate",
+      "name": "Iron Plate",
+      "kind": "item"
+    },
+    {
+      "id": "nuclear-pasta",
+      "name": "Nuclear Pasta",
+      "kind": "item"
+    },
+    {
+      "id": "pressure-conversion-cube",
+      "name": "Pressure Conversion Cube",
+      "kind": "item"
+    },
+    {
+      "id": "smart-plating",
+      "name": "Smart Plating",
+      "kind": "item"
+    },
+    {
+      "id": "water",
+      "name": "Water",
+      "kind": "fluid"
+    }
+  ],
+  "machines": [
+    {
+      "id": "coal-powered-generator",
+      "name": "Coal-Powered Generator",
+      "profile": "sf_generator",
+      "attrs": {
+        "power": 75
+      }
+    },
+    {
+      "id": "constructor",
+      "name": "Constructor",
+      "profile": "sf_production",
+      "attrs": {
+        "power": 4,
+        "somersloop_slots": 1
+      }
+    },
+    {
+      "id": "miner-mk1",
+      "name": "Miner Mk1",
+      "profile": "sf_production",
+      "attrs": {
+        "power": 5
+      }
+    },
+    {
+      "id": "miner-mk2",
+      "name": "Miner Mk2",
+      "profile": "sf_production",
+      "speed": 2.0,
+      "attrs": {
+        "power": 15
+      }
+    },
+    {
+      "id": "miner-mk3",
+      "name": "Miner Mk3",
+      "profile": "sf_production",
+      "speed": 4.0,
+      "attrs": {
+        "power": 45
+      }
+    },
+    {
+      "id": "particle-accelerator",
+      "name": "Particle Accelerator",
+      "profile": "sf_production",
+      "attrs": {
+        "power": 500,
+        "somersloop_slots": 4
+      }
+    },
+    {
+      "id": "smelter",
+      "name": "Smelter",
+      "profile": "sf_production",
+      "attrs": {
+        "power": 4,
+        "somersloop_slots": 1
+      }
+    },
+    {
+      "id": "space-elevator",
+      "name": "Space Elevator",
+      "profile": "default"
+    }
+  ],
+  "recipes": [
+    {
+      "id": "burn-coal",
+      "name": "Burn Coal",
+      "time": 4.0,
+      "machines": [
+        "coal-powered-generator"
+      ],
+      "in": [
+        [
+          "coal",
+          1.0
+        ],
+        [
+          "water",
+          3.0
+        ]
+      ]
+    },
+    {
+      "id": "copper-ingot",
+      "name": "Copper Ingot",
+      "time": 2.0,
+      "machines": [
+        "smelter"
+      ],
+      "in": [
+        [
+          "copper-ore",
+          1.0
+        ]
+      ],
+      "out": [
+        [
+          "copper-ingot",
+          1.0
+        ]
+      ]
+    },
+    {
+      "id": "diamonds",
+      "name": "Diamonds",
+      "time": 2.0,
+      "machines": [
+        "particle-accelerator"
+      ],
+      "in": [
+        [
+          "coal",
+          20.0
+        ]
+      ],
+      "out": [
+        [
+          "diamonds",
+          1.0
+        ]
+      ]
+    },
+    {
+      "id": "iron-ingot",
+      "name": "Iron Ingot",
+      "time": 2.0,
+      "machines": [
+        "smelter"
+      ],
+      "in": [
+        [
+          "iron-ore",
+          1.0
+        ]
+      ],
+      "out": [
+        [
+          "iron-ingot",
+          1.0
+        ]
+      ]
+    },
+    {
+      "id": "iron-ore",
+      "name": "Iron Ore",
+      "time": 1.0,
+      "machines": [
+        "miner-mk1",
+        "miner-mk2",
+        "miner-mk3"
+      ],
+      "out": [
+        [
+          "iron-ore",
+          1.0
+        ]
+      ]
+    },
+    {
+      "id": "iron-plate",
+      "name": "Iron Plate",
+      "time": 6.0,
+      "machines": [
+        "constructor"
+      ],
+      "in": [
+        [
+          "iron-ingot",
+          3.0
+        ]
+      ],
+      "out": [
+        [
+          "iron-plate",
+          2.0
+        ]
+      ]
+    },
+    {
+      "id": "nuclear-pasta",
+      "name": "Nuclear Pasta",
+      "time": 120.0,
+      "machines": [
+        "particle-accelerator"
+      ],
+      "attrs": {
+        "power": 1000
+      },
+      "in": [
+        [
+          "copper-powder",
+          200.0
+        ],
+        [
+          "pressure-conversion-cube",
+          1.0
+        ]
+      ],
+      "out": [
+        [
+          "nuclear-pasta",
+          1.0
+        ]
+      ]
+    },
+    {
+      "id": "phase-1-distribution-platform",
+      "name": "Phase 1 (Distribution Platform)",
+      "time": 1.0,
+      "machines": [
+        "space-elevator"
+      ],
+      "in": [
+        [
+          "smart-plating",
+          50.0
+        ]
+      ]
+    }
+  ]
+}

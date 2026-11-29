@@ -29,106 +29,52 @@ protected:
     GameData testGameData;
     std::unique_ptr<FactoryGraph> graph;
 
-void SetUp() override {
-        testGameData.gameName = "TestGame";
-        testGameData.time_unit = "seconds";
+    void SetUp() override {
+        testGameData.game.id = "test_game";
+        testGameData.game.name = "TestGame";
+        testGameData.game.data_version = "1.0";
+        testGameData.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+        testGameData.units.default_rate = gamedata::RateUnit::PerSecond;
+        gamedata::ensureV3CompatProfile(testGameData);
 
         // --- 1. Define Resources ---
-        testGameData.resources["nothing"] = Resource{"Nothing", 0};
-        testGameData.resources["iron_ore"] = Resource{"Iron Ore", 1};
-        testGameData.resources["iron_ingot"] = Resource{"Iron Ingot", 2};
-        testGameData.resources["iron_plate"] = Resource{"Iron Plate", 3};
-        testGameData.resources["screw"] = Resource{"Screw", 4};
-        testGameData.resources["reinforced_plate"] = Resource{"Reinforced Plate", 5};
-        testGameData.resources["copper_ore"] = Resource{"Copper Ore", 6};
-        testGameData.resources["copper_ingot"] = Resource{"Copper Ingot", 7};
-        testGameData.resources["wire"] = Resource{"Wire", 8};
+        gamedata::upsertResource(testGameData, "nothing", "Nothing");
+        gamedata::upsertResource(testGameData, "iron_ore", "Iron Ore");
+        gamedata::upsertResource(testGameData, "iron_ingot", "Iron Ingot");
+        gamedata::upsertResource(testGameData, "iron_plate", "Iron Plate");
+        gamedata::upsertResource(testGameData, "screw", "Screw");
+        gamedata::upsertResource(testGameData, "reinforced_plate", "Reinforced Plate");
+        gamedata::upsertResource(testGameData, "copper_ore", "Copper Ore");
+        gamedata::upsertResource(testGameData, "copper_ingot", "Copper Ingot");
+        gamedata::upsertResource(testGameData, "wire", "Wire");
 
         // --- 2. Define Machines ---
-        // (Machine keys are used by setNodeRecipe)
-        testGameData.machines["miner"] = Machine{"Miner", 1, 0};
-        testGameData.machines["smelter"] = Machine{"Smelter", 1, 1};
-        testGameData.machines["constructor"] = Machine{"Constructor", 1, 2};
-        testGameData.machines["assembler"] = Machine{"Assembler", 1, 3};
-        testGameData.machines["sink"] = Machine{"AWESOME Sink", 1, 4};
+        gamedata::upsertMachine(testGameData, "miner", "Miner", 1.0, "v3_compat");
+        gamedata::upsertMachine(testGameData, "smelter", "Smelter", 1.0, "v3_compat");
+        gamedata::upsertMachine(testGameData, "constructor", "Constructor", 1.0, "v3_compat");
+        gamedata::upsertMachine(testGameData, "assembler", "Assembler", 1.0, "v3_compat");
+        gamedata::upsertMachine(testGameData, "sink", "AWESOME Sink", 1.0, "v3_compat");
 
         // --- 3. Define Recipes ---
-
-        // Producer (Miner)
-        Recipe mine_ore;
-        mine_ore.name = "Mine Iron Ore";
-        mine_ore.produced_in_machines_keys.push_back("miner");
-        mine_ore.input_ports.push_back(RecipePort{1.0, "nothing"});
-        mine_ore.output_ports.push_back(RecipePort{30.0, "iron_ore"});
-        testGameData.recipes["mine_ore"] = mine_ore;
-
-        // Processor (Smelter)
-        Recipe smelt_ingot;
-        smelt_ingot.name = "Smelt Iron Ingot";
-        smelt_ingot.produced_in_machines_keys.push_back("smelter");
-        smelt_ingot.input_ports.push_back(RecipePort{30.0, "iron_ore"});
-        smelt_ingot.output_ports.push_back(RecipePort{30.0, "iron_ingot"});
-        testGameData.recipes["smelt_ingot"] = smelt_ingot;
-
-        // Processor (Constructor)
-        Recipe make_plates;
-        make_plates.name = "Make Iron Plates";
-        make_plates.produced_in_machines_keys.push_back("constructor");
-        make_plates.input_ports.push_back(RecipePort{30.0, "iron_ingot"});
-        make_plates.output_ports.push_back(RecipePort{20.0, "iron_plate"});
-        testGameData.recipes["make_plates"] = make_plates;
-
-        // Processor (Constructor)
-        Recipe make_screws;
-        make_screws.name = "Make Screws";
-        make_screws.produced_in_machines_keys.push_back("constructor");
-        make_screws.input_ports.push_back(RecipePort{10.0, "iron_ingot"});
-        make_screws.output_ports.push_back(RecipePort{40.0, "screw"});
-        testGameData.recipes["make_screws"] = make_screws;
-
-        // Assembler (Multi-Input)
-        Recipe make_reinforced;
-        make_reinforced.name = "Make Reinforced Plates";
-        make_reinforced.produced_in_machines_keys.push_back("assembler");
-        make_reinforced.input_ports.push_back(RecipePort{30.0, "iron_plate"});
-        make_reinforced.input_ports.push_back(RecipePort{60.0, "screw"});
-        make_reinforced.output_ports.push_back(RecipePort{5.0, "reinforced_plate"});
-        testGameData.recipes["make_reinforced"] = make_reinforced;
-
-        // Consumer (Sink)
-        Recipe sink_plates;
-        sink_plates.name = "Sink Iron Plates";
-        sink_plates.produced_in_machines_keys.push_back("sink");
-        sink_plates.input_ports.push_back(RecipePort{1.0, "iron_plate"});
-        sink_plates.output_ports.push_back(RecipePort{1.0, "nothing"});
-        testGameData.recipes["sink_plates"] = sink_plates;
-
-        // Processor (Constructor - Wire)
-        Recipe make_wire;
-        make_wire.name = "Make Wire";
-        make_wire.produced_in_machines_keys.push_back("constructor");
-        make_wire.input_ports.push_back(RecipePort{15.0, "copper_ingot"});
-        make_wire.output_ports.push_back(RecipePort{30.0, "wire"});
-        testGameData.recipes["make_wire"] = make_wire;
-
-        // Multi-Input Multi-Output (Assembler)
-        Recipe multi_io;
-        multi_io.name = "Multi IO Recipe";
-        multi_io.produced_in_machines_keys.push_back("assembler");
-        multi_io.input_ports.push_back(RecipePort{30.0, "iron_plate"});
-        multi_io.input_ports.push_back(RecipePort{60.0, "screw"});
-        multi_io.input_ports.push_back(RecipePort{30.0, "wire"});
-        multi_io.output_ports.push_back(RecipePort{5.0, "reinforced_plate"});
-        multi_io.output_ports.push_back(RecipePort{15.0, "copper_ingot"});
-        testGameData.recipes["multi_io"] = multi_io;
-
-        // Consumer (Sink Reinforced)
-        Recipe sink_reinforced;
-        sink_reinforced.name = "Sink Reinforced";
-        sink_reinforced.produced_in_machines_keys.push_back("sink");
-        sink_reinforced.input_ports.push_back(RecipePort{1.0, "reinforced_plate"});
-        sink_reinforced.output_ports.push_back(RecipePort{1.0, "nothing"});
-        testGameData.recipes["sink_reinforced"] = sink_reinforced;
+        gamedata::upsertRecipe(testGameData, "mine_ore", "Mine Iron Ore", 1.0, {"miner"},
+                               {{"nothing", 1.0}}, {{"iron_ore", 30.0}});
+        gamedata::upsertRecipe(testGameData, "smelt_ingot", "Smelt Iron Ingot", 1.0, {"smelter"},
+                               {{"iron_ore", 30.0}}, {{"iron_ingot", 30.0}});
+        gamedata::upsertRecipe(testGameData, "make_plates", "Make Iron Plates", 1.0, {"constructor"},
+                               {{"iron_ingot", 30.0}}, {{"iron_plate", 20.0}});
+        gamedata::upsertRecipe(testGameData, "make_screws", "Make Screws", 1.0, {"constructor"},
+                               {{"iron_ingot", 10.0}}, {{"screw", 40.0}});
+        gamedata::upsertRecipe(testGameData, "make_reinforced", "Make Reinforced Plates", 1.0, {"assembler"},
+                               {{"iron_plate", 30.0}, {"screw", 60.0}}, {{"reinforced_plate", 5.0}});
+        gamedata::upsertRecipe(testGameData, "sink_plates", "Sink Iron Plates", 1.0, {"sink"},
+                               {{"iron_plate", 1.0}}, {{"nothing", 1.0}});
+        gamedata::upsertRecipe(testGameData, "make_wire", "Make Wire", 1.0, {"constructor"},
+                               {{"copper_ingot", 15.0}}, {{"wire", 30.0}});
+        gamedata::upsertRecipe(testGameData, "multi_io", "Multi IO Recipe", 1.0, {"assembler"},
+                               {{"iron_plate", 30.0}, {"screw", 60.0}, {"wire", 30.0}},
+                               {{"reinforced_plate", 5.0}, {"copper_ingot", 15.0}});
+        gamedata::upsertRecipe(testGameData, "sink_reinforced", "Sink Reinforced", 1.0, {"sink"},
+                               {{"reinforced_plate", 1.0}}, {{"nothing", 1.0}});
 
         // --- 4. Initialize Graph ---
         graph = std::make_unique<FactoryGraph>(testGameData);
@@ -138,37 +84,26 @@ void SetUp() override {
         graph.reset();
     }
 
-    /**
-     * @brief Helper to add a node and verify its creation.
-     * @param recipeKey The key of the recipe to use.
-     * @return The ID of the newly created node.
-     */
     uint64_t addNode(const std::string& recipeKey) {
-    std::string nodeName = testGameData.recipes.at(recipeKey).name;
-    uint64_t nodeId = graph->addNode(nodeName, recipeKey);
-    return nodeId;
-}
-
-    /**
-     * @brief Helper to get a specific port from a node.
-     * @param nodeId The ID of the node.
-     * @param resourceKey The resource key of the port.
-     * @param isInput True to search input ports, false to search output ports.
-     * @return A pointer to the port, or nullptr if not found.
-     */
-    Port* getPort(uint64_t nodeId, const std::string& resourceKey, bool isInput) {
-    Node* node = graph->getNode(nodeId);
-    if (!node) return nullptr;
-
-    const auto& port_ids = isInput ? node->input_ports : node->output_ports;
-    for (uint64_t portId : port_ids) {
-        Port* port = graph->getPort(portId);
-        if (port && port->resource_key == resourceKey) {
-            return port;
-        }
+        const auto* rec = testGameData.findRecipe(recipeKey);
+        std::string nodeName = rec ? rec->name : recipeKey;
+        uint64_t nodeId = graph->addNode(nodeName, recipeKey);
+        return nodeId;
     }
-    return nullptr;
-}
+
+    Port* getPort(uint64_t nodeId, const std::string& resourceKey, bool isInput) {
+        Node* node = graph->getNode(nodeId);
+        if (!node) return nullptr;
+
+        const auto& port_ids = isInput ? node->input_ports : node->output_ports;
+        for (uint64_t portId : port_ids) {
+            Port* port = graph->getPort(portId);
+            if (port && port->resource_key == resourceKey) {
+                return port;
+            }
+        }
+        return nullptr;
+    }
 };
 
 TEST_F(FactoryGraphTest, InitialState) {
@@ -191,11 +126,13 @@ TEST_F(FactoryGraphTest, AddNode) {
     EXPECT_EQ(node->machine_key, "miner");
 
     // Check ports
-    const Recipe& recipe = testGameData.recipes.at("mine_ore");
-    size_t expectedPortCount = recipe.input_ports.size() + recipe.output_ports.size();
+    const Recipe* recipePtr = testGameData.findRecipe("mine_ore");
+    ASSERT_NE(recipePtr, nullptr);
+    const Recipe& recipe = *recipePtr;
+    size_t expectedPortCount = recipe.in.size() + recipe.out.size();
     EXPECT_EQ(graph->getPorts().size(), initialPortCount + expectedPortCount);
-    EXPECT_EQ(node->input_ports.size(), recipe.input_ports.size());
-    EXPECT_EQ(node->output_ports.size(), recipe.output_ports.size());
+    EXPECT_EQ(node->input_ports.size(), recipe.in.size());
+    EXPECT_EQ(node->output_ports.size(), recipe.out.size());
 
     // Check specific ports
     Port* inPort = graph->getPort(node->input_ports[0]);
@@ -922,16 +859,18 @@ TEST_F(FactoryGraphTest, SerializeAndDeserialize) {
 
 TEST_F(FactoryGraphTest, DeserializeWithMismatchedGameData) {
     uint64_t n1 = addNode("mine_ore");
+    (void)n1;
     nlohmann::json j = graph->serialize();
 
-    // Create new EMPTY game data
+    // Create new EMPTY game data with a different game.id
     GameData emptyData;
-    emptyData.gameName = "Empty";
+    emptyData.game.id = "other_game";
+    emptyData.game.name = "Empty";
     FactoryGraph newGraph(emptyData);
 
-    // Deserialize. This should "fail" gracefully (i.e., load no nodes)
-    // because the recipe "mine_ore" doesn't exist.
-    newGraph.deserialize(j, emptyData);
+    // Deserialize. This should fail cleanly (returning false and leaving no nodes)
+    // because game.id does not match.
+    EXPECT_FALSE(newGraph.deserialize(j, emptyData));
 
     // Check that the graph is empty
     EXPECT_EQ(newGraph.getNodes().size(), 0);
@@ -980,13 +919,8 @@ protected:
         FactoryGraphTest::SetUp();
 
         // Add a recipe with no machines, to test that branch
-        Recipe recipe_no_machine;
-        recipe_no_machine.name = "Recipe With No Machine";
-        recipe_no_machine.input_ports.push_back(RecipePort{1.0, "nothing"});
-        recipe_no_machine.output_ports.push_back(RecipePort{1.0, "iron_ore"});
-        // recipe_no_machine.produced_in_machines_keys is EMPTY
-
-        testGameData.recipes["recipe_no_machine"] = recipe_no_machine;
+        gamedata::upsertRecipe(testGameData, "recipe_no_machine", "Recipe With No Machine", 1.0, {},
+                               {{"nothing", 1.0}}, {{"iron_ore", 1.0}});
 
         // Re-init graph with the new game data
         graph = std::make_unique<FactoryGraph>(testGameData);
@@ -1391,6 +1325,9 @@ TEST_F(FactoryGraphTest, ProjectIOSaveHeadlessDoesNotCrash) {
     ASSERT_TRUE(ifs.is_open());
     nlohmann::json j;
     EXPECT_NO_THROW(ifs >> j);
+    EXPECT_TRUE(j.contains("format_version"));
+    EXPECT_TRUE(j["format_version"].is_number_integer());
+    EXPECT_EQ(j["format_version"].get<int>(), ProjectIO::kFormatVersion);
     EXPECT_TRUE(j.contains("graph_data"));
     EXPECT_TRUE(j.contains("editor_settings"));
     ifs.close();
@@ -1423,12 +1360,131 @@ TEST_F(FactoryGraphTest, ProjectIOLoadProjectErrorHandling) {
 TEST_F(FactoryGraphTest, ProjectIOLoadProjectFailsWhenGraphDataMissing) {
     std::filesystem::path tempPath = std::filesystem::temp_directory_path() / "test_no_graph_data.fpp";
     std::ofstream ofs(tempPath);
-    ofs << "{\n  \"version\": 1,\n  \"editor_settings\": {}\n}\n";
+    ofs << "{\n  \"format_version\": " << ProjectIO::kFormatVersion << ",\n  \"editor_settings\": {}\n}\n";
     ofs.close();
 
     FactoryGraph targetGraph(testGameData);
-    EXPECT_FALSE(ProjectIO::loadProject(tempPath.string(), targetGraph));
+    std::string err;
+    EXPECT_FALSE(ProjectIO::loadProject(tempPath.string(), targetGraph, &err));
+    EXPECT_NE(err.find("graph data"), std::string::npos);
     std::filesystem::remove(tempPath);
+}
+
+TEST_F(FactoryGraphTest, ProjectIOLoadProject_ValidatesFormatVersion) {
+    uint64_t n1 = addNode("mine_ore");
+    (void)n1;
+
+    std::filesystem::path tempPath = std::filesystem::temp_directory_path() / "test_format_version.fpp";
+    std::error_code ec;
+    std::filesystem::remove(tempPath, ec);
+
+    ASSERT_TRUE(ProjectIO::saveProject(tempPath, *graph));
+
+    nlohmann::json baseProject;
+    {
+        std::ifstream ifs(tempPath);
+        ASSERT_TRUE(ifs.is_open());
+        ifs >> baseProject;
+    }
+    ASSERT_TRUE(baseProject.contains("format_version"));
+    EXPECT_EQ(baseProject["format_version"].get<int>(), ProjectIO::kFormatVersion);
+
+    // 1. Valid current format version loads cleanly
+    {
+        FactoryGraph targetGraph(testGameData);
+        std::string err = "stale";
+        EXPECT_TRUE(ProjectIO::loadProject(tempPath, targetGraph, &err));
+        EXPECT_TRUE(err.empty());
+        EXPECT_EQ(targetGraph.getNodes().size(), 1u);
+    }
+
+    auto assertRejected = [&](const std::string& rawJson, const std::string& expectedSubstring) {
+        {
+            std::ofstream ofs(tempPath);
+            ASSERT_TRUE(ofs.is_open());
+            ofs << rawJson;
+        }
+
+        FactoryGraph targetGraph(testGameData);
+        uint64_t sentinelNodeId = targetGraph.addNode("Sentinel", "smelt_ingot");
+        ASSERT_EQ(targetGraph.getNodes().size(), 1u);
+
+        NotificationManager::instance().clearNotifications();
+        std::string err;
+        EXPECT_FALSE(ProjectIO::loadProject(tempPath, targetGraph, &err)) << "JSON: " << rawJson;
+        EXPECT_FALSE(err.empty()) << "JSON: " << rawJson;
+        EXPECT_NE(err.find(expectedSubstring), std::string::npos) << "Actual error: " << err;
+
+        // Version rejection must fail before touching the target graph
+        ASSERT_EQ(targetGraph.getNodes().size(), 1u);
+        EXPECT_NE(targetGraph.getNode(sentinelNodeId), nullptr);
+
+        const auto& notifications = NotificationManager::instance().getNotifications();
+        ASSERT_FALSE(notifications.empty()) << "JSON: " << rawJson;
+        EXPECT_EQ(notifications.back().type, NotificationType::Error);
+        EXPECT_EQ(notifications.back().title, "Error Loading Project");
+        EXPECT_EQ(notifications.back().message, err);
+    };
+
+    // 2. Missing format_version (e.g. unversioned legacy file)
+    {
+        nlohmann::json missingVer = baseProject;
+        missingVer.erase("format_version");
+        assertRejected(missingVer.dump(), "missing 'format_version'");
+    }
+
+    // 3. Newer versions (including > INT32_MAX)
+    {
+        nlohmann::json newerVer = baseProject;
+        newerVer["format_version"] = ProjectIO::kFormatVersion + 1;
+        assertRejected(newerVer.dump(), "newer than supported version");
+
+        newerVer["format_version"] = 99;
+        assertRejected(newerVer.dump(), "99");
+
+        newerVer["format_version"] = 5000000000ULL;
+        assertRejected(newerVer.dump(), "5000000000");
+    }
+
+    // 4. Unknown / older versions
+    {
+        nlohmann::json zeroVer = baseProject;
+        zeroVer["format_version"] = 0;
+        assertRejected(zeroVer.dump(), "Unsupported project format version 0");
+
+        nlohmann::json negVer = baseProject;
+        negVer["format_version"] = -1;
+        assertRejected(negVer.dump(), "Unsupported project format version -1");
+    }
+
+    // 5. Non-integer format_version types
+    {
+        nlohmann::json strVer = baseProject;
+        strVer["format_version"] = "1";
+        assertRejected(strVer.dump(), "expected integer");
+
+        nlohmann::json floatVer = baseProject;
+        floatVer["format_version"] = 1.5;
+        assertRejected(floatVer.dump(), "expected integer");
+
+        nlohmann::json boolVer = baseProject;
+        boolVer["format_version"] = true;
+        assertRejected(boolVer.dump(), "expected integer");
+
+        nlohmann::json nullVer = baseProject;
+        nullVer["format_version"] = nullptr;
+        assertRejected(nullVer.dump(), "expected integer");
+
+        // Explicit floating-point literal 1.0 in raw JSON
+        nlohmann::json noVer = baseProject;
+        noVer.erase("format_version");
+        std::string rawWithFloatOne = noVer.dump();
+        rawWithFloatOne.insert(1, "\"format_version\": 1.0, ");
+        assertRejected(rawWithFloatOne, "expected integer");
+    }
+
+    NotificationManager::instance().clearNotifications();
+    std::filesystem::remove(tempPath, ec);
 }
 
 TEST_F(FactoryGraphTest, ProjectIOSaveProjectFailsWhenDiskFull) {
@@ -1488,8 +1544,6 @@ TEST_F(FactoryGraphTest, DeserializeNode_SafelyResolvesMissingOrDanglingMachineK
         {"name", "Make Plates"},
         {"selected_recipe_key", "make_plates"},
         {"machine", "ghost_machine"}, // should resolve through alias to deleted_machine, but since deleted, falls back to preferred
-        {"clock_speed", 100.0},
-        {"production_multiplier", 100.0},
         {"input_ports", nlohmann::json::array()},
         {"output_ports", nlohmann::json::array()}
     };
@@ -1508,46 +1562,25 @@ TEST_F(FactoryGraphTest, DeserializeNode_SafelyResolvesMissingOrDanglingMachineK
 
 TEST_F(FactoryGraphTest, ProjectIOLoadProject_Supports64BitNodeIds) {
     ImGuiContext* imguiCtx = ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
     ax::NodeEditor::Config cfg;
     cfg.SettingsFile = nullptr;
     auto* edCtx = ax::NodeEditor::CreateEditor(&cfg);
     ax::NodeEditor::SetCurrentEditor(edCtx);
-
-    AppSettings origSettings = SettingsManager::instance().getSettings();
-    AppSettings testSettings = origSettings;
-    std::filesystem::path execDir = getExecutableDirectory().value_or(std::filesystem::current_path());
-    for (const auto& candidate : {
-             std::filesystem::current_path() / "bin" / "game_data",
-             std::filesystem::current_path() / "build" / "bin" / "game_data",
-             std::filesystem::current_path() / "data" / "game_data",
-             std::filesystem::current_path().parent_path() / "data" / "game_data",
-             execDir / "game_data",
-             execDir.parent_path() / "bin" / "game_data",
-             execDir.parent_path().parent_path() / "bin" / "game_data"
-         }) {
-        if (!candidate.empty() && std::filesystem::exists(candidate)) {
-            testSettings.gameDataPath = candidate;
-            break;
-        }
-    }
-    SettingsManager::instance().setSettings(testSettings);
 
     uint64_t largeNodeId = 0x100000005ULL; // > INT32_MAX
     ed::NodeId savedEdNodeId = IdUtils::toNodeId(largeNodeId);
     uintptr_t rawId = reinterpret_cast<uintptr_t>(savedEdNodeId.AsPointer());
 
     nlohmann::json projectJson = {
+        {"format_version", ProjectIO::kFormatVersion},
         {"graph_data", {
-            {"game_data_uuid", "3ddf1c4b-e2a5-4e84-8421-666955381c23"},
+            {"game", {{"id", "test_game"}, {"data_version", "1.0"}}},
             {"nodes", {{
                 {"id", largeNodeId},
                 {"name", "Iron Ingot"},
-                {"selected_recipe_key", "iron-ingot"},
-                {"machine", "smelter"},
-                {"clock_speed", 100.0},
-                {"production_multiplier", 100.0},
-                {"input_ports", nlohmann::json::array()},
-                {"output_ports", nlohmann::json::array()}
+                {"recipe", "smelt_ingot"},
+                {"machine", "smelter"}
             }}},
             {"connections", nlohmann::json::array()},
             {"preferred_machines", nlohmann::json::array()},
@@ -1581,7 +1614,6 @@ TEST_F(FactoryGraphTest, ProjectIOLoadProject_Supports64BitNodeIds) {
 
     std::error_code ec;
     std::filesystem::remove(tempProject, ec);
-    SettingsManager::instance().setSettings(origSettings);
     ax::NodeEditor::SetCurrentEditor(nullptr);
     ax::NodeEditor::DestroyEditor(edCtx);
     ImGui::DestroyContext(imguiCtx);
@@ -1589,6 +1621,7 @@ TEST_F(FactoryGraphTest, ProjectIOLoadProject_Supports64BitNodeIds) {
 
 TEST_F(FactoryGraphTest, FactoryNodeEditor_Paste_MissingPositionDoesNotThrowAndResolvesInvalidMachine) {
     ImGuiContext* imguiCtx = ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
 
     FactoryNodeEditor editor(testGameData, "", "Test Editor");
 
@@ -1599,8 +1632,8 @@ TEST_F(FactoryGraphTest, FactoryNodeEditor_Paste_MissingPositionDoesNotThrowAndR
     n.selected_recipe_key = "make_plates";
     // Deliberately set machine to a machine not in recipe's produced_in_machines_keys
     n.machine_key = "smelter"; // "make_plates" is produced in "constructor", not "smelter"
-    n.clock_speed = 125.0;
-    n.production_multiplier = 150.0;
+    n.params["clock"] = gamedata::ParamValue{125.0};
+    n.params["output_mult"] = gamedata::ParamValue{150.0};
     buffer.nodes[999] = n;
     // Deliberately omit ID 999 from buffer.nodePositions to test Fix 1.21
 
@@ -2115,13 +2148,18 @@ TEST(GraphPrimitivesTest, DefaultInitializers) {
     EXPECT_DOUBLE_EQ(p.rate, 0.0);
     EXPECT_DOUBLE_EQ(p.user_constraint, -1.0);
     EXPECT_DOUBLE_EQ(p.excess_rate, 0.0);
+    EXPECT_DOUBLE_EQ(p.amount_per_craft, 0.0);
+    EXPECT_TRUE(p.active);
+    EXPECT_FALSE(p.is_unresolved);
+    EXPECT_TRUE(p.slot_key.empty());
     EXPECT_TRUE(p.resource_key.empty());
 
     Node n;
     EXPECT_EQ(n.id, 0);
     EXPECT_DOUBLE_EQ(n.machine_count, 0.0);
-    EXPECT_DOUBLE_EQ(n.clock_speed, 100.0);
-    EXPECT_DOUBLE_EQ(n.production_multiplier, 100.0);
+    EXPECT_DOUBLE_EQ(n.crafts, 0.0);
+    EXPECT_TRUE(n.params.empty());
+    EXPECT_FALSE(n.is_unresolved);
     EXPECT_TRUE(n.name.empty());
     EXPECT_TRUE(n.machine_key.empty());
     EXPECT_TRUE(n.selected_recipe_key.empty());
@@ -2133,16 +2171,17 @@ TEST(GraphPrimitivesTest, DefaultInitializers) {
     EXPECT_EQ(c.from_port, 0);
     EXPECT_EQ(c.to_port, 0);
     EXPECT_DOUBLE_EQ(c.rate, 0.0);
+    EXPECT_EQ(c.state, WireState::OK);
     EXPECT_TRUE(c.resource_key.empty());
 
-    // Fix 1.5: Resource and Machine ImTextureID default member initializers
+    // Resource and Machine default member initializers (texture fields removed from core in 4a)
     Resource r;
-    EXPECT_EQ(r.texture, 0ULL);
+    EXPECT_EQ(r.kind, "item");
     EXPECT_TRUE(r.name.empty());
 
     Machine m;
-    EXPECT_EQ(m.texture, 0ULL);
-    EXPECT_DOUBLE_EQ(m.base_crafting_speed, 1.0);
+    EXPECT_DOUBLE_EQ(m.speed, 1.0);
+    EXPECT_EQ(m.profile, "default");
     EXPECT_TRUE(m.name.empty());
 }
 
@@ -2340,18 +2379,15 @@ TEST(ViewportCullingAndWiringTest, OffscreenConnectionCrossingViewportDetection)
 
 TEST(ViewportCullingAndWiringTest, ActiveConnectionPinNodeResolution) {
     GameData gd;
-    gd.time_unit = "seconds";
-    gd.resources["nothing"] = Resource{"Nothing", 0};
-    gd.resources["iron_ore"] = Resource{"Iron Ore", 1};
-    gd.resources["iron_ingot"] = Resource{"Iron Ingot", 2};
-    gd.machines["smelter"] = Machine{"Smelter", 1, 0};
-
-    Recipe smelt;
-    smelt.name = "Smelt Iron";
-    smelt.produced_in_machines_keys.push_back("smelter");
-    smelt.input_ports.push_back(RecipePort{30.0, "iron_ore"});
-    smelt.output_ports.push_back(RecipePort{30.0, "iron_ingot"});
-    gd.recipes["smelt"] = smelt;
+    gd.game.id = "test_pin";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "nothing", "Nothing");
+    gamedata::upsertResource(gd, "iron_ore", "Iron Ore");
+    gamedata::upsertResource(gd, "iron_ingot", "Iron Ingot");
+    gamedata::upsertMachine(gd, "smelter", "Smelter", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "smelt", "Smelt Iron", 1.0, {"smelter"},
+                           {{"iron_ore", 30.0}}, {{"iron_ingot", 30.0}});
 
     FactoryGraph graph(gd);
     uint64_t node1 = graph.addNode("Smelter 1", "smelt");
@@ -2421,6 +2457,7 @@ TEST(ViewportCullingAndWiringTest, StalePortSelectionStateClearing) {
 
 TEST(ViewportDragStabilityTest, ImGuiMouseInvalidBoundaryCausesDeltaCollapse) {
     ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
 
     // Dear ImGui defines MOUSE_INVALID = -256000.0f (p.x >= MOUSE_INVALID && p.y >= MOUSE_INVALID)
     // Points strictly below -256000.0f are treated as invalid mouse positions.
@@ -2477,6 +2514,7 @@ TEST(ViewportDragStabilityTest, NodeDragDeltaScreenSpaceScaling) {
 TEST(ViewportDragStabilityTest, CanvasScreenMousePositionsInLocalAndSuspendedStates) {
     ImGuiContext* ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(1920.0f, 1080.0f);
     io.DeltaTime = 1.0f / 60.0f;
     unsigned char* pixels = nullptr;
@@ -2539,6 +2577,7 @@ TEST(ViewportDragStabilityTest, CanvasScreenMousePositionsInLocalAndSuspendedSta
 TEST(ViewportDragStabilityTest, EditorContextMouseDragDeltaValidationAndExtremeCoordinates) {
     ImGuiContext* ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(1920.0f, 1080.0f);
     io.DeltaTime = 1.0f / 60.0f;
     unsigned char* pixels = nullptr;
@@ -2606,18 +2645,12 @@ TEST(ViewportDragStabilityTest, EditorContextMouseDragDeltaValidationAndExtremeC
 
 TEST_F(FactoryGraphTest, ChangeMachine_SafeHandling) {
     GameData gameData;
-    Machine machineA;
-    machineA.name = "Assembler 1";
-    gameData.machines["assembler_1"] = machineA;
-
-    Machine machineB;
-    machineB.name = "Assembler 2";
-    gameData.machines["assembler_2"] = machineB;
-
-    Recipe ironPlateRecipe;
-    ironPlateRecipe.name = "Iron Plate";
-    ironPlateRecipe.produced_in_machines_keys = {"assembler_1"};
-    gameData.recipes["iron_plate"] = ironPlateRecipe;
+    gameData.game.id = "test_change_machine";
+    gameData.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gamedata::ensureV3CompatProfile(gameData);
+    gamedata::upsertMachine(gameData, "assembler_1", "Assembler 1", 1.0, "v3_compat");
+    gamedata::upsertMachine(gameData, "assembler_2", "Assembler 2", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gameData, "iron_plate", "Iron Plate", 1.0, {"assembler_1"}, {}, {});
 
     FactoryGraph graph(gameData);
     uint64_t nodeId = graph.addNode("Iron Plate Node", "iron_plate");
@@ -2683,5 +2716,897 @@ TEST_F(FactoryGraphTest, SerializeAndDeserializePortConstraintModes) {
     EXPECT_DOUBLE_EQ(lp2_out->user_constraint, 30.0);
     EXPECT_EQ(lp2_out->constraint_mode, ConstraintMode::LIMIT);
 }
+
+// ============================================================================
+// GameData v4 Graph & Serialization Tests (§7.4, §8.1, §8.2)
+// ============================================================================
+
+TEST(FactoryGraphV4Test, ChangeMachine_SlotKeyPortMatchingAndParamMigration) {
+    const std::string pkg_json = R"({
+        "schema_version": 4,
+        "game": { "id": "test_slot", "name": "Test Slot", "data_version": "1.0" },
+        "units": { "recipe_time": "s", "default_rate": "s" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "iron_ingot", "name": "Iron Ingot" },
+            { "id": "coal", "name": "Coal" },
+            { "id": "wood", "name": "Wood" },
+            { "id": "ash", "name": "Ash" }
+        ],
+        "parameters": {
+            "clock": { "label": "Clock", "type": "number", "default": 100.0, "min": 1.0, "max": 250.0 },
+            "burner_boost": { "label": "Burner Boost", "type": "int", "default": 1, "min": 1, "max": 4 },
+            "elec_mode": { "label": "Elec Mode", "type": "bool", "default": false }
+        },
+        "profiles": {
+            "burner_a": {
+                "params": ["clock", "burner_boost"],
+                "craft_time": "recipe.time",
+                "input_amount": "port.amount",
+                "output_amount": "port.amount",
+                "extra_ports": [
+                    { "id": "fuel", "dir": "in", "resource": "coal", "amount": "1.0" },
+                    { "id": "kindling", "dir": "in", "resource": "wood", "amount": "0.5" },
+                    { "id": "ash", "dir": "out", "resource": "ash", "amount": "0.2" }
+                ]
+            },
+            "burner_b": {
+                "params": ["clock"],
+                "craft_time": "recipe.time",
+                "input_amount": "port.amount",
+                "output_amount": "port.amount",
+                "extra_ports": [
+                    { "id": "fuel", "dir": "in", "resource": "coal", "amount": "2.0" }
+                ]
+            },
+            "electric": {
+                "params": ["clock", "elec_mode"],
+                "craft_time": "recipe.time",
+                "input_amount": "port.amount",
+                "output_amount": "port.amount"
+            }
+        },
+        "machines": [
+            { "id": "furnace_a", "name": "Furnace A", "profile": "burner_a" },
+            { "id": "furnace_b", "name": "Furnace B", "profile": "burner_b" },
+            { "id": "furnace_e", "name": "Furnace E", "profile": "electric" }
+        ],
+        "recipes": [
+            { "id": "supply_coal", "name": "Supply Coal", "time": 1.0, "machines": ["furnace_e"], "in": [], "out": [{ "res": "coal", "amount": 10.0 }] },
+            { "id": "supply_wood", "name": "Supply Wood", "time": 1.0, "machines": ["furnace_e"], "in": [], "out": [{ "res": "wood", "amount": 10.0 }] },
+            {
+                "id": "smelt", "name": "Smelt", "time": 1.0,
+                "machines": ["furnace_a", "furnace_b", "furnace_e"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            }
+        ]
+    })";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report));
+
+    FactoryGraph g(pkg);
+    uint64_t n_coal = g.addNode("Coal", "supply_coal");
+    uint64_t n_wood = g.addNode("Wood", "supply_wood");
+    uint64_t n_smelt = g.addNode("Smelt", "smelt");
+
+    Node* smelt = g.getNode(n_smelt);
+    ASSERT_NE(smelt, nullptr);
+    EXPECT_EQ(smelt->machine_key, "furnace_a");
+
+    Port* p_in0 = g.getPortBySlot(n_smelt, "in:0");
+    Port* p_fuel = g.getPortBySlot(n_smelt, "xin:fuel");
+    Port* p_kindling = g.getPortBySlot(n_smelt, "xin:kindling");
+    Port* p_out0 = g.getPortBySlot(n_smelt, "out:0");
+    Port* p_ash = g.getPortBySlot(n_smelt, "xout:ash");
+    ASSERT_NE(p_in0, nullptr);
+    ASSERT_NE(p_fuel, nullptr);
+    ASSERT_NE(p_kindling, nullptr);
+    ASSERT_NE(p_out0, nullptr);
+    ASSERT_NE(p_ash, nullptr);
+
+    uint64_t in0_id = p_in0->id;
+    uint64_t fuel_id = p_fuel->id;
+    uint64_t kindling_id = p_kindling->id;
+    uint64_t ash_id = p_ash->id;
+
+    uint64_t c_fuel = g.addConnection(g.getPortBySlot(n_coal, "out:0")->id, fuel_id);
+    uint64_t c_kindling = g.addConnection(g.getPortBySlot(n_wood, "out:0")->id, kindling_id);
+    ASSERT_NE(c_fuel, static_cast<uint64_t>(-1));
+    ASSERT_NE(c_kindling, static_cast<uint64_t>(-1));
+
+    ASSERT_TRUE(g.setNodeParam(n_smelt, "clock", gamedata::ParamValue{150.0}));
+    ASSERT_TRUE(g.setNodeParam(n_smelt, "burner_boost", gamedata::ParamValue{int64_t(3)}));
+
+    // Switch furnace_a -> furnace_b:
+    // - in:0, out:0, and xin:fuel MUST keep their exact port IDs and c_fuel wire!
+    // - xin:kindling and xout:ash MUST be removed along with c_kindling wire!
+    // - clock = 150.0 is preserved; burner_boost is removed.
+    ASSERT_TRUE(g.changeMachine(n_smelt, "furnace_b"));
+    EXPECT_EQ(g.getPortBySlot(n_smelt, "in:0")->id, in0_id);
+    EXPECT_EQ(g.getPortBySlot(n_smelt, "xin:fuel")->id, fuel_id);
+    EXPECT_EQ(g.getPortBySlot(n_smelt, "xin:kindling"), nullptr);
+    EXPECT_EQ(g.getPortBySlot(n_smelt, "xout:ash"), nullptr);
+    EXPECT_EQ(g.getPort(kindling_id), nullptr);
+    EXPECT_EQ(g.getPort(ash_id), nullptr);
+    EXPECT_NE(g.getConnection(c_fuel), nullptr);
+    EXPECT_EQ(g.getConnection(c_kindling), nullptr);
+
+    auto clock_val = g.getNodeParam(n_smelt, "clock");
+    ASSERT_TRUE(clock_val.has_value());
+    EXPECT_DOUBLE_EQ(clock_val->asNumber(), 150.0);
+    EXPECT_FALSE(g.getNodeParam(n_smelt, "burner_boost").has_value());
+
+    // Switch furnace_b -> furnace_e:
+    // - xin:fuel and c_fuel are removed; elec_mode initialized to default (false).
+    ASSERT_TRUE(g.changeMachine(n_smelt, "furnace_e"));
+    EXPECT_EQ(g.getPortBySlot(n_smelt, "xin:fuel"), nullptr);
+    EXPECT_EQ(g.getConnection(c_fuel), nullptr);
+    auto elec_val = g.getNodeParam(n_smelt, "elec_mode");
+    ASSERT_TRUE(elec_val.has_value());
+    EXPECT_FALSE(elec_val->asBool());
+}
+
+TEST(FactoryGraphV4Test, SerializeAndDeserialize_UnresolvedNodesParamsGlobalsAndPorts) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "satisfactory", "name": "Satisfactory", "data_version": "1.1" },
+        "units": { "recipe_time": "s", "default_rate": "min" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "iron_ingot", "name": "Iron Ingot" }
+        ],
+        "globals": {
+            "proliferation": { "label": "Proliferation", "type": "int", "default": 0, "min": 0, "max": 4 }
+        },
+        "parameters": {
+            "clock": { "label": "Clock", "type": "number", "default": 100.0, "min": 1.0, "max": 250.0 }
+        },
+        "profiles": {
+            "std": {
+                "params": ["clock"],
+                "craft_time": "recipe.time / (param.clock / 100.0)",
+                "input_amount": "port.amount",
+                "output_amount": "port.amount"
+            }
+        },
+        "machines": [
+            { "id": "smelter", "name": "Smelter", "profile": "std" }
+        ],
+        "recipes": [
+            {
+                "id": "smelt_iron", "name": "Smelt Iron", "time": 2.0, "machines": ["smelter"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report));
+
+    // Construct a project JSON with:
+    // - data_version mismatch ("1.0" vs "1.1") -> warning
+    // - valid global ("proliferation": 2), unknown global ("legacy_global": "foo")
+    // - Node 1: valid recipe "smelt_iron", with valid param "clock": 150.0, unknown param "old_mod_param": 42,
+    //           and an extra saved port slot "out:1": 99 that no longer exists in the recipe (unresolved port)
+    // - Node 2: unknown recipe "removed_mod_recipe" with custom fields and port "in:0": 200
+    // - Connection from unresolved port 99 on Node 1 to unresolved port 200 on Node 2
+    nlohmann::json projectGraphJson = {
+        {"game", {{"id", "satisfactory"}, {"data_version", "1.0"}}},
+        {"rate_unit", "min"},
+        {"globals", {{"proliferation", 2}, {"legacy_global", "foo"}}},
+        {"nodes", nlohmann::json::array({
+            {
+                {"id", 1},
+                {"name", "Smelter 1"},
+                {"recipe", "smelt_iron"},
+                {"machine", "smelter"},
+                {"params", {{"clock", 150.0}, {"old_mod_param", 42}}},
+                {"ports", {{"in:0", 10}, {"out:0", 11}, {"out:1", 99}}},
+                {"port_constraints", {{"11", 30.0}}},
+                {"port_constraint_modes", {{"11", "TARGET"}}}
+            },
+            {
+                {"id", 2},
+                {"name", "Removed Mod Node"},
+                {"recipe", "removed_mod_recipe"},
+                {"machine", "removed_machine"},
+                {"params", {{"custom_p", true}}},
+                {"ports", {{"in:0", 200}}},
+                {"custom_tag", "keep_me_verbatim"}
+            }
+        })},
+        {"connections", nlohmann::json::array({
+            {{"id", 5}, {"from_port", 99}, {"to_port", 200}}
+        })},
+        {"preferred_machines", nlohmann::json::array({"smelter"})},
+        {"next_node_id", 3},
+        {"next_connection_id", 6}
+    };
+
+    FactoryGraph g(pkg);
+    EXPECT_TRUE(g.deserialize(projectGraphJson, pkg));
+
+    EXPECT_TRUE(g.getLastLoadError().empty());
+    EXPECT_FALSE(g.getLastLoadWarnings().empty()); // data_version mismatch + unknown recipe + unknown param/global + unresolved port
+
+    ASSERT_EQ(g.getNodes().size(), 2u);
+    const Node* n1 = g.getNode(1);
+    const Node* n2 = g.getNode(2);
+    ASSERT_NE(n1, nullptr);
+    ASSERT_NE(n2, nullptr);
+    EXPECT_FALSE(n1->is_unresolved);
+    EXPECT_TRUE(n2->is_unresolved);
+
+    // Check unresolved port 99 on n1 and port 200 on n2, and connection 5 between them
+    const Port* p99 = g.getPort(99);
+    const Port* p200 = g.getPort(200);
+    ASSERT_NE(p99, nullptr);
+    ASSERT_NE(p200, nullptr);
+    EXPECT_TRUE(p99->is_unresolved);
+    EXPECT_TRUE(p200->is_unresolved);
+
+    const Connection* c5 = g.getConnection(5);
+    ASSERT_NE(c5, nullptr);
+    EXPECT_EQ(c5->state, WireState::INACTIVE);
+
+    // Round-trip serialize and verify unresolved node, unresolved params/globals, and unresolved ports are preserved verbatim!
+    nlohmann::json saved = g.serialize();
+    EXPECT_EQ(saved["game"]["id"], "satisfactory");
+    EXPECT_EQ(saved["game"]["data_version"], "1.1");
+    EXPECT_EQ(saved["rate_unit"], "min");
+    EXPECT_EQ(saved["globals"]["proliferation"], 2);
+    EXPECT_EQ(saved["globals"]["legacy_global"], "foo");
+
+    bool found_n1 = false;
+    bool found_n2 = false;
+    for (const auto& nj : saved["nodes"]) {
+        if (nj["id"] == 1) {
+            found_n1 = true;
+            EXPECT_EQ(nj["params"]["clock"], 150.0);
+            EXPECT_EQ(nj["params"]["old_mod_param"], 42);
+            EXPECT_EQ(nj["ports"]["out:1"], 99);
+        } else if (nj["id"] == 2) {
+            found_n2 = true;
+            EXPECT_EQ(nj["recipe"], "removed_mod_recipe");
+            EXPECT_EQ(nj["custom_tag"], "keep_me_verbatim");
+            EXPECT_EQ(nj["ports"]["in:0"], 200);
+        }
+    }
+    EXPECT_TRUE(found_n1);
+    EXPECT_TRUE(found_n2);
+
+    // Verify Rule 1: mismatched game.id fails cleanly
+    nlohmann::json wrongGameJson = saved;
+    wrongGameJson["game"]["id"] = "factorio";
+    FactoryGraph g2(pkg);
+    EXPECT_FALSE(g2.deserialize(wrongGameJson, pkg));
+    EXPECT_FALSE(g2.getLastLoadError().empty());
+    EXPECT_TRUE(g2.getNodes().empty());
+}
+
+TEST_F(FactoryGraphTest, ResolveEffectiveParamUiFallbackAndBlockedEvaluation) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ui_fallback_test", "name": "UI Fallback Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "iron", "name": "Iron" },
+        { "id": "copper", "name": "Copper" }
+      ],
+      "option_sets": {
+        "opts": {
+          "options": [
+            { "key": "a", "label": "A" },
+            { "key": "b", "label": "B" }
+          ]
+        }
+      },
+      "parameters": {
+        "p_block": {
+          "type": "resource_choice",
+          "resources": ["iron", "copper"],
+          "allow_none": false,
+          "allowed_if": "false"
+        },
+        "p_hidden": {
+          "type": "bool",
+          "default": false,
+          "visible_if": "false"
+        },
+        "p_enum_lit_false": {
+          "type": "enum",
+          "option_set": "opts",
+          "allow_none": true,
+          "allowed_if": "false"
+        },
+        "p_enum_expr": {
+          "type": "enum",
+          "option_set": "opts",
+          "allowed_if": "option != 'b'",
+          "default": "a"
+        },
+        "p_res_lit_false": {
+          "type": "resource_choice",
+          "resources": ["iron", "copper"],
+          "allow_none": true,
+          "allowed_if": "false"
+        }
+      },
+      "profiles": {
+        "p": {
+          "params": [
+            "p_block",
+            "p_hidden",
+            "p_enum_lit_false",
+            "p_enum_expr",
+            "p_res_lit_false"
+          ]
+        }
+      },
+      "machines": [
+        { "id": "m", "profile": "p", "categories": ["cat"] }
+      ],
+      "recipes": [
+        { "id": "r", "category": "cat", "time": 1, "in": [{ "res": "iron", "amount": 1 }] }
+      ]
+    })JSON";
+
+    GameData gd;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, gd, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    // 1. Even with a partial/empty NodeEval (param_ui/param_visible missing pdef.id),
+    //    fallback must honor literal visible_if: false, literal allowed_if: false,
+    //    and must not expose inverted Int bounds [1, 0] from fractional [0.4, 0.6].
+    gamedata::NodeEval partialEval;
+    const auto* pHidden = gd.findParameter("p_hidden");
+    const auto* pEnumLitFalse = gd.findParameter("p_enum_lit_false");
+    const auto* pResLitFalse = gd.findParameter("p_res_lit_false");
+    ASSERT_NE(pHidden, nullptr);
+    ASSERT_NE(pEnumLitFalse, nullptr);
+    ASSERT_NE(pResLitFalse, nullptr);
+
+    gamedata::ParameterDef pIntFrac;
+    pIntFrac.id = "p_int_frac";
+    pIntFrac.type = gamedata::ParameterType::Int;
+    pIntFrac.min.is_present = true;
+    pIntFrac.min.is_literal = true;
+    pIntFrac.min.literal_value = 0.4;
+    pIntFrac.max.is_present = true;
+    pIntFrac.max.is_literal = true;
+    pIntFrac.max.literal_value = 0.6;
+
+    EXPECT_FALSE(FactoryNodeEditor::resolveEffectiveParamUi(gd, &partialEval, *pHidden).visible);
+    EXPECT_TRUE(FactoryNodeEditor::resolveEffectiveParamUi(gd, &partialEval, *pEnumLitFalse).allowed_options.empty());
+    EXPECT_TRUE(FactoryNodeEditor::resolveEffectiveParamUi(gd, &partialEval, *pResLitFalse).allowed_resources.empty());
+    {
+        const gamedata::EvaluatedParamUi fracUi =
+            FactoryNodeEditor::resolveEffectiveParamUi(gd, &partialEval, pIntFrac);
+        EXPECT_FALSE(fracUi.has_min && fracUi.has_max && fracUi.min_val > fracUi.max_val);
+    }
+
+    // 2. End-to-end with graph evaluation when p_block is BLOCKED:
+    FactoryGraph graph(gd);
+    uint64_t nid = graph.addNode("Node", "r");
+    ASSERT_NE(nid, static_cast<uint64_t>(-1));
+    const gamedata::NodeEval* eval = graph.getNodeEval(nid);
+    ASSERT_NE(eval, nullptr);
+    EXPECT_EQ(eval->status, gamedata::EvalStatus::BLOCKED);
+
+    EXPECT_FALSE(FactoryNodeEditor::resolveEffectiveParamUi(gd, eval, *pHidden).visible);
+    const auto* pEnumExpr = gd.findParameter("p_enum_expr");
+    ASSERT_NE(pEnumExpr, nullptr);
+    EXPECT_EQ(FactoryNodeEditor::resolveEffectiveParamUi(gd, eval, *pEnumExpr).allowed_options,
+              (std::vector<std::string>{"a"}));
+}
+
+TEST(FactoryGraphV4Test, ChangeMachine_PreservesUnresolvedRecipePortsAndInactiveWires) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "unresolved_port_test", "name": "Unresolved Port Test" },
+        "units": { "recipe_time": "s", "default_rate": "s" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "iron_ingot", "name": "Iron Ingot" }
+        ],
+        "profiles": {
+            "p1": {},
+            "p2": {}
+        },
+        "machines": [
+            { "id": "furnace_mk1", "name": "Furnace Mk1", "profile": "p1" },
+            { "id": "furnace_mk2", "name": "Furnace Mk2", "profile": "p2" }
+        ],
+        "recipes": [
+            {
+                "id": "smelt", "name": "Smelt", "time": 1.0,
+                "machines": ["furnace_mk1", "furnace_mk2"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            },
+            {
+                "id": "consume", "name": "Consume", "time": 1.0,
+                "machines": ["furnace_mk1"],
+                "in": [{ "res": "iron_ingot", "amount": 1.0 }],
+                "out": []
+            }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    nlohmann::json projectJson = {
+        {"game", {{"id", "unresolved_port_test"}}},
+        {"rate_unit", "s"},
+        {"nodes", nlohmann::json::array({
+            {
+                {"id", 1},
+                {"name", "Smelter"},
+                {"recipe", "smelt"},
+                {"machine", "furnace_mk1"},
+                {"ports", {{"in:0", 10}, {"in:1", 98}, {"out:0", 11}, {"out:1", 99}}},
+                {"port_constraints", {{"99", 12.5}}},
+                {"port_constraint_modes", {{"99", "target"}}}
+            },
+            {
+                {"id", 2},
+                {"name", "Consumer"},
+                {"recipe", "consume"},
+                {"machine", "furnace_mk1"},
+                {"ports", {{"in:0", 20}}}
+            }
+        })},
+        {"connections", nlohmann::json::array({
+            {{"id", 5}, {"from_port", 99}, {"to_port", 20}}
+        })},
+        {"next_node_id", 3},
+        {"next_port_id", 100},
+        {"next_connection_id", 6}
+    };
+
+    FactoryGraph g(pkg);
+    ASSERT_TRUE(g.deserialize(projectJson, pkg));
+
+    const Port* p98 = g.getPort(98);
+    const Port* p99 = g.getPort(99);
+    const Connection* c5 = g.getConnection(5);
+    ASSERT_NE(p98, nullptr);
+    ASSERT_NE(p99, nullptr);
+    ASSERT_NE(c5, nullptr);
+    EXPECT_TRUE(p98->is_unresolved);
+    EXPECT_TRUE(p99->is_unresolved);
+    EXPECT_FALSE(p99->active);
+    EXPECT_DOUBLE_EQ(p99->user_constraint, 12.5);
+    EXPECT_EQ(p99->constraint_mode, ConstraintMode::TARGET);
+    EXPECT_EQ(c5->state, WireState::INACTIVE);
+
+    ASSERT_TRUE(g.changeMachine(1, "furnace_mk2"));
+
+    EXPECT_EQ(g.getNode(1)->machine_key, "furnace_mk2");
+    p98 = g.getPort(98);
+    p99 = g.getPort(99);
+    c5 = g.getConnection(5);
+    ASSERT_NE(p98, nullptr);
+    ASSERT_NE(p99, nullptr);
+    ASSERT_NE(c5, nullptr);
+    EXPECT_EQ(g.getPortBySlot(1, "in:1"), p98);
+    EXPECT_EQ(g.getPortBySlot(1, "out:1"), p99);
+    EXPECT_TRUE(p98->is_unresolved);
+    EXPECT_TRUE(p99->is_unresolved);
+    EXPECT_FALSE(p99->active);
+    EXPECT_DOUBLE_EQ(p99->user_constraint, 12.5);
+    EXPECT_EQ(p99->constraint_mode, ConstraintMode::TARGET);
+    EXPECT_EQ(c5->state, WireState::INACTIVE);
+
+    nlohmann::json saved = g.serialize();
+    bool checkedNode1 = false;
+    for (const auto& nj : saved["nodes"]) {
+        if (nj["id"] == 1) {
+            checkedNode1 = true;
+            EXPECT_EQ(nj["ports"]["in:1"], 98);
+            EXPECT_EQ(nj["ports"]["out:1"], 99);
+        }
+    }
+    EXPECT_TRUE(checkedNode1);
+    ASSERT_EQ(saved["connections"].size(), 1u);
+    EXPECT_EQ(saved["connections"][0]["id"], 5);
+}
+
+TEST(FactoryGraphV4Test, MigrateNodeParams_PrunesStaleInvalidParamRaw) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "migrate_invalid_param_test", "name": "Migrate Invalid Param Test" },
+        "units": { "recipe_time": "s", "default_rate": "s" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "iron_ingot", "name": "Iron Ingot" }
+        ],
+        "parameters": {
+            "mode": { "type": "int", "default": 1, "min": 1, "max": 4 },
+            "speed_mult": { "type": "number", "default": 1.0, "min": 0.5, "max": 2.0 }
+        },
+        "profiles": {
+            "p_mk1": {
+                "params": ["mode", "speed_mult"],
+                "craft_time": "recipe.time / param.speed_mult"
+            },
+            "p_mk2": {
+                "params": ["speed_mult"],
+                "craft_time": "recipe.time / param.speed_mult"
+            }
+        },
+        "machines": [
+            { "id": "mk1", "name": "Mk1", "profile": "p_mk1" },
+            { "id": "mk2", "name": "Mk2", "profile": "p_mk2" }
+        ],
+        "recipes": [
+            {
+                "id": "smelt", "name": "Smelt", "time": 2.0,
+                "machines": ["mk1", "mk2"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            },
+            {
+                "id": "smelt_alt", "name": "Smelt Alt", "time": 1.0,
+                "machines": ["mk2"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    nlohmann::json projectJson = {
+        {"game", {{"id", "migrate_invalid_param_test"}}},
+        {"rate_unit", "s"},
+        {"nodes", nlohmann::json::array({
+            {
+                {"id", 1},
+                {"name", "Node 1"},
+                {"recipe", "smelt"},
+                {"machine", "mk1"},
+                {"params", {{"mode", {{"bad", 1}}}, {"speed_mult", 2.0}}}
+            },
+            {
+                {"id", 2},
+                {"name", "Node 2"},
+                {"recipe", "smelt"},
+                {"machine", "mk1"},
+                {"params", {{"mode", {{"bad", 2}}}, {"speed_mult", 1.5}}}
+            }
+        })},
+        {"next_node_id", 3}
+    };
+
+    FactoryGraph g(pkg);
+    ASSERT_TRUE(g.deserialize(projectJson, pkg));
+
+    ASSERT_TRUE(g.getNode(1)->invalid_param_raw.contains("mode"));
+    ASSERT_EQ(g.getNodeEval(1)->status, gamedata::EvalStatus::WARNING);
+
+    // 1. Switching machine to mk2 (which does not declare "mode") must prune invalid_param_raw["mode"].
+    ASSERT_TRUE(g.changeMachine(1, "mk2"));
+    EXPECT_FALSE(g.getNode(1)->invalid_param_raw.contains("mode"));
+    EXPECT_EQ(g.getNodeEval(1)->status, gamedata::EvalStatus::OK);
+    EXPECT_TRUE(g.getNodeEval(1)->messages.empty());
+
+    // 2. Switching recipe on Node 2 to smelt_alt (runs on mk2 without "mode") must also prune it.
+    ASSERT_TRUE(g.setNodeRecipe(2, "smelt_alt"));
+    EXPECT_FALSE(g.getNode(2)->invalid_param_raw.contains("mode"));
+    EXPECT_EQ(g.getNodeEval(2)->status, gamedata::EvalStatus::OK);
+    EXPECT_TRUE(g.getNodeEval(2)->messages.empty());
+
+    nlohmann::json saved = g.serialize();
+    for (const auto& nj : saved["nodes"]) {
+        EXPECT_FALSE(nj["params"].contains("mode"));
+    }
+}
+
+TEST(FactoryGraphV4Test, InvalidGlobalRaw_OnlyWarnsReferencingNodes) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "invalid_global_scope_test", "name": "Invalid Global Scope Test" },
+        "units": { "recipe_time": "s", "default_rate": "s" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "iron_ingot", "name": "Iron Ingot" }
+        ],
+        "globals": {
+            "tax_rate": { "type": "int", "default": 2, "min": 0, "max": 10 },
+            "derived_tax": { "type": "int", "default": 2, "min": "global.tax_rate", "max": 20 }
+        },
+        "profiles": {
+            "fixed_prof": {
+                "craft_time": "recipe.time",
+                "input_amount": "port.amount",
+                "output_amount": "port.amount"
+            },
+            "taxed_prof": {
+                "craft_time": "recipe.time",
+                "input_amount": "port.amount",
+                "output_amount": "port.amount * global.tax_rate"
+            },
+            "derived_prof": {
+                "craft_time": "recipe.time",
+                "input_amount": "port.amount",
+                "output_amount": "port.amount * global.derived_tax"
+            }
+        },
+        "machines": [
+            { "id": "m_fixed", "name": "Fixed", "profile": "fixed_prof" },
+            { "id": "m_taxed", "name": "Taxed", "profile": "taxed_prof" },
+            { "id": "m_derived", "name": "Derived", "profile": "derived_prof" }
+        ],
+        "recipes": [
+            {
+                "id": "r_fixed", "name": "Fixed Recipe", "time": 1.0, "machines": ["m_fixed"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            },
+            {
+                "id": "r_taxed", "name": "Taxed Recipe", "time": 1.0, "machines": ["m_taxed"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            },
+            {
+                "id": "r_derived", "name": "Derived Recipe", "time": 1.0, "machines": ["m_derived"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_ingot", "amount": 1.0 }]
+            }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    nlohmann::json projectJson = {
+        {"game", {{"id", "invalid_global_scope_test"}}},
+        {"rate_unit", "s"},
+        {"globals", {{"tax_rate", {{"bad", 1}}}}},
+        {"nodes", nlohmann::json::array({
+            { {"id", 1}, {"name", "Fixed Node"}, {"recipe", "r_fixed"}, {"machine", "m_fixed"} },
+            { {"id", 2}, {"name", "Taxed Node"}, {"recipe", "r_taxed"}, {"machine", "m_taxed"} },
+            { {"id", 3}, {"name", "Derived Node"}, {"recipe", "r_derived"}, {"machine", "m_derived"} }
+        })},
+        {"next_node_id", 4}
+    };
+
+    FactoryGraph g(pkg);
+    ASSERT_TRUE(g.deserialize(projectJson, pkg));
+    g.evaluateAllNodes();
+
+    // Load warning is still recorded once on project load.
+    int taxLoadWarnings = 0;
+    for (const auto& w : g.getLoadWarnings()) {
+        if (w.find("tax_rate") != std::string::npos) {
+            ++taxLoadWarnings;
+        }
+    }
+    EXPECT_EQ(taxLoadWarnings, 1);
+
+    // Unrelated Node 1 must remain OK with no global warning.
+    const gamedata::NodeEval* evalFixed = g.getNodeEval(1);
+    ASSERT_NE(evalFixed, nullptr);
+    EXPECT_EQ(evalFixed->status, gamedata::EvalStatus::OK);
+    EXPECT_TRUE(evalFixed->messages.empty());
+
+    // Node 2 directly referencing global.tax_rate must receive WARNING.
+    const gamedata::NodeEval* evalTaxed = g.getNodeEval(2);
+    ASSERT_NE(evalTaxed, nullptr);
+    EXPECT_EQ(evalTaxed->status, gamedata::EvalStatus::WARNING);
+    EXPECT_FALSE(evalTaxed->messages.empty());
+    EXPECT_NEAR(g.getPortBySlot(2, "out:0")->amount_per_craft, 2.0, 1e-9);
+
+    // Node 3 referencing global.derived_tax (which depends on global.tax_rate) also receives WARNING.
+    const gamedata::NodeEval* evalDerived = g.getNodeEval(3);
+    ASSERT_NE(evalDerived, nullptr);
+    EXPECT_EQ(evalDerived->status, gamedata::EvalStatus::WARNING);
+
+    // Raw invalid global value is preserved on serialize until edited.
+    nlohmann::json saved = g.serialize();
+    EXPECT_EQ(saved["globals"]["tax_rate"], nlohmann::json({{"bad", 1}}));
+
+    // Setting a valid value clears the warning on referencing nodes.
+    ASSERT_TRUE(g.setGlobalParam("tax_rate", gamedata::ParamValue{int64_t(4)}));
+    EXPECT_EQ(g.getNodeEval(1)->status, gamedata::EvalStatus::OK);
+    EXPECT_EQ(g.getNodeEval(2)->status, gamedata::EvalStatus::OK);
+    EXPECT_EQ(g.getNodeEval(3)->status, gamedata::EvalStatus::OK);
+    EXPECT_NEAR(g.getPortBySlot(2, "out:0")->amount_per_craft, 4.0, 1e-9);
+}
+
+TEST(FactoryGraphV4Test, EntityVisibilityTracksGlobalsPrefersVisibleMachineAndPreservesPlacedNodes) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "graph_vis_test", "name": "Graph Visibility Test" },
+        "units": { "recipe_time": "s", "default_rate": "s" },
+        "globals": {
+            "show_debug": { "type": "bool", "default": false }
+        },
+        "profiles": {
+            "sandbox": { "visible_if": "global.show_debug" }
+        },
+        "resources": [
+            { "id": "ore", "name": "Ore" },
+            { "id": "plate", "name": "Plate" }
+        ],
+        "machines": [
+            { "id": "debug_smelter", "name": "Debug Smelter", "profile": "sandbox", "categories": ["smelt"] },
+            { "id": "real_smelter", "name": "Real Smelter", "categories": ["smelt"] },
+            { "id": "item_source", "name": "Item Source", "profile": "sandbox", "categories": ["source"] }
+        ],
+        "recipes": [
+            { "id": "smelt", "name": "Smelt", "category": "smelt", "time": 1, "in": [["ore", 1]], "out": [["plate", 1]] },
+            { "id": "source_ore", "name": "Source Ore", "category": "source", "time": 1, "out": [["ore", 1]] }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    const auto& vis0 = g.getEntityVisibility();
+    const uint64_t rev0 = vis0.revision;
+    EXPECT_FALSE(vis0.all_visible);
+    EXPECT_FALSE(g.isMachineVisibleForRecipe("debug_smelter", "smelt"));
+    EXPECT_TRUE(g.isMachineVisibleForRecipe("real_smelter", "smelt"));
+    EXPECT_TRUE(vis0.isRecipeVisible(pkg.recipe_index.at("smelt")));
+    EXPECT_FALSE(vis0.isRecipeVisible(pkg.recipe_index.at("source_ore")));
+
+    // Creating a new "smelt" node must pick visible "real_smelter" even though "debug_smelter" is listed first!
+    uint64_t n1 = g.addNode("Smelt", "smelt");
+    ASSERT_NE(g.getNode(n1), nullptr);
+    EXPECT_EQ(g.getNode(n1)->machine_key, "real_smelter");
+    // Evaluating nodes does not bump visibility revision
+    EXPECT_EQ(g.getEntityVisibility().revision, rev0);
+
+    // Enable show_debug -> revision advances and sandbox entries become visible
+    ASSERT_TRUE(g.setGlobalParam("show_debug", gamedata::ParamValue::boolean(true)));
+    const auto& vis1 = g.getEntityVisibility();
+    const uint64_t rev1 = vis1.revision;
+    EXPECT_GT(rev1, rev0);
+    EXPECT_TRUE(g.isMachineVisibleForRecipe("debug_smelter", "smelt"));
+    EXPECT_TRUE(vis1.isRecipeVisible(pkg.recipe_index.at("source_ore")));
+
+    // Place a sandbox node while show_debug is ON, then turn show_debug OFF
+    uint64_t nSrc = g.addNode("Source", "source_ore");
+    ASSERT_NE(g.getNode(nSrc), nullptr);
+    EXPECT_EQ(g.getNode(nSrc)->machine_key, "item_source");
+
+    ASSERT_TRUE(g.setGlobalParam("show_debug", gamedata::ParamValue::boolean(false)));
+    const auto& vis2 = g.getEntityVisibility();
+    EXPECT_GT(vis2.revision, rev1);
+    EXPECT_FALSE(vis2.isRecipeVisible(pkg.recipe_index.at("source_ore")));
+
+    // Picker-only hiding: existing placed sandbox node remains valid and OK!
+    ASSERT_NE(g.getNodeEval(nSrc), nullptr);
+    EXPECT_EQ(g.getNodeEval(nSrc)->status, gamedata::EvalStatus::OK);
+}
+
+TEST(FactoryGraphPerfTest, SharedGameDataZeroCopyDeserializeAndNonNullDefault) {
+    // Null shared_ptr initializes to a non-null default empty package with built-in default profile.
+    FactoryGraph emptyGraph(std::shared_ptr<const GameData>{});
+    ASSERT_NE(emptyGraph.getGameDataShared(), nullptr);
+    EXPECT_NE(emptyGraph.getGameData().findProfile("default"), nullptr);
+
+    const std::string manifest = R"({
+      "schema_version": 4,
+      "game": { "id": "shared-gd-test", "name": "Shared GD Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt", "machines": ["smelter"], "time": 2.0,
+          "in": [["ore", 1]], "out": [["ingot", 1]] }
+      ]
+    })";
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, *pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    gamedata::ensureBuiltInDefaultProfile(*pkg);
+    std::shared_ptr<const GameData> sharedPkg = pkg;
+
+    FactoryGraph g(sharedPkg);
+    EXPECT_EQ(&g.getGameData(), sharedPkg.get());
+    const uint64_t nid = g.addNode("Smelter", "smelt");
+    ASSERT_NE(g.getNode(nid), nullptr);
+    const nlohmann::json serialized = g.serialize();
+
+    // Shared deserialize preserves exact pointer identity (zero copy).
+    FactoryGraph g2(std::shared_ptr<const GameData>{});
+    ASSERT_TRUE(g2.deserialize(serialized, sharedPkg));
+    EXPECT_EQ(&g2.getGameData(), sharedPkg.get());
+    EXPECT_EQ(g2.getNodes().size(), 1u);
+
+    // Self-deserialize via const GameData& overload preserves pointer identity (no self-copy).
+    ASSERT_TRUE(g2.deserialize(serialized, g2.getGameData()));
+    EXPECT_EQ(&g2.getGameData(), sharedPkg.get());
+    EXPECT_EQ(g2.getNodes().size(), 1u);
+}
+
+TEST(FactoryGraphPerfTest, VisibilityHotPathDoesNotCopyLargeResourceTable) {
+    const std::string manifest = R"({
+      "schema_version": 4,
+      "game": { "id": "vis-perf-test", "name": "Vis Perf Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "recipe": { "tier": { "type": "number", "default": 1 } }
+      },
+      "globals": {
+        "max_tier": { "type": "int", "min": 1, "max": 10, "default": 2 }
+      },
+      "profiles": {
+        "tiered": {
+          "recipe_visible_if": "recipe.tier <= global.max_tier"
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "speed": 1.0, "profile": "tiered" }
+      ],
+      "recipes": [
+        { "id": "smelt_t1", "name": "Smelt T1", "machines": ["smelter"], "time": 2.0,
+          "attrs": { "tier": 1 }, "in": [["ore", 1]], "out": [["ingot", 1]] },
+        { "id": "smelt_t5", "name": "Smelt T5", "machines": ["smelter"], "time": 2.0,
+          "attrs": { "tier": 5 }, "in": [["ore", 1]], "out": [["ingot", 1]] }
+      ]
+    })";
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, *pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    gamedata::ensureBuiltInDefaultProfile(*pkg);
+
+    // Populate 50k resources into base_eval_env (mirroring GTNH's ~57k resources).
+    pkg->base_eval_env.resources.reserve(50000);
+    for (int i = 0; i < 50000; ++i) {
+        expr::ResourceEvalData rd;
+        rd.tags.insert("item");
+        pkg->base_eval_env.resources.emplace("res_" + std::to_string(i), std::move(rd));
+    }
+
+    FactoryGraph g{std::shared_ptr<const GameData>(pkg)};
+    ASSERT_TRUE(g.isMachineVisibleForRecipe("smelter", "smelt_t1"));
+    ASSERT_FALSE(g.isMachineVisibleForRecipe("smelter", "smelt_t5"));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    int visibleCount = 0;
+    for (int i = 0; i < 2000; ++i) {
+        if (g.isMachineVisibleForRecipe("smelter", (i & 1) ? "smelt_t1" : "smelt_t5")) {
+            ++visibleCount;
+        }
+    }
+    const double elapsedMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(visibleCount, 1000);
+    EXPECT_LT(elapsedMs, 500.0) << "2000 visibility checks took " << elapsedMs << " ms";
+}
+
+
 
 

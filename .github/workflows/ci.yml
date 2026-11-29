@@ -53,6 +53,7 @@ jobs:
       - name: Build Release
         run: |
           cmake --build build --config Release --target factory_planner --parallel
+          cmake --build build --config Release --target gamedata_tool --parallel
           cmake --build build --config Release --target factory_planner_tests --parallel
 
       - name: Run Unit Tests

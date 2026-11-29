@@ -80,6 +80,7 @@ Prerequisites: Visual Studio 2022 (MSVC v143+), CMake 3.30+, and prebuilt OR-Too
 - **Build:**
   ```cmd
   cmake --build build --config Release --target factory_planner --parallel
+  cmake --build build --config Release --target gamedata_tool --parallel
   cmake --build build --config Release --target factory_planner_tests --parallel
   ```
 - **Run Tests (PowerShell):**
@@ -106,10 +107,19 @@ The codebase is organized into modules under `src/`:
 - `src/app/main.cpp`: Application entry point; initializes Abseil logging/flags, GLFW and the OpenGL context, and runs the main application shell.
 - `src/app/Application.h` / `Application.cpp`: Coordinates the ImGui docking window shell, main menu bar, project tabs (open/save/close flows, unsaved-changes dialogs, autosave).
 
+### `src/core/expr/` (GameData v4 Expression Engine, part of `core_gamedata`)
+- `src/core/expr/ExprValue.h`, `ExprDiagnostic.*`, `ExprEnv.h`, `ExprAst.h`, `ExprCompiler.*`, `ExprEvaluator.*`: Headless expression lexer, parser, compiler, and evaluator for pre-solve and post-solve GameData v4 formulas.
+
 ### `src/core/data/` (Game Data Definitions & Management)
-- `src/core/data/GameData.h`: Core data structures for resources, machines, and recipes loaded from game data files.
-- `src/core/data/GameDataManager.h` / `GameDataManager.cpp`: Loads game data files and provides lookups for resources, machines, recipes and ID aliases.
-- `src/core/data/GameDataScanner.h`: Discovers game directories and `.gd` game data files (`<game_data>/<game>/game_datas/*.gd`) on disk.
+- `src/core/data/GameData.h` / `GameDataV4.h`: Core GameData v4 data structures for resources, machines, profiles, parameters, metrics, globals, and recipes (headless, no ImGui/GL types, part of `core_gamedata`).
+- `src/core/data/GameDataLoader.h` / `GameDataLoader.cpp`: Loads, merges sharded JSON, compiles expressions, and validates GameData v4 packages (`core_gamedata`).
+- `src/core/data/NodeEvaluator.h` / `NodeEvaluator.cpp`: Evaluates project globals, pre-solve node formulas, and post-solve metrics (`core_gamedata`).
+- `src/core/data/GameDataScanner.h`: Discovers GameData v4 packages (`<game_data>/<game>/<pkg>/game.json`) on disk (`core_gamedata`).
+- `src/core/data/ReportGrouping.*`, `PngInfo.*`, `IconPak.*`, `RecipeSearchIndex.*`: Diagnostic root-cause grouping, PNG IHDR inspection, `icons.pak` v1 container reader/writer, and indexed 50k recipe search (`core_gamedata`).
+- `src/core/data/GameDataManager.h` / `GameDataManager.cpp`: App-level manager wrapping `GameDataLoader` and holding the active `GamePackage` for the UI/graph.
+
+### `src/tools/gamedata_tool/` (Headless Pack Authoring & Validation CLI)
+- `gamedata_tool_lib` + `gamedata_tool`: Standalone CLI (`init`, `validate`, `eval`, `stats`, `check-icons`, `prune-icons`, `pack-icons`, `guide`) linking `core_gamedata` so validation never drifts from the app. Built into `build/bin/` and bundled in releases.
 
 ### `src/core/graph/` (Factory Graph Topology & Solver)
 - `src/core/graph/Port.h`: An input or output pin on a node, holding the user constraint, calculated rate, and excess rate.
@@ -128,7 +138,8 @@ The codebase is organized into modules under `src/`:
 - `src/services/SettingsManager.h` / `SettingsManager.cpp`: Persistent application settings (`app_settings.json`).
 - `src/services/SessionManager.h` / `SessionManager.cpp`: Persists session state across restarts (`session.json`, reopening previous tabs).
 - `src/services/RecentFiles.h` / `RecentFiles.cpp`: Tracks recently opened projects (`recent.json`).
-- `src/services/TextureManager.h` / `TextureManager.cpp`: Loads and caches GPU textures for resource and machine icons.
+- `src/services/TextureManager.h` / `TextureManager.cpp`: Loads and caches static application fallback textures.
+- `src/services/IconSourceResolver.*`, `IconLoader.*`, `IconCache.*`: Asynchronous lazy icon loading with `icons.pak` / loose-PNG resolution, cross-pack fallback, capped per-frame GL uploads, and LRU eviction.
 - `src/services/NotificationManager.h` / `NotificationManager.cpp`: Queues and renders non-blocking toast notifications.
 
 ### `src/common/` (Shared Primitives & Utilities)
@@ -139,17 +150,20 @@ The codebase is organized into modules under `src/`:
 - `src/common/StringUtils.h`: Natural sort string comparison and slugification utilities.
 - `src/common/TextureUtils.h` / `TextureUtils.cpp`: Loads image files into OpenGL textures using `stb_image`.
 
-### `tests/` (GoogleTest suites, single binary `factory_planner_tests`)
+### `tests/` (GoogleTest suites + CTest smoke test)
 - `tests/test_factory_graph.cpp`: Graph mutations, ports/connections, game data loading and project serialization.
 - `tests/test_factory_solver.cpp`: LP formulation, LIMIT/TARGET semantics, lexicographic phases, cycles, machine counts.
-- `tests/test_undo_redo_system.cpp`: Undo/redo commands and graph rollback.
-- `tests/test_frame_pacer.cpp`: Frame pacing and idle throttling.
+- `tests/test_golden.cpp`: End-to-end solver and project round-trip regression tests against frozen fixtures in `tests/data/`.
+- `tests/test_expr.cpp`, `tests/test_gamedata_v4.cpp`, `tests/test_gamedata_tool.cpp`, `tests/test_gamedata_icons.cpp`, `tests/test_lazy_icons.cpp`: Expression engine, GameData v4 loader/evaluator, `gamedata_tool` commands, `IconPak`/`PngInfo`, and lazy icon/search tests.
+- `tests/test_undo_redo_system.cpp`, `tests/test_frame_pacer.cpp`, `tests/test_number_format.cpp`: Undo/redo commands, frame pacing, and number formatting.
 - `tests/test_application.cpp`: Application shell and tab/dialog flows. **Creates a GLFW window: needs a display (or `xvfb-run`).**
+- `tests/data/`: Frozen, trimmed JSON test fixtures (path injected via `FP_TEST_DATA_DIR`), keeping tests independent of `factory-planner-packs`.
+- `tests/gamedata_tool_smoke.cmake`: CTest end-to-end CLI smoke test (`init` → `validate` → `eval` → `pack-icons` → `validate`).
 
-### `data/` (Runtime Data & Assets, copied next to the executable at build time)
-- `data/game_data/<game>/game_datas/*.gd`: Game data files (JSON).
-- `data/game_data/<game>/icons/`: Resource and machine icons.
-- `data/assets/fonts/`, `data/assets/icons/`: Application fonts and fallback icons.
+### `data/` & External Game-Data Packs
+- `data/assets/fonts/`, `data/assets/icons/`: Application fonts and fallback icons (copied to `<bin>/assets/` post-build).
+- Official game-data packs live in the separate `factory-planner-packs` repository (pinned for releases in `packs.ref` and bundled by `.github/workflows/release.yml`).
+- For local development, CMake optionally copies `FP_PACKS_DIR` (defaults to `../factory-planner-packs/packs` if present) to `<bin>/game_data/`, or pass `--game_data_dir=<path>` at runtime.
 
 ### Runtime files
 `app_settings.json`, `session.json` and `recent.json` are written to the executable directory (fallback: current working directory), i.e. `build/bin/` during development. Never commit them.
@@ -173,6 +187,7 @@ The codebase is organized into modules under `src/`:
 ### Logging
 - Use Abseil logging macros (`LOG(INFO)`, `LOG(WARNING)`, `LOG(ERROR)`, `VLOG(1)`, `VLOG(2)`).
 - Never use `std::cout`, `printf`, or `<iostream>` for output in production code. The only exception is the existing `std::cerr` fallback in `main.cpp` used before logging is initialized. `snprintf` into buffers for UI text is fine.
+- **CLI tools exception (`src/tools/`, e.g. `gamedata_tool`):** a command's user-facing output (human text or `--json`) is written to a passed-in `std::ostream&` (stdout/stderr in `main`, `std::ostringstream` in tests). Diagnostics still use Abseil logging. See `docs/design/gamedata-tool.md` §1.3.
 
 ### Changelog Policy
 - `docs/CHANGELOG.md` is the **user-facing** changelog used for release notes, following [Keep a Changelog](https://keepachangelog.com/).
