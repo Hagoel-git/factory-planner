@@ -550,13 +550,27 @@ public:
         d.line = line;
         d.column = col;
         d.subject = std::move(subject);
-        d.entity = m_currentEntity;
+        d.entity = currentEntityString();
         d.message = std::move(message);
         d.formatted = formatDiagnostic(d);
         m_report.errors.push_back(std::move(d));
     }
 
 private:
+    std::string currentEntityString() const {
+        if (!m_currentEntity.empty()) {
+            return m_currentEntity;
+        }
+        if (!m_currentEntityId.empty()) {
+            std::string out;
+            out.reserve(m_currentEntityPrefix.size() + m_currentEntityId.size());
+            out.append(m_currentEntityPrefix);
+            out.append(m_currentEntityId);
+            return out;
+        }
+        return {};
+    }
+
     struct EntityScope {
         std::string& slot;
         std::string prev;
@@ -564,6 +578,23 @@ private:
             slot = std::move(val);
         }
         ~EntityScope() { slot = std::move(prev); }
+    };
+
+    struct LazyEntityScope {
+        std::string_view& prefix_slot;
+        std::string_view& id_slot;
+        std::string_view prev_prefix;
+        std::string_view prev_id;
+        LazyEntityScope(std::string_view& ps, std::string_view& is,
+                        std::string_view p, std::string_view id)
+            : prefix_slot(ps), id_slot(is), prev_prefix(ps), prev_id(is) {
+            prefix_slot = p;
+            id_slot = id;
+        }
+        ~LazyEntityScope() {
+            prefix_slot = prev_prefix;
+            id_slot = prev_id;
+        }
     };
 
     static void setCause(std::string& out_cause, std::string cause) {
@@ -666,7 +697,7 @@ private:
         d.line = line;
         d.column = col;
         d.subject = std::move(subject);
-        d.entity = m_currentEntity;
+        d.entity = currentEntityString();
         d.message = std::move(message);
         d.formatted = formatDiagnostic(d);
         m_report.errors.push_back(std::move(d));
@@ -686,7 +717,7 @@ private:
         d.line = cerr.line;
         d.column = cerr.column;
         d.subject = compileErrorSubject(cerr);
-        d.entity = m_currentEntity;
+        d.entity = currentEntityString();
         d.message = cerr.message + suffix_msg;
         expr::CompileError adjusted = cerr;
         adjusted.message = d.message;
@@ -711,7 +742,7 @@ private:
         d.file = std::move(file);
         d.json_pointer = std::move(json_pointer);
         d.subject = std::move(subject);
-        d.entity = m_currentEntity;
+        d.entity = currentEntityString();
         d.message = std::move(message);
         d.formatted = formatDiagnostic(d);
         m_report.warnings.push_back(std::move(d));
@@ -1881,12 +1912,13 @@ private:
         static const std::vector<std::string> kResourceKeys = {
             "attrs", "id", "kind", "name", "notes", "tags"
         };
-        std::unordered_map<std::string, std::pair<std::string, std::string>> first_seen_res;
+        std::unordered_map<std::string, size_t> first_seen_res;
         first_seen_res.reserve(m_rawResources.size());
         m_pkg.resources.reserve(m_rawResources.size());
         m_pkg.resource_index.reserve(m_rawResources.size());
 
-        for (const RawArrayItem& item : m_rawResources) {
+        for (size_t raw_idx = 0; raw_idx < m_rawResources.size(); ++raw_idx) {
+            const RawArrayItem& item = m_rawResources[raw_idx];
             if (!item.value.is_object()) {
                 addError("V-STRUCT-2", item.file, item.json_pointer,
                          "expected object for resource, got " + jsonTypeName(item.value));
@@ -1894,24 +1926,66 @@ private:
             }
             const json& rj = item.value;
             const size_t errors_before = m_report.errors.size();
-            EntityScope entity_scope(
-                m_currentEntity,
-                (rj.contains("id") && rj["id"].is_string() && !rj["id"].get<std::string>().empty())
-                    ? ("resource:" + rj["id"].get<std::string>())
-                    : std::string{});
-            bool ok = checkAllowedKeys(rj, item.file, item.json_pointer, kResourceKeys);
+
+            // Single pass over ordered_json keys: extract field pointers + collect unknown keys.
+            const json* j_id = nullptr;
+            const json* j_name = nullptr;
+            const json* j_kind = nullptr;
+            const json* j_tags = nullptr;
+            const json* j_attrs = nullptr;
+            const json* j_notes = nullptr;
+            std::vector<std::string_view> unknown_keys;
+
+            for (auto it = rj.begin(); it != rj.end(); ++it) {
+                const std::string& k = it.key();
+                if (k == "id") {
+                    j_id = &it.value();
+                } else if (k == "name") {
+                    j_name = &it.value();
+                } else if (k == "kind") {
+                    j_kind = &it.value();
+                } else if (k == "tags") {
+                    j_tags = &it.value();
+                } else if (k == "attrs") {
+                    j_attrs = &it.value();
+                } else if (k == "notes") {
+                    j_notes = &it.value();
+                } else {
+                    unknown_keys.push_back(k);
+                }
+            }
+
+            const std::string_view scope_id =
+                (j_id != nullptr && j_id->is_string() && !j_id->get_ref<const std::string&>().empty())
+                    ? std::string_view(j_id->get_ref<const std::string&>())
+                    : std::string_view{};
+            LazyEntityScope entity_scope(m_currentEntityPrefix, m_currentEntityId, "resource:", scope_id);
+
+            bool ok = true;
+            for (std::string_view uk : unknown_keys) {
+                std::string kstr(uk);
+                std::string ptr = (item.json_pointer == "/") ? ("/" + kstr) : (item.json_pointer + "/" + kstr);
+                addError("V-STRUCT-1", item.file, ptr, formatUnknownFieldMessage(kstr, kResourceKeys), 0, 0, kstr);
+                ok = false;
+            }
+            if (j_notes != nullptr && !j_notes->is_string()) {
+                std::string ptr = (item.json_pointer == "/") ? "/notes" : (item.json_pointer + "/notes");
+                addError("V-STRUCT-2", item.file, ptr,
+                         "expected string for 'notes', got " + jsonTypeName(*j_notes), 0, 0, "notes");
+                ok = false;
+            }
             std::string cascade_root;
 
             std::string id;
-            if (!rj.contains("id")) {
+            if (j_id == nullptr) {
                 addError("V-ID-1", item.file, item.json_pointer + "/id", "missing required resource 'id'");
                 ok = false;
-            } else if (!rj["id"].is_string()) {
+            } else if (!j_id->is_string()) {
                 addError("V-STRUCT-2", item.file, item.json_pointer + "/id",
-                         "expected string for resource 'id', got " + jsonTypeName(rj["id"]));
+                         "expected string for resource 'id', got " + jsonTypeName(*j_id));
                 ok = false;
             } else {
-                id = rj["id"].get<std::string>();
+                id = j_id->get_ref<const std::string&>();
                 if (!expr::isValidSlugId(id)) {
                     addError("V-ID-1", item.file, item.json_pointer + "/id",
                              "invalid id '" + id + "' (must match [a-z0-9_-]+)", 0, 0, id);
@@ -1920,39 +1994,39 @@ private:
             }
 
             if (!id.empty()) {
-                auto seen_it = first_seen_res.find(id);
-                if (seen_it != first_seen_res.end()) {
+                auto [seen_it, inserted] = first_seen_res.emplace(id, raw_idx);
+                if (!inserted) {
+                    const RawArrayItem& first = m_rawResources[seen_it->second];
                     addError("V-ID-2", item.file, item.json_pointer + "/id",
                              "duplicate resource id '" + id + "' (first defined at " +
-                                 seen_it->second.first + ": " + seen_it->second.second + ")",
+                                 first.file + ": " + first.json_pointer + ")",
                              0, 0, id);
                     markDropped("resources", id);
                     continue;
                 }
-                first_seen_res[id] = {item.file, item.json_pointer};
             }
 
             Resource res;
             res.id = id;
             res.name = id;
 
-            if (rj.contains("name")) {
-                if (!rj["name"].is_string()) {
+            if (j_name != nullptr) {
+                if (!j_name->is_string()) {
                     addError("V-STRUCT-2", item.file, item.json_pointer + "/name",
-                             "expected string for 'name', got " + jsonTypeName(rj["name"]));
+                             "expected string for 'name', got " + jsonTypeName(*j_name));
                     ok = false;
                 } else {
-                    res.name = rj["name"].get<std::string>();
+                    res.name = j_name->get_ref<const std::string&>();
                 }
             }
 
-            if (rj.contains("kind")) {
-                if (!rj["kind"].is_string()) {
+            if (j_kind != nullptr) {
+                if (!j_kind->is_string()) {
                     addError("V-STRUCT-2", item.file, item.json_pointer + "/kind",
-                             "expected string for 'kind', got " + jsonTypeName(rj["kind"]));
+                             "expected string for 'kind', got " + jsonTypeName(*j_kind));
                     ok = false;
                 } else {
-                    res.kind = rj["kind"].get<std::string>();
+                    res.kind = j_kind->get_ref<const std::string&>();
                 }
             }
 
@@ -1967,23 +2041,25 @@ private:
                 }
             }
 
-            if (rj.contains("tags")) {
-                if (!rj["tags"].is_array()) {
+            if (j_tags != nullptr) {
+                if (!j_tags->is_array()) {
                     addError("V-STRUCT-2", item.file, item.json_pointer + "/tags",
-                             "expected array for 'tags', got " + jsonTypeName(rj["tags"]));
+                             "expected array for 'tags', got " + jsonTypeName(*j_tags));
                     ok = false;
                 } else {
-                    for (size_t ti = 0; ti < rj["tags"].size(); ++ti) {
-                        const json& tj = rj["tags"][ti];
-                        std::string tptr = item.json_pointer + "/tags/" + std::to_string(ti);
+                    res.tags.reserve(j_tags->size());
+                    for (size_t ti = 0; ti < j_tags->size(); ++ti) {
+                        const json& tj = (*j_tags)[ti];
                         if (!tj.is_string()) {
-                            addError("V-STRUCT-2", item.file, tptr,
+                            addError("V-STRUCT-2", item.file,
+                                     item.json_pointer + "/tags/" + std::to_string(ti),
                                      "expected string tag, got " + jsonTypeName(tj));
                             ok = false;
                         } else {
-                            std::string tag_str = tj.get<std::string>();
+                            const std::string& tag_str = tj.get_ref<const std::string&>();
                             if (!expr::isValidSlugId(tag_str)) {
-                                addError("V-ID-1", item.file, tptr,
+                                addError("V-ID-1", item.file,
+                                         item.json_pointer + "/tags/" + std::to_string(ti),
                                          "invalid tag '" + tag_str + "' (must match [a-z0-9_-]+)",
                                          0, 0, tag_str);
                                 ok = false;
@@ -1997,11 +2073,11 @@ private:
                 }
             }
 
-            if (rj.contains("attrs")) {
+            if (j_attrs != nullptr) {
                 if (!validateEntityAttrs(
                         "resource", "/attributes/resource",
                         m_pkg.attributes["resource"], m_failedAttrs["resource"],
-                        rj["attrs"], item.file, item.json_pointer + "/attrs",
+                        *j_attrs, item.file, item.json_pointer + "/attrs",
                         res.attrs, cascade_root)) {
                     ok = false;
                 }
@@ -4848,6 +4924,9 @@ private:
         const std::string& base_ptr,
         std::vector<RecipePort>& out_ports,
         std::unordered_set<std::string>& seen_resource_params_on_recipe,
+        double& out_items_total,
+        double& out_fluids_total,
+        bool& out_needs_profile_compile,
         std::string& out_cascade_root) {
         if (!ports_j.is_array()) {
             addError("V-STRUCT-2", file, base_ptr,
@@ -4880,6 +4959,7 @@ private:
             port.dir = dir;
             port.index = i;
             port.slot_key = dir + ":" + std::to_string(i);
+            size_t resolved_res_idx = static_cast<size_t>(-1);
 
             if (pj.is_array()) {
                 // Short tuple form: [resource, amount] or [resource, amount, chance]
@@ -4896,7 +4976,8 @@ private:
                     continue;
                 }
                 const std::string& rid = pj[0].get_ref<const std::string&>();
-                if (m_pkg.findResource(rid) == nullptr) {
+                auto rit = m_pkg.resource_index.find(rid);
+                if (rit == m_pkg.resource_index.end()) {
                     if (m_failedResources.count(rid)) {
                         setCause(out_cascade_root, "resource:" + rid);
                         ok = false;
@@ -4909,7 +4990,12 @@ private:
                     ok = false;
                 } else {
                     port.res = rid;
-                    m_usedResources.insert(rid);
+                    resolved_res_idx = rit->second;
+                    if (resolved_res_idx < m_resourceUsedFlags.size()) {
+                        m_resourceUsedFlags[resolved_res_idx] = 1;
+                    } else {
+                        m_usedResources.insert(rid);
+                    }
                 }
 
                 if (!pj[1].is_number()) {
@@ -5114,6 +5200,27 @@ private:
                 continue;
             }
 
+            if (resolved_res_idx != static_cast<size_t>(-1)) {
+                const std::string& rkind = m_pkg.resources[resolved_res_idx].kind;
+                if (rkind == "item") {
+                    out_items_total += port.amount;
+                } else if (rkind == "fluid") {
+                    out_fluids_total += port.amount;
+                }
+            } else if (port.res.has_value()) {
+                if (const Resource* rptr = m_pkg.findResource(*port.res)) {
+                    if (rptr->kind == "item") {
+                        out_items_total += port.amount;
+                    } else if (rptr->kind == "fluid") {
+                        out_fluids_total += port.amount;
+                    }
+                }
+            }
+            if (!port.res.has_value() || port.resource_param.has_value() ||
+                port.resource_expr.has_value() || port.enabled_override.is_present ||
+                port.amount_expr_override.has_value()) {
+                out_needs_profile_compile = true;
+            }
             out_ports.push_back(std::move(port));
         }
 
@@ -5572,9 +5679,13 @@ private:
         };
 
         expr::CompileEnv base_env = buildBaseCompileEnv();
-        std::unordered_map<std::string, std::pair<std::string, std::string>> first_seen_rec;
+        std::unordered_map<std::string, size_t> first_seen_rec;
         std::unordered_set<std::string> params_used_as_recipe_port_param;
         std::unordered_set<std::string> params_used_outside_resource_param;
+        m_resourceUsedFlags.assign(m_pkg.resources.size(), 0);
+        m_machineUsedFlags.assign(m_pkg.machines.size(), 0);
+        std::unordered_set<std::string> used_categories;
+        used_categories.reserve(m_pkg.category_to_machines.size());
 
         auto collectParamRefs = [&](const expr::CompiledExpr& cexpr) {
             if (!cexpr.isValid()) return;
@@ -5626,8 +5737,12 @@ private:
 
         std::unordered_set<std::string> seen_resource_params_on_recipe;
         std::unordered_set<std::string> recipe_formula_params;
+        std::string last_recipe_file;
+        size_t last_recipe_file_idx = static_cast<size_t>(-1);
+        std::vector<std::string_view> unknown_keys;
 
-        for (const RawArrayItem& item : m_rawRecipes) {
+        for (size_t raw_idx = 0; raw_idx < m_rawRecipes.size(); ++raw_idx) {
+            const RawArrayItem& item = m_rawRecipes[raw_idx];
             seen_resource_params_on_recipe.clear();
             recipe_formula_params.clear();
             if (!item.value.is_object()) {
@@ -5637,24 +5752,84 @@ private:
             }
             const json& rj = item.value;
             const size_t errors_before = m_report.errors.size();
-            EntityScope entity_scope(
-                m_currentEntity,
-                (rj.contains("id") && rj["id"].is_string() && !rj["id"].get<std::string>().empty())
-                    ? ("recipe:" + rj["id"].get<std::string>())
-                    : std::string{});
-            bool ok = checkAllowedKeys(rj, item.file, item.json_pointer, kRecipeKeys);
+
+            // Single pass over ordered_json keys: extract field pointers + collect unknown keys.
+            const json* j_id = nullptr;
+            const json* j_name = nullptr;
+            const json* j_time = nullptr;
+            const json* j_category = nullptr;
+            const json* j_machines = nullptr;
+            const json* j_setup = nullptr;
+            const json* j_attrs = nullptr;
+            const json* j_in = nullptr;
+            const json* j_out = nullptr;
+            const json* j_overrides = nullptr;
+            const json* j_visible_if = nullptr;
+            const json* j_notes = nullptr;
+            unknown_keys.clear();
+
+            for (auto it = rj.begin(); it != rj.end(); ++it) {
+                const std::string& k = it.key();
+                if (k == "id") {
+                    j_id = &it.value();
+                } else if (k == "name") {
+                    j_name = &it.value();
+                } else if (k == "time") {
+                    j_time = &it.value();
+                } else if (k == "category") {
+                    j_category = &it.value();
+                } else if (k == "machines") {
+                    j_machines = &it.value();
+                } else if (k == "setup") {
+                    j_setup = &it.value();
+                } else if (k == "attrs") {
+                    j_attrs = &it.value();
+                } else if (k == "in") {
+                    j_in = &it.value();
+                } else if (k == "out") {
+                    j_out = &it.value();
+                } else if (k == "overrides") {
+                    j_overrides = &it.value();
+                } else if (k == "visible_if") {
+                    j_visible_if = &it.value();
+                } else if (k == "notes") {
+                    j_notes = &it.value();
+                } else {
+                    unknown_keys.push_back(k);
+                }
+            }
+
+            const std::string_view scope_id =
+                (j_id != nullptr && j_id->is_string() && !j_id->get_ref<const std::string&>().empty())
+                    ? std::string_view(j_id->get_ref<const std::string&>())
+                    : std::string_view{};
+            LazyEntityScope entity_scope(m_currentEntityPrefix, m_currentEntityId, "recipe:", scope_id);
+
+            bool ok = true;
+            for (std::string_view uk : unknown_keys) {
+                std::string kstr(uk);
+                std::string ptr = (item.json_pointer == "/") ? ("/" + kstr) : (item.json_pointer + "/" + kstr);
+                addError("V-STRUCT-1", item.file, ptr, formatUnknownFieldMessage(kstr, kRecipeKeys), 0, 0, kstr);
+                ok = false;
+            }
+            if (j_notes != nullptr && !j_notes->is_string()) {
+                std::string ptr = (item.json_pointer == "/") ? "/notes" : (item.json_pointer + "/notes");
+                addError("V-STRUCT-2", item.file, ptr,
+                         "expected string for 'notes', got " + jsonTypeName(*j_notes), 0, 0, "notes");
+                ok = false;
+            }
             std::string cascade_root;
 
             std::string id;
-            if (!rj.contains("id")) {
+            if (j_id == nullptr) {
                 addError("V-ID-1", item.file, item.json_pointer + "/id", "missing required recipe 'id'");
                 ok = false;
-            } else if (!rj["id"].is_string()) {
+            } else if (!j_id->is_string()) {
                 addError("V-STRUCT-2", item.file, item.json_pointer + "/id",
-                         "expected string for recipe 'id', got " + jsonTypeName(rj["id"]));
+                         "expected string for recipe 'id', got " + jsonTypeName(*j_id));
                 ok = false;
             } else {
-                id = rj["id"].get<std::string>();
+                id = j_id->get_ref<const std::string&>();
                 if (!expr::isValidSlugId(id)) {
                     addError("V-ID-1", item.file, item.json_pointer + "/id",
                              "invalid recipe id '" + id + "' (must match [a-z0-9_-]+)", 0, 0, id);
@@ -5663,42 +5838,42 @@ private:
             }
 
             if (!id.empty()) {
-                auto seen_it = first_seen_rec.find(id);
-                if (seen_it != first_seen_rec.end()) {
+                auto [seen_it, inserted] = first_seen_rec.emplace(id, raw_idx);
+                if (!inserted) {
+                    const RawArrayItem& first = m_rawRecipes[seen_it->second];
                     addError("V-ID-2", item.file, item.json_pointer + "/id",
                              "duplicate recipe id '" + id + "' (first defined at " +
-                                 seen_it->second.first + ": " + seen_it->second.second + ")",
+                                 first.file + ": " + first.json_pointer + ")",
                              0, 0, id);
                     markDropped("recipes", id);
                     continue;
                 }
-                first_seen_rec[id] = {item.file, item.json_pointer};
             }
 
             Recipe rec;
             rec.id = id;
             rec.name = id;
 
-            if (rj.contains("name")) {
-                if (!rj["name"].is_string()) {
+            if (j_name != nullptr) {
+                if (!j_name->is_string()) {
                     addError("V-STRUCT-2", item.file, item.json_pointer + "/name",
-                             "expected string for 'name', got " + jsonTypeName(rj["name"]));
+                             "expected string for 'name', got " + jsonTypeName(*j_name));
                     ok = false;
                 } else {
-                    rec.name = rj["name"].get<std::string>();
+                    rec.name = j_name->get_ref<const std::string&>();
                 }
             }
 
-            if (!rj.contains("time")) {
+            if (j_time == nullptr) {
                 addError("V-STRUCT-2", item.file, item.json_pointer + "/time",
                          "recipe requires 'time'");
                 ok = false;
-            } else if (!rj["time"].is_number()) {
+            } else if (!j_time->is_number()) {
                 addError("V-STRUCT-2", item.file, item.json_pointer + "/time",
-                         "expected number for 'time', got " + jsonTypeName(rj["time"]));
+                         "expected number for 'time', got " + jsonTypeName(*j_time));
                 ok = false;
             } else {
-                double t = rj["time"].get<double>();
+                double t = j_time->get<double>();
                 if (!std::isfinite(t) || t <= 0.0) {
                     addError("V-NUM-1", item.file, item.json_pointer + "/time",
                              "must be > 0, got " + std::to_string(t));
@@ -5712,19 +5887,19 @@ private:
             }
 
             // V-REF-2 & V-REF-3: category vs machines
-            const bool has_cat = rj.contains("category");
-            const bool has_machs = rj.contains("machines");
+            const bool has_cat = (j_category != nullptr);
+            const bool has_machs = (j_machines != nullptr);
             if (has_cat == has_machs) {
                 addError("V-REF-2", item.file, item.json_pointer,
                          "specify exactly one of 'category' or 'machines'");
                 ok = false;
             } else if (has_cat) {
-                if (!rj["category"].is_string()) {
+                if (!j_category->is_string()) {
                     addError("V-STRUCT-2", item.file, item.json_pointer + "/category",
-                             "expected string for 'category', got " + jsonTypeName(rj["category"]));
+                             "expected string for 'category', got " + jsonTypeName(*j_category));
                     ok = false;
                 } else {
-                    std::string cat = rj["category"].get<std::string>();
+                    const std::string& cat = j_category->get_ref<const std::string&>();
                     if (!expr::isValidSlugId(cat)) {
                         addError("V-ID-1", item.file, item.json_pointer + "/category",
                                  "invalid category '" + cat + "' (must match [a-z0-9_-]+)", 0, 0, cat);
@@ -5746,49 +5921,56 @@ private:
                         } else {
                             rec.compatible_machine_ids = it->second;
                             rec.compatible_profile_ids = m_pkg.category_to_profiles.at(cat);
-                            for (const auto& mid : rec.compatible_machine_ids) {
-                                m_usedMachines.insert(mid);
+                            if (used_categories.insert(cat).second) {
+                                for (const auto& mid : rec.compatible_machine_ids) {
+                                    auto mit = m_pkg.machine_index.find(mid);
+                                    if (mit != m_pkg.machine_index.end()) {
+                                        m_machineUsedFlags[mit->second] = 1;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             } else if (has_machs) {
-                if (!rj["machines"].is_array()) {
+                if (!j_machines->is_array()) {
                     addError("V-STRUCT-2", item.file, item.json_pointer + "/machines",
-                             "expected array for 'machines', got " + jsonTypeName(rj["machines"]));
+                             "expected array for 'machines', got " + jsonTypeName(*j_machines));
                     ok = false;
-                } else if (rj["machines"].empty()) {
+                } else if (j_machines->empty()) {
                     addError("V-REF-3", item.file, item.json_pointer + "/machines",
                              "recipe 'machines' list cannot be empty");
                     ok = false;
                 } else {
                     std::string first_failed_machine;
-                    for (size_t mi = 0; mi < rj["machines"].size(); ++mi) {
-                        const json& me = rj["machines"][mi];
-                        std::string mptr = item.json_pointer + "/machines/" + std::to_string(mi);
+                    for (size_t mi = 0; mi < j_machines->size(); ++mi) {
+                        const json& me = (*j_machines)[mi];
                         if (!me.is_string()) {
-                            addError("V-STRUCT-2", item.file, mptr,
+                            addError("V-STRUCT-2", item.file,
+                                     item.json_pointer + "/machines/" + std::to_string(mi),
                                      "expected machine id string, got " + jsonTypeName(me));
                             ok = false;
                             continue;
                         }
-                        std::string mid = me.get<std::string>();
-                        const Machine* mptr_obj = m_pkg.findMachine(mid);
-                        if (mptr_obj == nullptr) {
+                        const std::string& mid = me.get_ref<const std::string&>();
+                        auto mit = m_pkg.machine_index.find(mid);
+                        if (mit == m_pkg.machine_index.end()) {
                             if (m_failedMachines.count(mid)) {
                                 if (first_failed_machine.empty()) {
                                     first_failed_machine = mid;
                                 }
                             } else {
-                                addError("V-REF-2", item.file, mptr,
+                                addError("V-REF-2", item.file,
+                                         item.json_pointer + "/machines/" + std::to_string(mi),
                                          "unknown machine '" + mid + "'", 0, 0, mid);
                                 ok = false;
                             }
                         } else {
+                            const Machine& machObj = m_pkg.machines[mit->second];
                             rec.explicit_machines.push_back(mid);
                             addUnique(rec.compatible_machine_ids, mid);
-                            addUnique(rec.compatible_profile_ids, mptr_obj->profile);
-                            m_usedMachines.insert(mid);
+                            addUnique(rec.compatible_profile_ids, machObj.profile);
+                            m_machineUsedFlags[mit->second] = 1;
                         }
                     }
                     if (rec.compatible_machine_ids.empty() && !first_failed_machine.empty()) {
@@ -5799,37 +5981,41 @@ private:
             }
 
             // setup
-            if (rj.contains("setup")) {
-                if (!rj["setup"].is_array()) {
+            if (j_setup != nullptr) {
+                if (!j_setup->is_array()) {
                     addError("V-STRUCT-2", item.file, item.json_pointer + "/setup",
-                             "expected array for 'setup', got " + jsonTypeName(rj["setup"]));
+                             "expected array for 'setup', got " + jsonTypeName(*j_setup));
                     ok = false;
                 } else {
-                    for (size_t si = 0; si < rj["setup"].size(); ++si) {
-                        const json& se = rj["setup"][si];
-                        std::string sptr = item.json_pointer + "/setup/" + std::to_string(si);
+                    rec.setup.reserve(j_setup->size());
+                    for (size_t si = 0; si < j_setup->size(); ++si) {
+                        const json& se = (*j_setup)[si];
                         if (!se.is_array() || se.size() != 2 || !se[0].is_string() || !se[1].is_number()) {
-                            addError("V-STRUCT-2", item.file, sptr,
+                            addError("V-STRUCT-2", item.file,
+                                     item.json_pointer + "/setup/" + std::to_string(si),
                                      "setup item must be a [resource, amount] tuple");
                             ok = false;
                             continue;
                         }
-                        std::string s_res = se[0].get<std::string>();
+                        const std::string& s_res = se[0].get_ref<const std::string&>();
                         double s_amt = se[1].get<double>();
-                        if (m_pkg.findResource(s_res) == nullptr) {
+                        auto srit = m_pkg.resource_index.find(s_res);
+                        if (srit == m_pkg.resource_index.end()) {
                             if (m_failedResources.count(s_res)) {
                                 setCause(cascade_root, "resource:" + s_res);
                                 ok = false;
                             } else {
-                                addError("V-REF-1", item.file, sptr + "/0",
+                                addError("V-REF-1", item.file,
+                                         item.json_pointer + "/setup/" + std::to_string(si) + "/0",
                                          "unknown resource '" + s_res + "'", 0, 0, s_res);
                                 ok = false;
                             }
                         } else {
-                            m_usedResources.insert(s_res);
+                            m_resourceUsedFlags[srit->second] = 1;
                         }
                         if (!std::isfinite(s_amt) || s_amt <= 0.0) {
-                            addError("V-NUM-2", item.file, sptr + "/1",
+                            addError("V-NUM-2", item.file,
+                                     item.json_pointer + "/setup/" + std::to_string(si) + "/1",
                                      "setup amount must be > 0");
                             ok = false;
                         }
@@ -5839,90 +6025,79 @@ private:
             }
 
             // attrs
-            if (rj.contains("attrs")) {
+            if (j_attrs != nullptr) {
                 if (!validateEntityAttrs(
                         "recipe", "/attributes/recipe",
                         m_pkg.attributes["recipe"], m_failedAttrs["recipe"],
-                        rj["attrs"], item.file, item.json_pointer + "/attrs",
+                        *j_attrs, item.file, item.json_pointer + "/attrs",
                         rec.attrs, cascade_root)) {
                     ok = false;
                 }
             }
 
             // in and out ports
-            if (rj.contains("in")) {
+            bool has_dynamic_or_expr_ports = false;
+            if (j_in != nullptr) {
                 if (!parseRecipePortList(
-                        rj["in"], rec.id, "in", item.file, item.json_pointer + "/in",
-                        rec.in, seen_resource_params_on_recipe, cascade_root)) {
+                        *j_in, rec.id, "in", item.file, item.json_pointer + "/in",
+                        rec.in, seen_resource_params_on_recipe,
+                        rec.input_items_total, rec.input_fluids_total,
+                        has_dynamic_or_expr_ports, cascade_root)) {
                     ok = false;
                 }
             }
-            if (rj.contains("out")) {
+            if (j_out != nullptr) {
                 if (!parseRecipePortList(
-                        rj["out"], rec.id, "out", item.file, item.json_pointer + "/out",
-                        rec.out, seen_resource_params_on_recipe, cascade_root)) {
+                        *j_out, rec.id, "out", item.file, item.json_pointer + "/out",
+                        rec.out, seen_resource_params_on_recipe,
+                        rec.output_items_total, rec.output_fluids_total,
+                        has_dynamic_or_expr_ports, cascade_root)) {
                     ok = false;
                 }
             }
 
-            auto validateRecipeResourceParamPorts = [&](const std::vector<RecipePort>& ports, const char* dir_key) {
-                for (size_t i = 0; i < ports.size(); ++i) {
-                    const RecipePort& p = ports[i];
-                    if (!p.resource_param.has_value()) continue;
-                    const std::string rpPtr =
-                        item.json_pointer + "/" + dir_key + "/" + std::to_string(i) + "/resource_param";
-                    if (params_used_outside_resource_param.count(*p.resource_param)) {
-                        addError("V-PROF-4", item.file, rpPtr,
-                                 "port-bound parameter '" + *p.resource_param +
-                                     "' cannot be used outside a recipe port's resource_param");
-                        ok = false;
-                    }
-                    if (!p.res.has_value()) {
-                        const ParameterDef* pdef = m_pkg.findParameter(*p.resource_param);
-                        if (pdef != nullptr &&
-                            (pdef->visible_if.compiled_expr.references_port_base_resource ||
-                             pdef->allowed_if.compiled_expr.references_port_base_resource)) {
-                            addError("V-EXPR-3", item.file, rpPtr,
-                                     "'port.base_resource' used by parameter '" + *p.resource_param +
-                                         "' requires static 'res' on recipe port");
+            if (!seen_resource_params_on_recipe.empty()) {
+                auto validateRecipeResourceParamPorts = [&](const std::vector<RecipePort>& ports, const char* dir_key) {
+                    for (size_t i = 0; i < ports.size(); ++i) {
+                        const RecipePort& p = ports[i];
+                        if (!p.resource_param.has_value()) continue;
+                        const std::string rpPtr =
+                            item.json_pointer + "/" + dir_key + "/" + std::to_string(i) + "/resource_param";
+                        if (params_used_outside_resource_param.count(*p.resource_param)) {
+                            addError("V-PROF-4", item.file, rpPtr,
+                                     "port-bound parameter '" + *p.resource_param +
+                                         "' cannot be used outside a recipe port's resource_param");
                             ok = false;
                         }
+                        if (!p.res.has_value()) {
+                            const ParameterDef* pdef = m_pkg.findParameter(*p.resource_param);
+                            if (pdef != nullptr &&
+                                (pdef->visible_if.compiled_expr.references_port_base_resource ||
+                                 pdef->allowed_if.compiled_expr.references_port_base_resource)) {
+                                addError("V-EXPR-3", item.file, rpPtr,
+                                         "'port.base_resource' used by parameter '" + *p.resource_param +
+                                             "' requires static 'res' on recipe port");
+                                ok = false;
+                            }
+                        }
                     }
-                }
-            };
-            validateRecipeResourceParamPorts(rec.in, "in");
-            validateRecipeResourceParamPorts(rec.out, "out");
+                };
+                validateRecipeResourceParamPorts(rec.in, "in");
+                validateRecipeResourceParamPorts(rec.out, "out");
+            }
 
             if (rec.in.empty() && rec.out.empty() && cascade_root.empty()) {
-                if ((!rj.contains("in") || (rj["in"].is_array() && rj["in"].empty())) &&
-                    (!rj.contains("out") || (rj["out"].is_array() && rj["out"].empty()))) {
+                if ((j_in == nullptr || (j_in->is_array() && j_in->empty())) &&
+                    (j_out == nullptr || (j_out->is_array() && j_out->empty()))) {
                     addError("V-NUM-4", item.file, item.json_pointer,
                              "recipe has no inputs and no outputs");
                     ok = false;
                 }
             }
 
-            // Precompute static item/fluid totals (§5.5)
-            auto accumulateTotals = [&](const std::vector<RecipePort>& ports,
-                                        double& out_items,
-                                        double& out_fluids) {
-                for (const auto& p : ports) {
-                    if (!p.res.has_value()) continue;
-                    const Resource* rptr = m_pkg.findResource(*p.res);
-                    if (rptr == nullptr) continue;
-                    if (rptr->kind == "item") {
-                        out_items += p.amount;
-                    } else if (rptr->kind == "fluid") {
-                        out_fluids += p.amount;
-                    }
-                }
-            };
-            accumulateTotals(rec.in, rec.input_items_total, rec.input_fluids_total);
-            accumulateTotals(rec.out, rec.output_items_total, rec.output_fluids_total);
-
             // Parse overrides structure (V-OVR-1)
-            if (rj.contains("overrides")) {
-                const json& ovj = rj["overrides"];
+            if (j_overrides != nullptr) {
+                const json& ovj = *j_overrides;
                 std::string ov_ptr = item.json_pointer + "/overrides";
                 if (!ovj.is_object()) {
                     addError("V-STRUCT-2", item.file, ov_ptr,
@@ -6112,14 +6287,18 @@ private:
                 }
             }
 
-            if (!parseAndCompileVisibilityField(
-                    rj, "visible_if", expr::ExprContext::RecipeVisibility,
-                    base_env, item.file, item.json_pointer, rec.visible_if, cascade_root)) {
-                ok = false;
+            if (j_visible_if != nullptr) {
+                if (!parseAndCompileVisibilityField(
+                        rj, "visible_if", expr::ExprContext::RecipeVisibility,
+                        base_env, item.file, item.json_pointer, rec.visible_if, cascade_root)) {
+                    ok = false;
+                }
             }
 
-            // Compile overrides and port formulas against each unique compatible profile (§2.9 item 2)
-            if (ok && cascade_root.empty()) {
+            // Compile overrides and port formulas against each unique compatible profile (§2.9 item 2).
+            // Pure-data recipes (no overrides, all static-res ports with no port expressions/params)
+            // skip per-profile CompiledRecipeProfile allocation; NodeEvaluator uses an empty default.
+            if (ok && cascade_root.empty() && (rec.overrides.has_any || has_dynamic_or_expr_ports)) {
                 for (const std::string& prof_id : rec.compatible_profile_ids) {
                     const Profile* prof_ptr = m_pkg.findProfile(prof_id);
                     if (prof_ptr == nullptr) continue;
@@ -6162,7 +6341,16 @@ private:
                 if (rec.visible_if.is_present) {
                     m_pkg.has_entity_visibility = true;
                 }
-                incrementFileRecipes(item.file);
+                if (item.file != last_recipe_file) {
+                    last_recipe_file = item.file;
+                    auto fit = m_loadedFileIndex.find(item.file);
+                    last_recipe_file_idx = (fit != m_loadedFileIndex.end())
+                        ? fit->second
+                        : static_cast<size_t>(-1);
+                }
+                if (last_recipe_file_idx != static_cast<size_t>(-1)) {
+                    ++m_report.loaded_files[last_recipe_file_idx].recipes;
+                }
                 m_pkg.recipe_index[rec.id] = m_pkg.recipes.size();
                 m_pkg.recipes.push_back(std::move(rec));
             } else if (!id.empty()) {
@@ -6270,7 +6458,9 @@ private:
             }
             for (size_t i = 0; i < m_pkg.machines.size(); ++i) {
                 const auto& mach = m_pkg.machines[i];
-                if (!m_usedMachines.count(mach.id)) {
+                const bool used = (i < m_machineUsedFlags.size() && m_machineUsedFlags[i] != 0) ||
+                                  m_usedMachines.count(mach.id) > 0;
+                if (!used) {
                     addWarning("V-W-2", "game.json", "/machines/" + std::to_string(i),
                                "machine '" + mach.id + "' cannot run any loaded recipe", mach.id,
                                "machines/" + mach.id);
@@ -6278,7 +6468,9 @@ private:
             }
             for (size_t i = 0; i < m_pkg.resources.size(); ++i) {
                 const auto& res = m_pkg.resources[i];
-                if (!m_usedResources.count(res.id)) {
+                const bool used = (i < m_resourceUsedFlags.size() && m_resourceUsedFlags[i] != 0) ||
+                                  m_usedResources.count(res.id) > 0;
+                if (!used) {
                     addWarning("V-W-2", "game.json", "/resources/" + std::to_string(i),
                                "resource '" + res.id + "' is not referenced by any recipe, profile, or parameter",
                                res.id,
@@ -6306,6 +6498,7 @@ private:
             env.resource_attr_defaults[k] = decl.default_value;
         }
 
+        env.resources.reserve(m_pkg.resources.size());
         for (const auto& res : m_pkg.resources) {
             expr::ResourceEvalData rdata;
             rdata.tags = res.tag_set;
@@ -6389,6 +6582,8 @@ private:
     std::unordered_set<std::string> m_failedRecipes;
 
     std::string m_currentEntity;
+    std::string_view m_currentEntityPrefix;
+    std::string_view m_currentEntityId;
     std::unordered_map<std::string, size_t> m_loadedFileIndex;
 
     // Usage sets for V-W-2 single-pass marking (§2.9 item 5)
@@ -6398,6 +6593,8 @@ private:
     std::unordered_set<std::string> m_usedMetrics;
     std::unordered_set<std::string> m_usedMachines;
     std::unordered_set<std::string> m_usedResources;
+    std::vector<uint8_t> m_machineUsedFlags;
+    std::vector<uint8_t> m_resourceUsedFlags;
 
     std::unordered_set<std::string> m_resourceAttrsUsedInResourceExpr;
     std::unordered_set<std::string> m_machineAttrsUsedInResourceExpr;

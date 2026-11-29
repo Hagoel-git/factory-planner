@@ -32,13 +32,14 @@ It lives in the repo so that every agent conversation can read it. Prompts refer
 |---|---|---|
 | **v0.11-alpha** | 0, 1, 2 | Tests run in CI on every push; GameData editor removed; golden tests in place; audit findings fixed or logged |
 | **v0.12-alpha** | 3, 4 | GameData v4 + expression engine; `gamedata_tool` + AI/script authoring guide; async lazy loading + `icons.pak` + clipped 50k pickers; `factory-planner-packs` split; GTNH (50k+ recipes) + additional packs bundled in all-in-one release; solver golden tests pass |
-| **v0.13-alpha** | 5, 6 | UI/UX decisions doc; node editor reworked (app-owned state, link waypoints, link styles, no default snapping, smooth `showFlow`) |
+| **v0.13-alpha** | 5, 6 | UI/UX decisions doc; GTNH-grade recipe picker (amounts, machines, tiers); workbench shell + customizable side panel & node body + dynamic tier/parameter node icons; node editor reworked (app-owned state, link waypoints, link styles, no default snapping, smooth `showFlow`) |
 | **v0.14-alpha** | 7 | Auto-arrange + Generate |
 | **v1.0-Beta** | 8 + polish | See the criteria below |
 
 **v1.0-Beta criteria** (proposal; adjust as you like):
 - GameData v4 and the project file format are versioned and considered stable.
 - At least 3 games supported; a "how to add a game" guide exists.
+- Large-pack load performance: GTNH-scale pack (~200k recipes / ~57k resources) loads in `< 2 s` (parallel Stage 0 JSON parsing + Stage 8 chunking).
 - No known crash or data-loss bugs; CI green on Windows and Linux.
 - README, GIFs, `docs/solver.md` and `docs/gamedata-v4.md` are up to date.
 
@@ -417,6 +418,8 @@ Then, in a short follow-up (Opus if the issues are deep, otherwise Flash): *"App
 
 Use the bootstrap prompt (design Appendix A) on a **simpler game first** (Satisfactory from `Docs.json`, or DSP), then **GTNH**. Measure the §4.5 budgets, verify the recipe and machine pickers end-to-end, and turn any tool or app problems into small follow-up tasks.
 
+*(Tracked in `factory-planner-packs`, independent of app Steps 5–6: GTNH Centrifuge icon namespace priority over Forestry, Oxygen/fluid icon background normalization, and postponed cell ↔ fluid tank conversion / mixer cell-vs-fluid recipe alternatives.)*
+
 #### 4f. Packs split · **Hydrogen (Medium/High)** · branch `chore/packs-split`
 
 > ```
@@ -450,29 +453,38 @@ Then the premium audit:
 >
 > Task: a UI/UX audit of the whole app. Output: docs/design/ui-decisions.md with three
 > sections: REMOVE / REVISE / ADD. Each item gets a rationale, priority and effort.
-> Must include a node-editor section covering my requirements:
-> - node position and size owned by our Node class (the library keeps no node state of its own),
-> - link waypoints the user can add and drag, with the link passing through them,
-> - several link render styles (bezier / straight / right-angle),
-> - snapping off by default and configurable,
-> - showFlow lag with many links or at extreme zoom-out,
-> - which unused library features (groups, shortcut actions, config callbacks, crude_json,
->   examples/, docs/) should be pruned.
-> Also judge picker UX at GTNH scale, discoverability, keyboard flow and readability of
-> large graphs. Compare with tools like Satisfactory Tools, Factorio's FactoryPlanner, YAFC.
-> Discuss the major items with me before finalizing them. End with a proposed split of
-> step 6 into 3–5 tasks.
+> Must cover:
+> 1. **Workbench layout & customization** (VS Code-inspired ergonomics within Dear ImGui docking:
+>    activity bar, collapsible/dockable sidebars & bottom panel, status bar, command palette,
+>    customizable side-panel sections and node-body density/fields).
+> 2. **GTNH-grade recipe picker**: show I/O icons + amounts, craft time, compatible machines/tiers,
+>    and machine/category/tier filtering so users can compare and choose optimal recipes.
+> 3. **Dynamic parameter/tier-driven node icons** (e.g. updating a machine's icon when its
+>    voltage tier parameter changes — decide whether this needs a small GameData v4 schema extension).
+> 4. **Node-editor rework** covering my requirements:
+>    - node position and size owned by our Node class (the library keeps no node state of its own),
+>    - link waypoints the user can add and drag, with the link passing through them,
+>    - several link render styles (bezier / straight / right-angle),
+>    - snapping off by default and configurable,
+>    - showFlow lag with many links or at extreme zoom-out,
+>    - which unused library features (groups, shortcut actions, config callbacks, crude_json,
+>      examples/, docs/) should be pruned.
+> Also judge discoverability, keyboard flow and readability of large graphs. Compare with tools
+> like Satisfactory Tools, Factorio's FactoryPlanner, YAFC. Discuss the major items with me before
+> finalizing them. End with a proposed split of step 6 into sequential tasks.
 > ```
 
 ---
 
-### Step 6 — Node-editor rework · **Opus** or **Orchestrator (Neon)** · one `/plan` conversation per task from the split
+### Step 6 — UI/UX & node-editor rework · **Opus** or **Orchestrator (Neon)** · one `/plan` conversation per task from the split
 
-Suggested split (the audit may change it):
-1. **App-owned node state** (`feat/ne-owned-state`, **Opus** or **Neon High**): position and size live in `Node`; the library reads them from us; saving, undo and copy/paste use our fields.
-2. **Link waypoints + link styles** (`feat/ne-waypoints`, **Orchestrator (Neon)**): add, drag and delete points; links pass through them; saved and undoable; style setting.
-3. **Snapping + `showFlow` performance** (`feat/ne-flow-lod`, **Orchestrator (Neon)**): snapping configurable and off by default; flow animation hidden when zoomed far out and only for on-screen links; measure the improvement with a stress scene.
-4. **Pruning** (`refactor/ne-prune`, **Hydrogen High**): remove what the audit marked; behaviour unchanged, tests green.
+Suggested split (ordered by daily usability impact; the Step 5 audit may refine it):
+1. **GTNH-grade recipe picker** (`feat/recipe-picker-ux`, **Orchestrator (Neon)**): rich picker rows showing I/O amounts, craft time, compatible machines/tiers, and machine/category filters.
+2. **Workbench shell + customizable side panel, node body & dynamic tier icons** (`feat/workbench-layout`, **Orchestrator (Neon)**): VS Code-inspired ImGui docking layout (activity bar, collapsible sidebars, status bar), configurable side panel and node-body view, and parameter/tier-driven node icons.
+3. **App-owned node state** (`feat/ne-owned-state`, **Opus** or **Neon High**): position and size live in `Node`; the library reads them from us; saving, undo and copy/paste use our fields.
+4. **Link waypoints + link styles** (`feat/ne-waypoints`, **Orchestrator (Neon)**): add, drag and delete points; links pass through them; saved and undoable; style setting.
+5. **Snapping + `showFlow` performance** (`feat/ne-flow-lod`, **Orchestrator (Neon)**): snapping configurable and off by default; flow animation hidden when zoomed far out and only for on-screen links; measure the improvement with a stress scene.
+6. **Pruning** (`refactor/ne-prune`, **Hydrogen High**): remove what the audit marked; behaviour unchanged, tests green.
 
 > **Prompt template:**
 > ```
@@ -513,6 +525,7 @@ Suggested split (the audit may change it):
 
 ### Step 8 — Audits round 2 → v1.0-Beta backlog
 
+- **Large-pack load `< 2 s`** (`perf/parallel-pack-load`, **Orchestrator (Neon)**): parallelize Stage 0 JSON shard parsing and Stage 8 recipe validation with deterministic merge so GTNH (~200k recipes) loads under 2 seconds.
 - Re-run the step 2b bug-audit template over **all** code, including the new GameData, expression and node-editor code, using **Hydrogen (High)**. Write to `docs/audits/bug-audit-v0.14.md`.
 - Feature-suggestion audit (**Hydrogen High** or **Neon Medium**): *"Compare Factory Planner (read docs/ROADMAP.md and the code) with Satisfactory Tools, Factorio's FactoryPlanner, Helmod and YAFC. List missing features that matter for planning, with value and effort. Write to docs/audits/feature-ideas.md."*
 - **Consolidation · Neon (High):** *"Read all files in docs/audits/. De-duplicate and rank them into a v1.0-Beta backlog in docs/design/beta-backlog.md, checked against the v1.0-Beta criteria in docs/ROADMAP.md."*

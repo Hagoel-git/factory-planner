@@ -1125,8 +1125,16 @@ NodeEval evaluateNode(
         });
     }
 
+    static const CompiledRecipeProfile kEmptyCrp;
+    const CompiledRecipeProfile* crpPtr = nullptr;
     auto crpIt = recipe->compiled_by_profile.find(profile->id);
-    if (crpIt == recipe->compiled_by_profile.end()) {
+    if (crpIt != recipe->compiled_by_profile.end()) {
+        crpPtr = &crpIt->second;
+    } else if (std::find(recipe->compatible_profile_ids.begin(),
+                         recipe->compatible_profile_ids.end(),
+                         profile->id) != recipe->compatible_profile_ids.end()) {
+        crpPtr = &kEmptyCrp;
+    } else {
         nodeEval.status = EvalStatus::ERROR;
         nodeEval.messages.push_back(EvalMessage{
             EvalStatus::ERROR,
@@ -1137,7 +1145,7 @@ NodeEval evaluateNode(
         lockAllPortsInactive(nodeEval);
         return nodeEval;
     }
-    const CompiledRecipeProfile& crp = crpIt->second;
+    const CompiledRecipeProfile& crp = *crpPtr;
 
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineAndRecipeEnv(*machine, *recipe, env);
@@ -1334,9 +1342,10 @@ NodeEval evaluateNode(
     auto evaluateRecipePortGroup = [&](const std::vector<RecipePort>& rports,
                                        const std::vector<CompiledRecipePort>& cports,
                                        size_t portSliceOffset) -> bool {
+        static const CompiledRecipePort kEmptyCompiledPort;
         for (size_t i = 0; i < rports.size(); ++i) {
             const RecipePort& p = rports[i];
-            const CompiledRecipePort& cp = cports[i];
+            const CompiledRecipePort& cp = (i < cports.size()) ? cports[i] : kEmptyCompiledPort;
             EvaluatedPort& evalPort = nodeEval.ports[portSliceOffset + i];
             const bool isIn = (p.dir == "in");
             const std::string portPrefix = "recipes/" + recipe->id + "/" + p.dir + "/" + std::to_string(i);
