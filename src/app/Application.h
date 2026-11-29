@@ -5,11 +5,13 @@
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <cstdint>
 #include <string>
 #include "common/CopyBuffer.h"
 #include "core/data/GameData.h"
 #include "core/data/GameDataScanner.h"
 #include "editor/settings_editor/SettingsEditor.h"
+#include "services/SettingsManager.h"
 
 class FactoryNodeEditor;
 enum class SaveAsMode;
@@ -50,6 +52,8 @@ public:
     bool isUnsavedChangesDialogOpen() const { return m_showUnsavedChangesDialog; }
     bool isSaveDialogOpen() const { return m_showSaveDialog; }
     bool isResetLayoutRequested() const { return m_resetLayoutRequested; }
+    bool hasGameDataPackages() const { return !m_cachedGameDataPackages.empty(); }
+    bool shouldShowNoGameDataNotice() const { return m_editors.empty() && m_cachedGameDataPackages.empty(); }
     bool hasActiveAnimations() const;
     bool hasRunningDialog() const;
     bool saveActiveEditor();
@@ -69,6 +73,9 @@ private:
     std::string m_currentTheme;
     bool m_currentShowGrid = false;
     int m_currentNavButtonIndex = -1;
+    uint64_t m_frameIndex = 0;
+    IconFallbackSettings m_currentIconFallback;
+    std::filesystem::path m_currentGameDataPath;
 
     bool m_showUnsavedChangesDialog = false;
     bool m_applyToAllEditors = false;
@@ -114,7 +121,7 @@ private:
     void saveSession();
     void reopenLastClosedEditor();
 
-    std::optional<GameData> loadGameDataForNewEditor(const std::filesystem::path& path);
+    std::shared_ptr<const GameData> loadGameDataForNewEditor(const std::filesystem::path& path);
 
     bool saveActiveEditorAs(const std::filesystem::path &newFilePath, SaveAsMode mode);
     bool saveEditorAs(FactoryNodeEditor* editor, const std::filesystem::path &newFilePath, SaveAsMode mode);
@@ -137,5 +144,6 @@ private:
 
     // Utility
     std::string generateDefaultEditorName();
+    void syncIconCacheWithSettings(bool forceRescan);
 };
 #endif

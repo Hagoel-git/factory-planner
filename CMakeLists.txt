@@ -47,6 +47,9 @@ find_package(ortools REQUIRED)
 
 # Define a project-wide compile definition (equivalent to -DOR_PROTO_DLL=)
 add_compile_definitions(OR_PROTO_DLL=)
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 set(EXTERNAL_DIR ${CMAKE_SOURCE_DIR}/external)
 message(STATUS "EXTERNAL_DIR = ${EXTERNAL_DIR}")
 
@@ -85,13 +88,124 @@ add_library(imgui_node_editor STATIC ${NODE_EDITOR_SOURCES})
 target_include_directories(imgui_node_editor PUBLIC ${EXTERNAL_DIR}/imgui-node-editor)
 target_link_libraries(imgui_node_editor PUBLIC imgui)
 
+# ---- Headless core_gamedata static lib (no ImGui, GLFW, GL, NFD, or OR-Tools) ----
+set(CORE_GAMEDATA_SRC
+        src/common/FilesystemUtils.h
+        src/common/StringUtils.h
+
+        src/core/expr/ExprValue.h
+        src/core/expr/ExprDiagnostic.h
+        src/core/expr/ExprDiagnostic.cpp
+        src/core/expr/ExprEnv.h
+        src/core/expr/ExprAst.h
+        src/core/expr/ExprCompiler.h
+        src/core/expr/ExprCompiler.cpp
+        src/core/expr/ExprEvaluator.h
+        src/core/expr/ExprEvaluator.cpp
+
+        src/core/data/GameData.h
+        src/core/data/GameDataV4.h
+        src/core/data/GameDataLoader.h
+        src/core/data/GameDataLoader.cpp
+        src/core/data/NodeEvaluator.h
+        src/core/data/NodeEvaluator.cpp
+        src/core/data/GameDataScanner.h
+        src/core/data/ReportGrouping.h
+        src/core/data/ReportGrouping.cpp
+        src/core/data/PngInfo.h
+        src/core/data/PngInfo.cpp
+        src/core/data/IconPak.h
+        src/core/data/IconPak.cpp
+        src/core/data/RecipeSearchIndex.h
+        src/core/data/RecipeSearchIndex.cpp
+)
+
+add_library(core_gamedata STATIC ${CORE_GAMEDATA_SRC})
+target_include_directories(core_gamedata PUBLIC
+        ${CMAKE_SOURCE_DIR}/external
+        ${CMAKE_SOURCE_DIR}/src
+)
+target_link_libraries(core_gamedata PUBLIC absl::log)
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${CORE_GAMEDATA_SRC})
+
+# ---- gamedata_tool embedded authoring guides ----
+set(GUIDE_PROMPT_MD "${CMAKE_SOURCE_DIR}/docs/authoring/pack-author-prompt.md")
+set(GUIDE_REFERENCE_MD "${CMAKE_SOURCE_DIR}/docs/gamedata-v4.md")
+set(GUIDE_EMBED_TEMPLATE "${CMAKE_SOURCE_DIR}/src/tools/gamedata_tool/GuideEmbed.cpp.in")
+set(GUIDE_EMBED_SCRIPT "${CMAKE_SOURCE_DIR}/src/tools/gamedata_tool/EmbedGuideDocs.cmake")
+set(GUIDE_EMBED_CPP "${CMAKE_BINARY_DIR}/generated/GuideEmbed.cpp")
+
+add_custom_command(
+        OUTPUT "${GUIDE_EMBED_CPP}"
+        COMMAND ${CMAKE_COMMAND}
+                -DPROMPT_FILE=${GUIDE_PROMPT_MD}
+                -DREFERENCE_FILE=${GUIDE_REFERENCE_MD}
+                -DTEMPLATE_FILE=${GUIDE_EMBED_TEMPLATE}
+                -DOUTPUT_FILE=${GUIDE_EMBED_CPP}
+                -P ${GUIDE_EMBED_SCRIPT}
+        DEPENDS
+                "${GUIDE_PROMPT_MD}"
+                "${GUIDE_REFERENCE_MD}"
+                "${GUIDE_EMBED_TEMPLATE}"
+                "${GUIDE_EMBED_SCRIPT}"
+        COMMENT "Embedding GameData v4 authoring guides into GuideEmbed.cpp..."
+        VERBATIM
+)
+
+# ---- gamedata_tool CLI library + executable ----
+set(GAMEDATA_TOOL_LIB_SRC
+        src/tools/gamedata_tool/Args.h
+        src/tools/gamedata_tool/Args.cpp
+        src/tools/gamedata_tool/Commands.h
+        src/tools/gamedata_tool/GuideEmbed.h
+        src/tools/gamedata_tool/IconToolUtils.h
+        src/tools/gamedata_tool/IconToolUtils.cpp
+        src/tools/gamedata_tool/CmdInit.cpp
+        src/tools/gamedata_tool/CmdValidate.cpp
+        src/tools/gamedata_tool/CmdEval.cpp
+        src/tools/gamedata_tool/CmdStats.cpp
+        src/tools/gamedata_tool/CmdCheckIcons.cpp
+        src/tools/gamedata_tool/CmdPruneIcons.cpp
+        src/tools/gamedata_tool/CmdPackIcons.cpp
+        src/tools/gamedata_tool/CmdGuide.cpp
+        ${GUIDE_EMBED_CPP}
+)
+
+add_library(gamedata_tool_lib STATIC ${GAMEDATA_TOOL_LIB_SRC})
+target_link_libraries(gamedata_tool_lib PUBLIC core_gamedata)
+target_compile_definitions(gamedata_tool_lib PRIVATE GAMEDATA_TOOL_VERSION="${PROJECT_VERSION}")
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES
+        src/tools/gamedata_tool/Args.h
+        src/tools/gamedata_tool/Args.cpp
+        src/tools/gamedata_tool/Commands.h
+        src/tools/gamedata_tool/GuideEmbed.h
+        src/tools/gamedata_tool/IconToolUtils.h
+        src/tools/gamedata_tool/IconToolUtils.cpp
+        src/tools/gamedata_tool/CmdInit.cpp
+        src/tools/gamedata_tool/CmdValidate.cpp
+        src/tools/gamedata_tool/CmdEval.cpp
+        src/tools/gamedata_tool/CmdStats.cpp
+        src/tools/gamedata_tool/CmdCheckIcons.cpp
+        src/tools/gamedata_tool/CmdPruneIcons.cpp
+        src/tools/gamedata_tool/CmdPackIcons.cpp
+        src/tools/gamedata_tool/CmdGuide.cpp
+)
+
+add_executable(gamedata_tool src/tools/gamedata_tool/main.cpp)
+target_link_libraries(gamedata_tool
+        PRIVATE
+        gamedata_tool_lib
+        absl::log_initialize
+        absl::log_globals
+)
+
 set(FACTORY_PLANNER_LIB_SRC
         src/app/Application.h
         src/app/Application.cpp
 
-        src/common/FilesystemUtils.h
         src/common/CopyBuffer.h
         src/common/IdUtils.h
+        src/common/NumberFormat.h
 
         src/core/graph/Connection.h
         src/core/graph/Port.h
@@ -102,7 +216,6 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/graph/FactorySolver.h
         src/core/graph/FactorySolver.cpp
 
-        src/core/data/GameData.h
         src/core/data/GameDataManager.h
         src/core/data/GameDataManager.cpp
 
@@ -115,7 +228,6 @@ set(FACTORY_PLANNER_LIB_SRC
         src/services/UndoRedoSystem.h
         src/services/SettingsManager.cpp
         src/services/SettingsManager.h
-        src/common/StringUtils.h
         src/editor/settings_editor/SettingsEditor.cpp
         src/editor/settings_editor/SettingsEditor.h
         src/services/SessionManager.cpp
@@ -124,9 +236,14 @@ set(FACTORY_PLANNER_LIB_SRC
         src/services/RecentFiles.h
         src/common/TextureUtils.h
         src/common/TextureUtils.cpp
-        src/core/data/GameDataScanner.h
         src/services/TextureManager.h
         src/services/TextureManager.cpp
+        src/services/IconSourceResolver.h
+        src/services/IconSourceResolver.cpp
+        src/services/IconLoader.h
+        src/services/IconLoader.cpp
+        src/services/IconCache.h
+        src/services/IconCache.cpp
         src/services/NotificationManager.cpp
         src/services/NotificationManager.h
         src/common/FramePacer.h
@@ -156,6 +273,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${FACTORY_PLANNER_LIB_SRC})
 # Link libraries using modern target_link_libraries
 target_link_libraries(factory_planner_lib
         PUBLIC
+        core_gamedata
         imgui
         imgui_node_editor
         nfd
@@ -179,7 +297,7 @@ target_link_libraries(factory_planner
 
 # Set runtime output dir
 set(_BinDir ${CMAKE_BINARY_DIR}/bin)
-set_target_properties(factory_planner PROPERTIES
+set_target_properties(factory_planner gamedata_tool PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${_BinDir}"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG "${_BinDir}"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${_BinDir}"
@@ -187,7 +305,7 @@ set_target_properties(factory_planner PROPERTIES
 )
 
 if (UNIX AND NOT APPLE)
-    set_target_properties(factory_planner PROPERTIES
+    set_target_properties(factory_planner gamedata_tool PROPERTIES
             BUILD_WITH_INSTALL_RPATH OFF
             BUILD_RPATH "${CMAKE_SOURCE_DIR}/external/or-tools/lib"
             INSTALL_RPATH "$ORIGIN/lib"
@@ -195,7 +313,7 @@ if (UNIX AND NOT APPLE)
 endif()
 
 # Install rules (optional)
-install(TARGETS factory_planner RUNTIME DESTINATION bin)
+install(TARGETS factory_planner gamedata_tool RUNTIME DESTINATION bin)
 
 enable_testing()
 add_subdirectory(tests)
@@ -203,13 +321,35 @@ add_subdirectory(tests)
 add_custom_command(
         TARGET factory_planner POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_SOURCE_DIR}/data/game_data"
-        "$<TARGET_FILE_DIR:factory_planner>/game_data"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_SOURCE_DIR}/data/assets"
         "$<TARGET_FILE_DIR:factory_planner>/assets"
         COMMENT "Copying runtime data and assets to output directory..."
 )
+
+# Optional local packs directory copied next to the executable at build time.
+set(_DEFAULT_FP_PACKS_DIR "")
+if(EXISTS "${CMAKE_SOURCE_DIR}/../factory-planner-packs/packs")
+    get_filename_component(_DEFAULT_FP_PACKS_DIR "${CMAKE_SOURCE_DIR}/../factory-planner-packs/packs" ABSOLUTE)
+endif()
+set(FP_PACKS_DIR "${_DEFAULT_FP_PACKS_DIR}" CACHE PATH
+        "Optional path to a game-data packs directory (default: ../factory-planner-packs/packs if it exists)")
+
+if(NOT "${FP_PACKS_DIR}" STREQUAL "")
+    if(EXISTS "${FP_PACKS_DIR}")
+        message(STATUS "FP_PACKS_DIR = ${FP_PACKS_DIR} (will copy to <bin>/game_data post-build)")
+        add_custom_command(
+                TARGET factory_planner POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${FP_PACKS_DIR}"
+                "$<TARGET_FILE_DIR:factory_planner>/game_data"
+                COMMENT "Copying game-data packs from FP_PACKS_DIR to output directory..."
+        )
+    else()
+        message(WARNING "FP_PACKS_DIR is set to '${FP_PACKS_DIR}', which does not exist; skipping game_data copy.")
+    endif()
+else()
+    message(STATUS "FP_PACKS_DIR not set; skipping game_data post-build copy (pass -DFP_PACKS_DIR=... or --game_data_dir=... at runtime).")
+endif()
 
 if(WIN32)
     add_custom_command(TARGET factory_planner POST_BUILD

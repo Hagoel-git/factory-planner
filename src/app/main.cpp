@@ -29,6 +29,9 @@
 constexpr double IDLE_THRESHOLD_SECONDS = 0.5;    // Time before dropping to idle mode
 constexpr double IDLE_POLL_TIMEOUT_SECONDS = 0.1; // Wait time when idle
 
+ABSL_FLAG(std::string, game_data_dir, "",
+          "Override the game data packs directory for this session (e.g. a local factory-planner-packs/packs checkout).");
+
 // Return true if current session *looks like* Wayland.
 static bool runningOnWayland()
 {
@@ -112,6 +115,17 @@ int main(int argc, char **argv) {
     LOG(INFO) << "Starting Factory Planner Application";
 
     SettingsManager::instance().load();
+    const std::string gameDataDirFlag = absl::GetFlag(FLAGS_game_data_dir);
+    if (!gameDataDirFlag.empty()) {
+        std::filesystem::path overridePath = pathFromUtf8(gameDataDirFlag);
+        std::error_code ec;
+        const std::filesystem::path canonical = std::filesystem::weakly_canonical(overridePath, ec);
+        if (!ec && !canonical.empty()) {
+            overridePath = canonical;
+        }
+        LOG(INFO) << "Using --game_data_dir override: " << pathToUtf8(overridePath);
+        SettingsManager::instance().setGameDataPathOverride(overridePath);
+    }
     const auto& settings = SettingsManager::instance().getSettings();
     int initWidth = settings.windowWidth;
     int initHeight = settings.windowHeight;

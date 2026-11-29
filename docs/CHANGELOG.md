@@ -2,6 +2,31 @@
 
 This document holds the user-facing changelog that is also used in release notes.
 
+## v0.12-alpha 2026-Nov-29
+
+### Added
+- **GameData v4 engine & dynamic UI:** Replaced the static game-data format with the formula-driven GameData v4 schema supporting schema-defined node parameters (`Number`, `Int`, `Bool`, `Enum`, `ResourceChoice`, `Slots` with option icons and tooltips), **Project Globals** (with global-driven recipe/machine visibility), post-solve node & graph metrics (including `split_sign` `+`/`-`/`Net` breakdowns), node evaluation status borders/badges/tooltips (`WARNING`, `BLOCKED`, `ERROR`, `UNRESOLVED`), recipe setup items, and connection state coloring (`INVALID`, `INACTIVE`).
+- **New official game packs:** Bundled validated GameData v4 packs for **Factorio (`2.1.25`)**, **Mindustry (`160.8`)**, **Minecraft: GregTech New Horizons (`2.9.2`)**, and **Satisfactory (`1.2.4.0`)** from `factory-planner-packs`.
+- **Summary & Inspector side panel:** Added a collapsible side panel with **Graph Totals**, **Node Properties**, **Project Globals** (with undoable **Reset to Defaults**), a project **Rate Unit** selector (`/tick`, `/s`, `/min`, `/h`), and a per-project **Precision** selector (`Auto`, `0–4` decimals, saved in `.fpp` and undoable).
+- **Automatic SI unit scaling:** Power/energy metrics and rate-invariant resources automatically scale across SI prefixes (`W`–`TW`, `J`–`TJ`) on pins, links, and totals, with optional SI suffix input (e.g. `500 kW`, `1.2 GW`) in the Pin Context Menu.
+- **Asynchronous lazy icon loading & `icons.pak`:** Replaced eager startup texture loading with background-decoded lazy icon loading, packed `icons.pak` containers, "no icons" mode, capped per-frame GPU texture uploads, and LRU texture eviction.
+- **Cross-pack icon fallback:** Added an opt-in setting under **Appearance → Icons** to resolve missing icons from other installed game packs by exact ID or display name in a user-ordered priority list.
+- **`gamedata_tool` CLI:** Bundled the standalone `gamedata_tool` CLI (`init`, `validate`, `eval`, `stats`, `check-icons`, `prune-icons`, `pack-icons`, `guide`) in release archives for authoring, validating, evaluating, and packing GameData v4 packages.
+- **`--game_data_dir` flag & empty-pack notice:** Added a session-only `--game_data_dir` command-line flag (without modifying `app_settings.json`) and a **No game data found** notice with quick **Open Settings** and **Rescan** actions when no packs are available.
+- **Project format versioning:** Added an explicit `format_version` (`1`) to `.fpp` project files and reject missing, unknown, or newer format versions with a clear error notification.
+
+### Changed
+- **High-scale pickers (50k+ recipes):** Indexed recipe search and virtualized the recipe, machine, resource-choice, enum, and slot pickers for smooth scrolling and fast filtering on large game packs.
+- **Dynamic node controls & rate units:** Replaced hardcoded clock speed and production multiplier controls with schema-driven profile parameters, and updated pin/link rate labels, tooltips, and Pin Context Menu inputs to display and parse in the active project rate unit.
+- **External game-data packs:** Split official game-data packs into the separate `factory-planner-packs` repository and switched releases to validated all-in-one archives with packed `icons.pak` files.
+
+### Fixed
+- Fixed shared upstream producers feeding a `TARGET` branch starving connected multi-input consumers of other `TARGET`s (instead of automatically supplying both in `Auto` mode) and leaking `~1e-6` phantom flow into idle branches via lexicographic stage-lock tolerances.
+- Fixed a GLOP numerical stability issue where high-rate constraints (`>= 1,200/s` or `>= 1 GW`), multi-output raw sources, or bottlenecked goals at large/small scales could fail with a solver error (`ABNORMAL`/`INFEASIBLE`) or silently solve to zero flow.
+- Fixed the Link Context Menu reading deleted or swapped link debug info after clicking "Delete Link" when debug info is enabled.
+- Fixed node-creation popup coordinates being captured in canvas space instead of screen space when opening the canvas context menu, preventing misaligned node placement.
+- Fixed active Pin Context Menu constraint edits not marking the project dirty (bypassing unsaved-changes prompts) and not committing before Save, Save As, Copy, Undo, or Redo.
+
 ## v0.11-alpha 2026-Nov-1
 
 ### Added

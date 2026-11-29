@@ -13,11 +13,11 @@
 #include "common/FilesystemUtils.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
+#include "services/IconCache.h"
 #include "services/NotificationManager.h"
 #include "services/SettingsManager.h"
 #include "services/RecentFiles.h"
 #include "services/SessionManager.h"
-#include "services/TextureManager.h"
 
 namespace {
 
@@ -88,6 +88,9 @@ Application::Application() {
     VLOG(2) << "Application starting up.";
     SettingsManager::instance().load();
     RecentFiles::instance().load();
+
+    // Configure IconCache before restoring session tabs (and before font-loading early returns).
+    syncIconCacheWithSettings(/*forceRescan=*/true);
 
     if (SettingsManager::instance().getSettings().restorePreviousSession) {
         restoreSession();
@@ -164,10 +167,39 @@ Application::~Application() {
     RecentFiles::instance().save();
     saveSession();
     m_editors.clear();
-    TextureManager::instance().cleanup();
+    IconCache::instance().shutdown();
+}
+
+void Application::syncIconCacheWithSettings(bool forceRescan) {
+    AppSettings settings = SettingsManager::instance().getSettings();
+    const bool pathChanged = forceRescan || (settings.gameDataPath != m_currentGameDataPath);
+
+    if (pathChanged) {
+        m_currentGameDataPath = settings.gameDataPath;
+        m_cachedGameDataPackages = scanForGameData(m_currentGameDataPath);
+
+        std::error_code ec;
+        if (std::filesystem::is_directory(m_currentGameDataPath, ec) &&
+            (!settings.iconFallback.order.empty() || settings.iconFallback.enabled)) {
+            auto reconciled = mergeIconFallbackOrder(settings.iconFallback.order, m_cachedGameDataPackages);
+            if (reconciled != settings.iconFallback.order) {
+                settings.iconFallback.order = std::move(reconciled);
+                SettingsManager::instance().setSettings(settings);
+            }
+        }
+
+        m_currentIconFallback = settings.iconFallback;
+        IconCache::instance().updateSettings(m_currentIconFallback, m_cachedGameDataPackages);
+    } else if (settings.iconFallback != m_currentIconFallback) {
+        m_currentIconFallback = settings.iconFallback;
+        IconCache::instance().updateSettings(m_currentIconFallback, m_cachedGameDataPackages);
+    }
 }
 
 void Application::draw() {
+    syncIconCacheWithSettings(/*forceRescan=*/false);
+    IconCache::instance().beginFrame(++m_frameIndex);
+
     if (SettingsManager::instance().getSettings().themeName != m_currentTheme || SettingsManager::instance().getSettings().showGrid != m_currentShowGrid ||
         SettingsManager::instance().getSettings().navigationButtonIndex != m_currentNavButtonIndex) {
         VLOG(1) << "Theme or grid setting changed, updating editors.";
@@ -216,6 +248,37 @@ void Application::draw() {
         m_dockResetThisFrame = true;
     }
     ImGui::DockSpace(dockspace_id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
+
+    if (shouldShowNoGameDataNotice()) {
+        ImVec2 centerPos = viewport->GetWorkCenter();
+        ImGui::SetNextWindowPos(centerPos, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(520.0f, 0.0f), ImGuiCond_Always);
+        ImGuiWindowFlags noticeFlags =
+            ImGuiWindowFlags_NoDocking |
+            ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_AlwaysAutoResize;
+        if (ImGui::Begin("No game data found###NoGameDataNotice", nullptr, noticeFlags)) {
+            ImGui::TextWrapped("No game data found in:");
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", pathToUtf8(m_currentGameDataPath).c_str());
+            ImGui::Spacing();
+            ImGui::TextWrapped(
+                "Place game-data packs in this directory, launch with --game_data_dir=<path>, "
+                "or update the Game Data Path in Settings.");
+            ImGui::Spacing();
+            if (ImGui::Button("Open Settings")) {
+                m_settingsEditor.setOpen(true);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Rescan")) {
+                syncIconCacheWithSettings(/*forceRescan=*/true);
+            }
+        }
+        ImGui::End();
+    }
 
     std::vector<int> editorsToClose;
     for (int i = 0; i < static_cast<int>(m_editors.size()); ++i) {
@@ -424,6 +487,15 @@ void Application::drawDebugWindow() {
     ImGui::Text("Number of open editors: %zu", m_editors.size());
     ImGui::Text("Active editor index: %d", m_activeEditor);
     ImGui::Text("Copy buffer size: Nodes: %zu, Ports: %zu, Connections: %zu", m_copyBuffer.nodes.size(), m_copyBuffer.ports.size(), m_copyBuffer.connections.size());
+    const IconLoaderStats iconStats = IconCache::instance().getStats();
+    ImGui::Text("IconCache: %zu / %zu resident, %zu missing, %zu pending, %zu in-flight, %zu ready (%s)",
+                iconStats.resident_textures,
+                iconStats.max_resident_textures,
+                iconStats.missing_entries,
+                iconStats.pending_requests,
+                iconStats.in_flight_decodes,
+                iconStats.ready_to_upload,
+                iconStats.busy ? "busy" : "idle");
 
     ImGui::SeparatorText("Editor Specific");
     if (m_activeEditor != -1 && m_activeEditor < static_cast<int>(m_editors.size()) && m_editors[m_activeEditor]) {
@@ -779,8 +851,7 @@ void Application::drawNewProjectDialog() {
     }
 
     if (ImGui::IsWindowAppearing()) {
-        std::filesystem::path gameDataPath = SettingsManager::instance().getSettings().gameDataPath;
-        m_cachedGameDataPackages = scanForGameData(gameDataPath);
+        syncIconCacheWithSettings(/*forceRescan=*/true);
 
         selectedGameDataFile = m_cachedGameDataPackages.empty() ? -1 : 0;
 
@@ -932,7 +1003,9 @@ void Application::drawNewProjectDialog() {
     ImGui::BeginChild("GameSelection", ImVec2(0, 180), true);
 
     if (m_cachedGameDataPackages.empty()) {
-        ImGui::TextDisabled("No game configuration files found.");
+        ImGui::TextDisabled("No game data found.");
+        ImGui::TextWrapped("Searched: %s", pathToUtf8(m_currentGameDataPath).c_str());
+        ImGui::TextWrapped("Place packs there, launch with --game_data_dir=<path>, or set Game Data Path in Settings.");
         selectedGameDataFile = -1;
     } else {
         // Helper structs for sorting
@@ -1518,10 +1591,10 @@ bool Application::validateNewEditor(const std::string &name, const std::filesyst
     return true;
 }
 
-std::optional<GameData> Application::loadGameDataForNewEditor(const std::filesystem::path &path) {
+std::shared_ptr<const GameData> Application::loadGameDataForNewEditor(const std::filesystem::path &path) {
     if (path.empty()) {
         VLOG(1) << "Game data path is empty.";
-        return GameData(); // Empty GameData -> load GameData from save file
+        return FactoryGraph::defaultEmptyGameData(); // Empty GameData -> load GameData from save file
     }
 
     VLOG(1) << "Game data path: " << path;
@@ -1533,11 +1606,11 @@ std::optional<GameData> Application::loadGameDataForNewEditor(const std::filesys
         NotificationManager::instance().addNotification("Error Loading Game Data",
             "Failed to load game data: " + (errorMessage.empty() ? "Unknown error" : errorMessage),
             NotificationType::Error);
-        return std::nullopt;
+        return nullptr;
     }
 
     LOG(INFO) << "Game data loaded successfully.";
-    return initDataManager.current();
+    return initDataManager.currentShared();
 }
 
 void Application::createNewEditor(const std::filesystem::path &gameDataFilePath, const std::filesystem::path &location,
@@ -1547,13 +1620,13 @@ void Application::createNewEditor(const std::filesystem::path &gameDataFilePath,
     }
 
     auto gameData = loadGameDataForNewEditor(gameDataFilePath);
-    if (!gameData.has_value()) {
+    if (!gameData) {
         return;
     }
 
     LOG(INFO) << "Creating new editor '" << name << "'";
 
-    auto newEditor = std::make_unique<FactoryNodeEditor>(std::move(*gameData), location, name);
+    auto newEditor = std::make_unique<FactoryNodeEditor>(std::move(gameData), location, name);
     if (!newEditor->isLoadedSuccessfully()) {
         return;
     }
@@ -1729,7 +1802,9 @@ void Application::closeEditor(int index) {
     }
 
     auto &editor = m_editors[index];
+    std::string closedPkgId;
     if (editor) {
+        closedPkgId = editor->getIconPackageId();
         std::filesystem::path projectPath = editor->getProjectFilePath();
         if (!projectPath.empty() && std::filesystem::exists(projectPath)) {
             m_closedEditorHistory.push_back(projectPath);
@@ -1737,6 +1812,15 @@ void Application::closeEditor(int index) {
     }
 
     m_editors.erase(m_editors.begin() + index);
+
+    if (!closedPkgId.empty()) {
+        const bool stillInUse = std::any_of(m_editors.begin(), m_editors.end(), [&](const auto& ed) {
+            return ed && ed->getIconPackageId() == closedPkgId;
+        });
+        if (!stillInUse) {
+            IconCache::instance().invalidate(closedPkgId);
+        }
+    }
 
     // Adjust activeEditor:
     if (m_editors.empty()) {
@@ -1902,6 +1986,9 @@ std::string Application::generateDefaultEditorName() {
 }
 
 bool Application::hasActiveAnimations() const {
+    if (IconCache::instance().busy()) {
+        return true;
+    }
     if (NotificationManager::instance().hasActiveNotifications()) {
         return true;
     }
