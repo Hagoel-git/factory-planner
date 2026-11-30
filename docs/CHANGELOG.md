@@ -2,6 +2,11 @@
 
 This document holds the user-facing changelog that is also used in release notes.
 
+## v0.12.1-alpha 2026-Nov-30
+
+### Fixed
+- Fixed Linux release binaries failing to locate bundled shared libraries via $ORIGIN/lib
+
 ## v0.12-alpha 2026-Nov-29
 
 ### Added

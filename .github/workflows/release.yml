@@ -198,6 +198,9 @@ jobs:
           cp build/bin/gamedata_tool stage/
           cp -r build/bin/assets stage/assets
           cp -P external/or-tools/lib/lib*.so* stage/lib/ || true
+          # Verify staged binaries resolve bundled OR-Tools/Abseil libraries via $ORIGIN/lib without LD_LIBRARY_PATH.
+          env -u LD_LIBRARY_PATH ldd stage/factory_planner | grep -q "not found" && { env -u LD_LIBRARY_PATH ldd stage/factory_planner; exit 1; } || true
+          env -u LD_LIBRARY_PATH ldd stage/gamedata_tool | grep -q "not found" && { env -u LD_LIBRARY_PATH ldd stage/gamedata_tool; exit 1; } || true
           tar -czvf "factory-planner-${GITHUB_REF_NAME}-linux-x64.tar.gz" -C stage .
 
       - name: Upload Linux Artifact
