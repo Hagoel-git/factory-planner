@@ -18,6 +18,24 @@
 #include "core/data/GameData.h"
 #include "core/data/GameDataLoader.h"
 #include "core/data/NodeEvaluator.h"
+#include "core/expr/UserMathExpr.h"
+
+struct FormulaProblem {
+    enum class TargetKind {
+        PortConstraint,
+        NodeMachineConstraint,
+        NodeParam,
+        ProjectGlobal
+    };
+
+    TargetKind kind = TargetKind::PortConstraint;
+    uint64_t node_id = static_cast<uint64_t>(-1);
+    uint64_t port_id = static_cast<uint64_t>(-1);
+    std::string field_id;
+    std::string formula;
+    std::string error;
+    std::string message;
+};
 
 class FactoryGraph {
 public:
@@ -31,12 +49,20 @@ public:
                        const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {});
 
     bool setNodeParam(uint64_t node_id, const std::string& param_id, const gamedata::ParamValue& value);
+    bool setNodeParamExpr(uint64_t node_id, const std::string& param_id, const std::optional<std::string>& expr);
     std::optional<gamedata::ParamValue> getNodeParam(uint64_t node_id, const std::string& param_id) const;
+    std::optional<std::string> getNodeParamExpr(uint64_t node_id, const std::string& param_id) const;
+    std::string getNodeParamExprError(uint64_t node_id, const std::string& param_id) const;
 
     bool setGlobalParam(const std::string& id, const gamedata::ParamValue& value);
+    bool setGlobalParamExpr(const std::string& id, const std::optional<std::string>& expr);
     bool clearGlobalParam(const std::string& id);
     std::optional<gamedata::ParamValue> getGlobalParam(const std::string& id) const;
+    std::optional<std::string> getGlobalParamExpr(const std::string& id) const;
+    std::string getGlobalParamExprError(const std::string& id) const;
     const std::unordered_map<std::string, gamedata::ParamValue>& getGlobals() const { return m_globals; }
+    const std::unordered_map<std::string, std::string>& getGlobalExprs() const { return m_globalExprs; }
+    const std::unordered_map<std::string, std::string>& getGlobalExprErrors() const { return m_globalExprErrors; }
     const gamedata::ResolvedGlobals& getResolvedGlobals() const { return m_resolvedGlobals; }
     uint64_t getGlobalsRevision() const { return m_globalsRevision; }
     const gamedata::EntityVisibility& getEntityVisibility() const;
@@ -52,18 +78,30 @@ public:
     double fromDisplayRate(double displayVal) const {
         return m_gameData->fromDisplayRate(displayVal, m_rateUnit);
     }
-    double toResourceDisplayRate(std::string_view resource_id, double canonicalPerSec) const {
+    double toResourceDisplayRateInUnit(std::string_view resource_id, double canonicalPerSec, gamedata::RateUnit unit) const {
         const double base = m_gameData->isResourceRateInvariant(resource_id)
             ? canonicalPerSec
-            : toDisplayRate(canonicalPerSec);
+            : m_gameData->toDisplayRate(canonicalPerSec, unit);
         return base * m_gameData->resourceDisplayScale(resource_id);
     }
-    double fromResourceDisplayRate(std::string_view resource_id, double displayVal) const {
+    double fromResourceDisplayRateInUnit(std::string_view resource_id, double displayVal, gamedata::RateUnit unit) const {
         const double scale = m_gameData->resourceDisplayScale(resource_id);
         const double unscaled = (scale > 0.0) ? (displayVal / scale) : displayVal;
         return m_gameData->isResourceRateInvariant(resource_id)
             ? unscaled
-            : fromDisplayRate(unscaled);
+            : m_gameData->fromDisplayRate(unscaled, unit);
+    }
+    double toResourceDisplayRate(std::string_view resource_id, double canonicalPerSec) const {
+        return toResourceDisplayRateInUnit(resource_id, canonicalPerSec, m_rateUnit);
+    }
+    double fromResourceDisplayRate(std::string_view resource_id, double displayVal) const {
+        return fromResourceDisplayRateInUnit(resource_id, displayVal, m_rateUnit);
+    }
+    std::optional<numfmt::SiUnitSpec> resourceSiUnitSpec(std::string_view resource_id) const {
+        if (!m_gameData->isResourceRateInvariant(resource_id)) {
+            return std::nullopt;
+        }
+        return numfmt::parseSiUnit(m_gameData->resourceDisplayUnit(resource_id));
     }
     std::string formatResourceRateSuffix(std::string_view resource_id) const {
         const std::string kindUnit = m_gameData->resourceDisplayUnit(resource_id);
@@ -116,8 +154,20 @@ public:
     [[nodiscard]] const std::vector<Port>& getPorts() const;
     bool setPortConstraint(uint64_t port_id, double demand);
     bool setPortConstraint(uint64_t port_id, double demand, ConstraintMode mode);
+    bool setPortConstraintExpr(uint64_t port_id, std::string expr, gamedata::RateUnit unit);
+    bool setPortConstraintExpr(uint64_t port_id, std::string expr, gamedata::RateUnit unit, ConstraintMode mode);
     bool setPortConstraintMode(uint64_t port_id, ConstraintMode mode);
+    std::string getPortConstraintEditExpr(uint64_t port_id) const;
     bool isInputPort(uint64_t port_id) const;
+
+    bool setNodeMachineConstraint(uint64_t node_id, double machines);
+    bool setNodeMachineConstraint(uint64_t node_id, double machines, ConstraintMode mode);
+    bool setNodeMachineConstraintExpr(uint64_t node_id, std::string expr);
+    bool setNodeMachineConstraintExpr(uint64_t node_id, std::string expr, ConstraintMode mode);
+    bool setNodeMachineConstraintMode(uint64_t node_id, ConstraintMode mode);
+    bool setNodeMuted(uint64_t node_id, bool muted);
+
+    std::vector<FormulaProblem> collectFormulaProblems() const;
 
     void setMachinePreferred(const std::string& machineKey, bool preferred);
     bool isMachinePreferred(const std::string& machineKey) const;
@@ -181,6 +231,8 @@ private:
     gamedata::RateUnit m_rateUnit = gamedata::RateUnit::PerMin;
     numfmt::DisplayPrecision m_displayPrecision = numfmt::DisplayPrecision::Auto;
     std::unordered_map<std::string, gamedata::ParamValue> m_globals;
+    std::unordered_map<std::string, std::string> m_globalExprs;
+    std::unordered_map<std::string, std::string> m_globalExprErrors;
     nlohmann::json m_unresolvedGlobals = nlohmann::json::object();
     nlohmann::json m_invalidGlobalRaw = nlohmann::json::object();
     gamedata::ResolvedGlobals m_resolvedGlobals;
@@ -218,6 +270,8 @@ private:
     void removeConnectionFromIndex(uint64_t id) { m_connectionIdToIndex.erase(id); }
 
     void refreshResolvedGlobals();
+    void recomputePortConstraintCache(Port& port) const;
+    void recomputeNodeMachineConstraintCache(Node& node) const;
     void migrateNodeParams(Node& node, const std::string& oldMachineKey,
                            const std::string& oldRecipeKey,
                            const std::string& newMachineKey,

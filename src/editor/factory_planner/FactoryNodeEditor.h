@@ -6,6 +6,7 @@
 #include "core/data/RecipeSearchIndex.h"
 #include "core/graph/FactorySolver.h"
 #include "core/graph/FactoryGraph.h"
+#include "editor/widgets/MathInput.h"
 #include <GLFW/glfw3.h>
 #include <optional>
 #include <string>
@@ -87,6 +88,8 @@ public:
 
     void selectAll();
 
+    void toggleMuteSelectedNodes();
+
     void showFlow();
 
     void fitView(bool force = false);
@@ -103,7 +106,10 @@ public:
     bool isFocused() const { return m_isFocused; }
     bool isRecipePickerOpen() const { return m_recipePickerOpen; }
 
-    bool isDirty() const { return m_isDirty || hasPendingParamEdit() || hasPendingPinConstraintEdit(); }
+    bool isDirty() const {
+        return m_isDirty || hasPendingParamEdit() || hasPendingPinConstraintEdit() ||
+               hasPendingMachineConstraintEdit();
+    }
     void setDirty(bool dirty) { m_isDirty = dirty; }
 
     bool isAutosaveSuspended() const { return m_autosaveSuspended; }
@@ -178,10 +184,28 @@ private:
     ed::NodeId m_contextNodeId;
 
     ed::PinId m_contextPinId;
-    char m_contextPinConstraintBuf[64] = {0}; // Buffer for pin constraint input
-    double m_contextPinOriginalConstraint = 0.0;
-    double m_contextPinCurrentConstraint = 0.0;
+    char m_contextPinConstraintBuf[256] = {0}; // Buffer for pin constraint input
+    std::string m_contextPinOriginalExpr;
+    gamedata::RateUnit m_contextPinOriginalUnit = gamedata::RateUnit::PerSecond;
+    std::string m_contextPinCurrentExpr;
+    bool m_contextPinEdited = false;
+    bool m_contextPinCurrentValid = true;
     bool m_isContextMenuInitialized = false;
+    MathEditSession m_pinMathSession;
+
+    uint64_t m_machineConstraintNodeId = static_cast<uint64_t>(-1);
+    bool m_openMachineConstraintPopover = false;
+    ImVec2 m_machineConstraintPopoverPos = ImVec2(0.0f, 0.0f);
+    bool m_isMachineConstraintPopoverInitialized = false;
+    char m_machineConstraintBuf[256] = {0};
+    std::string m_machineConstraintOriginalExpr;
+    std::string m_machineConstraintCurrentExpr;
+    bool m_machineConstraintEdited = false;
+    bool m_machineConstraintCurrentValid = true;
+    bool m_suppressNodeContextMenuThisFrame = false;
+    MathEditSession m_machineMathSession;
+    MathEditSession m_inspectorMachineMathSession;
+    MathEditSession m_paramMathSession;
 
     struct RecipePickerUiState {
         bool contextDismissed = false;
@@ -235,10 +259,13 @@ private:
     struct ActiveParamEdit {
         bool active = false;
         bool isGlobal = false;
+        bool isFormulaMode = false;
         uint64_t nodeId = 0;
         std::string paramId;
         std::optional<gamedata::ParamValue> originalStoredValue;
         gamedata::ParamValue currentValue;
+        std::optional<std::string> originalFormula;
+        std::optional<std::string> currentFormula;
         bool dirty = false;
     };
 
@@ -259,14 +286,23 @@ private:
 
     bool hasPendingParamEdit() const;
     bool hasPendingPinConstraintEdit() const;
+    bool hasPendingMachineConstraintEdit() const;
     void commitActiveParamEdit();
+    void revertActiveParamEdit();
     void commitActivePinConstraintEdit();
+    void commitActiveMachineConstraintEdit();
     void commitPendingEdits();
     void applyLiveParamValue(uint64_t nodeId, const std::string& paramId, const gamedata::ParamValue& value);
     void applyLiveGlobalValue(const std::string& paramId, const gamedata::ParamValue& value);
+    void applyLiveParamFormula(uint64_t nodeId, const std::string& paramId, const std::optional<std::string>& formula);
+    void applyLiveGlobalFormula(const std::string& paramId, const std::optional<std::string>& formula);
     void executeParamChangeCommand(uint64_t nodeId, const std::string& paramId, const gamedata::ParamValue& newValue);
     void executeGlobalChangeCommand(const std::string& paramId, const gamedata::ParamValue& newValue);
+    void executeParamFormulaCommand(uint64_t nodeId, const std::string& paramId, const std::optional<std::string>& newFormula);
+    void executeGlobalFormulaCommand(const std::string& paramId, const std::optional<std::string>& newFormula);
     void resetProjectGlobals();
+    std::string formatNodeMachineCountText(const Node& node) const;
+    void openMachineConstraintPopover(uint64_t nodeId, const ImVec2& anchorScreenPos);
 
     void drawNodeParameters(uint64_t nodeId, bool onlyBodyPlacement, bool inNodeBody, float itemWidth, std::string* hoveredTooltipOut);
     void drawParameterWidget(bool isGlobal, uint64_t nodeId, const gamedata::ParameterDef& pdef,

@@ -13,6 +13,7 @@
 #include "common/FilesystemUtils.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
+#include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include "services/NotificationManager.h"
 #include "services/SettingsManager.h"
@@ -97,58 +98,10 @@ Application::Application() {
     }
 
     VLOG(2) << "Loading fonts.";
-    auto io = ImGui::GetIO();
-    std::filesystem::path folderPath = SettingsManager::instance().getSettings().executablePath / "assets" / "fonts";
-    std::vector<std::string> fontFiles;
-    try {
-        for (auto const &entry : std::filesystem::recursive_directory_iterator(folderPath)) {
-            if (!entry.is_regular_file()) continue;
-            auto ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-            if (ext == ".ttf" || ext == ".otf") {
-                fontFiles.push_back(entry.path().string());
-            }
-        }
-        VLOG(2) << "Found " << fontFiles.size() << " font files.";
-    } catch (const std::exception &e) {
-        LOG(ERROR) << "Error scanning fonts folder: " << e.what();
-        return;
-    }
-
-    if (fontFiles.empty()) {
-        LOG(WARNING) << "No font files found, using default ImGui font.";
-        return;
-    }
-
-    std::sort(fontFiles.begin(), fontFiles.end());
-
-    // Add each font
-    for (auto &fp : fontFiles) {
-        ImFont* font = io.Fonts->AddFontFromFileTTF(fp.c_str());
-        if (!font) {
-            LOG(ERROR) << "Failed to load font: " << fp;
-        } else {
-            VLOG(2) << "Loaded font: " << fp << " as " << font->GetDebugName();
-        }
-    }
-
-    const std::string& targetFontName = SettingsManager::instance().getSettings().fontName;
-
-    ImFont* font = nullptr;
-
-    for (ImFont* f : ImGui::GetIO().Fonts->Fonts) {
-        if (f->GetDebugName() == SettingsManager::instance().getSettings().fontName) {
-            font = f;
-            break;
-        }
-    }
-    if (font) {
-        ImGui::GetIO().FontDefault = font;
-        VLOG(2) << "Set default font to " << targetFontName;
-    } else {
-        LOG(WARNING) << "Could not find font '" << targetFontName
-                     << "' from settings. Using ImGui default font.";
-    }
+    const std::filesystem::path folderPath =
+        SettingsManager::instance().getSettings().executablePath / "assets" / "fonts";
+    FontRegistry::instance().loadFromFontsDirectory(
+        folderPath, SettingsManager::instance().getSettings().fontName);
 
     auto im_gui_style = &ImGui::GetStyle();
     im_gui_style->_NextFrameFontSizeBase = SettingsManager::instance().getSettings().fontSize;
@@ -168,6 +121,7 @@ Application::~Application() {
     saveSession();
     m_editors.clear();
     IconCache::instance().shutdown();
+    FontRegistry::instance().reset();
 }
 
 void Application::syncIconCacheWithSettings(bool forceRescan) {
@@ -712,6 +666,10 @@ void Application::drawMenuBar() {
                 VLOG(1) << "Menu: Select All selected.";
                 selectAllActiveEditor();
             }
+            if (ImGui::MenuItem("Mute / Unmute Selected", "M", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Mute / Unmute Selected selected.";
+                toggleMuteActiveEditor();
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -828,6 +786,11 @@ void Application::handleShortcuts() {
             if (ImGui::IsKeyPressed(ImGuiKey_Z)) {
                 VLOG(1) << "Z Key pressed. Showing flow in active editor.";
                 showFlowActiveEditor();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_M) &&
+                !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+                VLOG(1) << "M Key pressed. Toggling mute on selected nodes in active editor.";
+                toggleMuteActiveEditor();
             }
         }
     }
@@ -1762,6 +1725,18 @@ void Application::selectAllActiveEditor() {
     if (editor) {
         ed::SetCurrentEditor(editor->getContext());
         editor->selectAll();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::toggleMuteActiveEditor() {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->toggleMuteSelectedNodes();
         ed::SetCurrentEditor(nullptr);
     }
 }

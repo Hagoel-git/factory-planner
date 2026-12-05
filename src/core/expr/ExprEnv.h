@@ -62,7 +62,12 @@ enum class ExprContext {
 
     // post-solve metric value formula (§5.4, §6.2, §7.6):
     // allows PreSolveAfterCraftTime + node.machines, node.crafts (no port.*).
-    PostSolveMetricValue
+    PostSolveMetricValue,
+
+    // Pure scalar user math expression (ADD-4 / D-UI-8):
+    // allows numeric literals, arithmetic (+ - * / % ^ unary -), parentheses, and scalar
+    // math built-ins only (no entity roots, variables, strings, or booleans).
+    UserMath
 };
 
 enum class AttrType {

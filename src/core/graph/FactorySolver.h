@@ -89,10 +89,19 @@ public:
     /// Resolves ConstraintMode (AUTO -> LIMIT, TARGET, or PUSH) for all active ports in the graph.
     static std::unordered_map<uint64_t, ConstraintMode> resolveConstraintModes(const FactoryGraph& factory_graph);
 
+    /// Resolves ConstraintMode (AUTO -> LIMIT, TARGET, or PUSH) for all active nodes with machine constraints.
+    static std::unordered_map<uint64_t, ConstraintMode> resolveNodeConstraintModes(const FactoryGraph& factory_graph);
+
     /// Resolved constraint mode for a port from the most recent solve() call.
     ConstraintMode getResolvedConstraintMode(uint64_t port_id) const;
     const std::unordered_map<uint64_t, ConstraintMode>& getResolvedConstraintModes() const {
         return m_resolvedModes;
+    }
+
+    /// Resolved constraint mode for a node's machine constraint from the most recent solve() call.
+    ConstraintMode getResolvedNodeConstraintMode(uint64_t node_id) const;
+    const std::unordered_map<uint64_t, ConstraintMode>& getResolvedNodeConstraintModes() const {
+        return m_resolvedNodeModes;
     }
 
     /// Achieved saturation ratio R_p / g_p in [0.0, 1.0] for an active goal port from the most recent solve(),
@@ -104,6 +113,16 @@ public:
 
     /// True if port_id was an active goal in the last solve() and achieved < 100% of its goal rate.
     bool isGoalBottlenecked(uint64_t port_id) const;
+
+    /// Achieved saturation ratio M_n / g_n in [0.0, 1.0] for an active node machine-count goal from the
+    /// most recent solve(), or -1.0 if the node does not have an active machine-count goal.
+    double getNodeGoalSaturation(uint64_t node_id) const;
+    const std::unordered_map<uint64_t, double>& getNodeGoalSaturations() const {
+        return m_nodeGoalSaturations;
+    }
+
+    /// True if node_id had an active machine-count goal in the last solve() and achieved < 100% of its goal.
+    bool isNodeGoalBottlenecked(uint64_t node_id) const;
 
     /// Post-solve evaluated metrics for a node from the most recent solve() call, or nullptr if not available.
     const gamedata::NodeMetricsResult* getNodeMetrics(uint64_t node_id) const;
@@ -122,6 +141,14 @@ public:
 private:
     using Terms = std::vector<std::pair<operations_research::MPVariable*, double>>;
 
+    struct ActiveGoal {
+        bool is_node = false;
+        uint64_t entity_id = 0;   // port_id when !is_node, node_id when is_node
+        uint64_t var_port_id = 0; // LP variable port_id (port_id or ref_port_id)
+        double goal_rate = 0.0;   // Canonical rate goal (user_constraint or g_ref)
+        ConstraintMode mode = ConstraintMode::TARGET;
+    };
+
     struct ComponentData {
         std::vector<uint64_t> nodes;
         std::unordered_set<uint64_t> node_set;
@@ -134,6 +161,7 @@ private:
 
         std::unordered_set<uint64_t> input_ports;          // P_K^in
         std::unordered_set<uint64_t> output_ports;         // P_K^out
+        std::unordered_set<uint64_t> raw_nodes;            // Raw source nodes (0 active recipe in, 0 wired xin)
         std::unordered_set<uint64_t> raw_ports;            // B_K^raw
         std::unordered_set<uint64_t> imp_ports;            // B_K^imp
         std::unordered_set<uint64_t> export_ports;         // X_K
@@ -141,7 +169,8 @@ private:
         std::unordered_set<uint64_t> sink_dedicated_nodes; // S_K^+
 
         std::unordered_map<uint64_t, ConstraintMode> resolved_modes;
-        std::vector<uint64_t> active_goals;                // G_K
+        std::unordered_map<uint64_t, ConstraintMode> resolved_node_modes;
+        std::vector<ActiveGoal> active_goals;              // G_K (port goals + node machine goals)
         std::unordered_set<uint64_t> target_serving_nodes; // T_K
         std::unordered_set<uint64_t> no_overflow_ports;    // Z_K
         std::vector<uint64_t> mixed_splitter_sink_conns;   // W_K^mix-sink
@@ -156,7 +185,9 @@ private:
     std::string m_lastSolverStatus = "NOT_SOLVED";
 
     std::unordered_map<uint64_t, ConstraintMode> m_resolvedModes;
+    std::unordered_map<uint64_t, ConstraintMode> m_resolvedNodeModes;
     std::unordered_map<uint64_t, double> m_goalSaturations;
+    std::unordered_map<uint64_t, double> m_nodeGoalSaturations;
     std::unordered_map<uint64_t, gamedata::NodeMetricsResult> m_nodeMetrics;
     std::vector<gamedata::MetricTotal> m_totals;
 
@@ -172,6 +203,8 @@ private:
     static bool isNodeActiveInSolver(const FactoryGraph& factory_graph, const Node& node);
     static bool findReferencePort(const FactoryGraph& factory_graph, const Node& node,
                                   uint64_t& out_port_id, double& out_amount_per_craft);
+    static bool findNodeRefConstraintRate(const FactoryGraph& factory_graph, const Node& node,
+                                          uint64_t& out_ref_port_id, double& out_g_ref);
 
     static std::vector<ComponentData> partitionComponents(const FactoryGraph& factory_graph);
     static void analyzeComponent(const FactoryGraph& factory_graph, ComponentData& comp);

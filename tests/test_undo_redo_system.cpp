@@ -1577,6 +1577,150 @@ TEST(UndoRedoV4Test, AddNodeCommand_ExplicitMachineSelection_UndoRedoSymmetric) 
     EXPECT_EQ(g.getNode(fallbackId)->machine_key, "mega_ebf");
 }
 
+TEST(UndoRedoV4CommandsTest, FormulaSourceOfTruthMachineConstraintAndMuteCommands) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "undo_formula_test", "name": "Undo Formula Test" },
+        "units": { "recipe_time": "s", "default_rate": "min" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "iron_plate", "name": "Iron Plate" }
+        ],
+        "globals": {
+            "belt_speed": { "type": "number", "default": 60.0, "min": 1.0, "max": 10000.0 }
+        },
+        "parameters": {
+            "clock": { "type": "number", "default": 100.0, "min": 1.0, "max": 250.0 }
+        },
+        "profiles": {
+            "p": { "params": ["clock"], "craft_time": "recipe.time / (param.clock / 100.0)" }
+        },
+        "machines": [
+            { "id": "m1", "name": "M1", "profile": "p" },
+            { "id": "m2", "name": "M2", "profile": "p", "speed": 2.0 }
+        ],
+        "recipes": [
+            {
+                "id": "smelt", "name": "Smelt", "time": 2.0, "machines": ["m1", "m2"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_plate", "amount": 1.0 }]
+            }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr(50);
+
+    const uint64_t n1 = g.addNode("Smelt 1", "smelt", "m1");
+    const uint64_t n2 = g.addNode("Smelt 2", "smelt", "m1");
+    ASSERT_NE(n1, static_cast<uint64_t>(-1));
+    ASSERT_NE(n2, static_cast<uint64_t>(-1));
+    const uint64_t outPortId = g.getPortBySlot(n1, "out:0")->id;
+
+    // 1. SetPortConstraintCommand formula + unit symmetry
+    mgr.executeCommand(std::make_unique<SetPortConstraintCommand>(
+        outPortId, "", gamedata::RateUnit::PerMinute, "144*16", gamedata::RateUnit::PerMinute), g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "144*16");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+    EXPECT_NEAR(g.getPort(outPortId)->user_constraint, 2304.0 / 60.0, 1e-9);
+
+    mgr.executeCommand(std::make_unique<SetPortConstraintCommand>(
+        outPortId, "144*16", gamedata::RateUnit::PerMinute, "(144*16)/60", gamedata::RateUnit::PerSecond), g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "(144*16)/60");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+    EXPECT_NEAR(g.getPort(outPortId)->user_constraint, 2304.0 / 60.0, 1e-9);
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "144*16");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+
+    mgr.redo(g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "(144*16)/60");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+
+    // 2. ChangeNodeParamCommand::forFormula & SetGlobalParamCommand::forFormula + createClear
+    mgr.executeCommand(ChangeNodeParamCommand::forFormula(n1, "clock", std::nullopt, "100/3"), g);
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_NEAR(g.getNodeParam(n1, "clock")->asNumber(), 100.0 / 3.0, 1e-9);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getNodeParamExpr(n1, "clock").has_value());
+    mgr.redo(g);
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+
+    mgr.executeCommand(SetGlobalParamCommand::forFormula("belt_speed", std::nullopt, "60*8"), g);
+    EXPECT_EQ(g.getGlobalParamExpr("belt_speed"), std::optional<std::string>("60*8"));
+    EXPECT_DOUBLE_EQ(g.getGlobalParam("belt_speed")->asNumber(), 480.0);
+
+    mgr.executeCommand(SetGlobalParamCommand::createClear(
+        "belt_speed", g.getGlobalParam("belt_speed"), g.getGlobalParamExpr("belt_speed")), g);
+    EXPECT_FALSE(g.getGlobalParamExpr("belt_speed").has_value());
+    mgr.undo(g);
+    EXPECT_EQ(g.getGlobalParamExpr("belt_speed"), std::optional<std::string>("60*8"));
+    EXPECT_DOUBLE_EQ(g.getGlobalParam("belt_speed")->asNumber(), 480.0);
+
+    // 3. SetNodeMachineConstraintCommand (expr + mode)
+    mgr.executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+        n1, "", "2*4", ConstraintMode::AUTO, ConstraintMode::TARGET), g);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_DOUBLE_EQ(g.getNode(n1)->machine_constraint, 8.0);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_mode, ConstraintMode::TARGET);
+    mgr.undo(g);
+    EXPECT_TRUE(g.getNode(n1)->machine_constraint_expr.empty());
+    EXPECT_DOUBLE_EQ(g.getNode(n1)->machine_constraint, -1.0);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_mode, ConstraintMode::AUTO);
+    mgr.redo(g);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_mode, ConstraintMode::TARGET);
+
+    // 4. ToggleNodeMutedCommand (single & composite)
+    auto multiMute = std::make_unique<CompositeCommand>("Mute Nodes");
+    multiMute->addCommand(std::make_unique<ToggleNodeMutedCommand>(n1, false, true));
+    multiMute->addCommand(std::make_unique<ToggleNodeMutedCommand>(n2, false, true));
+    mgr.executeCommand(std::move(multiMute), g);
+    EXPECT_TRUE(g.getNode(n1)->muted);
+    EXPECT_TRUE(g.getNode(n2)->muted);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getNode(n1)->muted);
+    EXPECT_FALSE(g.getNode(n2)->muted);
+    mgr.redo(g);
+    EXPECT_TRUE(g.getNode(n1)->muted);
+    EXPECT_TRUE(g.getNode(n2)->muted);
+
+    // 5. ChangeMachineCommand & PasteCommand preserve formulas, machine constraint, and mute
+    mgr.executeCommand(std::make_unique<ChangeMachineCommand>(n1, "m1", "m2"), g);
+    EXPECT_EQ(g.getNode(n1)->machine_key, "m2");
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_TRUE(g.getNode(n1)->muted);
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(n1)->machine_key, "m1");
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_TRUE(g.getNode(n1)->muted);
+
+    CopyBuffer buf;
+    buf.nodes[n1] = *g.getNode(n1);
+    for (uint64_t pid : g.getNode(n1)->input_ports) buf.ports[pid] = *g.getPort(pid);
+    for (uint64_t pid : g.getNode(n1)->output_ports) buf.ports[pid] = *g.getPort(pid);
+    mgr.executeCommand(std::make_unique<PasteCommand>(buf, false), g);
+    ASSERT_EQ(g.getNodes().size(), 3u);
+    const Node& pasted = g.getNodes().back();
+    EXPECT_EQ(g.getNodeParamExpr(pasted.id, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_EQ(pasted.machine_constraint_expr, "2*4");
+    EXPECT_DOUBLE_EQ(pasted.machine_constraint, 8.0);
+    EXPECT_EQ(pasted.machine_constraint_mode, ConstraintMode::TARGET);
+    EXPECT_TRUE(pasted.muted);
+    const Port* pastedOut = g.getPortBySlot(pasted.id, "out:0");
+    ASSERT_NE(pastedOut, nullptr);
+    EXPECT_EQ(pastedOut->constraint_expr, "(144*16)/60");
+    EXPECT_EQ(pastedOut->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+}
+
 
 
 

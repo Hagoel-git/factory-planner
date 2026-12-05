@@ -2950,7 +2950,7 @@ TEST(FactoryGraphV4Test, SerializeAndDeserialize_UnresolvedNodesParamsGlobalsAnd
     EXPECT_EQ(saved["game"]["id"], "satisfactory");
     EXPECT_EQ(saved["game"]["data_version"], "1.1");
     EXPECT_EQ(saved["rate_unit"], "min");
-    EXPECT_EQ(saved["globals"]["proliferation"], 2);
+    EXPECT_EQ(saved["globals"]["proliferation"], "2");
     EXPECT_EQ(saved["globals"]["legacy_global"], "foo");
 
     bool found_n1 = false;
@@ -2958,7 +2958,7 @@ TEST(FactoryGraphV4Test, SerializeAndDeserialize_UnresolvedNodesParamsGlobalsAnd
     for (const auto& nj : saved["nodes"]) {
         if (nj["id"] == 1) {
             found_n1 = true;
-            EXPECT_EQ(nj["params"]["clock"], 150.0);
+            EXPECT_EQ(nj["params"]["clock"], "150");
             EXPECT_EQ(nj["params"]["old_mod_param"], 42);
             EXPECT_EQ(nj["ports"]["out:1"], 99);
         } else if (nj["id"] == 2) {
@@ -3596,6 +3596,210 @@ TEST(FactoryGraphPerfTest, VisibilityHotPathDoesNotCopyLargeResourceTable) {
         std::chrono::steady_clock::now() - t0).count();
     EXPECT_EQ(visibleCount, 1000);
     EXPECT_LT(elapsedMs, 500.0) << "2000 visibility checks took " << elapsedMs << " ms";
+}
+
+TEST(FactoryGraphFormulaSourceOfTruthTest, FormulaOnlySerializationRateUnitSafetyAndInvalidPreservation) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "formula_sot_test", "name": "Formula SOT Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "resource_kinds": {
+        "item": { "label": "Item" },
+        "power": { "label": "Power", "display_unit": "MW", "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "iron_ore", "name": "Iron Ore", "kind": "item" },
+        { "id": "iron_plate", "name": "Iron Plate", "kind": "item" },
+        { "id": "heat", "name": "Heat", "kind": "power" }
+      ],
+      "globals": {
+        "bonus_mult": { "type": "number", "default": 1.0, "min": 0.1, "max": 1000.0 },
+        "tier_cap": { "type": "int", "default": 1, "min": 1, "max": 20 }
+      },
+      "parameters": {
+        "clock": { "type": "number", "default": 100.0, "min": 1.0, "max": 250.0 },
+        "parallels": { "type": "int", "default": 1, "min": 1, "max": 64 }
+      },
+      "profiles": {
+        "prof": {
+          "params": ["clock", "parallels"],
+          "craft_time": "recipe.time / ((param.clock / 100.0) * param.parallels)"
+        }
+      },
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "profile": "prof" }
+      ],
+      "recipes": [
+        {
+          "id": "smelt", "name": "Smelt", "time": 2.0, "machines": ["smelter"],
+          "in": [{ "res": "iron_ore", "amount": 1.0 }],
+          "out": [{ "res": "iron_plate", "amount": 1.0 }, { "res": "heat", "amount": 1.0 }]
+        },
+        {
+          "id": "use_plate", "name": "Use Plate", "time": 2.0, "machines": ["smelter"],
+          "in": [{ "res": "iron_plate", "amount": 1.0 }],
+          "out": []
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    ASSERT_EQ(g.getRateUnit(), gamedata::RateUnit::PerMinute);
+
+    const uint64_t n1 = g.addNode("Smelt 1", "smelt");
+    const uint64_t n2 = g.addNode("Use Plate", "use_plate");
+    ASSERT_NE(n1, static_cast<uint64_t>(-1));
+    ASSERT_NE(n2, static_cast<uint64_t>(-1));
+
+    const uint64_t plateOutId = g.getPortBySlot(n1, "out:0")->id;
+    const uint64_t heatOutId = g.getPortBySlot(n1, "out:1")->id;
+    const uint64_t connId = g.addConnection(plateOutId, g.getPortBySlot(n2, "in:0")->id);
+    ASSERT_NE(connId, static_cast<uint64_t>(-1));
+
+    // Author formulas across every math-backed field
+    ASSERT_TRUE(g.setPortConstraintExpr(plateOutId, "144*16", gamedata::RateUnit::PerMinute));
+    ASSERT_TRUE(g.setPortConstraintExpr(heatOutId, "500 kW", gamedata::RateUnit::PerMinute));
+    ASSERT_TRUE(g.setNodeMachineConstraintExpr(n1, "2*3", ConstraintMode::TARGET));
+    ASSERT_TRUE(g.setNodeParamExpr(n1, "clock", "100/3"));
+    ASSERT_TRUE(g.setNodeParamExpr(n1, "parallels", "2+2"));
+    ASSERT_TRUE(g.setGlobalParamExpr("bonus_mult", "50*3"));
+    ASSERT_TRUE(g.setGlobalParamExpr("tier_cap", "1+2"));
+    ASSERT_TRUE(g.setNodeMuted(n2, true));
+
+    // Wire touching muted n2 becomes INACTIVE; unmuting restores ACTIVE
+    ASSERT_EQ(g.getConnection(connId)->state, WireState::INACTIVE);
+    ASSERT_TRUE(g.setNodeMuted(n2, false));
+    ASSERT_EQ(g.getConnection(connId)->state, WireState::OK);
+    ASSERT_TRUE(g.setNodeMuted(n2, true));
+
+    // Verify formula-only JSON serialization (D-UI-8: strings only, no raw numbers)
+    const nlohmann::json saved = g.serialize();
+    ASSERT_TRUE(saved.at("globals").at("bonus_mult").is_string());
+    EXPECT_EQ(saved.at("globals").at("bonus_mult"), "50*3");
+    ASSERT_TRUE(saved.at("globals").at("tier_cap").is_string());
+    EXPECT_EQ(saved.at("globals").at("tier_cap"), "1+2");
+
+    bool checkedN1 = false;
+    bool checkedN2 = false;
+    for (const auto& jNode : saved.at("nodes")) {
+        if (jNode.at("id") == n1) {
+            checkedN1 = true;
+            ASSERT_TRUE(jNode.at("params").at("clock").is_string());
+            EXPECT_EQ(jNode.at("params").at("clock"), "100/3");
+            ASSERT_TRUE(jNode.at("params").at("parallels").is_string());
+            EXPECT_EQ(jNode.at("params").at("parallels"), "2+2");
+            ASSERT_TRUE(jNode.at("machine_constraint").is_string());
+            EXPECT_EQ(jNode.at("machine_constraint"), "2*3");
+            EXPECT_EQ(jNode.at("machine_constraint_mode"), "target");
+            const auto& pcPlate = jNode.at("port_constraints").at(std::to_string(plateOutId));
+            ASSERT_TRUE(pcPlate.is_object());
+            EXPECT_EQ(pcPlate.at("expr"), "144*16");
+            EXPECT_EQ(pcPlate.at("unit"), "min");
+            const auto& pcHeat = jNode.at("port_constraints").at(std::to_string(heatOutId));
+            ASSERT_TRUE(pcHeat.is_object());
+            EXPECT_EQ(pcHeat.at("expr"), "500 kW");
+        } else if (jNode.at("id") == n2) {
+            checkedN2 = true;
+            EXPECT_TRUE(jNode.at("muted").get<bool>());
+        }
+    }
+    EXPECT_TRUE(checkedN1);
+    EXPECT_TRUE(checkedN2);
+
+    // Round-trip deserialize: formulas preserved AND runtime caches recomputed
+    FactoryGraph loaded(pkg);
+    ASSERT_TRUE(loaded.deserialize(saved, pkg)) << loaded.getLastLoadError();
+    EXPECT_EQ(loaded.getGlobalParamExpr("bonus_mult"), std::optional<std::string>("50*3"));
+    EXPECT_NEAR(loaded.getGlobalParam("bonus_mult")->asNumber(), 150.0, 1e-9);
+    EXPECT_EQ(loaded.getGlobalParamExpr("tier_cap"), std::optional<std::string>("1+2"));
+    EXPECT_DOUBLE_EQ(loaded.getGlobalParam("tier_cap")->asNumber(), 3.0);
+
+    const Node* ln1 = loaded.getNode(n1);
+    const Node* ln2 = loaded.getNode(n2);
+    ASSERT_NE(ln1, nullptr);
+    ASSERT_NE(ln2, nullptr);
+    EXPECT_EQ(ln1->machine_constraint_expr, "2*3");
+    EXPECT_DOUBLE_EQ(ln1->machine_constraint, 6.0);
+    EXPECT_EQ(ln1->machine_constraint_mode, ConstraintMode::TARGET);
+    EXPECT_EQ(loaded.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_NEAR(loaded.getNodeParam(n1, "clock")->asNumber(), 100.0 / 3.0, 1e-9);
+    EXPECT_EQ(loaded.getNodeParamExpr(n1, "parallels"), std::optional<std::string>("2+2"));
+    EXPECT_DOUBLE_EQ(loaded.getNodeParam(n1, "parallels")->asNumber(), 4.0);
+    EXPECT_TRUE(ln2->muted);
+    EXPECT_EQ(loaded.getConnection(connId)->state, WireState::INACTIVE);
+
+    const Port* lPlate = loaded.getPort(plateOutId);
+    const Port* lHeat = loaded.getPort(heatOutId);
+    ASSERT_NE(lPlate, nullptr);
+    ASSERT_NE(lHeat, nullptr);
+    EXPECT_EQ(lPlate->constraint_expr, "144*16");
+    EXPECT_EQ(lPlate->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+    EXPECT_NEAR(lPlate->user_constraint, 2304.0 / 60.0, 1e-9);
+    EXPECT_EQ(lHeat->constraint_expr, "500 kW");
+    EXPECT_NEAR(lHeat->user_constraint, 0.5, 1e-9);
+
+    // Rate-unit safety (`getPortConstraintEditExpr`)
+    EXPECT_EQ(loaded.getPortConstraintEditExpr(plateOutId), "144*16");
+    loaded.setRateUnit(gamedata::RateUnit::PerSecond);
+    EXPECT_EQ(loaded.getPortConstraintEditExpr(plateOutId), "(144*16)/60");
+    EXPECT_EQ(loaded.getPortConstraintEditExpr(heatOutId), "500 kW"); // rate-invariant stays untouched
+    loaded.setRateUnit(gamedata::RateUnit::PerHour);
+    EXPECT_EQ(loaded.getPortConstraintEditExpr(plateOutId), "(144*16)*60");
+
+    // Invalid formula on load: text preserved verbatim on re-serialize, runtime treated as unset/default,
+    // and reported in collectFormulaProblems()
+    nlohmann::json corrupted = saved;
+    corrupted["globals"]["bonus_mult"] = "1 / 0";
+    for (auto& jNode : corrupted["nodes"]) {
+        if (jNode["id"] == n1) {
+            jNode["params"]["clock"] = "bad_var + 1";
+            jNode["machine_constraint"] = "1,5";
+            jNode["port_constraints"][std::to_string(plateOutId)] = {{"expr", "100 + * 2"}, {"unit", "min"}};
+        }
+    }
+
+    FactoryGraph invalidLoaded(pkg);
+    ASSERT_TRUE(invalidLoaded.deserialize(corrupted, pkg)) << invalidLoaded.getLastLoadError();
+    EXPECT_DOUBLE_EQ(invalidLoaded.getPort(plateOutId)->user_constraint, -1.0);
+    EXPECT_EQ(invalidLoaded.getPort(plateOutId)->constraint_expr, "100 + * 2");
+    EXPECT_FALSE(invalidLoaded.getPort(plateOutId)->constraint_expr_error.empty());
+
+    EXPECT_DOUBLE_EQ(invalidLoaded.getNode(n1)->machine_constraint, -1.0);
+    EXPECT_EQ(invalidLoaded.getNode(n1)->machine_constraint_expr, "1,5");
+    EXPECT_NE(invalidLoaded.getNode(n1)->machine_constraint_error.find("use '.' for decimals"), std::string::npos);
+
+    EXPECT_EQ(invalidLoaded.getNodeParamExpr(n1, "clock"), std::optional<std::string>("bad_var + 1"));
+    EXPECT_FALSE(invalidLoaded.getNodeParamExprError(n1, "clock").empty());
+    EXPECT_FALSE(invalidLoaded.getNode(n1)->params.contains("clock")); // runtime cache unset; falls back to schema default
+    EXPECT_NEAR(invalidLoaded.getNodeEval(n1)->resolved_params.at("clock").asNumber(), 100.0, 1e-9);
+
+    EXPECT_EQ(invalidLoaded.getGlobalParamExpr("bonus_mult"), std::optional<std::string>("1 / 0"));
+    EXPECT_FALSE(invalidLoaded.getGlobalParamExprError("bonus_mult").empty());
+    EXPECT_FALSE(invalidLoaded.getGlobals().contains("bonus_mult")); // runtime cache unset; falls back to schema default
+    EXPECT_NEAR(invalidLoaded.getResolvedGlobals().resolved_values.at("bonus_mult").asNumber(), 1.0, 1e-9);
+
+    const std::vector<FormulaProblem> problems = invalidLoaded.collectFormulaProblems();
+    EXPECT_EQ(problems.size(), 4u);
+    for (const auto& prob : problems) {
+        EXPECT_NE(prob.message.find("INVALID FORMULA"), std::string::npos);
+        EXPECT_FALSE(prob.error.empty());
+    }
+
+    // Re-serializing preserves all 4 invalid formulas untouched
+    const nlohmann::json reSaved = invalidLoaded.serialize();
+    EXPECT_EQ(reSaved.at("globals").at("bonus_mult"), "1 / 0");
+    for (const auto& jNode : reSaved.at("nodes")) {
+        if (jNode.at("id") == n1) {
+            EXPECT_EQ(jNode.at("params").at("clock"), "bad_var + 1");
+            EXPECT_EQ(jNode.at("machine_constraint"), "1,5");
+            EXPECT_EQ(jNode.at("port_constraints").at(std::to_string(plateOutId)).at("expr"), "100 + * 2");
+        }
+    }
 }
 
 

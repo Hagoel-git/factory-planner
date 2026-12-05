@@ -22,6 +22,7 @@
 #include "common/FilesystemUtils.h"
 #include "common/NumberFormat.h"
 #include "core/graph/NodeLayout.h"
+#include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include "services/NotificationManager.h"
 #include "services/ProjectIo.h"
@@ -876,6 +877,56 @@ void FactoryNodeEditor::selectAll() {
     VLOG(1) << "Selected all nodes in the graph. At " << m_editorName;
 }
 
+void FactoryNodeEditor::toggleMuteSelectedNodes() {
+    if (!m_context || !m_graph) return;
+    commitPendingEdits();
+    ed::SetCurrentEditor(m_context);
+    std::vector<ed::NodeId> selectedNodes;
+    selectedNodes.resize(static_cast<size_t>(std::max(0, ed::GetSelectedObjectCount())));
+    int nodeCount = ed::GetSelectedNodes(selectedNodes.data(), static_cast<int>(selectedNodes.size()));
+    selectedNodes.resize(static_cast<size_t>(std::max(0, nodeCount)));
+    ed::SetCurrentEditor(nullptr);
+    if (selectedNodes.empty()) return;
+
+    std::vector<uint64_t> validIds;
+    validIds.reserve(selectedNodes.size());
+    bool anyUnmuted = false;
+    for (ed::NodeId nid : selectedNodes) {
+        const uint64_t id = IdUtils::fromNodeId(nid);
+        if (const Node* n = m_graph->getNode(id)) {
+            validIds.push_back(id);
+            if (!n->muted) {
+                anyUnmuted = true;
+            }
+        }
+    }
+    if (validIds.empty()) return;
+
+    const bool targetMuted = anyUnmuted;
+    if (validIds.size() == 1) {
+        if (const Node* n = m_graph->getNode(validIds[0]); n && n->muted != targetMuted) {
+            executeCommand(std::make_unique<ToggleNodeMutedCommand>(validIds[0], n->muted, targetMuted));
+        }
+        return;
+    }
+
+    auto cmd = std::make_unique<CompositeCommand>(targetMuted ? "Mute Nodes" : "Unmute Nodes");
+    for (uint64_t id : validIds) {
+        if (const Node* n = m_graph->getNode(id); n && n->muted != targetMuted) {
+            cmd->addCommand(std::make_unique<ToggleNodeMutedCommand>(id, n->muted, targetMuted));
+        }
+    }
+    executeCommand(std::move(cmd));
+}
+
+void FactoryNodeEditor::openMachineConstraintPopover(uint64_t nodeId, const ImVec2& anchorScreenPos) {
+    commitActiveMachineConstraintEdit();
+    m_machineConstraintNodeId = nodeId;
+    m_machineConstraintPopoverPos = anchorScreenPos;
+    m_openMachineConstraintPopover = true;
+    m_isMachineConstraintPopoverInitialized = false;
+}
+
 void FactoryNodeEditor::showFlow() {
     ed::SetCurrentEditor(m_context);
     m_flowAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().FlowDuration);
@@ -934,6 +985,11 @@ void FactoryNodeEditor::fitView(bool force) {
 void FactoryNodeEditor::undo() {
     commitPendingEdits();
     m_isContextMenuInitialized = false;
+    m_isMachineConstraintPopoverInitialized = false;
+    m_pinMathSession.clear();
+    m_machineMathSession.clear();
+    m_inspectorMachineMathSession.clear();
+    m_paramMathSession.clear();
     if (!m_undoRedoManager.canUndo()) return;
 
     const Command *command = m_undoRedoManager.getCommandToUndo();
@@ -960,6 +1016,11 @@ void FactoryNodeEditor::undo() {
 void FactoryNodeEditor::redo() {
     commitPendingEdits();
     m_isContextMenuInitialized = false;
+    m_isMachineConstraintPopoverInitialized = false;
+    m_pinMathSession.clear();
+    m_machineMathSession.clear();
+    m_inspectorMachineMathSession.clear();
+    m_paramMathSession.clear();
     if (!m_undoRedoManager.canRedo()) return;
 
     const Command *command = m_undoRedoManager.getCommandToRedo();
@@ -1376,6 +1437,7 @@ void FactoryNodeEditor::drawNodes() {
     m_debugInfo.visibleNodes = static_cast<int>(nodesToRegister.size());
 
     std::string deferredTooltip;
+    m_suppressNodeContextMenuThisFrame = false;
     // Draw only visible nodes
     for (const auto& nodeData : nodesToRegister) {
         auto node = m_graph->getNode(nodeData);
@@ -1394,8 +1456,27 @@ void FactoryNodeEditor::drawNodes() {
         bool pushedStatusBorder = (evalStatus != gamedata::EvalStatus::OK);
 
         ed::NodeId nodeId = IdUtils::toNodeId(node->id);
-        if (pushedStatusBorder) {
+        int pushedEdColors = 0;
+        bool pushedMutedAlpha = false;
+        if (node->muted) {
+            ImVec4 bgCol = ed::GetStyle().Colors[ed::StyleColor_NodeBg];
+            bgCol.w *= 0.45f;
+            ed::PushStyleColor(ed::StyleColor_NodeBg, bgCol);
+            ++pushedEdColors;
+            if (pushedStatusBorder) {
+                ed::PushStyleColor(ed::StyleColor_NodeBorder, evalStatusColor(evalStatus));
+            } else {
+                const bool isDark = SettingsManager::instance().getSettings().themeName == "Dark";
+                ed::PushStyleColor(ed::StyleColor_NodeBorder,
+                                   isDark ? ImVec4(0.45f, 0.45f, 0.48f, 0.70f)
+                                          : ImVec4(0.55f, 0.55f, 0.58f, 0.70f));
+            }
+            ++pushedEdColors;
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.55f);
+            pushedMutedAlpha = true;
+        } else if (pushedStatusBorder) {
             ed::PushStyleColor(ed::StyleColor_NodeBorder, evalStatusColor(evalStatus));
+            ++pushedEdColors;
         }
         ed::BeginNode(nodeId, ImVec2(node->position.x, node->position.y));
         std::string nodeDeferredTip;
@@ -1471,10 +1552,15 @@ void FactoryNodeEditor::drawNodes() {
                     deferredTooltip = buildPinTooltipText(*p, res, false);
                 }
                 const std::string rateText = formatPinRateText(*p);
-                if (m_solver->isGoalBottlenecked(p->id)) {
-                    ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", rateText.c_str());
-                } else {
-                    ImGui::Text("%s", rateText.c_str());
+                {
+                    ScopedFont mathFontScope(FontRegistry::resolveMathFont());
+                    if (!p->constraint_expr_error.empty()) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f), "%s", rateText.c_str());
+                    } else if (m_solver->isGoalBottlenecked(p->id)) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", rateText.c_str());
+                    } else {
+                        ImGui::Text("%s", rateText.c_str());
+                    }
                 }
                 if (SettingsManager::instance().getSettings().showResourceNames) {
                     ImGui::Text("%s", res.name.c_str());
@@ -1512,6 +1598,7 @@ void FactoryNodeEditor::drawNodes() {
             }
         }
         bool hasMiddleExtras = hasBodyParams || hasBodyMetrics ||
+                               node->muted ||
                                (evalStatus != gamedata::EvalStatus::OK) ||
                                (recipePtr && !recipePtr->setup.empty());
 
@@ -1540,12 +1627,55 @@ void FactoryNodeEditor::drawNodes() {
             ImGui::Dummy(ImVec2(48, machine_h));
         }
 
-        const std::string machineCountStr = numfmt::formatNumber(node->machine_count, m_graph->getDisplayPrecision());
-        float textWidth = ImGui::CalcTextSize(machineCountStr.c_str()).x;
-        ImGui::SetCursorPosX(groupStartX + (middleWidth - textWidth) * 0.5f);
-        ImGui::TextUnformatted(machineCountStr.c_str());
-        if (deferredTooltip.empty() && nodeDeferredTip.empty() && ImGui::IsItemHovered()) {
-            nodeDeferredTip = buildNodeTooltipText(*node, nodeEval, nodeMetrics);
+        const std::string machineCountStr = formatNodeMachineCountText(*node);
+        ImVec2 countMin(0.0f, 0.0f);
+        ImVec2 countMax(0.0f, 0.0f);
+        bool machineCountHovered = false;
+        {
+            ScopedFont mathFontScope(FontRegistry::resolveMathFont());
+            float textWidth = ImGui::CalcTextSize(machineCountStr.c_str()).x;
+            ImGui::SetCursorPosX(groupStartX + (middleWidth - textWidth) * 0.5f);
+            if (!node->machine_constraint_error.empty()) {
+                ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f), "%s", machineCountStr.c_str());
+            } else if (m_solver->isNodeGoalBottlenecked(node->id)) {
+                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", machineCountStr.c_str());
+            } else {
+                ImGui::TextUnformatted(machineCountStr.c_str());
+            }
+            countMin = ImGui::GetItemRectMin();
+            countMax = ImGui::GetItemRectMax();
+            machineCountHovered = ImGui::IsItemHovered();
+        }
+        if (machineCountHovered) {
+            ImGui::GetWindowDrawList()->AddLine(
+                ImVec2(countMin.x, countMax.y), ImVec2(countMax.x, countMax.y),
+                ImGui::GetColorU32(ImGuiCol_TextDisabled), 1.0f);
+            const bool isDraggingNode = detailContext && detailContext->GetDragAction().m_IsActive;
+            const bool rightClicked = ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+            const bool dblClicked = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            const bool cleanLeftClick = !isDraggingNode &&
+                !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
+                ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
+            if (rightClicked || dblClicked || cleanLeftClick) {
+                openMachineConstraintPopover(node->id, ed::CanvasToScreen(ImVec2(countMin.x, countMax.y + 4.0f)));
+                if (rightClicked) {
+                    m_suppressNodeContextMenuThisFrame = true;
+                }
+            }
+            if (deferredTooltip.empty() && nodeDeferredTip.empty()) {
+                nodeDeferredTip = buildNodeTooltipText(*node, nodeEval, nodeMetrics);
+            }
+        }
+
+        if (node->muted) {
+            const char* mutedStr = "[MUTED]";
+            float mutedW = ImGui::CalcTextSize(mutedStr).x;
+            ImGui::SetCursorPosX(groupStartX + std::max(0.0f, (middleWidth - mutedW) * 0.5f));
+            ImGui::TextDisabled("%s", mutedStr);
+            if (deferredTooltip.empty() && nodeDeferredTip.empty() && ImGui::IsItemHovered()) {
+                nodeDeferredTip = buildNodeTooltipText(*node, nodeEval, nodeMetrics);
+            }
         }
 
         if (evalStatus != gamedata::EvalStatus::OK) {
@@ -1587,8 +1717,15 @@ void FactoryNodeEditor::drawNodes() {
                     }
                 } else {
                     std::string valStr = formatMetricValueString(mdef, nm->value, *m_graph);
-                    ImGui::Text("%s: %s", mLabel.c_str(), valStr.c_str());
-                    if (deferredTooltip.empty() && nodeDeferredTip.empty() && ImGui::IsItemHovered()) {
+                    ImGui::Text("%s: ", mLabel.c_str());
+                    bool rowHovered = ImGui::IsItemHovered();
+                    ImGui::SameLine(0.0f, 0.0f);
+                    {
+                        ScopedFont mathFontScope(FontRegistry::resolveMathFont());
+                        ImGui::TextUnformatted(valStr.c_str());
+                    }
+                    rowHovered |= ImGui::IsItemHovered();
+                    if (deferredTooltip.empty() && nodeDeferredTip.empty() && rowHovered) {
                         nodeDeferredTip = buildNodeTooltipText(*node, nodeEval, nodeMetrics);
                     }
                 }
@@ -1635,10 +1772,15 @@ void FactoryNodeEditor::drawNodes() {
                 const Resource& res = *resPtr;
                 ed::BeginPin(IdUtils::toPinId(p->id), ed::PinKind::Output);
                 const std::string rateText = formatPinRateText(*p);
-                if (m_solver->isGoalBottlenecked(p->id)) {
-                    ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", rateText.c_str());
-                } else {
-                    ImGui::Text("%s", rateText.c_str());
+                {
+                    ScopedFont mathFontScope(FontRegistry::resolveMathFont());
+                    if (!p->constraint_expr_error.empty()) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.30f, 1.0f), "%s", rateText.c_str());
+                    } else if (m_solver->isGoalBottlenecked(p->id)) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f), "%s", rateText.c_str());
+                    } else {
+                        ImGui::Text("%s", rateText.c_str());
+                    }
                 }
                 ImGui::SameLine();
                 bool has_excess = p->excess_rate > 1e-4;
@@ -1691,8 +1833,11 @@ void FactoryNodeEditor::drawNodes() {
                 }
             }
         }
-        if (pushedStatusBorder) {
-            ed::PopStyleColor();
+        if (pushedMutedAlpha) {
+            ImGui::PopStyleVar();
+        }
+        if (pushedEdColors > 0) {
+            ed::PopStyleColor(pushedEdColors);
         }
         if (deferredTooltip.empty()) {
             if (!nodeDeferredTip.empty()) {
@@ -1855,10 +2000,22 @@ void FactoryNodeEditor::handleUserInteractions() {
 
 void FactoryNodeEditor::handleContextMenus() {
     ed::Suspend();
-    if (ed::ShowNodeContextMenu(&m_contextNodeId)) {
+    if (m_suppressNodeContextMenuThisFrame) {
+        ed::NodeId ignoredNodeId = 0;
+        (void)ed::ShowNodeContextMenu(&ignoredNodeId);
+        m_suppressNodeContextMenuThisFrame = false;
+    } else if (ed::ShowNodeContextMenu(&m_contextNodeId)) {
         commitActiveParamEdit();
         ImGui::OpenPopup("Node Context Menu");
         m_isNodeContextMenuInitialized = false;
+    }
+    if (m_openMachineConstraintPopover) {
+        m_openMachineConstraintPopover = false;
+        commitActiveParamEdit();
+        commitActivePinConstraintEdit();
+        ImGui::SetNextWindowPos(m_machineConstraintPopoverPos, ImGuiCond_Appearing);
+        ImGui::OpenPopup("Machine Constraint Popover");
+        m_isMachineConstraintPopoverInitialized = false;
     }
     ed::PinId clickedPinId = 0;
     if (ed::ShowPinContextMenu(&clickedPinId)) {
@@ -1924,6 +2081,10 @@ void FactoryNodeEditor::handlePopups() {
                 ImGui::SameLine();
             }
             ImGui::Text("%s", node->name.c_str());
+            if (node->muted) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("[MUTED]");
+            }
 
             const gamedata::NodeEval* nodeEval = m_graph->getNodeEval(node->id);
             const gamedata::NodeMetricsResult* nodeMetrics = m_solver->getNodeMetrics(node->id);
@@ -2049,6 +2210,13 @@ void FactoryNodeEditor::handlePopups() {
             drawNodeParameters(node->id, /*onlyBodyPlacement=*/false, /*inNodeBody=*/false, 200.0f, nullptr);
             ImGui::Separator();
 
+            if (ImGui::MenuItem("Machine Constraint...")) {
+                openMachineConstraintPopover(node->id, ImGui::GetMousePos());
+            }
+            if (ImGui::MenuItem(node->muted ? "Unmute Node" : "Mute Node", "M")) {
+                executeCommand(std::make_unique<ToggleNodeMutedCommand>(node->id, node->muted, !node->muted));
+                node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
+            }
             if (ImGui::MenuItem("Delete Node")) {
                 const uint64_t doomedId = node->id;
                 executeCommand(std::make_unique<RemoveNodeCommand>(doomedId));
@@ -2070,16 +2238,210 @@ void FactoryNodeEditor::handlePopups() {
         commitActiveParamEdit();
         m_isNodeContextMenuInitialized = false;
     }
+    if (ImGui::BeginPopup("Machine Constraint Popover")) {
+        auto node = m_graph->getNode(m_machineConstraintNodeId);
+        if (node) {
+            if (!m_isMachineConstraintPopoverInitialized) {
+                m_machineConstraintOriginalExpr = node->machine_constraint_expr;
+                m_machineConstraintCurrentExpr = node->machine_constraint_expr;
+                std::snprintf(m_machineConstraintBuf, sizeof(m_machineConstraintBuf), "%s",
+                              node->machine_constraint_expr.c_str());
+                m_machineConstraintEdited = false;
+                m_machineConstraintCurrentValid = node->machine_constraint_error.empty();
+                m_machineMathSession.clear();
+                m_isMachineConstraintPopoverInitialized = true;
+            }
+
+            if (const Machine* nodeMach = gameData.findMachine(node->machine_key)) {
+                ImTextureID icon = IconCache::instance().getMachineIcon(m_iconPackageId, *nodeMach);
+                ImGui::Image(icon, ImVec2(fontSize, fontSize));
+                ImGui::SameLine();
+            }
+            ImGui::Text("%s", node->name.c_str());
+            ImGui::SameLine();
+            ImGui::TextDisabled("(Machines)");
+            ImGui::Separator();
+
+            ImGui::TextUnformatted("Machine Count:");
+            const bool hugeGraph = m_graph->getNodes().size() >= 1000;
+
+            MathInputConfig mcfg;
+            mcfg.label = "##machine_constraint";
+            mcfg.width = 210.0f;
+            mcfg.stored_formula = node->machine_constraint_expr;
+            mcfg.edit_formula = m_machineConstraintBuf;
+            mcfg.stored_error = node->machine_constraint_error;
+            mcfg.placeholder = "Unlimited";
+            mcfg.eval_options.allow_negative = false;
+            mcfg.display_precision = m_graph->getDisplayPrecision();
+            mcfg.allow_empty = true;
+            mcfg.auto_focus = ImGui::IsWindowAppearing();
+            mcfg.show_inline_preview = true;
+            mcfg.always_edit_mode = true;
+            mcfg.use_external_buffer = true;
+            mcfg.external_buf = m_machineConstraintBuf;
+            mcfg.external_buf_size = sizeof(m_machineConstraintBuf);
+
+            MathInputResult mres = drawMathInput(m_machineMathSession, mcfg);
+            if (mres.text_changed) {
+                m_machineConstraintEdited = true;
+                m_machineConstraintCurrentValid = mres.valid;
+                if (mres.valid) {
+                    m_machineConstraintCurrentExpr = mres.current_text;
+                    if (!hugeGraph) {
+                        m_graph->setNodeMachineConstraintExpr(node->id, m_machineConstraintCurrentExpr);
+                        (void)m_solver->solve(*m_graph);
+                    }
+                }
+            }
+
+            if (mres.cancelled ||
+                (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                 ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+                if (m_machineConstraintEdited && !hugeGraph) {
+                    m_graph->setNodeMachineConstraintExpr(node->id, m_machineConstraintOriginalExpr);
+                    (void)m_solver->solve(*m_graph);
+                }
+                m_machineConstraintEdited = false;
+                m_machineConstraintCurrentExpr = m_machineConstraintOriginalExpr;
+                m_machineMathSession.clear();
+                ImGui::CloseCurrentPopup();
+                m_isMachineConstraintPopoverInitialized = false;
+            } else if (mres.committed) {
+                if (mres.enter_pressed && mres.valid) {
+                    m_machineConstraintEdited = true;
+                    m_machineConstraintCurrentExpr = mres.current_text;
+                    m_machineConstraintCurrentValid = true;
+                }
+                commitActiveMachineConstraintEdit();
+                if (mres.enter_pressed) {
+                    ImGui::CloseCurrentPopup();
+                    m_isMachineConstraintPopoverInitialized = false;
+                }
+            }
+
+            node = m_graph->getNode(m_machineConstraintNodeId);
+            if (node) {
+                if (!node->machine_constraint_error.empty() && !m_machineConstraintEdited) {
+                    ImGui::PushTextWrapPos(240.0f);
+                    ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                                       "INVALID FORMULA: %s", node->machine_constraint_error.c_str());
+                    ImGui::PopTextWrapPos();
+                }
+
+                ImGui::Spacing();
+                const ConstraintMode resolvedMode = m_solver->getResolvedNodeConstraintMode(node->id);
+                char autoLabel[64];
+                if (node->machine_constraint_mode == ConstraintMode::AUTO && resolvedMode != ConstraintMode::AUTO) {
+                    snprintf(autoLabel, sizeof(autoLabel), "Auto (%s)", constraintModeToString(resolvedMode));
+                } else {
+                    snprintf(autoLabel, sizeof(autoLabel), "Auto");
+                }
+
+                const bool hasNumericMachineConstraint =
+                    (node->machine_constraint >= 0.0) ||
+                    (m_machineConstraintEdited && m_machineConstraintCurrentValid && !m_machineConstraintCurrentExpr.empty());
+
+                ImGui::TextUnformatted("Constraint Mode:");
+                auto modeOption = [&](const char* label, const ConstraintMode mode, bool disabled) {
+                    const bool selected = (node->machine_constraint_mode == mode);
+                    ImGui::BeginDisabled(disabled);
+                    if (ImGui::RadioButton(label, selected) && !selected) {
+                        if (hasPendingMachineConstraintEdit()) {
+                            executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                                node->id, m_machineConstraintOriginalExpr, m_machineConstraintCurrentExpr,
+                                node->machine_constraint_mode, mode));
+                            m_machineConstraintOriginalExpr = m_machineConstraintCurrentExpr;
+                            m_machineConstraintEdited = false;
+                            m_machineMathSession.edited = false;
+                        } else {
+                            executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                                node->id, node->machine_constraint_expr, node->machine_constraint_expr,
+                                node->machine_constraint_mode, mode));
+                        }
+                        node = m_graph->getNode(m_machineConstraintNodeId);
+                    }
+                    ImGui::EndDisabled();
+                    if (disabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("Push requires a numeric machine count (>= 0)");
+                    }
+                };
+                modeOption(autoLabel, ConstraintMode::AUTO, false);
+                modeOption("Limit (Cap)", ConstraintMode::LIMIT, false);
+                modeOption("Target (Pull)", ConstraintMode::TARGET, false);
+                modeOption("Push (Force Downstream)", ConstraintMode::PUSH, !hasNumericMachineConstraint);
+
+                if (node) {
+                    ImGui::Spacing();
+                    const bool hasAnyConstraint =
+                        !node->machine_constraint_expr.empty() ||
+                        node->machine_constraint_mode != ConstraintMode::AUTO ||
+                        (m_machineConstraintEdited && !m_machineConstraintCurrentExpr.empty());
+                    ImGui::BeginDisabled(!hasAnyConstraint);
+                    if (ImGui::SmallButton("Clear##clear_machine_constraint")) {
+                        executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                            node->id, m_machineConstraintOriginalExpr, "",
+                            node->machine_constraint_mode, ConstraintMode::AUTO));
+                        m_machineConstraintOriginalExpr.clear();
+                        m_machineConstraintCurrentExpr.clear();
+                        m_machineConstraintBuf[0] = '\0';
+                        m_machineConstraintEdited = false;
+                        m_machineConstraintCurrentValid = true;
+                        m_machineMathSession.clear();
+                        node = m_graph->getNode(m_machineConstraintNodeId);
+                    }
+                    ImGui::EndDisabled();
+                }
+
+                if (node) {
+                    ImGui::Separator();
+                    const std::string actualStr = numfmt::formatNumber(node->machine_count, m_graph->getDisplayPrecision());
+                    ImGui::TextDisabled("Current Machines:");
+                    ImGui::SameLine();
+                    {
+                        ScopedFont mathFontScope(FontRegistry::resolveMathFont());
+                        ImGui::TextDisabled("%s", actualStr.c_str());
+                    }
+                    const double sat = m_solver->getNodeGoalSaturation(node->id);
+                    if (sat >= 0.0) {
+                        ScopedFont mathFontScope(FontRegistry::resolveMathFont());
+                        if (m_solver->isNodeGoalBottlenecked(node->id)) {
+                            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f),
+                                               "Goal Saturation: %.1f%% (Bottlenecked)", sat * 100.0);
+                        } else {
+                            ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.35f, 1.0f),
+                                               "Goal Saturation: %.1f%%", sat * 100.0);
+                        }
+                    }
+                }
+            }
+        }
+        ImGui::EndPopup();
+    } else if (m_isMachineConstraintPopoverInitialized) {
+        if (m_machineConstraintEdited && !m_machineConstraintCurrentValid) {
+            if (m_graph->getNodes().size() < 1000) {
+                m_graph->setNodeMachineConstraintExpr(m_machineConstraintNodeId, m_machineConstraintOriginalExpr);
+                (void)m_solver->solve(*m_graph);
+            }
+        } else {
+            commitActiveMachineConstraintEdit();
+        }
+        m_isMachineConstraintPopoverInitialized = false;
+        m_machineMathSession.clear();
+    }
+
     if (ImGui::BeginPopup("Pin Context Menu")) {
         auto port = m_graph->getPort(IdUtils::fromPinId(m_contextPinId));
         if (port) {
             if (!m_isContextMenuInitialized) {
-                m_contextPinOriginalConstraint = port->user_constraint;
-                m_contextPinCurrentConstraint = port->user_constraint;
-                if (port->user_constraint < 0.0) m_contextPinConstraintBuf[0] = '\0';
-                else snprintf(m_contextPinConstraintBuf, sizeof(m_contextPinConstraintBuf), "%.12g",
-                              m_graph->toResourceDisplayRate(port->resource_key, port->user_constraint));
-
+                m_contextPinOriginalExpr = port->constraint_expr;
+                m_contextPinOriginalUnit = port->constraint_expr_unit;
+                const std::string editExpr = m_graph->getPortConstraintEditExpr(port->id);
+                m_contextPinCurrentExpr = editExpr;
+                std::snprintf(m_contextPinConstraintBuf, sizeof(m_contextPinConstraintBuf), "%s", editExpr.c_str());
+                m_contextPinEdited = false;
+                m_contextPinCurrentValid = port->constraint_expr_error.empty();
+                m_pinMathSession.clear();
                 m_isContextMenuInitialized = true;
             }
 
@@ -2106,50 +2468,79 @@ void FactoryNodeEditor::handlePopups() {
             } else {
                 ImGui::Text("Flow Rate Limit (%s):", rateSuffix.c_str());
             }
-            ImGui::PushItemWidth(-1);
 
-            bool hugeGraph = m_graph->getNodes().size() >= 1000;
+            const bool hugeGraph = m_graph->getNodes().size() >= 1000;
 
-            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-            if (ImGui::InputText("##rate", m_contextPinConstraintBuf, sizeof(m_contextPinConstraintBuf), ImGuiInputTextFlags_AutoSelectAll)) {
-                if (m_contextPinConstraintBuf[0] == '\0') {
-                    m_contextPinCurrentConstraint = -1.0;
-                } else {
-                    double v = 0.0;
-                    if (siSpec.has_value()) {
-                        if (auto parsedSi = numfmt::parseSiInput(m_contextPinConstraintBuf, *siSpec)) {
-                            v = *parsedSi;
-                        } else {
-                            v = strtod(m_contextPinConstraintBuf, nullptr);
-                        }
-                    } else {
-                        v = strtod(m_contextPinConstraintBuf, nullptr);
-                    }
-                    const double clampedDisplay = (!std::isfinite(v) || v < 0.0) ? 0.0 : v;
-                    m_contextPinCurrentConstraint = m_graph->fromResourceDisplayRate(port->resource_key, clampedDisplay);
-                }
+            MathInputConfig mcfg;
+            mcfg.label = "##rate";
+            mcfg.width = -FLT_MIN;
+            mcfg.stored_formula = port->constraint_expr;
+            mcfg.edit_formula = m_contextPinConstraintBuf;
+            mcfg.stored_error = port->constraint_expr_error;
+            mcfg.preview_unit_suffix = rateSuffix;
+            mcfg.eval_options.si_unit = siSpec;
+            mcfg.eval_options.allow_negative = false;
+            mcfg.display_precision = m_graph->getDisplayPrecision();
+            mcfg.allow_empty = true;
+            mcfg.auto_focus = ImGui::IsWindowAppearing();
+            mcfg.show_inline_preview = true;
+            mcfg.always_edit_mode = true;
+            mcfg.use_external_buffer = true;
+            mcfg.external_buf = m_contextPinConstraintBuf;
+            mcfg.external_buf_size = sizeof(m_contextPinConstraintBuf);
 
-                // Only solve LIVE if graph is small
-                if (!hugeGraph) {
-                    m_graph->setPortConstraint(port->id, m_contextPinCurrentConstraint);
-                    (void)m_solver->solve(*m_graph);
-                }
-            }
-            if (siSpec.has_value() && ImGui::IsItemHovered()) {
+            MathInputResult mres = drawMathInput(m_pinMathSession, mcfg);
+            if (mres.hovered && siSpec.has_value()) {
                 ImGui::SetTooltip(
                     siSpec->family == numfmt::SiFamily::Power
-                        ? "Accepts SI suffixes (e.g. 500 kW, 40 MW, 1.2 GW). Bare numbers use %s."
-                        : "Accepts SI suffixes (e.g. 500 kJ, 40 MJ, 1.2 GJ). Bare numbers use %s.",
+                        ? "Accepts math & SI suffixes (e.g. 2 * 512 kW, 40 MW, 1.2 GW). Bare numbers use %s."
+                        : "Accepts math & SI suffixes (e.g. 2 * 512 kJ, 40 MJ, 1.2 GJ). Bare numbers use %s.",
                     rateSuffix.c_str());
             }
-            ImGui::PopItemWidth();
-            const bool enterPressed = ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter);
-            if (ImGui::IsItemDeactivatedAfterEdit() || (ImGui::IsItemFocused() && enterPressed)) {
+
+            if (mres.text_changed) {
+                m_contextPinEdited = true;
+                m_contextPinCurrentValid = mres.valid;
+                if (mres.valid) {
+                    m_contextPinCurrentExpr = mres.current_text;
+                    // Only solve LIVE if graph is small
+                    if (!hugeGraph) {
+                        m_graph->setPortConstraintExpr(port->id, m_contextPinCurrentExpr, m_graph->getRateUnit());
+                        (void)m_solver->solve(*m_graph);
+                    }
+                }
+            }
+
+            if (mres.cancelled ||
+                (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                 ImGui::IsKeyPressed(ImGuiKey_Escape))) {
+                if (m_contextPinEdited && !hugeGraph) {
+                    m_graph->setPortConstraintExpr(port->id, m_contextPinOriginalExpr, m_contextPinOriginalUnit);
+                    (void)m_solver->solve(*m_graph);
+                }
+                m_contextPinEdited = false;
+                m_contextPinCurrentExpr = m_contextPinOriginalExpr;
+                m_pinMathSession.clear();
+                ImGui::CloseCurrentPopup();
+                m_isContextMenuInitialized = false;
+            } else if (mres.committed) {
+                if (mres.enter_pressed && mres.valid) {
+                    m_contextPinEdited = true;
+                    m_contextPinCurrentExpr = mres.current_text;
+                    m_contextPinCurrentValid = true;
+                }
                 commitActivePinConstraintEdit();
-                if (enterPressed) {
+                if (mres.enter_pressed) {
                     ImGui::CloseCurrentPopup();
                     m_isContextMenuInitialized = false;
                 }
+            }
+
+            if (!port->constraint_expr_error.empty() && !m_contextPinEdited) {
+                ImGui::PushTextWrapPos(240.0f);
+                ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                                   "INVALID FORMULA: %s", port->constraint_expr_error.c_str());
+                ImGui::PopTextWrapPos();
             }
 
             ImGui::Spacing();
@@ -2165,11 +2556,16 @@ void FactoryNodeEditor::handlePopups() {
             auto modeOption = [&](const char *label, const ConstraintMode mode) {
                 const bool selected = (port->constraint_mode == mode);
                 if (ImGui::RadioButton(label, selected) && !selected) {
-                    if (m_contextPinCurrentConstraint != m_contextPinOriginalConstraint) {
+                    if (hasPendingPinConstraintEdit()) {
+                        const gamedata::RateUnit activeUnit = m_graph->getRateUnit();
                         executeCommand(std::make_unique<SetPortConstraintCommand>(
-                            port->id, m_contextPinOriginalConstraint, m_contextPinCurrentConstraint,
+                            port->id, m_contextPinOriginalExpr, m_contextPinOriginalUnit,
+                            m_contextPinCurrentExpr, activeUnit,
                             port->constraint_mode, mode));
-                        m_contextPinOriginalConstraint = m_contextPinCurrentConstraint;
+                        m_contextPinOriginalExpr = m_contextPinCurrentExpr;
+                        m_contextPinOriginalUnit = activeUnit;
+                        m_contextPinEdited = false;
+                        m_pinMathSession.edited = false;
                     } else {
                         executeCommand(std::make_unique<SetPortConstraintModeCommand>(
                             port->id, port->constraint_mode, mode));
@@ -2184,9 +2580,15 @@ void FactoryNodeEditor::handlePopups() {
             ImGui::Separator();
 
             const std::string actualFlowStr = formatResourceValueWithUnit(*m_graph, port->resource_key, port->rate);
-            ImGui::TextDisabled("Current Actual Flow: %s", actualFlowStr.c_str());
+            ImGui::TextDisabled("Current Actual Flow:");
+            ImGui::SameLine();
+            {
+                ScopedFont mathFontScope(FontRegistry::resolveMathFont());
+                ImGui::TextDisabled("%s", actualFlowStr.c_str());
+            }
             const double saturation = m_solver->getGoalSaturation(port->id);
             if (saturation >= 0.0) {
+                ScopedFont mathFontScope(FontRegistry::resolveMathFont());
                 if (m_solver->isGoalBottlenecked(port->id)) {
                     ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f),
                                        "Goal Saturation: %.1f%% (Bottlenecked)", saturation * 100.0);
@@ -2213,6 +2615,9 @@ void FactoryNodeEditor::handlePopups() {
                 ImGui::Text("Port ID: %" PRIu64, port->id);
                 ImGui::Text("Node ID: %" PRIu64, port->node_id);
                 ImGui::Text("Constraint Val: %f", port->user_constraint);
+                ImGui::Text("Constraint Expr: %s (%s)",
+                            port->constraint_expr.c_str(),
+                            gamedata::rateUnitToString(port->constraint_expr_unit).c_str());
                 ImGui::Text("Constraint Mode: %s (Resolved: %s)",
                             constraintModeToString(port->constraint_mode),
                             constraintModeToString(resolvedMode));
@@ -2220,8 +2625,17 @@ void FactoryNodeEditor::handlePopups() {
         }
         ImGui::EndPopup();
     } else if (m_isContextMenuInitialized) {
-        commitActivePinConstraintEdit();
+        if (m_contextPinEdited && !m_contextPinCurrentValid) {
+            if (m_graph->getNodes().size() < 1000) {
+                m_graph->setPortConstraintExpr(IdUtils::fromPinId(m_contextPinId),
+                                               m_contextPinOriginalExpr, m_contextPinOriginalUnit);
+                (void)m_solver->solve(*m_graph);
+            }
+        } else {
+            commitActivePinConstraintEdit();
+        }
         m_isContextMenuInitialized = false;
+        m_pinMathSession.clear();
     }
 
     if (ImGui::BeginPopup("Link Context Menu")) {
@@ -3644,14 +4058,54 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
 }
 
 bool FactoryNodeEditor::hasPendingParamEdit() const {
-    return m_activeParamEdit.active && m_activeParamEdit.dirty &&
-           (!m_activeParamEdit.originalStoredValue.has_value() ||
-            *m_activeParamEdit.originalStoredValue != m_activeParamEdit.currentValue);
+    if (!m_activeParamEdit.active || !m_activeParamEdit.dirty) {
+        return false;
+    }
+    if (m_activeParamEdit.isFormulaMode) {
+        return m_activeParamEdit.originalFormula != m_activeParamEdit.currentFormula;
+    }
+    return !m_activeParamEdit.originalStoredValue.has_value() ||
+           *m_activeParamEdit.originalStoredValue != m_activeParamEdit.currentValue;
 }
 
 bool FactoryNodeEditor::hasPendingPinConstraintEdit() const {
-    return m_isContextMenuInitialized &&
-           m_contextPinCurrentConstraint != m_contextPinOriginalConstraint;
+    if (!m_isContextMenuInitialized || !m_contextPinEdited || !m_contextPinCurrentValid) {
+        return false;
+    }
+    const gamedata::RateUnit activeUnit = m_graph->getRateUnit();
+    return (m_contextPinCurrentExpr != m_contextPinOriginalExpr) ||
+           (!m_contextPinCurrentExpr.empty() && activeUnit != m_contextPinOriginalUnit);
+}
+
+bool FactoryNodeEditor::hasPendingMachineConstraintEdit() const {
+    if (!m_isMachineConstraintPopoverInitialized || !m_machineConstraintEdited || !m_machineConstraintCurrentValid) {
+        return false;
+    }
+    return m_machineConstraintCurrentExpr != m_machineConstraintOriginalExpr;
+}
+
+void FactoryNodeEditor::revertActiveParamEdit() {
+    if (!m_activeParamEdit.active) {
+        return;
+    }
+    ActiveParamEdit pending = std::move(m_activeParamEdit);
+    m_activeParamEdit = ActiveParamEdit{};
+    if (!pending.dirty) {
+        return;
+    }
+    if (pending.isFormulaMode) {
+        if (pending.isGlobal) {
+            applyLiveGlobalFormula(pending.paramId, pending.originalFormula);
+        } else {
+            applyLiveParamFormula(pending.nodeId, pending.paramId, pending.originalFormula);
+        }
+    } else if (pending.originalStoredValue.has_value()) {
+        if (pending.isGlobal) {
+            applyLiveGlobalValue(pending.paramId, *pending.originalStoredValue);
+        } else {
+            applyLiveParamValue(pending.nodeId, pending.paramId, *pending.originalStoredValue);
+        }
+    }
 }
 
 void FactoryNodeEditor::commitActiveParamEdit() {
@@ -3660,8 +4114,35 @@ void FactoryNodeEditor::commitActiveParamEdit() {
     }
     ActiveParamEdit pending = std::move(m_activeParamEdit);
     m_activeParamEdit = ActiveParamEdit{};
+    m_paramMathSession.edited = false;
 
     if (!pending.dirty) {
+        return;
+    }
+
+    if (pending.isFormulaMode) {
+        const bool changedFromOriginal = (pending.originalFormula != pending.currentFormula);
+        if (pending.isGlobal) {
+            if (!m_graph->getGameData().findGlobal(pending.paramId)) {
+                return;
+            }
+            if (changedFromOriginal) {
+                executeCommand(SetGlobalParamCommand::forFormula(
+                    pending.paramId, pending.originalFormula, pending.currentFormula));
+            } else if (m_graph->getNodes().size() >= 1000) {
+                (void)m_solver->solve(*m_graph);
+            }
+            return;
+        }
+        if (!m_graph->getNode(pending.nodeId)) {
+            return;
+        }
+        if (changedFromOriginal) {
+            executeCommand(ChangeNodeParamCommand::forFormula(
+                pending.nodeId, pending.paramId, pending.originalFormula, pending.currentFormula));
+        } else if (m_graph->getNodes().size() >= 1000) {
+            (void)m_solver->solve(*m_graph);
+        }
         return;
     }
 
@@ -3704,18 +4185,39 @@ void FactoryNodeEditor::commitActivePinConstraintEdit() {
     if (!hasPendingPinConstraintEdit()) {
         return;
     }
-    const double original = m_contextPinOriginalConstraint;
-    const double current = m_contextPinCurrentConstraint;
-    m_contextPinOriginalConstraint = current;
+    const std::string originalExpr = m_contextPinOriginalExpr;
+    const gamedata::RateUnit originalUnit = m_contextPinOriginalUnit;
+    const std::string currentExpr = m_contextPinCurrentExpr;
+    const gamedata::RateUnit currentUnit = m_graph->getRateUnit();
+    m_contextPinOriginalExpr = currentExpr;
+    m_contextPinOriginalUnit = currentUnit;
+    m_contextPinEdited = false;
+    m_pinMathSession.edited = false;
     if (auto port = m_graph->getPort(IdUtils::fromPinId(m_contextPinId))) {
         executeCommand(std::make_unique<SetPortConstraintCommand>(
-            port->id, original, current));
+            port->id, originalExpr, originalUnit, currentExpr, currentUnit));
+    }
+}
+
+void FactoryNodeEditor::commitActiveMachineConstraintEdit() {
+    if (!hasPendingMachineConstraintEdit()) {
+        return;
+    }
+    const std::string originalExpr = m_machineConstraintOriginalExpr;
+    const std::string currentExpr = m_machineConstraintCurrentExpr;
+    m_machineConstraintOriginalExpr = currentExpr;
+    m_machineConstraintEdited = false;
+    m_machineMathSession.edited = false;
+    if (auto node = m_graph->getNode(m_machineConstraintNodeId)) {
+        executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+            node->id, originalExpr, currentExpr));
     }
 }
 
 void FactoryNodeEditor::commitPendingEdits() {
     commitActiveParamEdit();
     commitActivePinConstraintEdit();
+    commitActiveMachineConstraintEdit();
 }
 
 void FactoryNodeEditor::applyLiveParamValue(
@@ -3734,6 +4236,29 @@ void FactoryNodeEditor::applyLiveGlobalValue(
     const std::string& paramId,
     const gamedata::ParamValue& value) {
     if (!m_graph->setGlobalParam(paramId, value)) {
+        return;
+    }
+    if (m_graph->getNodes().size() < 1000) {
+        (void)m_solver->solve(*m_graph);
+    }
+}
+
+void FactoryNodeEditor::applyLiveParamFormula(
+    uint64_t nodeId,
+    const std::string& paramId,
+    const std::optional<std::string>& formula) {
+    if (!m_graph->setNodeParamExpr(nodeId, paramId, formula)) {
+        return;
+    }
+    if (m_graph->getNodes().size() < 1000) {
+        (void)m_solver->solve(*m_graph);
+    }
+}
+
+void FactoryNodeEditor::applyLiveGlobalFormula(
+    const std::string& paramId,
+    const std::optional<std::string>& formula) {
+    if (!m_graph->setGlobalParamExpr(paramId, formula)) {
         return;
     }
     if (m_graph->getNodes().size() < 1000) {
@@ -3778,15 +4303,50 @@ void FactoryNodeEditor::executeGlobalChangeCommand(
     }
 }
 
+void FactoryNodeEditor::executeParamFormulaCommand(
+    uint64_t nodeId,
+    const std::string& paramId,
+    const std::optional<std::string>& newFormula) {
+    commitActiveParamEdit();
+    if (!m_graph->getNode(nodeId)) {
+        return;
+    }
+    const std::optional<std::string> oldFormula = m_graph->getNodeParamExpr(nodeId, paramId);
+    if (oldFormula != newFormula) {
+        executeCommand(ChangeNodeParamCommand::forFormula(nodeId, paramId, oldFormula, newFormula));
+    }
+}
+
+void FactoryNodeEditor::executeGlobalFormulaCommand(
+    const std::string& paramId,
+    const std::optional<std::string>& newFormula) {
+    commitActiveParamEdit();
+    if (!m_graph->getGameData().findGlobal(paramId)) {
+        return;
+    }
+    const std::optional<std::string> oldFormula = m_graph->getGlobalParamExpr(paramId);
+    if (oldFormula != newFormula) {
+        executeCommand(SetGlobalParamCommand::forFormula(paramId, oldFormula, newFormula));
+    }
+}
+
 void FactoryNodeEditor::resetProjectGlobals() {
     commitActiveParamEdit();
     const auto& gameData = m_graph->getGameData();
     const auto& storedGlobals = m_graph->getGlobals();
+    const auto& storedExprs = m_graph->getGlobalExprs();
     auto cmd = std::make_unique<CompositeCommand>(
         "Reset Project Globals", CommandFlags{true, false});
     for (const auto& gdef : gameData.globals) {
-        if (auto it = storedGlobals.find(gdef.id); it != storedGlobals.end()) {
-            cmd->addCommand(SetGlobalParamCommand::createClear(gdef.id, it->second));
+        auto valIt = storedGlobals.find(gdef.id);
+        auto exprIt = storedExprs.find(gdef.id);
+        if (valIt != storedGlobals.end() || exprIt != storedExprs.end()) {
+            std::optional<gamedata::ParamValue> oldVal =
+                (valIt != storedGlobals.end()) ? std::optional<gamedata::ParamValue>(valIt->second) : std::nullopt;
+            std::optional<std::string> oldExpr =
+                (exprIt != storedExprs.end()) ? std::optional<std::string>(exprIt->second) : std::nullopt;
+            cmd->addCommand(SetGlobalParamCommand::createClear(
+                gdef.id, std::move(oldVal), std::move(oldExpr)));
         }
     }
     executeCommand(std::move(cmd));
@@ -4197,41 +4757,86 @@ void FactoryNodeEditor::drawParameterWidget(
         }
     };
 
-    auto trackContinuousScalar = [&](const gamedata::ParamValue& editedVal, bool edited, bool allowEnter) {
-        if (ImGui::IsItemActivated()) {
+    auto lookupStoredFormula = [&]() -> std::optional<std::string> {
+        if (isGlobal) {
+            return m_graph->getGlobalParamExpr(pdef.id);
+        }
+        return m_graph->getNodeParamExpr(nodeId, pdef.id);
+    };
+
+    auto applyLiveFormula = [&](const std::optional<std::string>& formula) {
+        if (isGlobal) {
+            applyLiveGlobalFormula(pdef.id, formula);
+        } else {
+            applyLiveParamFormula(nodeId, pdef.id, formula);
+        }
+    };
+
+    auto commitDiscreteFormula = [&](const std::string& formula) {
+        if (isGlobal) {
+            executeGlobalFormulaCommand(pdef.id, formula);
+        } else {
+            executeParamFormulaCommand(nodeId, pdef.id, formula);
+        }
+    };
+
+    auto handleMathScalarResult = [&](const MathScalarWidgetResult& wres) {
+        if (inNodeBody && hoveredTooltipOut && !wres.hovered_tooltip.empty()) {
+            *hoveredTooltipOut = wres.hovered_tooltip;
+        }
+        if (wres.discrete_commit) {
+            commitDiscreteFormula(wres.formula);
+            return;
+        }
+        if (wres.activated) {
             if (m_activeParamEdit.active && !isSameActiveEdit()) {
                 commitActiveParamEdit();
             }
             if (!m_activeParamEdit.active) {
                 m_activeParamEdit.active = true;
                 m_activeParamEdit.isGlobal = isGlobal;
+                m_activeParamEdit.isFormulaMode = true;
                 m_activeParamEdit.nodeId = isGlobal ? 0 : nodeId;
                 m_activeParamEdit.paramId = pdef.id;
                 m_activeParamEdit.originalStoredValue = lookupStoredOriginal();
+                m_activeParamEdit.originalFormula = lookupStoredFormula();
+                m_activeParamEdit.currentFormula = m_activeParamEdit.originalFormula;
                 m_activeParamEdit.currentValue = currentVal;
                 m_activeParamEdit.dirty = false;
             }
         }
-        if (edited) {
+        if (wres.live_changed) {
             if (!isSameActiveEdit()) {
                 if (m_activeParamEdit.active) {
                     commitActiveParamEdit();
                 }
                 m_activeParamEdit.active = true;
                 m_activeParamEdit.isGlobal = isGlobal;
+                m_activeParamEdit.isFormulaMode = true;
                 m_activeParamEdit.nodeId = isGlobal ? 0 : nodeId;
                 m_activeParamEdit.paramId = pdef.id;
                 m_activeParamEdit.originalStoredValue = lookupStoredOriginal();
+                m_activeParamEdit.originalFormula = lookupStoredFormula();
             }
-            m_activeParamEdit.currentValue = editedVal;
+            m_activeParamEdit.currentFormula = wres.formula;
+            m_activeParamEdit.currentValue = gamedata::ParamValue::number(wres.value);
             m_activeParamEdit.dirty = true;
-            applyLive(editedVal);
+            applyLiveFormula(wres.formula);
         }
-        const bool enterPressed = allowEnter && ImGui::IsItemFocused() &&
-            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter));
-        if (ImGui::IsItemDeactivatedAfterEdit() || enterPressed) {
-            commitActiveParamEdit();
-        } else if (ImGui::IsItemDeactivated() && isSameActiveEdit() && !m_activeParamEdit.dirty) {
+        if (wres.cancelled) {
+            if (isSameActiveEdit()) {
+                revertActiveParamEdit();
+            }
+        } else if (wres.committed) {
+            if (!isSameActiveEdit()) {
+                commitDiscreteFormula(wres.formula);
+            } else {
+                m_activeParamEdit.currentFormula = wres.formula;
+                m_activeParamEdit.currentValue = gamedata::ParamValue::number(wres.value);
+                m_activeParamEdit.dirty = true;
+                commitActiveParamEdit();
+            }
+        } else if (wres.deactivated && isSameActiveEdit() && !m_activeParamEdit.dirty) {
             m_activeParamEdit = ActiveParamEdit{};
         }
     };
@@ -4247,19 +4852,6 @@ void FactoryNodeEditor::drawParameterWidget(
             double val = fallbackVal;
             if (ui.has_min && val < ui.min_val) val = ui.min_val;
             if (ui.has_max && val > ui.max_val) val = ui.max_val;
-            const double clampedFallback = val;
-
-            auto sanitizeEditedNumber = [&](double& v, bool& edited) {
-                if (!edited) return;
-                if (!std::isfinite(v)) {
-                    v = clampedFallback;
-                    edited = false;
-                    return;
-                }
-                if (ui.has_min && v < ui.min_val) v = ui.min_val;
-                if (ui.has_max && v > ui.max_val) v = ui.max_val;
-                v = expr::normalizeZero(v);
-            };
 
             std::string fmt = sanitizeScalarFormat(pdef.ui.format.empty() ? "%.4g" : pdef.ui.format, false, false);
             double stepVal = (pdef.has_step && pdef.step > 0.0) ? pdef.step : 1.0;
@@ -4273,62 +4865,33 @@ void FactoryNodeEditor::drawParameterWidget(
                 dragSpeed = static_cast<float>(pdef.step);
             }
 
-            const double* minPtr = (ui.has_min && ui.has_max) ? &ui.min_val : nullptr;
-            const double* maxPtr = (ui.has_min && ui.has_max) ? &ui.max_val : nullptr;
-            const ImGuiSliderFlags sliderFlags = (minPtr && maxPtr) ? ImGuiSliderFlags_AlwaysClamp : 0;
+            const std::optional<std::string> storedFormula = lookupStoredFormula();
+            const std::string storedError = isGlobal
+                ? m_graph->getGlobalParamExprError(pdef.id)
+                : m_graph->getNodeParamExprError(nodeId, pdef.id);
 
-            if (widget == gamedata::UiWidget::Stepper) {
-                const float frameH = ImGui::GetFrameHeight();
-                const float spacing = ImGui::GetStyle().ItemSpacing.x;
-                const float totalW = (itemWidth > 0.0f) ? itemWidth : ImGui::GetContentRegionAvail().x;
-                const float midW = std::max(36.0f, totalW - (frameH + spacing) * 2.0f);
-                const bool atMin = ui.has_min && val <= ui.min_val + 1e-12;
-                const bool atMax = ui.has_max && val >= ui.max_val - 1e-12;
+            MathScalarWidgetConfig scfg;
+            scfg.label = "##val";
+            scfg.widget = widget;
+            scfg.is_int = false;
+            scfg.width = itemWidth;
+            scfg.current_value = val;
+            scfg.has_stored_formula = storedFormula.has_value();
+            scfg.stored_formula = storedFormula.value_or("");
+            scfg.stored_error = storedError;
+            scfg.has_min = ui.has_min;
+            scfg.has_max = ui.has_max;
+            scfg.min_val = ui.min_val;
+            scfg.max_val = ui.max_val;
+            scfg.step = stepVal;
+            scfg.drag_speed = dragSpeed;
+            scfg.display_format = fmt;
+            scfg.unit_suffix = pdef.unit;
+            scfg.display_precision = m_graph->getDisplayPrecision();
+            scfg.base_tooltip = pdef.tooltip;
+            scfg.in_node_body = inNodeBody;
 
-                ImGui::BeginDisabled(atMin);
-                if (ImGui::Button("-##dec", ImVec2(frameH, frameH))) {
-                    double next = val - stepVal;
-                    if (ui.has_min && next < ui.min_val) next = ui.min_val;
-                    if (ui.has_max && next > ui.max_val) next = ui.max_val;
-                    commitDiscrete(gamedata::ParamValue::number(expr::normalizeZero(next)));
-                }
-                ImGui::EndDisabled();
-                handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(midW);
-                bool edited = ImGui::DragScalar("##val", ImGuiDataType_Double, &val, dragSpeed,
-                                                minPtr, maxPtr, fmt.c_str(), sliderFlags);
-                sanitizeEditedNumber(val, edited);
-                trackContinuousScalar(gamedata::ParamValue::number(val), edited, true);
-                handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-
-                ImGui::SameLine();
-                ImGui::BeginDisabled(atMax);
-                if (ImGui::Button("+##inc", ImVec2(frameH, frameH))) {
-                    double next = val + stepVal;
-                    if (ui.has_min && next < ui.min_val) next = ui.min_val;
-                    if (ui.has_max && next > ui.max_val) next = ui.max_val;
-                    commitDiscrete(gamedata::ParamValue::number(expr::normalizeZero(next)));
-                }
-                ImGui::EndDisabled();
-                handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-            } else {
-                ImGui::SetNextItemWidth(itemWidth);
-                bool edited = false;
-                if (widget == gamedata::UiWidget::Slider && hasBounded) {
-                    edited = ImGui::SliderScalar("##val", ImGuiDataType_Double, &val, &ui.min_val, &ui.max_val,
-                                                 fmt.c_str(), ImGuiSliderFlags_AlwaysClamp);
-                } else if (widget == gamedata::UiWidget::Input) {
-                    edited = ImGui::InputScalar("##val", ImGuiDataType_Double, &val, nullptr, nullptr, fmt.c_str(), 0);
-                } else {
-                    edited = ImGui::DragScalar("##val", ImGuiDataType_Double, &val, dragSpeed,
-                                               minPtr, maxPtr, fmt.c_str(), sliderFlags);
-                }
-                sanitizeEditedNumber(val, edited);
-                trackContinuousScalar(gamedata::ParamValue::number(val), edited, true);
-                handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-            }
+            handleMathScalarResult(drawMathScalarWidget(m_paramMathSession, scfg));
             break;
         }
 
@@ -4351,73 +4914,33 @@ void FactoryNodeEditor::drawParameterWidget(
                                 (!ui.has_max || max64 <= kI32Max);
             std::string fmt = sanitizeScalarFormat(pdef.ui.format, true, !useS32);
 
-            auto runIntScalarWidget = [&](ImGuiDataType dt, void* dataPtr, const void* pMin, const void* pMax,
-                                          bool allowSlider, ImGuiSliderFlags sFlags) -> bool {
-                if (widget == gamedata::UiWidget::Slider && allowSlider && pMin && pMax) {
-                    return ImGui::SliderScalar("##val", dt, dataPtr, pMin, pMax, fmt.c_str(), sFlags);
-                }
-                if (widget == gamedata::UiWidget::Input) {
-                    return ImGui::InputScalar("##val", dt, dataPtr, nullptr, nullptr, fmt.c_str(), 0);
-                }
-                return ImGui::DragScalar("##val", dt, dataPtr, 0.25f, pMin, pMax, fmt.c_str(), sFlags);
-            };
+            const std::optional<std::string> storedFormula = lookupStoredFormula();
+            const std::string storedError = isGlobal
+                ? m_graph->getGlobalParamExprError(pdef.id)
+                : m_graph->getNodeParamExprError(nodeId, pdef.id);
 
-            auto runTypedIntControl = [&](auto dummyTag, ImGuiDataType dt) {
-                using T = decltype(dummyTag);
-                T v = static_cast<T>(val64);
-                T mn = static_cast<T>(min64);
-                T mx = static_cast<T>(max64);
-                const void* pMin = (ui.has_min && ui.has_max) ? &mn : nullptr;
-                const void* pMax = (ui.has_min && ui.has_max) ? &mx : nullptr;
-                const ImGuiSliderFlags sFlags = (pMin && pMax) ? ImGuiSliderFlags_AlwaysClamp : 0;
+            MathScalarWidgetConfig scfg;
+            scfg.label = "##val";
+            scfg.widget = widget;
+            scfg.is_int = true;
+            scfg.width = itemWidth;
+            scfg.current_value = static_cast<double>(val64);
+            scfg.has_stored_formula = storedFormula.has_value();
+            scfg.stored_formula = storedFormula.value_or("");
+            scfg.stored_error = storedError;
+            scfg.has_min = ui.has_min;
+            scfg.has_max = ui.has_max;
+            scfg.min_val = static_cast<double>(min64);
+            scfg.max_val = static_cast<double>(max64);
+            scfg.step = static_cast<double>(step64);
+            scfg.drag_speed = 0.25f;
+            scfg.display_format = fmt;
+            scfg.unit_suffix = pdef.unit;
+            scfg.display_precision = m_graph->getDisplayPrecision();
+            scfg.base_tooltip = pdef.tooltip;
+            scfg.in_node_body = inNodeBody;
 
-                if (widget == gamedata::UiWidget::Stepper) {
-                    const float frameH = ImGui::GetFrameHeight();
-                    const float spacing = ImGui::GetStyle().ItemSpacing.x;
-                    const float totalW = (itemWidth > 0.0f) ? itemWidth : ImGui::GetContentRegionAvail().x;
-                    const float midW = std::max(36.0f, totalW - (frameH + spacing) * 2.0f);
-                    const bool atMin = ui.has_min && val64 <= min64;
-                    const bool atMax = ui.has_max && val64 >= max64;
-
-                    ImGui::BeginDisabled(atMin);
-                    if (ImGui::Button("-##dec", ImVec2(frameH, frameH))) {
-                        int64_t next = (val64 > min64 + step64) ? (val64 - step64) : min64;
-                        next = std::clamp(next, min64, max64);
-                        commitDiscrete(gamedata::ParamValue::number(static_cast<double>(next)));
-                    }
-                    ImGui::EndDisabled();
-                    handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(midW);
-                    bool edited = ImGui::DragScalar("##val", dt, &v, 0.25f, pMin, pMax, fmt.c_str(), sFlags);
-                    int64_t edited64 = std::clamp<int64_t>(static_cast<int64_t>(v), min64, max64);
-                    trackContinuousScalar(gamedata::ParamValue::number(static_cast<double>(edited64)), edited, true);
-                    handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-
-                    ImGui::SameLine();
-                    ImGui::BeginDisabled(atMax);
-                    if (ImGui::Button("+##inc", ImVec2(frameH, frameH))) {
-                        int64_t next = (val64 < max64 - step64) ? (val64 + step64) : max64;
-                        next = std::clamp(next, min64, max64);
-                        commitDiscrete(gamedata::ParamValue::number(static_cast<double>(next)));
-                    }
-                    ImGui::EndDisabled();
-                    handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-                } else {
-                    ImGui::SetNextItemWidth(itemWidth);
-                    bool edited = runIntScalarWidget(dt, &v, pMin, pMax, hasBounded, sFlags);
-                    int64_t edited64 = std::clamp<int64_t>(static_cast<int64_t>(v), min64, max64);
-                    trackContinuousScalar(gamedata::ParamValue::number(static_cast<double>(edited64)), edited, true);
-                    handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
-                }
-            };
-
-            if (useS32) {
-                runTypedIntControl(int32_t{}, ImGuiDataType_S32);
-            } else {
-                runTypedIntControl(int64_t{}, ImGuiDataType_S64);
-            }
+            handleMathScalarResult(drawMathScalarWidget(m_paramMathSession, scfg));
             break;
         }
 
@@ -4686,6 +5209,23 @@ std::string FactoryNodeEditor::formatMetricValue(
     return out;
 }
 
+std::string FactoryNodeEditor::formatNodeMachineCountText(const Node& node) const {
+    std::string countStr = numfmt::formatNumber(node.machine_count, m_graph->getDisplayPrecision());
+    if (!node.machine_constraint_error.empty()) {
+        return countStr + " [!]";
+    }
+    if (node.machine_constraint >= 0.0) {
+        const ConstraintMode resolved = m_solver->getResolvedNodeConstraintMode(node.id);
+        const char tag = (resolved == ConstraintMode::LIMIT) ? 'L'
+                       : (resolved == ConstraintMode::PUSH)  ? 'P' : 'T';
+        if (m_solver->isNodeGoalBottlenecked(node.id)) {
+            return countStr + " [!" + tag + "]";
+        }
+        return countStr + " [" + tag + "]";
+    }
+    return countStr;
+}
+
 std::string FactoryNodeEditor::formatPinRateText(const Port& port) const {
     const double displayRate = m_graph->toResourceDisplayRate(port.resource_key, port.rate);
     const numfmt::DisplayPrecision precision = m_graph->getDisplayPrecision();
@@ -4696,6 +5236,9 @@ std::string FactoryNodeEditor::formatPinRateText(const Port& port) const {
         rateStr = numfmt::formatNumber(displayRate, precision);
     }
 
+    if (!port.constraint_expr_error.empty()) {
+        return rateStr + " [!]";
+    }
     const bool hasNumericConstraint = port.user_constraint >= 0.0;
     const bool hasUnratedPush = (port.user_constraint < 0.0 && port.constraint_mode == ConstraintMode::PUSH);
     if (hasNumericConstraint) {
@@ -4724,6 +5267,12 @@ std::string FactoryNodeEditor::buildPinTooltipText(
     if (hasExcess) {
         tip += "\nExcess: " + formatResourceValueWithUnit(*m_graph, resKey, port.excess_rate);
     }
+    if (!port.constraint_expr_error.empty()) {
+        tip += "\nINVALID FORMULA: " + port.constraint_expr_error;
+        if (!port.constraint_expr.empty()) {
+            tip += " (" + port.constraint_expr + ")";
+        }
+    }
     const bool hasNumericConstraint = port.user_constraint >= 0.0;
     const bool hasUnratedPush = (port.user_constraint < 0.0 && port.constraint_mode == ConstraintMode::PUSH);
     if (hasNumericConstraint || hasUnratedPush || port.constraint_mode != ConstraintMode::AUTO) {
@@ -4747,6 +5296,9 @@ std::string FactoryNodeEditor::buildPinTooltipText(
             tip += "\nMode: " + std::string(modeLabel);
         }
     }
+    if (port.constraint_expr_error.empty() && expr::isMathFormula(port.constraint_expr)) {
+        tip += "\nFormula: = " + port.constraint_expr;
+    }
     return tip;
 }
 
@@ -4765,6 +5317,32 @@ std::string FactoryNodeEditor::buildNodeTooltipText(
         tip += "\nMachine: " + node.machine_key;
     }
     tip += "\nMachines: " + numfmt::formatNumber(node.machine_count, m_graph->getDisplayPrecision());
+    if (node.muted) {
+        tip += "\nStatus: MUTED";
+    }
+    if (!node.machine_constraint_error.empty()) {
+        tip += "\nINVALID FORMULA (Machines): " + node.machine_constraint_error;
+        if (!node.machine_constraint_expr.empty()) {
+            tip += " (" + node.machine_constraint_expr + ")";
+        }
+    } else if (node.machine_constraint >= 0.0) {
+        const ConstraintMode resolved = m_solver->getResolvedNodeConstraintMode(node.id);
+        const char* modeLabel = constraintModeToString(resolved);
+        const std::string valStr = numfmt::formatNumber(node.machine_constraint, m_graph->getDisplayPrecision());
+        const double sat = m_solver->getNodeGoalSaturation(node.id);
+        if (sat >= 0.0) {
+            const bool bottlenecked = m_solver->isNodeGoalBottlenecked(node.id);
+            char satBuf[64];
+            snprintf(satBuf, sizeof(satBuf), " (%.1f%%%s)",
+                     sat * 100.0, bottlenecked ? " - Bottlenecked" : "");
+            tip += "\nMachine " + std::string(modeLabel) + ": " + valStr + satBuf;
+        } else {
+            tip += "\nMachine " + std::string(modeLabel) + ": " + valStr;
+        }
+        if (expr::isMathFormula(node.machine_constraint_expr)) {
+            tip += "\nMachine Formula: = " + node.machine_constraint_expr;
+        }
+    }
 
     gamedata::EvalStatus evalStatus = nodeEval ? nodeEval->status : gamedata::EvalStatus::OK;
     if (node.is_unresolved) {
@@ -4906,13 +5484,21 @@ void FactoryNodeEditor::drawGraphTotalsSection() {
             const std::string posLabel = formatSplitSignRowLabel(mdef->positive_label, "Consumed", "+");
             const std::string negLabel = formatSplitSignRowLabel(mdef->negative_label, "Generated", "-");
             ImGui::Indent(10.0f);
-            ImGui::Text("%s: %s", posLabel.c_str(), posStr.c_str());
-            ImGui::Text("%s: %s", negLabel.c_str(), negStr.c_str());
-            ImGui::Text("Net: %s", netStr.c_str());
+            ImGui::Text("%s: ", posLabel.c_str());
+            ImGui::SameLine(0.0f, 0.0f);
+            { ScopedFont mf(FontRegistry::resolveMathFont()); ImGui::TextUnformatted(posStr.c_str()); }
+            ImGui::Text("%s: ", negLabel.c_str());
+            ImGui::SameLine(0.0f, 0.0f);
+            { ScopedFont mf(FontRegistry::resolveMathFont()); ImGui::TextUnformatted(negStr.c_str()); }
+            ImGui::TextUnformatted("Net: ");
+            ImGui::SameLine(0.0f, 0.0f);
+            { ScopedFont mf(FontRegistry::resolveMathFont()); ImGui::TextUnformatted(netStr.c_str()); }
             ImGui::Unindent(10.0f);
         } else {
             std::string valStr = formatMetricValueString(*mdef, tot.value, *m_graph);
-            ImGui::Text("%s: %s", mLabel.c_str(), valStr.c_str());
+            ImGui::Text("%s: ", mLabel.c_str());
+            ImGui::SameLine(0.0f, 0.0f);
+            { ScopedFont mf(FontRegistry::resolveMathFont()); ImGui::TextUnformatted(valStr.c_str()); }
         }
 
         if (ImGui::IsItemHovered()) {
@@ -4950,7 +5536,114 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
         ImGui::TextDisabled("Machine: %s", node->machine_key.c_str());
     }
     const std::string countStr = numfmt::formatNumber(node->machine_count, m_graph->getDisplayPrecision());
-    ImGui::Text("Count: %s", countStr.c_str());
+    ImGui::TextUnformatted("Count:");
+    ImGui::SameLine();
+    {
+        ScopedFont mf(FontRegistry::resolveMathFont());
+        ImGui::TextUnformatted(countStr.c_str());
+    }
+    if (node->muted) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("[MUTED]");
+    }
+
+    bool mutedVal = node->muted;
+    if (ImGui::Checkbox("Muted (M)##node_muted", &mutedVal) && mutedVal != node->muted) {
+        executeCommand(std::make_unique<ToggleNodeMutedCommand>(node->id, node->muted, mutedVal));
+        node = m_graph->getNode(nodeId);
+        if (!node) {
+            ImGui::PopID();
+            return;
+        }
+        nodeEval = m_graph->getNodeEval(nodeId);
+        nodeMetrics = m_solver->getNodeMetrics(nodeId);
+    }
+
+    // Machine count constraint controls (Formula + Mode)
+    ImGui::TextUnformatted("Machine Constraint:");
+    {
+        MathInputConfig mcfg;
+        mcfg.label = "##inspector_machine_constraint";
+        mcfg.width = -FLT_MIN;
+        mcfg.stored_formula = node->machine_constraint_expr;
+        mcfg.edit_formula = node->machine_constraint_expr;
+        mcfg.display_value_text = (node->machine_constraint >= 0.0)
+            ? numfmt::formatNumber(node->machine_constraint, m_graph->getDisplayPrecision())
+            : std::string{};
+        mcfg.stored_error = node->machine_constraint_error;
+        mcfg.placeholder = "Unlimited";
+        mcfg.eval_options.allow_negative = false;
+        mcfg.display_precision = m_graph->getDisplayPrecision();
+        mcfg.allow_empty = true;
+        mcfg.show_inline_preview = true;
+
+        MathInputResult mres = drawMathInput(m_inspectorMachineMathSession, mcfg);
+        if (mres.hovered && !mres.tooltip_addition.empty()) {
+            ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
+        }
+        if (mres.committed && mres.valid && mres.current_text != node->machine_constraint_expr) {
+            executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                node->id, node->machine_constraint_expr, mres.current_text));
+            node = m_graph->getNode(nodeId);
+            if (!node) {
+                ImGui::PopID();
+                return;
+            }
+            nodeEval = m_graph->getNodeEval(nodeId);
+            nodeMetrics = m_solver->getNodeMetrics(nodeId);
+        }
+
+        const ConstraintMode resolvedMode = m_solver->getResolvedNodeConstraintMode(node->id);
+        std::string modePreview;
+        if (node->machine_constraint_mode == ConstraintMode::AUTO) {
+            modePreview = (resolvedMode != ConstraintMode::AUTO)
+                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                : "Auto";
+        } else {
+            modePreview = constraintModeToString(node->machine_constraint_mode);
+        }
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##inspector_machine_mode", modePreview.c_str())) {
+            const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
+                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                : "Auto";
+            auto modeItem = [&](const char* lbl, ConstraintMode mode, bool disabled) {
+                const bool sel = (node->machine_constraint_mode == mode);
+                ImGui::BeginDisabled(disabled);
+                if (ImGui::Selectable(lbl, sel) && !sel) {
+                    executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                        node->id, node->machine_constraint_expr, node->machine_constraint_expr,
+                        node->machine_constraint_mode, mode));
+                }
+                ImGui::EndDisabled();
+                if (disabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Push requires a numeric machine count (>= 0)");
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            };
+            modeItem(autoLbl.c_str(), ConstraintMode::AUTO, false);
+            modeItem("Limit (Cap)", ConstraintMode::LIMIT, false);
+            modeItem("Target (Pull)", ConstraintMode::TARGET, false);
+            modeItem("Push (Force Downstream)", ConstraintMode::PUSH, node->machine_constraint < 0.0);
+            ImGui::EndCombo();
+            node = m_graph->getNode(nodeId);
+            if (!node) {
+                ImGui::PopID();
+                return;
+            }
+        }
+        const double sat = m_solver->getNodeGoalSaturation(node->id);
+        if (sat >= 0.0) {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            if (m_solver->isNodeGoalBottlenecked(node->id)) {
+                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.2f, 1.0f),
+                                   "Saturation: %.1f%% (Bottlenecked)", sat * 100.0);
+            } else {
+                ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.35f, 1.0f),
+                                   "Saturation: %.1f%%", sat * 100.0);
+            }
+        }
+    }
 
     gamedata::EvalStatus evalStatus = nodeEval ? nodeEval->status : gamedata::EvalStatus::OK;
     if (node->is_unresolved) evalStatus = gamedata::EvalStatus::ERROR;
@@ -5007,7 +5700,9 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
                 }
             } else {
                 std::string valStr = formatMetricValueString(mdef, nm->value, *m_graph);
-                ImGui::Text("%s: %s", mLabel.c_str(), valStr.c_str());
+                ImGui::Text("%s: ", mLabel.c_str());
+                ImGui::SameLine(0.0f, 0.0f);
+                { ScopedFont mf(FontRegistry::resolveMathFont()); ImGui::TextUnformatted(valStr.c_str()); }
             }
         }
     }
@@ -5106,7 +5801,7 @@ void FactoryNodeEditor::drawProjectGlobalsSection() {
     }
 
     ImGui::Spacing();
-    ImGui::BeginDisabled(m_graph->getGlobals().empty());
+    ImGui::BeginDisabled(m_graph->getGlobals().empty() && m_graph->getGlobalExprs().empty());
     if (ImGui::SmallButton("Reset to Defaults##reset_globals")) {
         resetProjectGlobals();
     }
@@ -5121,6 +5816,8 @@ void FactoryNodeEditor::drawSidePanel(
     uint64_t nextSelId = (selectedNodeIds.size() == 1) ? selectedNodeIds[0] : static_cast<uint64_t>(-1);
     if (nextSelId != m_lastInspectedNodeId) {
         commitActiveParamEdit();
+        m_paramMathSession.clear();
+        m_inspectorMachineMathSession.clear();
         m_lastInspectedNodeId = nextSelId;
     }
 

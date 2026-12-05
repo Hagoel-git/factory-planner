@@ -6,6 +6,7 @@
 #include "core/expr/ExprEnv.h"
 #include "core/expr/ExprEvaluator.h"
 #include "core/expr/ExprValue.h"
+#include "core/expr/UserMathExpr.h"
 
 #include <cmath>
 #include <string>
@@ -1042,4 +1043,157 @@ TEST(ExprTypeAndContextTest, RecipePickerFilterContextAllowsRecipeGlobalsAndEnum
     EvalResult rLv = evaluate(enumPred.expr, eenv);
     ASSERT_TRUE(rLv.ok) << rLv.error;
     EXPECT_FALSE(rLv.value.asBool());
+}
+
+// ============================================================================
+// 6. Inline User Math Expressions (`evalUserMathExpr`, `ADD-4`)
+// ============================================================================
+
+TEST(UserMathExprTest, PrecedenceAssociativityUnaryAndBuiltins) {
+    auto expectOk = [](std::string_view exprStr, double expected, bool expectFormula = true,
+                       const UserMathOptions& opts = {}) {
+        UserMathEvalResult r = evalUserMathExpr(exprStr, opts);
+        ASSERT_TRUE(r.ok) << "expr='" << exprStr << "' error='" << r.error << "'";
+        EXPECT_NEAR(r.value, expected, 1e-9) << "expr='" << exprStr << "'";
+        EXPECT_EQ(r.is_formula, expectFormula) << "expr='" << exprStr << "'";
+    };
+
+    // Plain literals vs formulas
+    expectOk("120", 120.0, false);
+    expectOk("  0.5  ", 0.5, false);
+    expectOk("-3.25", -3.25, false);
+    expectOk(".5", 0.5, false);
+    expectOk("+12.5", 12.5, true);
+
+    // Arithmetic precedence & right-associative power
+    expectOk("2 + 3 * 4", 14.0);
+    expectOk("(2 + 3) * 4", 20.0);
+    expectOk("144 * 16", 2304.0);
+    expectOk("2^3^2", 512.0);
+    expectOk("-2^2", -4.0);
+    expectOk("(-2)^2", 4.0);
+    expectOk("10 % 3", 1.0);
+    expectOk(".5 + .25", 0.75);
+    expectOk("100 / 3", 100.0 / 3.0);
+
+    // Math built-in functions
+    expectOk("min(10, 3, 7)", 3.0);
+    expectOk("max(2, 9, 4)", 9.0);
+    expectOk("clamp(15, 0, 10)", 10.0);
+    expectOk("floor(2.9)", 2.0);
+    expectOk("ceil(2.1)", 3.0);
+    expectOk("round(2.6)", 3.0);
+    expectOk("abs(-4.5)", 4.5);
+    expectOk("sqrt(9)", 3.0);
+    expectOk("pow(2, 5)", 32.0);
+    expectOk("exp(0)", 1.0);
+    expectOk("ln(1)", 0.0);
+    expectOk("log(100, 10)", 2.0);
+}
+
+TEST(UserMathExprTest, SiSuffixExpansionAndValidation) {
+    const auto mwSpec = numfmt::parseSiUnit("MW");
+    ASSERT_TRUE(mwSpec.has_value());
+    UserMathOptions powerOpts;
+    powerOpts.si_unit = mwSpec;
+    powerOpts.allow_negative = false;
+
+    auto expectPower = [&](std::string_view text, double expectedMw) {
+        UserMathEvalResult r = evalUserMathExpr(text, powerOpts);
+        ASSERT_TRUE(r.ok) << "expr='" << text << "' err='" << r.error << "'";
+        EXPECT_NEAR(r.value, expectedMw, 1e-9) << "expr='" << text << "'";
+        EXPECT_TRUE(r.is_formula) << "expr='" << text << "'";
+    };
+
+    expectPower("500 kW", 0.5);
+    expectPower("2 * 512 kW", 1.024);
+    expectPower("1.5 GW / 3", 500.0);
+    expectPower("500 kW + 250 kW", 0.75);
+    expectPower("(1 + 0.5) GW", 1500.0);
+    expectPower("500k + 250k", 0.75);
+
+    const auto mjSpec = numfmt::parseSiUnit("MJ");
+    ASSERT_TRUE(mjSpec.has_value());
+    UserMathOptions energyOpts;
+    energyOpts.si_unit = mjSpec;
+    UserMathEvalResult energyRes = evalUserMathExpr("250 kJ * 4", energyOpts);
+    ASSERT_TRUE(energyRes.ok) << energyRes.error;
+    EXPECT_NEAR(energyRes.value, 1.0, 1e-9);
+
+    // Mismatched family or SI suffix without si_unit must fail
+    EXPECT_FALSE(evalUserMathExpr("500 kJ", powerOpts).ok);
+    EXPECT_FALSE(evalUserMathExpr("500 kW", UserMathOptions{}).ok);
+}
+
+TEST(UserMathExprTest, DecimalCommaHintAndStrictRejections) {
+    for (const char* commaExpr : {"1,5", "1,5 * 2", "(1,5 + 2)", "round(1,5)"}) {
+        UserMathEvalResult r = evalUserMathExpr(commaExpr);
+        EXPECT_FALSE(r.ok) << "expected failure for: " << commaExpr;
+        EXPECT_NE(r.error.find("use '.' for decimals"), std::string::npos)
+            << "expr='" << commaExpr << "' err='" << r.error << "'";
+    }
+
+    // Valid multi-arg function calls with commas still succeed
+    EXPECT_TRUE(evalUserMathExpr("min(1, 5)").ok);
+    EXPECT_TRUE(evalUserMathExpr("clamp(2, 0, 5)").ok);
+    EXPECT_TRUE(evalUserMathExpr("pow(2, 3)").ok);
+
+    // Entity references, booleans, comparisons, strings, non-finite values rejected
+    for (const char* bad : {
+             "", "   ", "global.speed", "param.clock", "recipe.time", "machine.speed",
+             "true", "false", "1 == 1", "1 < 2", "'abc'", "1 / 0", "sqrt(-1)", "10 ^ 400",
+             "nan", "inf"}) {
+        EXPECT_FALSE(evalUserMathExpr(bad).ok) << "expected failure for: " << bad;
+    }
+
+    // Negative / integer / bounds validation
+    UserMathOptions nonNeg;
+    nonNeg.allow_negative = false;
+    EXPECT_TRUE(evalUserMathExpr("0", nonNeg).ok);
+    EXPECT_FALSE(evalUserMathExpr("-1", nonNeg).ok);
+    EXPECT_FALSE(evalUserMathExpr("3 - 5", nonNeg).ok);
+
+    UserMathOptions intOpts;
+    intOpts.integer_mode = true;
+    UserMathEvalResult rIntOk = evalUserMathExpr("6 / 2", intOpts);
+    ASSERT_TRUE(rIntOk.ok);
+    EXPECT_DOUBLE_EQ(rIntOk.value, 3.0);
+    EXPECT_FALSE(evalUserMathExpr("5 / 2", intOpts).ok);
+
+    UserMathOptions boundedStrict;
+    boundedStrict.min_value = 10.0;
+    boundedStrict.max_value = 20.0;
+    boundedStrict.clamp_to_bounds = false;
+    EXPECT_FALSE(evalUserMathExpr("5", boundedStrict).ok);
+    EXPECT_FALSE(evalUserMathExpr("25", boundedStrict).ok);
+
+    UserMathOptions boundedClamp = boundedStrict;
+    boundedClamp.clamp_to_bounds = true;
+    UserMathEvalResult clamped = evalUserMathExpr("25", boundedClamp);
+    ASSERT_TRUE(clamped.ok);
+    EXPECT_DOUBLE_EQ(clamped.value, 20.0);
+}
+
+TEST(UserMathExprTest, HelpersFormatAndRewriteScaledExpr) {
+    EXPECT_FALSE(isMathFormula(""));
+    EXPECT_FALSE(isMathFormula("120"));
+    EXPECT_FALSE(isMathFormula(" -3.5 "));
+    EXPECT_TRUE(isMathFormula("144*16"));
+    EXPECT_TRUE(isMathFormula("100/3"));
+    EXPECT_TRUE(isMathFormula("500 kW"));
+    EXPECT_TRUE(isMathFormula("min(1, 2)"));
+
+    EXPECT_EQ(formatNumberAsFormula(-0.0), "0");
+    EXPECT_EQ(formatNumberAsFormula(120.0), "120");
+    EXPECT_EQ(formatNumberAsFormula(2.5), "2.5");
+    EXPECT_EQ(formatNumberAsFormula(3.0, true), "3");
+
+    // Rate-unit safety expression rewriting
+    EXPECT_EQ(rewriteScaledExpr("144*16", 60.0, 1.0), "(144*16)/60");
+    EXPECT_EQ(rewriteScaledExpr("144*16", 1.0, 60.0), "(144*16)*60");
+    EXPECT_EQ(rewriteScaledExpr("1", 1.0, 60.0), "60");
+    EXPECT_EQ(rewriteScaledExpr("120", 60.0, 3600.0), "7200");
+    EXPECT_EQ(rewriteScaledExpr("60", 60.0, 1.0), "1");
+    EXPECT_EQ(rewriteScaledExpr("100", 60.0, 1.0), "100/60");
+    EXPECT_EQ(rewriteScaledExpr("144*16", 60.0, 60.0), "144*16");
 }

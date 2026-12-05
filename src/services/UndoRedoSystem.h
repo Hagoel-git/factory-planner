@@ -177,10 +177,25 @@ public:
 
 class ChangeNodeParamCommand : public Command {
 private:
+    struct FormulaTag {};
+
     uint64_t nodeId;
     std::string paramId;
+    bool isFormulaEdit = false;
     std::optional<gamedata::ParamValue> oldValue;
     gamedata::ParamValue newValue;
+    std::optional<std::string> oldFormula;
+    std::optional<std::string> newFormula;
+
+    ChangeNodeParamCommand(FormulaTag, uint64_t nodeId, std::string paramId,
+                           std::optional<std::string> oldFormula,
+                           std::optional<std::string> newFormula)
+        : nodeId(nodeId),
+          paramId(std::move(paramId)),
+          isFormulaEdit(true),
+          oldFormula(std::move(oldFormula)),
+          newFormula(std::move(newFormula)) {
+    }
 public:
     ChangeNodeParamCommand(uint64_t nodeId, std::string paramId,
                            std::optional<gamedata::ParamValue> oldValue,
@@ -200,6 +215,15 @@ public:
           newValue(std::move(newValue)) {
     }
 
+    static std::unique_ptr<ChangeNodeParamCommand> forFormula(
+        uint64_t nodeId, std::string paramId,
+        std::optional<std::string> oldFormula,
+        std::optional<std::string> newFormula) {
+        return std::unique_ptr<ChangeNodeParamCommand>(
+            new ChangeNodeParamCommand(FormulaTag{}, nodeId, std::move(paramId),
+                                       std::move(oldFormula), std::move(newFormula)));
+    }
+
     void execute(FactoryGraph& graph) override;
     void undo(FactoryGraph& graph) override;
     CommandFlags getFlags() const override { return CommandFlags{true, false}; }
@@ -211,8 +235,13 @@ public:
 class SetPortConstraintCommand : public Command {
 private:
     uint64_t portId;
-    double oldConstraint;
-    double newConstraint;
+    bool isFormulaEdit = false;
+    double oldConstraint = -1.0;
+    double newConstraint = -1.0;
+    std::string oldExpr;
+    gamedata::RateUnit oldUnit = gamedata::RateUnit::PerSecond;
+    std::string newExpr;
+    gamedata::RateUnit newUnit = gamedata::RateUnit::PerSecond;
     bool hasModeChange = false;
     ConstraintMode oldMode = ConstraintMode::AUTO;
     ConstraintMode newMode = ConstraintMode::AUTO;
@@ -229,10 +258,38 @@ public:
           oldMode(oldMode),
           newMode(newMode) {
     }
+    SetPortConstraintCommand(uint64_t portId,
+                             std::string oldExpr, gamedata::RateUnit oldUnit,
+                             std::string newExpr, gamedata::RateUnit newUnit)
+        : portId(portId),
+          isFormulaEdit(true),
+          oldExpr(std::move(oldExpr)),
+          oldUnit(oldUnit),
+          newExpr(std::move(newExpr)),
+          newUnit(newUnit) {
+    }
+    SetPortConstraintCommand(uint64_t portId,
+                             std::string oldExpr, gamedata::RateUnit oldUnit,
+                             std::string newExpr, gamedata::RateUnit newUnit,
+                             ConstraintMode oldMode, ConstraintMode newMode)
+        : portId(portId),
+          isFormulaEdit(true),
+          oldExpr(std::move(oldExpr)),
+          oldUnit(oldUnit),
+          newExpr(std::move(newExpr)),
+          newUnit(newUnit),
+          hasModeChange(true),
+          oldMode(oldMode),
+          newMode(newMode) {
+    }
     void execute(FactoryGraph& graph) override;
     void undo(FactoryGraph& graph) override;
     CommandFlags getFlags() const override { return CommandFlags{true, false}; }
     std::string getDescription() const override {
+        if (isFormulaEdit) {
+            return "Set Port Constraint: Port ID " + std::to_string(portId) +
+                   " from '" + oldExpr + "' to '" + newExpr + "'";
+        }
         return "Set Port Constraint: Port ID " + std::to_string(portId) +
                " from " + std::to_string(oldConstraint) + " to " + std::to_string(newConstraint);
     }
@@ -253,6 +310,53 @@ public:
     std::string getDescription() const override {
         return "Set Port Constraint Mode: Port ID " + std::to_string(portId) + " from " +
                constraintModeToString(oldMode) + " to " + constraintModeToString(newMode);
+    }
+};
+
+class SetNodeMachineConstraintCommand : public Command {
+private:
+    uint64_t nodeId;
+    std::string oldExpr;
+    std::string newExpr;
+    bool hasModeChange = false;
+    ConstraintMode oldMode = ConstraintMode::AUTO;
+    ConstraintMode newMode = ConstraintMode::AUTO;
+public:
+    SetNodeMachineConstraintCommand(uint64_t nodeId, std::string oldExpr, std::string newExpr)
+        : nodeId(nodeId), oldExpr(std::move(oldExpr)), newExpr(std::move(newExpr)) {
+    }
+    SetNodeMachineConstraintCommand(uint64_t nodeId, std::string oldExpr, std::string newExpr,
+                                    ConstraintMode oldMode, ConstraintMode newMode)
+        : nodeId(nodeId),
+          oldExpr(std::move(oldExpr)),
+          newExpr(std::move(newExpr)),
+          hasModeChange(true),
+          oldMode(oldMode),
+          newMode(newMode) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, false}; }
+    std::string getDescription() const override {
+        return "Set Machine Constraint: Node ID " + std::to_string(nodeId) +
+               " from '" + oldExpr + "' to '" + newExpr + "'";
+    }
+};
+
+class ToggleNodeMutedCommand : public Command {
+private:
+    uint64_t nodeId;
+    bool oldMuted;
+    bool newMuted;
+public:
+    ToggleNodeMutedCommand(uint64_t nodeId, bool oldMuted, bool newMuted)
+        : nodeId(nodeId), oldMuted(oldMuted), newMuted(newMuted) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, false}; }
+    std::string getDescription() const override {
+        return std::string(newMuted ? "Mute" : "Unmute") + " Node ID " + std::to_string(nodeId);
     }
 };
 
@@ -328,17 +432,35 @@ public:
 class SetGlobalParamCommand : public Command {
 private:
     struct ClearTag {};
+    struct FormulaTag {};
 
     std::string paramId;
+    bool isFormulaEdit = false;
     std::optional<gamedata::ParamValue> oldValue;
     std::optional<gamedata::ParamValue> newValue;
+    std::optional<std::string> oldFormula;
+    std::optional<std::string> newFormula;
 
     SetGlobalParamCommand(ClearTag,
                           std::string paramId,
-                          std::optional<gamedata::ParamValue> oldValue)
+                          std::optional<gamedata::ParamValue> oldValue,
+                          std::optional<std::string> oldFormula)
         : paramId(std::move(paramId)),
+          isFormulaEdit(oldFormula.has_value()),
           oldValue(std::move(oldValue)),
-          newValue(std::nullopt) {
+          newValue(std::nullopt),
+          oldFormula(std::move(oldFormula)),
+          newFormula(std::nullopt) {
+    }
+
+    SetGlobalParamCommand(FormulaTag,
+                          std::string paramId,
+                          std::optional<std::string> oldFormula,
+                          std::optional<std::string> newFormula)
+        : paramId(std::move(paramId)),
+          isFormulaEdit(true),
+          oldFormula(std::move(oldFormula)),
+          newFormula(std::move(newFormula)) {
     }
 public:
     SetGlobalParamCommand(std::string paramId,
@@ -357,18 +479,30 @@ public:
           newValue(std::move(newValue)) {
     }
 
+    static std::unique_ptr<SetGlobalParamCommand> forFormula(
+        std::string paramId,
+        std::optional<std::string> oldFormula,
+        std::optional<std::string> newFormula) {
+        return std::unique_ptr<SetGlobalParamCommand>(
+            new SetGlobalParamCommand(FormulaTag{}, std::move(paramId),
+                                      std::move(oldFormula), std::move(newFormula)));
+    }
+
     static std::unique_ptr<SetGlobalParamCommand> createClear(
         std::string paramId,
-        std::optional<gamedata::ParamValue> oldValue) {
+        std::optional<gamedata::ParamValue> oldValue,
+        std::optional<std::string> oldFormula = std::nullopt) {
         return std::unique_ptr<SetGlobalParamCommand>(
-            new SetGlobalParamCommand(ClearTag{}, std::move(paramId), std::move(oldValue)));
+            new SetGlobalParamCommand(ClearTag{}, std::move(paramId),
+                                      std::move(oldValue), std::move(oldFormula)));
     }
 
     void execute(FactoryGraph& graph) override;
     void undo(FactoryGraph& graph) override;
     CommandFlags getFlags() const override { return CommandFlags{true, false}; }
     std::string getDescription() const override {
-        return newValue.has_value()
+        const bool isSetting = isFormulaEdit ? newFormula.has_value() : newValue.has_value();
+        return isSetting
             ? ("Set Global Parameter '" + paramId + "'")
             : ("Reset Global Parameter '" + paramId + "'");
     }

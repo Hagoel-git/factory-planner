@@ -91,6 +91,7 @@ target_link_libraries(imgui_node_editor PUBLIC imgui)
 # ---- Headless core_gamedata static lib (no ImGui, GLFW, GL, NFD, or OR-Tools) ----
 set(CORE_GAMEDATA_SRC
         src/common/FilesystemUtils.h
+        src/common/NumberFormat.h
         src/common/StringUtils.h
 
         src/core/expr/ExprValue.h
@@ -102,6 +103,8 @@ set(CORE_GAMEDATA_SRC
         src/core/expr/ExprCompiler.cpp
         src/core/expr/ExprEvaluator.h
         src/core/expr/ExprEvaluator.cpp
+        src/core/expr/UserMathExpr.h
+        src/core/expr/UserMathExpr.cpp
 
         src/core/data/GameData.h
         src/core/data/GameDataV4.h
@@ -224,6 +227,8 @@ set(FACTORY_PLANNER_LIB_SRC
 
         src/editor/factory_planner/FactoryNodeEditor.h
         src/editor/factory_planner/FactoryNodeEditor.cpp
+        src/editor/widgets/MathInput.h
+        src/editor/widgets/MathInput.cpp
 
         src/services/ProjectIo.cpp
         src/services/ProjectIo.h
@@ -241,6 +246,8 @@ set(FACTORY_PLANNER_LIB_SRC
         src/common/TextureUtils.cpp
         src/services/TextureManager.h
         src/services/TextureManager.cpp
+        src/services/FontRegistry.h
+        src/services/FontRegistry.cpp
         src/services/IconSourceResolver.h
         src/services/IconSourceResolver.cpp
         src/services/IconLoader.h

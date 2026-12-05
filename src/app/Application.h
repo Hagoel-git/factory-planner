@@ -136,6 +136,8 @@ private:
 
     void selectAllActiveEditor();
 
+    void toggleMuteActiveEditor();
+
     void showFlowActiveEditor();
 
     void fitViewActiveEditor();

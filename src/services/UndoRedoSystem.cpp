@@ -199,21 +199,39 @@ void RemoveConnectionCommand::undo(FactoryGraph& graph) {
 }
 
 void ChangeNodeParamCommand::execute(FactoryGraph& graph) {
+    if (isFormulaEdit) {
+        graph.setNodeParamExpr(nodeId, paramId, newFormula);
+        return;
+    }
     graph.setNodeParam(nodeId, paramId, newValue);
 }
 
 void ChangeNodeParamCommand::undo(FactoryGraph& graph) {
+    if (isFormulaEdit) {
+        graph.setNodeParamExpr(nodeId, paramId, oldFormula);
+        return;
+    }
     if (oldValue.has_value()) {
         graph.setNodeParam(nodeId, paramId, *oldValue);
     } else {
         if (Node* node = graph.getNode(nodeId)) {
             node->params.erase(paramId);
+            node->param_exprs.erase(paramId);
+            node->param_expr_errors.erase(paramId);
             graph.evaluateNode(nodeId);
         }
     }
 }
 
 void SetPortConstraintCommand::execute(FactoryGraph& graph) {
+    if (isFormulaEdit) {
+        if (hasModeChange) {
+            graph.setPortConstraintExpr(portId, newExpr, newUnit, newMode);
+        } else {
+            graph.setPortConstraintExpr(portId, newExpr, newUnit);
+        }
+        return;
+    }
     if (hasModeChange) {
         graph.setPortConstraint(portId, newConstraint, newMode);
     } else {
@@ -222,6 +240,14 @@ void SetPortConstraintCommand::execute(FactoryGraph& graph) {
 }
 
 void SetPortConstraintCommand::undo(FactoryGraph& graph) {
+    if (isFormulaEdit) {
+        if (hasModeChange) {
+            graph.setPortConstraintExpr(portId, oldExpr, oldUnit, oldMode);
+        } else {
+            graph.setPortConstraintExpr(portId, oldExpr, oldUnit);
+        }
+        return;
+    }
     if (hasModeChange) {
         graph.setPortConstraint(portId, oldConstraint, oldMode);
     } else {
@@ -235,6 +261,30 @@ void SetPortConstraintModeCommand::execute(FactoryGraph& graph) {
 
 void SetPortConstraintModeCommand::undo(FactoryGraph& graph) {
     graph.setPortConstraintMode(portId, oldMode);
+}
+
+void SetNodeMachineConstraintCommand::execute(FactoryGraph& graph) {
+    if (hasModeChange) {
+        graph.setNodeMachineConstraintExpr(nodeId, newExpr, newMode);
+    } else {
+        graph.setNodeMachineConstraintExpr(nodeId, newExpr);
+    }
+}
+
+void SetNodeMachineConstraintCommand::undo(FactoryGraph& graph) {
+    if (hasModeChange) {
+        graph.setNodeMachineConstraintExpr(nodeId, oldExpr, oldMode);
+    } else {
+        graph.setNodeMachineConstraintExpr(nodeId, oldExpr);
+    }
+}
+
+void ToggleNodeMutedCommand::execute(FactoryGraph& graph) {
+    graph.setNodeMuted(nodeId, newMuted);
+}
+
+void ToggleNodeMutedCommand::undo(FactoryGraph& graph) {
+    graph.setNodeMuted(nodeId, oldMuted);
 }
 
 void MoveNodeCommand::execute(FactoryGraph& graph) {
@@ -295,7 +345,22 @@ void PasteCommand::execute(FactoryGraph& graph) {
                     graph.changeMachine(newId, node.machine_key);
                 }
                 for (const auto& [paramId, paramVal] : node.params) {
-                    graph.setNodeParam(newId, paramId, paramVal);
+                    if (node.param_exprs.find(paramId) == node.param_exprs.end()) {
+                        graph.setNodeParam(newId, paramId, paramVal);
+                    }
+                }
+                for (const auto& [paramId, paramExpr] : node.param_exprs) {
+                    graph.setNodeParamExpr(newId, paramId, paramExpr);
+                }
+                if (!node.machine_constraint_expr.empty()) {
+                    graph.setNodeMachineConstraintExpr(newId, node.machine_constraint_expr, node.machine_constraint_mode);
+                } else if (node.machine_constraint >= 0.0 && std::isfinite(node.machine_constraint)) {
+                    graph.setNodeMachineConstraint(newId, node.machine_constraint, node.machine_constraint_mode);
+                } else if (node.machine_constraint_mode != ConstraintMode::AUTO) {
+                    graph.setNodeMachineConstraintMode(newId, node.machine_constraint_mode);
+                }
+                if (node.muted) {
+                    graph.setNodeMuted(newId, true);
                 }
                 graph.setNodePosition(newId, newPos);
 
@@ -333,6 +398,9 @@ void PasteCommand::execute(FactoryGraph& graph) {
                         if (matchedNewPort) {
                             oldToNewPortMap[oldPortId] = matchedNewPort->id;
                             if (oldPortIt != copy_buffer.ports.end()) {
+                                matchedNewPort->constraint_expr = oldPortIt->second.constraint_expr;
+                                matchedNewPort->constraint_expr_unit = oldPortIt->second.constraint_expr_unit;
+                                matchedNewPort->constraint_expr_error = oldPortIt->second.constraint_expr_error;
                                 matchedNewPort->user_constraint = oldPortIt->second.user_constraint;
                                 matchedNewPort->constraint_mode = oldPortIt->second.constraint_mode;
                             }
@@ -478,8 +546,15 @@ void restoreNodeSnapshot(FactoryGraph& graph, uint64_t nodeId,
     node->machine_key = beforeNode.machine_key;
     node->selected_recipe_key = beforeNode.selected_recipe_key;
     node->params = beforeNode.params;
+    node->param_exprs = beforeNode.param_exprs;
+    node->param_expr_errors = beforeNode.param_expr_errors;
     node->unresolved_params = beforeNode.unresolved_params;
     node->invalid_param_raw = beforeNode.invalid_param_raw;
+    node->machine_constraint_expr = beforeNode.machine_constraint_expr;
+    node->machine_constraint = beforeNode.machine_constraint;
+    node->machine_constraint_error = beforeNode.machine_constraint_error;
+    node->machine_constraint_mode = beforeNode.machine_constraint_mode;
+    node->muted = beforeNode.muted;
     node->is_unresolved = beforeNode.is_unresolved;
     node->unresolved_json = beforeNode.unresolved_json;
     node->input_ports = beforeNode.input_ports;
@@ -588,6 +663,14 @@ void ChangeRecipeCommand::undo(FactoryGraph& graph) {
 }
 
 void SetGlobalParamCommand::execute(FactoryGraph& graph) {
+    if (isFormulaEdit) {
+        if (newFormula.has_value()) {
+            graph.setGlobalParamExpr(paramId, newFormula);
+        } else {
+            graph.clearGlobalParam(paramId);
+        }
+        return;
+    }
     if (newValue.has_value()) {
         graph.setGlobalParam(paramId, *newValue);
     } else {
@@ -596,6 +679,14 @@ void SetGlobalParamCommand::execute(FactoryGraph& graph) {
 }
 
 void SetGlobalParamCommand::undo(FactoryGraph& graph) {
+    if (isFormulaEdit) {
+        if (oldFormula.has_value()) {
+            graph.setGlobalParamExpr(paramId, oldFormula);
+        } else {
+            graph.clearGlobalParam(paramId);
+        }
+        return;
+    }
     if (oldValue.has_value()) {
         graph.setGlobalParam(paramId, *oldValue);
     } else {

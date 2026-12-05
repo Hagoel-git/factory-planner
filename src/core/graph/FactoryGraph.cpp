@@ -337,6 +337,8 @@ void FactoryGraph::clear() {
     m_connectionsByPort.clear();
     m_preferredMachines.clear();
     m_globals.clear();
+    m_globalExprs.clear();
+    m_globalExprErrors.clear();
     m_unresolvedGlobals = nlohmann::json::object();
     m_invalidGlobalRaw = nlohmann::json::object();
     refreshResolvedGlobals();
@@ -388,6 +390,10 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
         *m_gameData, node->machine_key, node->selected_recipe_key,
         node->params, m_resolvedGlobals, node->name);
 
+    if (!node->machine_constraint_expr.empty()) {
+        recomputeNodeMachineConstraintCache(*node);
+    }
+
     if (!node->invalid_param_raw.empty()) {
         if (eval.status == gamedata::EvalStatus::OK) {
             eval.status = gamedata::EvalStatus::WARNING;
@@ -399,6 +405,36 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
                 "parameters/" + it.key()
             });
         }
+    }
+
+    if (!node->param_expr_errors.empty()) {
+        if (eval.status == gamedata::EvalStatus::OK) {
+            eval.status = gamedata::EvalStatus::WARNING;
+        }
+        std::vector<std::string> errKeys;
+        errKeys.reserve(node->param_expr_errors.size());
+        for (const auto& [k, _] : node->param_expr_errors) errKeys.push_back(k);
+        std::sort(errKeys.begin(), errKeys.end());
+        for (const std::string& k : errKeys) {
+            const std::string exprStr = node->param_exprs.contains(k) ? node->param_exprs.at(k) : "";
+            eval.messages.push_back(gamedata::EvalMessage{
+                gamedata::EvalStatus::WARNING,
+                "INVALID FORMULA on parameter '" + k + "' ('" + exprStr + "'): " + node->param_expr_errors.at(k),
+                "parameters/" + k
+            });
+        }
+    }
+
+    if (!node->machine_constraint_error.empty()) {
+        if (eval.status == gamedata::EvalStatus::OK) {
+            eval.status = gamedata::EvalStatus::WARNING;
+        }
+        eval.messages.push_back(gamedata::EvalMessage{
+            gamedata::EvalStatus::WARNING,
+            "INVALID FORMULA on machine constraint ('" + node->machine_constraint_expr + "'): " +
+                node->machine_constraint_error,
+            "machine_constraint"
+        });
     }
 
     std::unordered_map<std::string, const gamedata::EvaluatedPort*> evalPortBySlot;
@@ -413,6 +449,9 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
             if (p->is_unresolved) {
                 p->active = false;
                 p->amount_per_craft = 0.0;
+                if (!p->constraint_expr.empty()) {
+                    recomputePortConstraintCache(*p);
+                }
                 continue;
             }
             auto it = evalPortBySlot.find(p->slot_key);
@@ -427,6 +466,20 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
             } else {
                 p->active = false;
                 p->amount_per_craft = 0.0;
+            }
+            if (!p->constraint_expr.empty()) {
+                recomputePortConstraintCache(*p);
+            }
+            if (!p->constraint_expr_error.empty()) {
+                if (eval.status == gamedata::EvalStatus::OK) {
+                    eval.status = gamedata::EvalStatus::WARNING;
+                }
+                eval.messages.push_back(gamedata::EvalMessage{
+                    gamedata::EvalStatus::WARNING,
+                    "INVALID FORMULA on port '" + p->slot_key + "' constraint ('" +
+                        p->constraint_expr + "'): " + p->constraint_expr_error,
+                    "ports/" + p->slot_key
+                });
             }
         }
     };
@@ -455,7 +508,13 @@ void FactoryGraph::updateWireStates() {
             conn.state = WireState::INVALID;
             continue;
         }
-        if (!fromPort->active || !toPort->active) {
+        const Node* fromNode = getNode(fromPort->node_id);
+        const Node* toNode = getNode(toPort->node_id);
+        if (!fromNode || !toNode) {
+            conn.state = WireState::INVALID;
+            continue;
+        }
+        if (fromNode->muted || toNode->muted || !fromPort->active || !toPort->active) {
             conn.state = WireState::INACTIVE;
             continue;
         }
@@ -489,14 +548,71 @@ bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, c
     if (std::find(profile->params.begin(), profile->params.end(), param_id) == profile->params.end()) {
         return false;
     }
-    if (m_gameData->findParameter(param_id) == nullptr) {
+    const gamedata::ParameterDef* pdef = m_gameData->findParameter(param_id);
+    if (pdef == nullptr) {
         return false;
     }
 
     node->params[param_id] = value;
+    if ((pdef->type == gamedata::ParameterType::Number || pdef->type == gamedata::ParameterType::Int) &&
+        value.isNumber() && std::isfinite(value.asNumber())) {
+        node->param_exprs[param_id] =
+            expr::formatNumberAsFormula(value.asNumber(), pdef->type == gamedata::ParameterType::Int);
+        node->param_expr_errors.erase(param_id);
+    }
     if (node->invalid_param_raw.is_object() && node->invalid_param_raw.contains(param_id)) {
         node->invalid_param_raw.erase(param_id);
     }
+    evaluateNode(node_id);
+    return true;
+}
+
+bool FactoryGraph::setNodeParamExpr(uint64_t node_id, const std::string& param_id,
+                                    const std::optional<std::string>& exprOpt) {
+    Node* node = getNode(node_id);
+    if (!node || node->is_unresolved) {
+        return false;
+    }
+
+    const gamedata::Machine* machine = m_gameData->findMachine(node->machine_key);
+    const gamedata::Profile* profile =
+        machine ? m_gameData->findProfile(machine->profile) : m_gameData->findProfile("default");
+    if (!profile) {
+        return false;
+    }
+    if (std::find(profile->params.begin(), profile->params.end(), param_id) == profile->params.end()) {
+        return false;
+    }
+    const gamedata::ParameterDef* pdef = m_gameData->findParameter(param_id);
+    if (pdef == nullptr ||
+        (pdef->type != gamedata::ParameterType::Number && pdef->type != gamedata::ParameterType::Int)) {
+        return false;
+    }
+
+    if (node->invalid_param_raw.is_object() && node->invalid_param_raw.contains(param_id)) {
+        node->invalid_param_raw.erase(param_id);
+    }
+
+    if (!exprOpt.has_value() || expr::trimMathExpr(*exprOpt).empty()) {
+        node->param_exprs.erase(param_id);
+        node->param_expr_errors.erase(param_id);
+        node->params.erase(param_id);
+        evaluateNode(node_id);
+        return true;
+    }
+
+    const std::string trimmed = expr::trimMathExpr(*exprOpt);
+    node->param_exprs[param_id] = trimmed;
+
+    const expr::UserMathEvalResult res = expr::evalUserMathExpr(trimmed);
+    if (res.ok) {
+        node->param_expr_errors.erase(param_id);
+        node->params[param_id] = gamedata::ParamValue::number(res.value);
+    } else {
+        node->param_expr_errors[param_id] = res.error;
+        node->params.erase(param_id);
+    }
+
     evaluateNode(node_id);
     return true;
 }
@@ -517,15 +633,73 @@ std::optional<gamedata::ParamValue> FactoryGraph::getNodeParam(uint64_t node_id,
     return std::nullopt;
 }
 
+std::optional<std::string> FactoryGraph::getNodeParamExpr(uint64_t node_id, const std::string& param_id) const {
+    const Node* node = getNode(node_id);
+    if (!node) return std::nullopt;
+    if (auto it = node->param_exprs.find(param_id); it != node->param_exprs.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+std::string FactoryGraph::getNodeParamExprError(uint64_t node_id, const std::string& param_id) const {
+    const Node* node = getNode(node_id);
+    if (!node) return {};
+    if (auto it = node->param_expr_errors.find(param_id); it != node->param_expr_errors.end()) {
+        return it->second;
+    }
+    return {};
+}
+
 bool FactoryGraph::setGlobalParam(const std::string& id, const gamedata::ParamValue& value) {
     const gamedata::ParameterDef* def = m_gameData->findGlobal(id);
     if (!def) {
         return false;
     }
     m_globals[id] = value;
+    if ((def->type == gamedata::ParameterType::Number || def->type == gamedata::ParameterType::Int) &&
+        value.isNumber() && std::isfinite(value.asNumber())) {
+        m_globalExprs[id] =
+            expr::formatNumberAsFormula(value.asNumber(), def->type == gamedata::ParameterType::Int);
+        m_globalExprErrors.erase(id);
+    }
     if (m_invalidGlobalRaw.is_object() && m_invalidGlobalRaw.contains(id)) {
         m_invalidGlobalRaw.erase(id);
     }
+    m_visibilityDirty = true;
+    ++m_globalsRevision;
+    evaluateAllNodes();
+    return true;
+}
+
+bool FactoryGraph::setGlobalParamExpr(const std::string& id, const std::optional<std::string>& exprOpt) {
+    const gamedata::ParameterDef* def = m_gameData->findGlobal(id);
+    if (!def ||
+        (def->type != gamedata::ParameterType::Number && def->type != gamedata::ParameterType::Int)) {
+        return false;
+    }
+
+    if (m_invalidGlobalRaw.is_object() && m_invalidGlobalRaw.contains(id)) {
+        m_invalidGlobalRaw.erase(id);
+    }
+
+    if (!exprOpt.has_value() || expr::trimMathExpr(*exprOpt).empty()) {
+        m_globalExprs.erase(id);
+        m_globalExprErrors.erase(id);
+        m_globals.erase(id);
+    } else {
+        const std::string trimmed = expr::trimMathExpr(*exprOpt);
+        m_globalExprs[id] = trimmed;
+        const expr::UserMathEvalResult res = expr::evalUserMathExpr(trimmed);
+        if (res.ok) {
+            m_globalExprErrors.erase(id);
+            m_globals[id] = gamedata::ParamValue::number(res.value);
+        } else {
+            m_globalExprErrors[id] = res.error;
+            m_globals.erase(id);
+        }
+    }
+
     m_visibilityDirty = true;
     ++m_globalsRevision;
     evaluateAllNodes();
@@ -538,6 +712,12 @@ bool FactoryGraph::clearGlobalParam(const std::string& id) {
         return false;
     }
     bool changed = m_globals.erase(id) > 0;
+    if (m_globalExprs.erase(id) > 0) {
+        changed = true;
+    }
+    if (m_globalExprErrors.erase(id) > 0) {
+        changed = true;
+    }
     if (m_invalidGlobalRaw.is_object() && m_invalidGlobalRaw.erase(id) > 0) {
         changed = true;
     }
@@ -547,6 +727,20 @@ bool FactoryGraph::clearGlobalParam(const std::string& id) {
         evaluateAllNodes();
     }
     return true;
+}
+
+std::optional<std::string> FactoryGraph::getGlobalParamExpr(const std::string& id) const {
+    if (auto it = m_globalExprs.find(id); it != m_globalExprs.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+std::string FactoryGraph::getGlobalParamExprError(const std::string& id) const {
+    if (auto it = m_globalExprErrors.find(id); it != m_globalExprErrors.end()) {
+        return it->second;
+    }
+    return {};
 }
 
 const gamedata::EntityVisibility& FactoryGraph::getEntityVisibility() const {
@@ -571,7 +765,64 @@ void FactoryGraph::refreshResolvedGlobals() {
             invalidRawGlobalIds.insert(it.key());
         }
     }
+    for (const auto& [gid, _] : m_globalExprErrors) {
+        invalidRawGlobalIds.insert(gid);
+    }
     m_resolvedGlobals = gamedata::resolveProjectGlobals(*m_gameData, m_globals, invalidRawGlobalIds);
+    for (const auto& [gid, err] : m_globalExprErrors) {
+        const std::string exprStr = m_globalExprs.contains(gid) ? m_globalExprs.at(gid) : "";
+        auto& msgs = m_resolvedGlobals.messages_by_global[gid];
+        msgs.clear();
+        msgs.push_back(gamedata::EvalMessage{
+            gamedata::EvalStatus::WARNING,
+            "INVALID FORMULA on global '" + gid + "' ('" + exprStr + "'): " + err,
+            "globals/" + gid
+        });
+        if (m_resolvedGlobals.status_by_global[gid] == gamedata::EvalStatus::OK) {
+            m_resolvedGlobals.status_by_global[gid] = gamedata::EvalStatus::WARNING;
+        }
+    }
+}
+
+void FactoryGraph::recomputePortConstraintCache(Port& port) const {
+    const std::string trimmed = expr::trimMathExpr(port.constraint_expr);
+    if (trimmed.empty()) {
+        port.constraint_expr.clear();
+        port.constraint_expr_error.clear();
+        port.user_constraint = -1.0;
+        return;
+    }
+    expr::UserMathOptions opts;
+    opts.allow_negative = false;
+    opts.si_unit = resourceSiUnitSpec(port.resource_key);
+    const expr::UserMathEvalResult res = expr::evalUserMathExpr(trimmed, opts);
+    if (res.ok) {
+        port.constraint_expr_error.clear();
+        port.user_constraint = fromResourceDisplayRateInUnit(port.resource_key, res.value, port.constraint_expr_unit);
+    } else {
+        port.constraint_expr_error = res.error;
+        port.user_constraint = -1.0;
+    }
+}
+
+void FactoryGraph::recomputeNodeMachineConstraintCache(Node& node) const {
+    const std::string trimmed = expr::trimMathExpr(node.machine_constraint_expr);
+    if (trimmed.empty()) {
+        node.machine_constraint_expr.clear();
+        node.machine_constraint_error.clear();
+        node.machine_constraint = -1.0;
+        return;
+    }
+    expr::UserMathOptions opts;
+    opts.allow_negative = false;
+    const expr::UserMathEvalResult res = expr::evalUserMathExpr(trimmed, opts);
+    if (res.ok) {
+        node.machine_constraint_error.clear();
+        node.machine_constraint = res.value;
+    } else {
+        node.machine_constraint_error = res.error;
+        node.machine_constraint = -1.0;
+    }
 }
 
 std::optional<gamedata::ParamValue> FactoryGraph::getGlobalParam(const std::string& id) const {
@@ -591,8 +842,24 @@ void FactoryGraph::migrateNodeParams(Node& node, const std::string& /*oldMachine
                                      const std::string& newMachineKey,
                                      const std::string& newRecipeKey) const {
     auto defaults = gamedata::resolveInitialNodeParams(*m_gameData, newMachineKey, newRecipeKey, &m_resolvedGlobals);
-    if (oldRecipeKey.empty() && node.params.empty() && node.invalid_param_raw.empty()) {
+    auto makeDefaultExprIfNumeric = [&](const std::string& pid, const gamedata::ParamValue& pv,
+                                        std::unordered_map<std::string, std::string>& targetExprs) {
+        const gamedata::ParameterDef* pdef = m_gameData->findParameter(pid);
+        if (pdef &&
+            (pdef->type == gamedata::ParameterType::Number || pdef->type == gamedata::ParameterType::Int) &&
+            pv.isNumber() && std::isfinite(pv.asNumber())) {
+            targetExprs[pid] = expr::formatNumberAsFormula(
+                pv.asNumber(), pdef->type == gamedata::ParameterType::Int);
+        }
+    };
+
+    if (oldRecipeKey.empty() && node.params.empty() && node.param_exprs.empty() && node.invalid_param_raw.empty()) {
         node.params = std::move(defaults);
+        node.param_exprs.clear();
+        node.param_expr_errors.clear();
+        for (const auto& [pid, pv] : node.params) {
+            makeDefaultExprIfNumeric(pid, pv, node.param_exprs);
+        }
         return;
     }
 
@@ -601,17 +868,29 @@ void FactoryGraph::migrateNodeParams(Node& node, const std::string& /*oldMachine
         newMachine ? m_gameData->findProfile(newMachine->profile) : m_gameData->findProfile("default");
 
     std::unordered_map<std::string, gamedata::ParamValue> migrated;
+    std::unordered_map<std::string, std::string> migratedExprs;
+    std::unordered_map<std::string, std::string> migratedExprErrors;
     nlohmann::json prunedInvalidRaw = nlohmann::json::object();
     if (newProfile) {
         for (const std::string& pid : newProfile->params) {
+            auto exprIt = node.param_exprs.find(pid);
+            auto errIt = node.param_expr_errors.find(pid);
             auto curIt = node.params.find(pid);
-            if (curIt != node.params.end()) {
-                migrated[pid] = curIt->second;
-            } else {
-                auto defIt = defaults.find(pid);
-                if (defIt != defaults.end()) {
-                    migrated[pid] = defIt->second;
+            auto defIt = defaults.find(pid);
+
+            if (exprIt != node.param_exprs.end()) {
+                migratedExprs[pid] = exprIt->second;
+                if (errIt != node.param_expr_errors.end()) {
+                    migratedExprErrors[pid] = errIt->second;
+                } else if (curIt != node.params.end()) {
+                    migrated[pid] = curIt->second;
                 }
+            } else if (curIt != node.params.end()) {
+                migrated[pid] = curIt->second;
+                makeDefaultExprIfNumeric(pid, curIt->second, migratedExprs);
+            } else if (defIt != defaults.end()) {
+                migrated[pid] = defIt->second;
+                makeDefaultExprIfNumeric(pid, defIt->second, migratedExprs);
             }
             if (node.invalid_param_raw.is_object() &&
                 node.invalid_param_raw.contains(pid) &&
@@ -622,6 +901,8 @@ void FactoryGraph::migrateNodeParams(Node& node, const std::string& /*oldMachine
     }
 
     node.params = std::move(migrated);
+    node.param_exprs = std::move(migratedExprs);
+    node.param_expr_errors = std::move(migratedExprErrors);
     node.invalid_param_raw = std::move(prunedInvalidRaw);
 }
 
@@ -912,17 +1193,61 @@ bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand) {
     if (!port) {
         return false;
     }
+    if (!std::isfinite(demand)) {
+        port->constraint_expr.clear();
+        port->constraint_expr_error.clear();
+        port->user_constraint = demand;
+        return true;
+    }
+    if (demand < 0.0) {
+        port->constraint_expr.clear();
+        port->constraint_expr_error.clear();
+        port->user_constraint = -1.0;
+        return true;
+    }
+    const double displayInSec =
+        toResourceDisplayRateInUnit(port->resource_key, demand, gamedata::RateUnit::PerSecond);
+    port->constraint_expr = expr::formatNumberAsFormula(displayInSec);
+    port->constraint_expr_unit = gamedata::RateUnit::PerSecond;
+    port->constraint_expr_error.clear();
     port->user_constraint = demand;
     return true;
 }
 
 bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand, ConstraintMode mode) {
+    if (!setPortConstraint(port_id, demand)) {
+        return false;
+    }
+    if (Port* port = getPort(port_id)) {
+        port->constraint_mode = mode;
+    }
+    return true;
+}
+
+bool FactoryGraph::setPortConstraintExpr(uint64_t port_id, std::string exprStr, gamedata::RateUnit unit) {
     Port* port = getPort(port_id);
     if (!port) {
         return false;
     }
-    port->user_constraint = demand;
-    port->constraint_mode = mode;
+    const bool hadError = !port->constraint_expr_error.empty();
+    const uint64_t ownerNodeId = port->node_id;
+    port->constraint_expr = expr::trimMathExpr(exprStr);
+    port->constraint_expr_unit = unit;
+    recomputePortConstraintCache(*port);
+    if (hadError || !port->constraint_expr_error.empty()) {
+        evaluateNode(ownerNodeId);
+    }
+    return true;
+}
+
+bool FactoryGraph::setPortConstraintExpr(uint64_t port_id, std::string exprStr,
+                                         gamedata::RateUnit unit, ConstraintMode mode) {
+    if (!setPortConstraintExpr(port_id, std::move(exprStr), unit)) {
+        return false;
+    }
+    if (Port* port = getPort(port_id)) {
+        port->constraint_mode = mode;
+    }
     return true;
 }
 
@@ -933,6 +1258,199 @@ bool FactoryGraph::setPortConstraintMode(uint64_t port_id, ConstraintMode mode) 
     }
     port->constraint_mode = mode;
     return true;
+}
+
+std::string FactoryGraph::getPortConstraintEditExpr(uint64_t port_id) const {
+    const Port* port = getPort(port_id);
+    if (!port) {
+        return {};
+    }
+    if (port->constraint_expr.empty()) {
+        if (port->user_constraint < 0.0 || !std::isfinite(port->user_constraint)) {
+            return {};
+        }
+        return expr::formatNumberAsFormula(
+            toResourceDisplayRate(port->resource_key, port->user_constraint));
+    }
+    if (!port->constraint_expr_error.empty() ||
+        m_gameData->isResourceRateInvariant(port->resource_key) ||
+        port->constraint_expr_unit == m_rateUnit) {
+        return port->constraint_expr;
+    }
+    const double tps = m_gameData->units.ticks_per_second;
+    const double fromMult = gamedata::rateDisplayMultiplier(port->constraint_expr_unit, tps);
+    const double toMult = gamedata::rateDisplayMultiplier(m_rateUnit, tps);
+    return expr::rewriteScaledExpr(port->constraint_expr, fromMult, toMult);
+}
+
+bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines) {
+    Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    if (!std::isfinite(machines)) {
+        node->machine_constraint_expr.clear();
+        node->machine_constraint_error.clear();
+        node->machine_constraint = machines;
+        return true;
+    }
+    if (machines < 0.0) {
+        node->machine_constraint_expr.clear();
+        node->machine_constraint_error.clear();
+        node->machine_constraint = -1.0;
+        return true;
+    }
+    node->machine_constraint_expr = expr::formatNumberAsFormula(machines);
+    node->machine_constraint_error.clear();
+    node->machine_constraint = machines;
+    return true;
+}
+
+bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines, ConstraintMode mode) {
+    if (!setNodeMachineConstraint(node_id, machines)) {
+        return false;
+    }
+    if (Node* node = getNode(node_id)) {
+        node->machine_constraint_mode = mode;
+    }
+    return true;
+}
+
+bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string exprStr) {
+    Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    node->machine_constraint_expr = expr::trimMathExpr(exprStr);
+    recomputeNodeMachineConstraintCache(*node);
+    evaluateNode(node_id);
+    return true;
+}
+
+bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string exprStr, ConstraintMode mode) {
+    Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    node->machine_constraint_expr = expr::trimMathExpr(exprStr);
+    node->machine_constraint_mode = mode;
+    recomputeNodeMachineConstraintCache(*node);
+    evaluateNode(node_id);
+    return true;
+}
+
+bool FactoryGraph::setNodeMachineConstraintMode(uint64_t node_id, ConstraintMode mode) {
+    Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    node->machine_constraint_mode = mode;
+    return true;
+}
+
+bool FactoryGraph::setNodeMuted(uint64_t node_id, bool muted) {
+    Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    if (node->muted != muted) {
+        node->muted = muted;
+        const gamedata::NodeEval* eval = getNodeEval(node_id);
+        node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, eval).size;
+        updateWireStates();
+    }
+    return true;
+}
+
+std::vector<FormulaProblem> FactoryGraph::collectFormulaProblems() const {
+    std::vector<FormulaProblem> problems;
+
+    // 1. Project globals (sorted by global ID for deterministic ordering)
+    std::vector<std::string> globalIds;
+    globalIds.reserve(m_globalExprErrors.size());
+    for (const auto& [gid, _] : m_globalExprErrors) {
+        globalIds.push_back(gid);
+    }
+    std::sort(globalIds.begin(), globalIds.end());
+    for (const std::string& gid : globalIds) {
+        const std::string exprStr = m_globalExprs.contains(gid) ? m_globalExprs.at(gid) : "";
+        const std::string& err = m_globalExprErrors.at(gid);
+        problems.push_back(FormulaProblem{
+            FormulaProblem::TargetKind::ProjectGlobal,
+            static_cast<uint64_t>(-1),
+            static_cast<uint64_t>(-1),
+            gid,
+            exprStr,
+            err,
+            "INVALID FORMULA: global '" + gid + "' ('" + exprStr + "'): " + err
+        });
+    }
+
+    // 2. Nodes sorted by ID
+    std::vector<const Node*> sortedNodes;
+    sortedNodes.reserve(m_nodes.size());
+    for (const auto& n : m_nodes) {
+        sortedNodes.push_back(&n);
+    }
+    std::sort(sortedNodes.begin(), sortedNodes.end(),
+              [](const Node* a, const Node* b) { return a->id < b->id; });
+
+    for (const Node* node : sortedNodes) {
+        if (!node->machine_constraint_error.empty()) {
+            problems.push_back(FormulaProblem{
+                FormulaProblem::TargetKind::NodeMachineConstraint,
+                node->id,
+                static_cast<uint64_t>(-1),
+                "machine_constraint",
+                node->machine_constraint_expr,
+                node->machine_constraint_error,
+                "INVALID FORMULA: node '" + node->name + "' machine constraint ('" +
+                    node->machine_constraint_expr + "'): " + node->machine_constraint_error
+            });
+        }
+
+        std::vector<std::string> paramIds;
+        paramIds.reserve(node->param_expr_errors.size());
+        for (const auto& [pid, _] : node->param_expr_errors) {
+            paramIds.push_back(pid);
+        }
+        std::sort(paramIds.begin(), paramIds.end());
+        for (const std::string& pid : paramIds) {
+            const std::string exprStr = node->param_exprs.contains(pid) ? node->param_exprs.at(pid) : "";
+            const std::string& err = node->param_expr_errors.at(pid);
+            problems.push_back(FormulaProblem{
+                FormulaProblem::TargetKind::NodeParam,
+                node->id,
+                static_cast<uint64_t>(-1),
+                pid,
+                exprStr,
+                err,
+                "INVALID FORMULA: node '" + node->name + "' param '" + pid + "' ('" +
+                    exprStr + "'): " + err
+            });
+        }
+
+        auto checkPortList = [&](const std::vector<uint64_t>& portIds) {
+            for (uint64_t pid : portIds) {
+                const Port* p = getPort(pid);
+                if (!p || p->constraint_expr_error.empty()) continue;
+                problems.push_back(FormulaProblem{
+                    FormulaProblem::TargetKind::PortConstraint,
+                    node->id,
+                    p->id,
+                    p->slot_key,
+                    p->constraint_expr,
+                    p->constraint_expr_error,
+                    "INVALID FORMULA: node '" + node->name + "' port '" + p->slot_key +
+                        "' constraint ('" + p->constraint_expr + "'): " + p->constraint_expr_error
+                });
+            }
+        };
+        checkPortList(node->input_ports);
+        checkPortList(node->output_ports);
+    }
+
+    return problems;
 }
 
 bool FactoryGraph::isInputPort(uint64_t port_id) const {
@@ -983,7 +1501,25 @@ nlohmann::json FactoryGraph::serialize() const {
 
     nlohmann::json globalsJson = nlohmann::json::object();
     for (const auto& [k, v] : m_globals) {
-        globalsJson[k] = v.toJson();
+        const gamedata::ParameterDef* gdef = m_gameData->findGlobal(k);
+        if (gdef &&
+            (gdef->type == gamedata::ParameterType::Number || gdef->type == gamedata::ParameterType::Int)) {
+            if (auto eit = m_globalExprs.find(k); eit != m_globalExprs.end() && !eit->second.empty()) {
+                globalsJson[k] = eit->second;
+            } else if (v.isNumber() && std::isfinite(v.asNumber())) {
+                globalsJson[k] = expr::formatNumberAsFormula(
+                    v.asNumber(), gdef->type == gamedata::ParameterType::Int);
+            } else {
+                globalsJson[k] = v.toJson();
+            }
+        } else {
+            globalsJson[k] = v.toJson();
+        }
+    }
+    for (const auto& [k, exprStr] : m_globalExprs) {
+        if (!globalsJson.contains(k) && !exprStr.empty()) {
+            globalsJson[k] = exprStr;
+        }
     }
     if (m_unresolvedGlobals.is_object()) {
         for (auto it = m_unresolvedGlobals.begin(); it != m_unresolvedGlobals.end(); ++it) {
@@ -1004,10 +1540,27 @@ nlohmann::json FactoryGraph::serialize() const {
             node_json["id"] = node.id;
             node_json["pos"] = nlohmann::json::array({node.position.x, node.position.y});
             node_json.erase("size");
+            if (!node.machine_constraint_expr.empty()) {
+                node_json["machine_constraint"] = node.machine_constraint_expr;
+            } else {
+                node_json.erase("machine_constraint");
+            }
+            if (node.machine_constraint_mode != ConstraintMode::AUTO) {
+                node_json["machine_constraint_mode"] = constraintModeToString(node.machine_constraint_mode);
+            } else {
+                node_json.erase("machine_constraint_mode");
+            }
+            if (node.muted) {
+                node_json["muted"] = true;
+            } else {
+                node_json.erase("muted");
+            }
             node_json["port_constraints"] = serializePortConstraints(node);
             nlohmann::json portModes = serializePortConstraintModes(node);
             if (!portModes.empty()) {
                 node_json["port_constraint_modes"] = std::move(portModes);
+            } else {
+                node_json.erase("port_constraint_modes");
             }
             j["nodes"].push_back(std::move(node_json));
             continue;
@@ -1019,10 +1572,39 @@ nlohmann::json FactoryGraph::serialize() const {
         node_json["recipe"] = node.selected_recipe_key;
         node_json["machine"] = node.machine_key;
         node_json["pos"] = nlohmann::json::array({node.position.x, node.position.y});
+        if (!node.machine_constraint_expr.empty()) {
+            node_json["machine_constraint"] = node.machine_constraint_expr;
+        } else if (node.machine_constraint >= 0.0 && std::isfinite(node.machine_constraint)) {
+            node_json["machine_constraint"] = expr::formatNumberAsFormula(node.machine_constraint);
+        }
+        if (node.machine_constraint_mode != ConstraintMode::AUTO) {
+            node_json["machine_constraint_mode"] = constraintModeToString(node.machine_constraint_mode);
+        }
+        if (node.muted) {
+            node_json["muted"] = true;
+        }
 
         nlohmann::json paramsJson = nlohmann::json::object();
         for (const auto& [k, v] : node.params) {
-            paramsJson[k] = v.toJson();
+            const gamedata::ParameterDef* pdef = m_gameData->findParameter(k);
+            if (pdef &&
+                (pdef->type == gamedata::ParameterType::Number || pdef->type == gamedata::ParameterType::Int)) {
+                if (auto eit = node.param_exprs.find(k); eit != node.param_exprs.end() && !eit->second.empty()) {
+                    paramsJson[k] = eit->second;
+                } else if (v.isNumber() && std::isfinite(v.asNumber())) {
+                    paramsJson[k] = expr::formatNumberAsFormula(
+                        v.asNumber(), pdef->type == gamedata::ParameterType::Int);
+                } else {
+                    paramsJson[k] = v.toJson();
+                }
+            } else {
+                paramsJson[k] = v.toJson();
+            }
+        }
+        for (const auto& [k, exprStr] : node.param_exprs) {
+            if (!paramsJson.contains(k) && !exprStr.empty()) {
+                paramsJson[k] = exprStr;
+            }
         }
         if (node.unresolved_params.is_object()) {
             for (auto it = node.unresolved_params.begin(); it != node.unresolved_params.end(); ++it) {
@@ -1084,8 +1666,19 @@ nlohmann::json FactoryGraph::serializePortConstraints(const Node& node) const {
 
     auto save_constraint = [&](uint64_t port_id) {
         const Port* port = getPort(port_id);
-        if (port && port->user_constraint != -1.0) {
-            constraints[std::to_string(port_id)] = port->user_constraint;
+        if (!port) return;
+        if (!port->constraint_expr.empty()) {
+            constraints[std::to_string(port_id)] = {
+                {"expr", port->constraint_expr},
+                {"unit", gamedata::rateUnitToString(port->constraint_expr_unit)}
+            };
+        } else if (port->user_constraint >= 0.0 && std::isfinite(port->user_constraint)) {
+            const double displayInSec =
+                toResourceDisplayRateInUnit(port->resource_key, port->user_constraint, gamedata::RateUnit::PerSecond);
+            constraints[std::to_string(port_id)] = {
+                {"expr", expr::formatNumberAsFormula(displayInSec)},
+                {"unit", "s"}
+            };
         }
     };
 
@@ -1186,6 +1779,40 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, std::shared_ptr<const Ga
                     LOG(WARNING) << msg;
                     m_loadWarnings.push_back(std::move(msg));
                 }
+            } else if (gdef->type == gamedata::ParameterType::Number ||
+                       gdef->type == gamedata::ParameterType::Int) {
+                if (val.is_string()) {
+                    const std::string rawExpr = expr::trimMathExpr(val.get<std::string>());
+                    if (!rawExpr.empty()) {
+                        m_globalExprs[key] = rawExpr;
+                        const expr::UserMathEvalResult res = expr::evalUserMathExpr(rawExpr);
+                        if (res.ok) {
+                            m_globals[key] = gamedata::ParamValue::number(res.value);
+                        } else {
+                            m_globalExprErrors[key] = res.error;
+                            std::string msg = "INVALID FORMULA on global '" + key + "' ('" + rawExpr + "'): " + res.error;
+                            LOG(WARNING) << msg;
+                            m_loadWarnings.push_back(std::move(msg));
+                        }
+                    }
+                } else if (val.is_number()) {
+                    const double d = val.get<double>();
+                    if (std::isfinite(d)) {
+                        m_globalExprs[key] = expr::formatNumberAsFormula(
+                            d, gdef->type == gamedata::ParameterType::Int);
+                        m_globals[key] = gamedata::ParamValue::number(d);
+                    } else {
+                        m_invalidGlobalRaw[key] = val;
+                        std::string msg = "Global parameter '" + key + "' failed validation; using schema default.";
+                        LOG(WARNING) << msg;
+                        m_loadWarnings.push_back(std::move(msg));
+                    }
+                } else {
+                    m_invalidGlobalRaw[key] = val;
+                    std::string msg = "Global parameter '" + key + "' failed validation; using schema default.";
+                    LOG(WARNING) << msg;
+                    m_loadWarnings.push_back(std::move(msg));
+                }
             } else {
                 auto parsed = gamedata::ParamValue::fromJson(val);
                 if (parsed.has_value()) {
@@ -1243,11 +1870,55 @@ void FactoryGraph::applyStoredPortConstraints(Port& p, const std::string& origin
                                               const nlohmann::json& constraintModes) {
     if (constraints.is_object() && constraints.contains(originalIdStr)) {
         const auto& entry = constraints[originalIdStr];
-        if (entry.is_number()) {
-            p.user_constraint = entry.get<double>();
+        if (entry.is_object() && entry.contains("expr") && entry["expr"].is_string()) {
+            p.constraint_expr = expr::trimMathExpr(entry["expr"].get<std::string>());
+            p.constraint_expr_unit = m_rateUnit;
+            if (entry.contains("unit") && entry["unit"].is_string()) {
+                if (auto parsedUnit = gamedata::rateUnitFromString(entry["unit"].get<std::string>())) {
+                    p.constraint_expr_unit = *parsedUnit;
+                }
+            }
+            if (entry.contains("mode") && entry["mode"].is_string()) {
+                p.constraint_mode = constraintModeFromString(entry["mode"].get<std::string>());
+            }
+            recomputePortConstraintCache(p);
+            if (!p.constraint_expr_error.empty()) {
+                std::string msg = "INVALID FORMULA on port '" + p.slot_key + "' constraint ('" +
+                                  p.constraint_expr + "'): " + p.constraint_expr_error;
+                LOG(WARNING) << msg;
+                m_loadWarnings.push_back(std::move(msg));
+            }
+        } else if (entry.is_string()) {
+            p.constraint_expr = expr::trimMathExpr(entry.get<std::string>());
+            p.constraint_expr_unit = m_rateUnit;
+            recomputePortConstraintCache(p);
+            if (!p.constraint_expr_error.empty()) {
+                std::string msg = "INVALID FORMULA on port '" + p.slot_key + "' constraint ('" +
+                                  p.constraint_expr + "'): " + p.constraint_expr_error;
+                LOG(WARNING) << msg;
+                m_loadWarnings.push_back(std::move(msg));
+            }
+        } else if (entry.is_number()) {
+            const double v = entry.get<double>();
+            if (std::isfinite(v) && v >= 0.0) {
+                const double displayInSec =
+                    toResourceDisplayRateInUnit(p.resource_key, v, gamedata::RateUnit::PerSecond);
+                p.constraint_expr = expr::formatNumberAsFormula(displayInSec);
+                p.constraint_expr_unit = gamedata::RateUnit::PerSecond;
+                p.constraint_expr_error.clear();
+                p.user_constraint = v;
+            }
         } else if (entry.is_object()) {
             if (entry.contains("value") && entry["value"].is_number()) {
-                p.user_constraint = entry["value"].get<double>();
+                const double v = entry["value"].get<double>();
+                if (std::isfinite(v) && v >= 0.0) {
+                    const double displayInSec =
+                        toResourceDisplayRateInUnit(p.resource_key, v, gamedata::RateUnit::PerSecond);
+                    p.constraint_expr = expr::formatNumberAsFormula(displayInSec);
+                    p.constraint_expr_unit = gamedata::RateUnit::PerSecond;
+                    p.constraint_expr_error.clear();
+                    p.user_constraint = v;
+                }
             }
             if (entry.contains("mode") && entry["mode"].is_string()) {
                 p.constraint_mode = constraintModeFromString(entry["mode"].get<std::string>());
@@ -1312,6 +1983,37 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
         return Vec2{0.0f, 0.0f};
     };
 
+    auto parseNodeMachineConstraintAndMute = [&](Node& targetNode, const nlohmann::json& nj) {
+        if (nj.contains("muted") && nj["muted"].is_boolean()) {
+            targetNode.muted = nj["muted"].get<bool>();
+        }
+        if (nj.contains("machine_constraint_mode") && nj["machine_constraint_mode"].is_string()) {
+            targetNode.machine_constraint_mode =
+                constraintModeFromString(nj["machine_constraint_mode"].get<std::string>());
+        }
+        if (nj.contains("machine_constraint")) {
+            const auto& mc = nj["machine_constraint"];
+            if (mc.is_string()) {
+                targetNode.machine_constraint_expr = expr::trimMathExpr(mc.get<std::string>());
+                recomputeNodeMachineConstraintCache(targetNode);
+                if (!targetNode.machine_constraint_error.empty()) {
+                    std::string msg = "INVALID FORMULA on node " + std::to_string(nodeId) +
+                                      " machine constraint ('" + targetNode.machine_constraint_expr +
+                                      "'): " + targetNode.machine_constraint_error;
+                    LOG(WARNING) << msg;
+                    m_loadWarnings.push_back(std::move(msg));
+                }
+            } else if (mc.is_number()) {
+                const double v = mc.get<double>();
+                if (std::isfinite(v) && v >= 0.0) {
+                    targetNode.machine_constraint_expr = expr::formatNumberAsFormula(v);
+                    targetNode.machine_constraint = v;
+                    targetNode.machine_constraint_error.clear();
+                }
+            }
+        }
+    };
+
     // Unresolved recipe or (in v4 format) explicitly stored machine not found in GamePackage
     bool machineUnresolvedInV4 = isV4Format && !rawMachineKey.empty() && machKey.empty();
     if (recipeKey.empty() || machineUnresolvedInV4) {
@@ -1328,6 +2030,7 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
         Node node;
         node.id = nodeId;
         node.position = parseNodePosition(node_json);
+        parseNodeMachineConstraintAndMute(node, node_json);
         node.is_unresolved = true;
         node.unresolved_json = node_json;
         node.selected_recipe_key = rawRecipeKey;
@@ -1365,6 +2068,7 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
     Node node;
     node.id = nodeId;
     node.position = parseNodePosition(node_json);
+    parseNodeMachineConstraintAndMute(node, node_json);
     node.selected_recipe_key = recipeKey;
     node.name = node_json.value("name", recipe->name);
 
@@ -1384,14 +2088,24 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
         machine ? game_data.findProfile(machine->profile) : game_data.findProfile("default");
 
     node.params = gamedata::resolveInitialNodeParams(game_data, node.machine_key, node.selected_recipe_key, &m_resolvedGlobals);
+    for (const auto& [pid, pv] : node.params) {
+        const gamedata::ParameterDef* pdef = game_data.findParameter(pid);
+        if (pdef &&
+            (pdef->type == gamedata::ParameterType::Number || pdef->type == gamedata::ParameterType::Int) &&
+            pv.isNumber() && std::isfinite(pv.asNumber())) {
+            node.param_exprs[pid] = expr::formatNumberAsFormula(
+                pv.asNumber(), pdef->type == gamedata::ParameterType::Int);
+        }
+    }
 
     if (node_json.contains("params") && node_json["params"].is_object()) {
         for (auto it = node_json["params"].begin(); it != node_json["params"].end(); ++it) {
             const std::string& paramId = it.key();
             const nlohmann::json& val = it.value();
+            const gamedata::ParameterDef* pdef = game_data.findParameter(paramId);
             bool inProfile = profile &&
                              std::find(profile->params.begin(), profile->params.end(), paramId) != profile->params.end() &&
-                             game_data.findParameter(paramId) != nullptr;
+                             pdef != nullptr;
             if (!inProfile) {
                 node.unresolved_params[paramId] = val;
                 if (!m_warnedUnresolvedParam) {
@@ -1399,6 +2113,40 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
                     std::string msg = "Project contains unknown parameter IDs not in the loaded schema; preserved in memory.";
                     LOG(WARNING) << msg;
                     m_loadWarnings.push_back(std::move(msg));
+                }
+            } else if (pdef->type == gamedata::ParameterType::Number ||
+                       pdef->type == gamedata::ParameterType::Int) {
+                if (val.is_string()) {
+                    const std::string rawExpr = expr::trimMathExpr(val.get<std::string>());
+                    if (!rawExpr.empty()) {
+                        node.param_exprs[paramId] = rawExpr;
+                        const expr::UserMathEvalResult res = expr::evalUserMathExpr(rawExpr);
+                        if (res.ok) {
+                            node.params[paramId] = gamedata::ParamValue::number(res.value);
+                        } else {
+                            node.param_expr_errors[paramId] = res.error;
+                            node.params.erase(paramId);
+                            std::string msg = "INVALID FORMULA on node " + std::to_string(nodeId) +
+                                              " parameter '" + paramId + "' ('" + rawExpr + "'): " + res.error;
+                            LOG(WARNING) << msg;
+                            m_loadWarnings.push_back(std::move(msg));
+                        }
+                    }
+                } else if (val.is_number()) {
+                    const double d = val.get<double>();
+                    if (std::isfinite(d)) {
+                        node.param_exprs[paramId] = expr::formatNumberAsFormula(
+                            d, pdef->type == gamedata::ParameterType::Int);
+                        node.params[paramId] = gamedata::ParamValue::number(d);
+                    } else {
+                        node.invalid_param_raw[paramId] = val;
+                        LOG(WARNING) << "Node " << nodeId << " parameter '" << paramId
+                                     << "' failed validation; using schema default.";
+                    }
+                } else {
+                    node.invalid_param_raw[paramId] = val;
+                    LOG(WARNING) << "Node " << nodeId << " parameter '" << paramId
+                                 << "' failed validation; using schema default.";
                 }
             } else {
                 auto parsed = gamedata::ParamValue::fromJson(val);
@@ -1415,15 +2163,19 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
         // Legacy v3 fallback for clock_speed and production_multiplier if present in JSON
         if (node_json.contains("clock_speed") && node_json["clock_speed"].is_number() && profile) {
             if (std::find(profile->params.begin(), profile->params.end(), "clock") != profile->params.end()) {
-                node.params["clock"] = gamedata::ParamValue::number(node_json["clock_speed"].get<double>());
+                const double cs = node_json["clock_speed"].get<double>();
+                node.params["clock"] = gamedata::ParamValue::number(cs);
+                node.param_exprs["clock"] = expr::formatNumberAsFormula(cs);
             }
         }
         if (node_json.contains("production_multiplier") && node_json["production_multiplier"].is_number() && profile) {
             double pm = node_json["production_multiplier"].get<double>();
             if (std::find(profile->params.begin(), profile->params.end(), "output_mult") != profile->params.end()) {
                 node.params["output_mult"] = gamedata::ParamValue::number(pm);
+                node.param_exprs["output_mult"] = expr::formatNumberAsFormula(pm);
             } else if (std::find(profile->params.begin(), profile->params.end(), "production_multiplier") != profile->params.end()) {
                 node.params["production_multiplier"] = gamedata::ParamValue::number(pm);
+                node.param_exprs["production_multiplier"] = expr::formatNumberAsFormula(pm);
             }
         }
     }

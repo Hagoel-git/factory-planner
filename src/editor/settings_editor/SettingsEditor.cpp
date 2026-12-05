@@ -1,4 +1,5 @@
 #include "SettingsEditor.h"
+#include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include "services/SettingsManager.h"
 #include "imgui.h"
@@ -264,8 +265,9 @@ void SettingsEditor::drawRightPanel() {
 
         if (ImGui::BeginCombo("Fonts###Selector", m_editSettings.fontName.c_str()))
         {
-            for (ImFont* font : io.Fonts->Fonts)
-            {
+            const auto& registeredUiFonts = FontRegistry::instance().uiFonts();
+            auto drawFontOption = [&](ImFont* font) {
+                if (!font) return;
                 ImGui::PushID(font);
                 if (ImGui::Selectable(font->GetDebugName(), font->GetDebugName() == m_editSettings.fontName)) {
                     m_editSettings.fontName = font->GetDebugName();
@@ -274,6 +276,15 @@ void SettingsEditor::drawRightPanel() {
                 if (font->GetDebugName() == m_editSettings.fontName)
                     ImGui::SetItemDefaultFocus();
                 ImGui::PopID();
+            };
+            if (!registeredUiFonts.empty()) {
+                for (ImFont* font : registeredUiFonts) {
+                    drawFontOption(font);
+                }
+            } else {
+                for (ImFont* font : io.Fonts->Fonts) {
+                    drawFontOption(font);
+                }
             }
             ImGui::EndCombo();
         }
@@ -472,16 +483,7 @@ void SettingsEditor::applyChanges() {
         IconCache::instance().updateSettings(m_editSettings.iconFallback, m_scannedPackages);
     }
 
-    ImFont* font = nullptr;
-
-    for (ImFont* f : ImGui::GetIO().Fonts->Fonts) {
-        if (f->GetDebugName() == m_editSettings.fontName) {
-            font = f;
-            break;
-        }
-    }
-
-    if (font) ImGui::GetIO().FontDefault = font;
+    FontRegistry::instance().setUiFontByName(m_editSettings.fontName);
     ImGui::GetStyle()._NextFrameFontSizeBase = m_editSettings.fontSize;
     // update saved copy + dirty flag
     m_savedSettings = m_editSettings;

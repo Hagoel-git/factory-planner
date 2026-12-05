@@ -15,11 +15,11 @@ Under GameData v4 (`docs/design/gamedata-v4-spec.md` §7), all user- and profile
    - For each node $n$, evaluates its assigned machine's `profile` against `node.params`, resolved globals, and custom attributes:
      - **Effective craft duration:** $t'_n = \text{eval.craft\_time\_s} > 0$ (in seconds).
      - **Effective port stoichiometry & activity:** For every recipe port (`in:i`, `out:i`) and machine extra port (`xin:<id>`, `xout:<id>`), evaluates whether the port is `active` (`when` predicate is true and evaluated amount $> 0$), its resolved `resource_key` (static `resource` or `resource_from_param`), and its effective amount per craft $a_p = \text{amount\_per\_craft}$.
-   - **Error / Blocked Clamping:** If a node is unresolved (`node.is_unresolved`), lacks a valid recipe or machine, or its `NodeEval` status is `EVAL_ERROR` or `BLOCKED` (including $t'_n \le 0$ or no active ports with $a_p > 0$), the node is excluded from the LP and its ports, incident wires, `machine_count`, `crafts`, and metrics are clamped to `0`.
+   - **Error / Blocked / Muted Exclusion:** If a node is unresolved (`node.is_unresolved`), muted (`node.muted == true`), lacks a valid recipe or machine, or its `NodeEval` status is `EVAL_ERROR` or `BLOCKED` (including $t'_n \le 0$ or no active ports with $a_p > 0$), the node is excluded from the LP and its ports, incident wires, `machine_count`, `crafts`, and metrics are clamped to `0`. Muting is a plain on/off switch: a muted node is excluded by `isNodeActiveInSolver()` and its incident wires become `WireState::INACTIVE`, so the solver produces the exact same result on the remaining graph as if the muted node and its wires were temporarily deleted (while preserving all node settings, parameters, constraints, and wires in the project).
    - **Wire States (`Connection::state`):** Each connection $c = (p_{\text{out}} \to p_{\text{in}})$ is classified by `FactoryGraph::updateWireStates()`:
-     - `WireState::OK`: Both endpoint nodes and ports are resolved and `active`, and both ports currently resolve to the same `resource_key`.
-     - `WireState::INACTIVE`: At least one endpoint port is currently inactive (`!port.active`), while resources do not conflict. The wire remains in the project and graph, but is excluded from the LP ($F_c = 0$).
-     - `WireState::INVALID`: Both endpoint ports are active, but their resolved `resource_key`s differ (e.g. after changing a `resource_from_param` selector), or an endpoint is unresolved. Excluded from the LP ($F_c = 0$).
+     - `WireState::OK`: Both endpoint nodes are unmuted and resolved, both ports are `active`, and both ports currently resolve to the same `resource_key`.
+     - `WireState::INACTIVE`: At least one endpoint node is muted (`node.muted == true`) or at least one endpoint port is currently inactive (`!port.active`), while resources do not conflict. The wire remains in the project and graph, but is excluded from the LP ($F_c = 0$).
+     - `WireState::INVALID`: Both endpoint nodes are unmuted and both endpoint ports are active, but their resolved `resource_key`s differ (e.g. after changing a `resource_from_param` selector), or an endpoint is unresolved. Excluded from the LP ($F_c = 0$).
 
 2. **Canonical LP Rate Unit (`units.time_base`):**
    - Every solver variable ($R_p$, $F_c$, $E_p$) and every stored `Port::user_constraint` is expressed in **items per `units.time_base`** (`"s"`, i.e., items per second).
@@ -53,30 +53,36 @@ For each component $K$, let $W^+(p)$ and $W^-(p)$ denote the outgoing and incomi
 
 ---
 
-## 3. Port Constraint Modes & `AUTO` Resolution
+## 3. Port & Node Machine-Count Constraint Modes & `AUTO` Resolution
 
-Every port $p$ carries a `ConstraintMode`:
+Every port $p$ carries a `ConstraintMode` (`AUTO`, `LIMIT`, `TARGET`, `PUSH`), and every node $n$ may additionally carry a rated **machine-count constraint** (`node.machine_constraint >= 0`, derived from `node.machine_constraint_expr`) with `node.machine_constraint_mode` (`AUTO`, `LIMIT`, `TARGET`, `PUSH`; unrated `PUSH` is not offered on nodes—when `node.machine_constraint < 0`, the node has no machine constraint).
+
+For any active node $n$ with reference port $p_{\text{ref}} = \text{ref}(n)$ ($a_{p_{\text{ref}}} > 0$) and effective craft time $t'_n > 0$, machine count is linear in reference-port flow:
+$$M_n = w_n R_{p_{\text{ref}}}, \qquad w_n = \frac{t'_n}{a_{p_{\text{ref}}}}$$
+A machine-count constraint $g_n = \text{node.machine\_constraint} \ge 0$ is therefore represented identically as an equivalent reference-port ceiling and goal rate:
+$$g^{\text{ref}}_n = \frac{g_n}{w_n} = g_n \cdot \frac{a_{p_{\text{ref}}}}{t'_n}, \qquad \frac{M_n}{g_n} = \frac{R_{p_{\text{ref}}}}{g^{\text{ref}}_n}$$
 
 | Mode | Semantics |
 | :--- | :--- |
 | **`AUTO`** | Default. Resolved per component $K$ into `LIMIT`, `TARGET`, or `PUSH` (see below). |
-| **`LIMIT`** | Hard capacity ceiling: $R_p \le c$. Never actively pulls or pushes flow. |
-| **`TARGET`** | Demand pull goal: enforces $R_p \le g_p$ and maximizes $R_p \to g_p$ in Stage 1 by pulling from upstream. |
-| **`PUSH`** | Supply push goal:<li>**Rated (`user_constraint >= 0`):** enforces $R_p \le g_p$, maximizes $R_p \to g_p$ in Stage 1, and forces $E_q = 0$ on all downstream wired output ports $q \in \mathrm{Cl}(p)$.</li><li>**Unrated (`user_constraint < 0`):** imposes no numeric rate ceiling or Stage 1 goal, but forces $E_q = 0$ on downstream non-target-serving wired output ports $q \in \mathrm{Cl}_{\neg\mathcal{T}}(p)$.</li> |
+| **`LIMIT`** | Hard capacity ceiling: $R_p \le c$ (port) or $R_{p_{\text{ref}}} \le g^{\text{ref}}_n$ (node, i.e. $M_n \le g_n$). Never actively pulls or pushes flow. Setting $g_n = 0$ enforces $M_n = 0$ cleanly without muting wires. |
+| **`TARGET`** | Demand pull goal: enforces $R_p \le g_p$ (or $M_n \le g_n$) and maximizes saturation $R_p / g_p \to 1$ (or $M_n / g_n \to 1$) in Stage 1 by pulling from upstream. |
+| **`PUSH`** | Supply push goal:<li>**Rated (`user_constraint >= 0` on port, or `machine_constraint >= 0` on node):** enforces ceiling, maximizes saturation in Stage 1, and forces $E_q = 0$ on all downstream wired output ports reachable from the port (or from **all** active output ports of the node).</li><li>**Unrated (`user_constraint < 0`, ports only):** imposes no numeric rate ceiling or Stage 1 goal, but forces $E_q = 0$ on downstream non-target-serving wired output ports $q \in \mathrm{Cl}_{\neg\mathcal{T}}(p)$.</li> |
 
 ### 3-Step `AUTO` Resolution within Component $K$
 
-For any active port $p \in \mathcal{P}_K$ with `constraint_mode == ConstraintMode::AUTO`:
+For active ports $p \in \mathcal{P}_K$ with `constraint_mode == ConstraintMode::AUTO` and active nodes $n \in \mathcal{N}_K$ with `machine_constraint >= 0` and `machine_constraint_mode == ConstraintMode::AUTO`:
 
-1. **Step 1 — Non-Boundary Ports:**
-   - Wired input ports ($p \in \mathcal{P}^{\text{in}}_K \setminus \mathcal{B}^{\text{imp}}_K$) resolve to **`LIMIT`**.
-   - Non-raw output ports ($p \in \mathcal{P}^{\text{out}}_K \setminus \mathcal{B}^{\text{raw}}_K$) resolve to **`TARGET`**.
-2. **Step 2 — Sink-Dedicated Subgraph:** Compute $\mathcal{S}^+_K$ using the pre-resolved `TARGET` ($g > 0$) and explicit `PUSH` ports.
-3. **Step 3 — Boundary Supply Ports ($p \in \mathcal{B}^{\text{raw}}_K \cup \mathcal{B}^{\text{imp}}_K$):**
-   - **Demand-Driven Component** ($K$ has $\ge 1$ effective `TARGET` port with `user_constraint > 0`; a `TARGET` with `user_constraint == 0` is only a zero cap and does not switch $K$ into demand mode): every `AUTO` boundary port resolves to **`LIMIT`**.
+1. **Step 1 — Non-Boundary Ports & Non-Raw Node Constraints:**
+   - **Ports:** Wired input ports ($p \in \mathcal{P}^{\text{in}}_K \setminus \mathcal{B}^{\text{imp}}_K$) resolve to **`LIMIT`**; non-raw output ports ($p \in \mathcal{P}^{\text{out}}_K \setminus \mathcal{B}^{\text{raw}}_K$) resolve to **`TARGET`**.
+   - **Intermediate / export nodes** (has active inputs and active outputs): resolve to **`LIMIT`** if $g_n = 0$, if any pre-resolved effective `TARGET` (Step-1 `TARGET` port or explicit `TARGET` node with $g > 0$) exists in $K$, or if another positive `AUTO` intermediate/export node constraint exists strictly downstream of $n$; otherwise resolve to **`TARGET`** (pulling upstream and driving Stage 2a downstream absorption).
+   - **Sink nodes** ($\mathcal{S}_K$, 0 active outputs): resolve to **`LIMIT`** if $g_n = 0$ or if $K$ already has any effective `TARGET` or explicit `PUSH` (port or node); otherwise resolve to **`TARGET`**.
+2. **Step 2 — Sink-Dedicated Subgraph:** Compute $\mathcal{S}^+_K$ using all pre-Step-3 effective `TARGET`s ($g > 0$, ports and nodes) and explicit `PUSH`es (ports and rated nodes) in $B$.
+3. **Step 3 — Boundary Supply Ports ($p \in \mathcal{B}^{\text{raw}}_K \cup \mathcal{B}^{\text{imp}}_K$) & Raw Source Nodes (0 active recipe inputs, 0 wired extra inputs):**
+   - **Demand-Driven Component** ($K$ has $\ge 1$ effective `TARGET` port or node with $g > 0$; a `TARGET` with $g = 0$ is only a zero cap and does not switch $K$ into demand mode): every `AUTO` boundary port and raw source node constraint resolves to **`LIMIT`**.
    - **Supply-Driven Component** ($K$ has $0$ effective `TARGET`s):
-     - *Auxiliary sink-supplier demotion:* If $\mathcal{N}_K \setminus \mathcal{S}^+_K \neq \emptyset$ and $\nu(p) \in \mathcal{S}^+_K$, $p$ is demoted to **`LIMIT`** if and only if every sink $s \in \mathcal{S}_K$ reachable from $p$ is reached exclusively through sink input port(s) that have no directed path from $\mathcal{N}_K \setminus \mathcal{S}^+_K$, while $s$ has at least one other input port that *does* have a directed path from $\mathcal{N}_K \setminus \mathcal{S}^+_K$.
-     - All other `AUTO` boundary supply ports resolve to **`PUSH`**.
+     - *Auxiliary sink-supplier demotion:* If $\mathcal{N}_K \setminus \mathcal{S}^+_K \neq \emptyset$ and the owner node lies in $\mathcal{S}^+_K$, the `AUTO` port (or `AUTO` raw source node, checked across all of its active output ports) is demoted to **`LIMIT`** if and only if every sink $s \in \mathcal{S}_K$ reachable from it is reached exclusively through sink input port(s) that have no directed path from $\mathcal{N}_K \setminus \mathcal{S}^+_K$, while $s$ has at least one other input port that *does* have a directed path from $\mathcal{N}_K \setminus \mathcal{S}^+_K$.
+     - All other positive `AUTO` boundary supply ports and raw source nodes resolve to **`PUSH`** (and $g_n = 0$ resolves to **`LIMIT`**).
 
 ---
 
@@ -102,23 +108,23 @@ All variables are non-negative ($\ge 0$) and expressed in items per `units.time_
    - All active ports $p \in \mathcal{P}(n)$ (both recipe ports `in:i`/`out:i` and active machine extra ports `xin:<id>`/`xout:<id>`) are locked in exact linear proportion to $p_{\text{ref}}$ using their pre-evaluated amounts per craft $a_p = p.\text{amount\_per\_craft} > 0$, normalized by $c_{\max} = \max(a_{\text{ref}}, a_p)$ so every row's largest coefficient is $1$:
      $$\frac{a_{\text{ref}}}{c_{\max}} \cdot R_p - \frac{a_p}{c_{\max}} \cdot R_{\text{ref}} = 0 \qquad \forall p \in \mathcal{P}(n) \setminus \{p_{\text{ref}}\}$$
    - Because $a_p$ already incorporates any profile `input_amount` / `output_amount` scaling (such as `port.chance`, productivity bonuses, or fuel consumption per craft), the LP constraint is purely linear in $R_p$.
-2. **User Rate Ceilings:** Every active port $p \in \mathcal{P}_K$ with `user_constraint >= 0` (regardless of whether its resolved mode is `LIMIT`, `TARGET`, or `PUSH`) enforces:
-   $$R_p \le p.\text{user\_constraint}$$
+2. **User Rate & Machine-Count Ceilings:** Every active port $p \in \mathcal{P}_K$ with `user_constraint >= 0` enforces $R_p \le p.\text{user\_constraint}$, and every active node $n \in \mathcal{N}_K$ with `machine_constraint >= 0` enforces $R_{\text{ref}(n)} \le g^{\text{ref}}_n$ (equivalently $M_n \le g_n$).
 3. **Wire Flow Conservation (over `WireState::OK` wires):**
    - Wired active output port ($W^+(p) \neq \emptyset$): $R_p - E_p - \sum_{c \in W^+(p)} F_c = 0$
    - Wired active input port ($W^-(p) \neq \emptyset$): $\sum_{c \in W^-(p)} F_c - R_p = 0$
 4. **No-Overflow Rules ($E_p = 0$):**
    Let:
-   - $G_K = \{p \in \mathcal{P}_K \mid p.\text{user\_constraint} > 0 \land \text{mode}(p) \in \{\text{TARGET}, \text{PUSH}\}\}$ be the **active goals** of $K$.
-   - $\mathcal{T}_K = \text{BackwardBFS}(\{\nu(p) \mid p \in G_K \land \text{mode}(p) = \text{TARGET}\}) \setminus \mathcal{S}^+_K$ be the **target-serving subgraph** of $K$.
+   - $G_K$ be the union of all **active goals** of $K$: active ports $p$ with $p.\text{user\_constraint} > 0$ and $\text{mode}(p) \in \{\text{TARGET}, \text{PUSH}\}$, together with active nodes $n$ with $n.\text{machine\_constraint} > 0$ and $\text{mode}(n) \in \{\text{TARGET}, \text{PUSH}\}$ (targeting $R_{\text{ref}(n)} \to g^{\text{ref}}_n$).
+   - $\mathcal{T}_K = \text{BackwardBFS}(\{\nu(g) \mid g \in G_K \land \text{mode}(g) = \text{TARGET}\}) \setminus \mathcal{S}^+_K$ be the **target-serving subgraph** of $K$.
+   - $P^{\text{push,rated}}_K$ include all rated `PUSH` ports ($p.\text{user\_constraint} > 0$) and **all** active output ports of every rated `PUSH` node ($n.\text{machine\_constraint} > 0$).
    - $Z_K = \{p \in \mathcal{P}^{\text{out}}_K \mid W^+(p) \neq \emptyset \land p \in \mathrm{Cl}(P^{\text{push,rated}}_K) \cup \mathrm{Cl}_{\neg\mathcal{T}}(P^{\text{push,unrated}}_K)\}$ be the **push-driven no-overflow port set**, where $\mathrm{Cl}$ is forward reachability over `OK` wires and active node input$\to$output links, and $\mathrm{Cl}_{\neg\mathcal{T}}$ restricts internal node traversal to $n \in \mathcal{N}_K \setminus \mathcal{T}_K$.
 
    Then $E_p$ is fixed to zero (`excess->SetUB(0.0)`) on every wired active output port $p$ satisfying:
    - **Rule 1:** $p \in Z_K$ (push-driven paths cannot dump flow into unconsumed wire excess), OR
    - **Rule 2:** $\nu(p) \notin \mathcal{T}_K$ (nodes outside the target-serving subgraph cannot generate unconsumed wire excess), OR
-   - **Rule 3:** $\nu(p) \in \mathcal{T}_K$, $p$ itself is not an active `TARGET` goal, $\nu(p)$ has no active `TARGET` goal on its input ports, $\nu(p)$ has no other active output port $q \neq p$ serving a `TARGET` ($q$ is an active `TARGET` goal or has an outgoing `OK` wire to $\mathcal{T}_K$), and $p \notin \mathrm{Cl}(P^{\text{push,unrated}}_K)$ (single-output intermediate nodes in $\mathcal{T}_K$ cannot generate unconsumed wire excess to compress upstream waste).
+   - **Rule 3:** $\nu(p) \in \mathcal{T}_K$, $p$ itself is not an active `TARGET` goal, $\nu(p)$ does not have an active `TARGET` machine-count goal, $\nu(p)$ has no active `TARGET` goal on its input ports, $\nu(p)$ has no other active output port $q \neq p$ serving a `TARGET` ($q$ is an active `TARGET` goal or has an outgoing `OK` wire to $\mathcal{T}_K$), and $p \notin \mathrm{Cl}(P^{\text{push,unrated}}_K)$ (single-output intermediate nodes in $\mathcal{T}_K$ cannot generate unconsumed wire excess to compress upstream waste).
 
-   Consequently, $E_p > 0$ is permitted **only** on target-serving ports that are themselves `TARGET` goals, share a node with an input `TARGET` or another target-serving co-product output, or receive recycled unrated `PUSH` flow, allowing co-product/byproduct and capped-target shedding without multi-input waste compression.
+   Consequently, $E_p > 0$ is permitted **only** on target-serving ports that are themselves `TARGET` goals, belong to a node with an active `TARGET` machine-count constraint, share a node with an input `TARGET` or another target-serving co-product output, or receive recycled unrated `PUSH` flow, allowing co-product/byproduct and capped-target shedding without multi-input waste compression.
 
 ---
 
@@ -129,7 +135,7 @@ Each component $K$ is solved through a fixed sequence of LP stages.
 ### Numerical Conditioning, Tolerances & GLOP Stability
 
 Because all factory stoichiometry, wire conservation, and branch-balance equations are homogeneous in flow rates while user constraints span many orders of magnitude (from $< 10^{-5}$ items/s up to $> 10^{9}$ W), `FactorySolver` conditions each component LP as follows:
-- **Component Rate Scaling ($\sigma_K$):** Before creating variables for component $K$, `m_rateScale` ($\sigma_K$) is set to the geometric mean of all finite positive `user_constraint` values in $K$ (or $1$ if none). All LP flow variables solve in scaled coordinates $R'_p = R_p / \sigma_K$, $F'_c = F_c / \sigma_K$, $E'_p = E_p / \sigma_K$ with scaled user ceilings $c'_p = c_p / \sigma_K$, keeping typical variable magnitudes near $O(1)$ where GLOP's primal/dual feasibility tolerances ($10^{-8}$) and absolute residual check ($10^{-6}$) are well-conditioned. Post-solve values snap scaled simplex noise $|v'| < 10^{-13}$ to $0$, then unscale by $\sigma_K$ and snap unscaled $|v| < 10^{-9}$ to $0$.
+- **Component Rate Scaling ($\sigma_K$):** Before creating variables for component $K$, `m_rateScale` ($\sigma_K$) is set to the geometric mean of all finite positive port `user_constraint` values and all finite positive equivalent machine-constraint reference rates $g^{\text{ref}}_n$ in $K$ (or $1$ if none). All LP flow variables solve in scaled coordinates $R'_p = R_p / \sigma_K$, $F'_c = F_c / \sigma_K$, $E'_p = E_p / \sigma_K$ with scaled user ceilings $c'_p = c_p / \sigma_K$ and $g^{\prime\text{ref}}_n = g^{\text{ref}}_n / \sigma_K$, keeping typical variable magnitudes near $O(1)$ where GLOP's primal/dual feasibility tolerances ($10^{-8}$) and absolute residual check ($10^{-6}$) are well-conditioned. Post-solve values snap scaled simplex noise $|v'| < 10^{-13}$ to $0$, then unscale by $\sigma_K$ and snap unscaled $|v| < 10^{-9}$ to $0$.
 - **GLOP Preprocessor Tolerance:** For `GLOP_LINEAR_PROGRAMMING`, `preprocessor_zero_tolerance` is set to $10^{-14}$ (tightened from GLOP's default $10^{-9}$). GLOP's default $10^{-9}$ relative bound-snapping tolerance conflicts with its absolute $10^{-6}$ postsolve residual check on `= 0` equality rows (`IMPRECISE` / `ABNORMAL`) and drops small matrix entries in wide-range constraints; $10^{-14}$ prevents both while preserving presolve speed.
 - **Stage-Lock Tolerances, Reduced-Cost Zero-Fixing & Row Normalization:** After each intermediate stage $k \in \{1, 2, \dots\}$ achieves optimum $z^\star$, `lockStage` locks that stage's objective within $k \cdot \tau(z^\star)$ where $\tau(z^\star) = \max(10^{-12}, 10^{-8} \cdot |z^\star|)$, normalizing multi-term lock rows by their maximum absolute coefficient $c_{\max}$. When minimizing a sum of strictly positive-weighted non-negative variables (such as Stage 2a excess or Stage 3b sink flow) achieves $z^\star \le 10^{-13}$ with all lower bounds at $0$, each variable in the stage is fixed directly to $0$ (`ub = 0`). When $z^\star > 10^{-13}$ on a minimization stage, any non-basic variable (`AT_LOWER_BOUND`) at `lb == 0` with $|v'| \le 10^{-13}$ and strictly positive reduced cost $\bar{c} > 10^{-6} c_{\max}$ is also fixed directly to $0$ (`ub = 0`), preventing later stages (such as Stage 4 branch balancing) from spending stage-lock tolerance slack to leak $\sim 10^{-6}$ phantom flow into idle branches while leaving zero-reduced-cost alternative optima completely free. Stage 1 bottlenecked goal lower bounds use the tighter $\tau_1(v) = \max(10^{-12}, 10^{-9} \cdot |v|)$ because Stage 2 minimizes directly against Stage 1 lower bounds.
 - **Defensive `ABNORMAL` Recovery (`solveCurrentModel`):** If GLOP returns `MPSolver::ABNORMAL` (numerical imprecision) on any stage—never on genuine `INFEASIBLE` or `UNBOUNDED`—the solver retries from a fresh basis (`INCREMENTALITY_OFF`), and if still non-optimal, retries with `INCREMENTALITY_OFF` and `PRESOLVE_OFF`.
@@ -191,4 +197,4 @@ After solving each component $K$:
    - After all components finish, `NodeEvaluator::aggregateMetricTotals` aggregates the per-node metrics across all solved nodes in the graph according to each metric's `total` rule (`"sum"` with optional `split_sign: true` for `positive`/`negative`/`net`, `"max"`, `"min"`, or `"none"`).
    - Exposed on `FactorySolver` via `getNodeMetrics(node_id)`, `getAllNodeMetrics()`, and `getTotals()`.
 4. **Diagnostics:**
-   - Diagnostic getters on `FactorySolver` expose the per-port resolved `ConstraintMode` (`getResolvedConstraintMode`) and per-goal saturation ratio $R_p / g_p \in [0, 1]$ (`getGoalSaturation`, `isGoalBottlenecked`).
+   - Diagnostic getters on `FactorySolver` expose the per-port resolved `ConstraintMode` (`getResolvedConstraintMode`), per-node resolved machine-constraint `ConstraintMode` (`getResolvedNodeConstraintMode`), per-port goal saturation $R_p / g_p \in [0, 1]$ (`getGoalSaturation`, `isGoalBottlenecked`), and per-node machine-constraint goal saturation $M_n / g_n \in [0, 1]$ (`getNodeGoalSaturation`, `isNodeGoalBottlenecked`).

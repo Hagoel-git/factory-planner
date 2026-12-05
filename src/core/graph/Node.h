@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 #include "core/data/GameDataV4.h"
 #include "core/graph/GraphMath.h"
+#include "core/graph/Port.h"
 
 struct Node {
     std::string name;
@@ -21,8 +22,16 @@ struct Node {
     Vec2 size{0.0f, 0.0f};
 
     std::unordered_map<std::string, gamedata::ParamValue> params;
+    std::unordered_map<std::string, std::string> param_exprs;       // Source of truth for Number/Int params
+    std::unordered_map<std::string, std::string> param_expr_errors; // Runtime diagnostics for invalid param formulas
     nlohmann::json unresolved_params = nlohmann::json::object();
     nlohmann::json invalid_param_raw = nlohmann::json::object();
+
+    std::string machine_constraint_expr;                              // Source of truth (empty = unconstrained)
+    double machine_constraint = -1.0;                                 // Derived runtime cache (< 0 = unconstrained)
+    std::string machine_constraint_error;                             // Runtime diagnostic (not serialized)
+    ConstraintMode machine_constraint_mode = ConstraintMode::AUTO;
+    bool muted = false;
 
     bool is_unresolved = false;
     nlohmann::json unresolved_json = nlohmann::json::object();

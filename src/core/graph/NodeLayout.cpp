@@ -69,7 +69,7 @@ NodeLayout computeNodeLayout(const Node& node,
     bool hasStatusRow = false;
 
     if (layout.showBodyExtras) {
-        if (node.is_unresolved) {
+        if (node.is_unresolved || node.muted) {
             hasStatusRow = true;
         } else if (eval && eval->status != gamedata::EvalStatus::OK) {
             hasStatusRow = true;

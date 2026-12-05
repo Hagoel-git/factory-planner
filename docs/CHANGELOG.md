@@ -5,6 +5,10 @@ This document holds the user-facing changelog that is also used in release notes
 ## Unreleased
 
 ### Added
+- **Inline math expressions (formula as source of truth):** Pin constraints, machine-count constraints, numeric/integer node parameters, and project globals now accept arithmetic expressions (e.g. `144*16`, `100/3`, `min(10, 20)`, `2 * 512 kW`), displaying a live evaluated preview while editing in italic monospace (`JetBrainsMono-Italic`) and a subtle `fx` indicator when unfocused. Formulas are stored as the single source of truth in `.fpp` v2 projects and undo history, safely rewrite across project rate-unit switches (e.g. `(144*16)/60`) so pressing `Enter` never silently rescales by 60×, and preserve invalid hand-edited formulas with diagnostics.
+- **Node machine-count constraints:** Click or right-click a node's machine count (or edit it in the Inspector) to constrain the exact machine count with `Auto`, `Limit`, `Target`, or `Push` modes, full LP solver integration (including bottleneck saturation badges `[L]`/`[T]`/`[P]`/`[!T]`/`[!P]`), and undo/redo support.
+- **Node Mute (`M`):** Toggle selected nodes on or off with `M` (or via the Node Context Menu, `Edit` menu, or Inspector) to temporarily exclude them from solving and totals while keeping their wires (dimmed), parameters, and constraints intact.
+- **Tabular monospace math typography:** Bundled `JetBrains Mono` Regular and Italic (`data/assets/fonts/mono/`) for crisp tabular numbers across rates, machine counts, metrics, and active formula inputs.
 - **GameData v4 UI schema extensions & `gamedata_tool` support:** Added declarative `icon_param`, `icon_badge`, option `badge_color`/`badge_label`, `resource_kinds.<kind>.color`, `Profile::node_view`, and `recipe_picker` (tabs, filters, row metadata, and custom sorts) with `V-UI-1..4` validation rules, local base-icon fallback before cross-pack fallback, and static optional variant handling in `gamedata_tool` (`validate`, `check-icons`, `prune-icons`, `pack-icons`, and embedded `guide reference`).
 
 ### Changed

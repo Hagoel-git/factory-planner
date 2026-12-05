@@ -14,6 +14,7 @@
 #include <imgui_internal.h>
 #include <imgui_node_editor_internal.h>
 #include "services/NotificationManager.h"
+#include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include <GLFW/glfw3.h>
 #include <filesystem>
@@ -331,6 +332,10 @@ protected:
 
     std::string getPinConstraintBuffer(const FactoryNodeEditor& editor) const {
         return editor.m_contextPinConstraintBuf;
+    }
+
+    void openEditorMachineConstraintPopover(FactoryNodeEditor& editor, uint64_t nodeId, const ImVec2& pos) const {
+        editor.openMachineConstraintPopover(nodeId, pos);
     }
 
     size_t getLastRecipePickerDrawnRows(const FactoryNodeEditor& editor) const {
@@ -4359,7 +4364,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_DisplayPrecisionAndSiAutoScal
     EXPECT_NEAR(outHeatPort->user_constraint, 0.5, 1e-9);
 
     drawEditorPinPopupFrame(editor, outHeatId, true);
-    EXPECT_EQ(getPinConstraintBuffer(editor), "0.5");
+    EXPECT_EQ(getPinConstraintBuffer(editor), "500 kW");
     drawEditorPinPopupFrame(editor, outHeatId, false);
     io.AddInputCharactersUTF8("1.2 GW");
     drawEditorPinPopupFrame(editor, outHeatId, false);
@@ -5023,6 +5028,218 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_RecipePicker_KeyboardNavSelec
     drawRecipePickerPopupFrame(editor, false);
     EXPECT_FALSE(editor.isRecipePickerOpen());
     EXPECT_EQ(editor.getGraph()->getNodes().size(), 3u);
+}
+
+TEST_F(ApplicationLifecycleTest, FontRegistry_LoadsBundledJetBrainsMonoAndExcludesFromUiFonts) {
+    const fs::path fontsDir = fs::path(FP_TEST_DATA_DIR).parent_path().parent_path() / "data" / "assets" / "fonts";
+    ASSERT_TRUE(fs::exists(fontsDir / "mono" / "JetBrainsMono-Regular.ttf"));
+    ASSERT_TRUE(fs::exists(fontsDir / "mono" / "JetBrainsMono-Italic.ttf"));
+    ASSERT_TRUE(fs::exists(fontsDir / "mono" / "JetBrains-OFL.txt"));
+
+    FontRegistry::instance().reset();
+    FontRegistry::instance().loadFromFontsDirectory(fontsDir, "NotoSans-Regular.ttf");
+
+    EXPECT_TRUE(FontRegistry::instance().hasBundledMathFont());
+    EXPECT_TRUE(FontRegistry::instance().hasBundledMathItalicFont());
+    ImFont* ui = FontRegistry::resolveUiFont();
+    ImFont* math = FontRegistry::resolveMathFont();
+    ImFont* mathItalic = FontRegistry::resolveMathItalicFont();
+    ASSERT_NE(ui, nullptr);
+    ASSERT_NE(math, nullptr);
+    ASSERT_NE(mathItalic, nullptr);
+    EXPECT_NE(math, ui);
+    EXPECT_NE(mathItalic, math);
+
+    // Bundled mono/ math fonts must NOT pollute the UI prose font dropdown.
+    const auto& uiFonts = FontRegistry::instance().uiFonts();
+    EXPECT_FALSE(uiFonts.empty());
+    for (ImFont* f : uiFonts) {
+        ASSERT_NE(f, nullptr);
+        EXPECT_NE(f, math);
+        EXPECT_NE(f, mathItalic);
+        const std::string name = f->GetDebugName();
+        EXPECT_EQ(name.find("JetBrainsMono"), std::string::npos) << "Found mono font in uiFonts: " << name;
+    }
+
+    FontRegistry::instance().reset();
+}
+
+TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMathExpressionsAndRateUnitSafety) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ui_math_test", "name": "UI Math Test" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "resources": [
+        { "id": "iron_ore", "name": "Iron Ore" },
+        { "id": "iron_plate", "name": "Iron Plate" }
+      ],
+      "parameters": {
+        "clock": {
+          "label": "Clock", "type": "number", "min": "1", "max": "250", "default": 100, "unit": "%",
+          "ui": { "widget": "slider", "format": "%.2f", "placement": "panel" }
+        }
+      },
+      "profiles": {
+        "prof": {
+          "params": ["clock"],
+          "craft_time": "recipe.time / (param.clock / 100.0)"
+        }
+      },
+      "machines": [{ "id": "smelter", "name": "Smelter", "profile": "prof" }],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["iron_ore", 1]], "out": [["iron_plate", 1]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryNodeEditor editor(pkg, dirA / "math_ui.fpp", "MathUI");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+    ASSERT_EQ(graph->getRateUnit(), gamedata::RateUnit::PerMinute);
+
+    const uint64_t nodeId = graph->addNode("Smelt", "smelt");
+    const uint64_t outPortId = graph->getNode(nodeId)->output_ports[0];
+    ImGuiIO& io = ImGui::GetIO();
+
+    // 1. Enter math formula "144*16" in Pin Context Menu under /min + press Enter.
+    drawEditorPinPopupFrame(editor, outPortId, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddInputCharactersUTF8("144*16");
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+
+    EXPECT_EQ(GImGui->OpenPopupStack.Size, 0);
+    const Port* outPort = graph->getPort(outPortId);
+    ASSERT_NE(outPort, nullptr);
+    EXPECT_EQ(outPort->constraint_expr, "144*16");
+    EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+    EXPECT_NEAR(outPort->user_constraint, 2304.0 / 60.0, 1e-9);
+    EXPECT_EQ(getEditorUndoStackSize(editor), 1u);
+
+    // 2. Switch project rate unit to /s -> reopening Pin Context Menu prefills "(144*16)/60".
+    executeEditorCommand(editor, std::make_unique<SetRateUnitCommand>(
+        gamedata::RateUnit::PerMinute, gamedata::RateUnit::PerSecond));
+    EXPECT_EQ(outPort->constraint_expr, "144*16"); // formula untouched on unit switch!
+
+    drawEditorPinPopupFrame(editor, outPortId, true);
+    EXPECT_EQ(getPinConstraintBuffer(editor), "(144*16)/60");
+
+    // Pressing Escape keeps original formula & unit untouched without adding an undo command.
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    EXPECT_EQ(GImGui->OpenPopupStack.Size, 0);
+    EXPECT_EQ(outPort->constraint_expr, "144*16");
+    EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+    EXPECT_EQ(getEditorUndoStackSize(editor), 2u);
+
+    // Reopening in /s and pressing Enter commits "(144*16)/60" with /s (same canonical rate, zero 60x bug!).
+    drawEditorPinPopupFrame(editor, outPortId, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    EXPECT_EQ(outPort->constraint_expr, "(144*16)/60");
+    EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+    EXPECT_NEAR(outPort->user_constraint, 2304.0 / 60.0, 1e-9);
+    EXPECT_EQ(getEditorUndoStackSize(editor), 3u);
+
+    // 3. Slider parameter `clock` swapped via PreferInput accepts formula "100/4" and stores formula string.
+    ax::NodeEditor::SetCurrentEditor(editor.getContext());
+    ax::NodeEditor::SelectNode(IdUtils::toNodeId(nodeId));
+    ax::NodeEditor::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+
+    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
+    ASSERT_NE(sidePanel, nullptr);
+    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
+    const ImGuiID clockValId = ImHashStr("##val", 0, ImHashStr("clock", 0, panelParamsRoot));
+
+    ImGui::GetCurrentContext()->NavNextActivateId = clockValId;
+    ImGui::GetCurrentContext()->NavNextActivateFlags = ImGuiActivateFlags_PreferInput;
+    renderEditorFrame(editor);
+    io.AddInputCharactersUTF8("100/4");
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    EXPECT_EQ(graph->getNodeParamExpr(nodeId, "clock"), std::optional<std::string>("100/4"));
+    ASSERT_TRUE(graph->getNodeParam(nodeId, "clock").has_value());
+    EXPECT_NEAR(graph->getNodeParam(nodeId, "clock")->asNumber(), 25.0, 1e-9);
+}
+
+TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_MachineConstraintPopoverAndMuteToggle) {
+    GameData gd;
+    gd.game.id = "machine_mute_ui_test";
+    gd.game.name = "MachineMuteUITest";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "iron_ore", "Iron Ore");
+    gamedata::upsertResource(gd, "iron_ingot", "Iron Ingot");
+    gamedata::upsertMachine(gd, "miner", "Miner", 1.0, "v3_compat");
+    gamedata::upsertMachine(gd, "smelter", "Smelter", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "mine", "Mine", 1.0, {"miner"}, {}, {{"iron_ore", 10.0}});
+    gamedata::upsertRecipe(gd, "smelt", "Smelt", 1.0, {"smelter"}, {{"iron_ore", 10.0}}, {{"iron_ingot", 10.0}});
+
+    FactoryNodeEditor editor(gd, dirA / "machine_mute.fpp", "MachineMute");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t nMine = graph->addNode("Mine", "mine");
+    const uint64_t nSmelt = graph->addNode("Smelt", "smelt");
+    const uint64_t connId = graph->addConnection(
+        graph->getPortBySlot(nMine, "out:0")->id,
+        graph->getPortBySlot(nSmelt, "in:0")->id);
+    ASSERT_NE(connId, static_cast<uint64_t>(-1));
+
+    // 1. Open Machine Constraint Popover, type "2*3" + Enter -> sets machine constraint = 6 and solves!
+    openEditorMachineConstraintPopover(editor, nSmelt, ImVec2(200.0f, 200.0f));
+    renderEditorFrame(editor); // opens popover + focuses input
+    renderEditorFrame(editor); // settles focus
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddInputCharactersUTF8("2*3");
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    EXPECT_EQ(graph->getNode(nSmelt)->machine_constraint_expr, "2*3");
+    EXPECT_DOUBLE_EQ(graph->getNode(nSmelt)->machine_constraint, 6.0);
+    EXPECT_NEAR(graph->getNode(nSmelt)->machine_count, 6.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 6.0, 1e-6);
+
+    // 2. Toggle mute on selected node via toggleMuteSelectedNodes() (M shortcut target) + undo/redo!
+    ax::NodeEditor::SetCurrentEditor(editor.getContext());
+    ax::NodeEditor::SelectNode(IdUtils::toNodeId(nSmelt));
+    ax::NodeEditor::SetCurrentEditor(nullptr);
+
+    editor.toggleMuteSelectedNodes();
+    EXPECT_TRUE(graph->getNode(nSmelt)->muted);
+    EXPECT_DOUBLE_EQ(graph->getNode(nSmelt)->machine_count, 0.0);
+    EXPECT_DOUBLE_EQ(graph->getNode(nMine)->machine_count, 0.0);
+    EXPECT_EQ(graph->getConnection(connId)->state, WireState::INACTIVE);
+
+    // Calling again unmutes and restores exact solved state
+    editor.toggleMuteSelectedNodes();
+    EXPECT_FALSE(graph->getNode(nSmelt)->muted);
+    EXPECT_NEAR(graph->getNode(nSmelt)->machine_count, 6.0, 1e-6);
+    EXPECT_EQ(graph->getConnection(connId)->state, WireState::OK);
+
+    // Undo restores muted, undo again restores unmuted
+    editor.undo();
+    EXPECT_TRUE(graph->getNode(nSmelt)->muted);
+    editor.undo();
+    EXPECT_FALSE(graph->getNode(nSmelt)->muted);
 }
 
 

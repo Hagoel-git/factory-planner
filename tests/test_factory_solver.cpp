@@ -2899,6 +2899,431 @@ TEST_F(FactorySolverTest, StageLockReducedCostZeroFixing_NoPhantomSplitterLeakag
     EXPECT_DOUBLE_EQ(g.getNode(n_idle)->machine_count, 0.0);
 }
 
+// ============================================================================
+// Task 6.5 (ADD-5): LP Machine-Count Constraints & Node Mute
+// ============================================================================
+
+TEST_F(FactorySolverTest, MachineConstraint_AutoResolution_IntermediateAndDownstreamTargets) {
+    uint64_t nMine = addNode("mine_ore");
+    uint64_t nSmelt = addNode("smelt_ingot");
+    uint64_t nPlate = addNode("make_plates");
+
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmelt, "iron_ore", true));
+    addConnection(getPort(nSmelt, "iron_ingot", false), getPort(nPlate, "iron_ingot", true));
+
+    // A. Standalone intermediate AUTO machine constraint resolves to TARGET.
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nSmelt, 4.0, ConstraintMode::AUTO));
+    auto resA = solver->solve(*graph);
+    ASSERT_EQ(resA.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSmelt), ConstraintMode::TARGET);
+    EXPECT_NEAR(graph->getNode(nSmelt)->machine_count, 4.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 4.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nPlate)->machine_count, 4.0, 1e-6);
+    EXPECT_NEAR(solver->getNodeGoalSaturation(nSmelt), 1.0, 1e-6);
+    EXPECT_FALSE(solver->isNodeGoalBottlenecked(nSmelt));
+
+    // B. Adding a downstream port TARGET turns upstream intermediate AUTO into LIMIT (cap).
+    Port* pPlateOut = getPort(nPlate, "iron_plate", false);
+    ASSERT_TRUE(graph->setPortConstraint(pPlateOut->id, 200.0, ConstraintMode::AUTO)); // needs 10 smelters
+    auto resB = solver->solve(*graph);
+    ASSERT_EQ(resB.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSmelt), ConstraintMode::LIMIT);
+    EXPECT_EQ(solver->getResolvedConstraintMode(pPlateOut->id), ConstraintMode::TARGET);
+    EXPECT_NEAR(graph->getNode(nSmelt)->machine_count, 4.0, 1e-6);
+    EXPECT_NEAR(pPlateOut->rate, 80.0, 1e-6);
+    EXPECT_TRUE(solver->isGoalBottlenecked(pPlateOut->id));
+    EXPECT_NEAR(solver->getGoalSaturation(pPlateOut->id), 0.4, 1e-6);
+    EXPECT_FALSE(solver->isNodeGoalBottlenecked(nSmelt));
+
+    // C. Replacing downstream port target with downstream AUTO machine constraint:
+    //    downstream resolves to TARGET, upstream intermediate AUTO resolves to LIMIT.
+    ASSERT_TRUE(graph->setPortConstraint(pPlateOut->id, -1.0, ConstraintMode::AUTO));
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nPlate, 10.0, ConstraintMode::AUTO));
+    auto resC = solver->solve(*graph);
+    ASSERT_EQ(resC.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nPlate), ConstraintMode::TARGET);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSmelt), ConstraintMode::LIMIT);
+    EXPECT_NEAR(graph->getNode(nSmelt)->machine_count, 4.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nPlate)->machine_count, 4.0, 1e-6);
+    EXPECT_TRUE(solver->isNodeGoalBottlenecked(nPlate));
+    EXPECT_NEAR(solver->getNodeGoalSaturation(nPlate), 0.4, 1e-6);
+}
+
+TEST_F(FactorySolverTest, MachineConstraint_AutoResolution_ParallelIntermediatesBothTarget) {
+    uint64_t nMine = addNode("mine_ore");
+    uint64_t nSmeltA = addNode("smelt_ingot");
+    uint64_t nSmeltB = addNode("smelt_ingot");
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmeltA, "iron_ore", true));
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmeltB, "iron_ore", true));
+
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nSmeltA, 3.0, ConstraintMode::AUTO));
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nSmeltB, 5.0, ConstraintMode::AUTO));
+
+    auto res = solver->solve(*graph);
+    ASSERT_EQ(res.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSmeltA), ConstraintMode::TARGET);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSmeltB), ConstraintMode::TARGET);
+    EXPECT_NEAR(graph->getNode(nSmeltA)->machine_count, 3.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nSmeltB)->machine_count, 5.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 8.0, 1e-6);
+}
+
+TEST_F(FactorySolverTest, MachineConstraint_AutoResolution_RawSourceDemandSupplyAndAuxDemotion) {
+    // 1. Supply-driven: raw source AUTO resolves to PUSH and drives downstream sink.
+    uint64_t nMine = addNode("mine_ore");
+    uint64_t nSmelt = addNode("smelt_ingot");
+    uint64_t nSink = addNode("sink_ingot");
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmelt, "iron_ore", true));
+    addConnection(getPort(nSmelt, "iron_ingot", false), getPort(nSink, "iron_ingot", true));
+
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nMine, 2.0, ConstraintMode::AUTO));
+    auto resSupply = solver->solve(*graph);
+    ASSERT_EQ(resSupply.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nMine), ConstraintMode::PUSH);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 2.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nSmelt)->machine_count, 2.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nSink)->machine_count, 60.0, 1e-6);
+
+    // 2. Demand-driven: adding a TARGET demotes raw source AUTO to LIMIT.
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nSink, 30.0, ConstraintMode::TARGET));
+    auto resDemand = solver->solve(*graph);
+    ASSERT_EQ(resDemand.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nMine), ConstraintMode::LIMIT);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 1.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nSink)->machine_count, 30.0, 1e-6);
+
+    // 3. Auxiliary sink-supplier demotion: a 2-input sink fed by an explicit PUSH source and an AUTO raw source.
+    defRecipe(testGameData, "mine_copper", "Mine Copper", {"miner"}, {}, {{"copper_ore", 10.0}}, 1.0);
+    defRecipe(testGameData, "dual_sink", "Dual Sink", {"sink"}, {{"iron_ore", 30.0}, {"copper_ore", 10.0}}, {}, 1.0);
+
+    FactoryGraph g2(testGameData);
+    uint64_t sIron = g2.addNode("Iron", "mine_ore");
+    uint64_t sCopper = g2.addNode("Copper", "mine_copper");
+    uint64_t sDual = g2.addNode("Dual", "dual_sink");
+    g2.addConnection(g2.getPortBySlot(sIron, "out:0")->id, g2.getPortBySlot(sDual, "in:0")->id);
+    g2.addConnection(g2.getPortBySlot(sCopper, "out:0")->id, g2.getPortBySlot(sDual, "in:1")->id);
+
+    ASSERT_TRUE(g2.setNodeMachineConstraint(sIron, 1.0, ConstraintMode::PUSH));
+    ASSERT_TRUE(g2.setNodeMachineConstraint(sCopper, 10.0, ConstraintMode::AUTO));
+
+    auto resAux = solver->solve(g2);
+    ASSERT_EQ(resAux.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(sIron), ConstraintMode::PUSH);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(sCopper), ConstraintMode::LIMIT);
+    EXPECT_NEAR(g2.getNode(sIron)->machine_count, 1.0, 1e-6);
+    EXPECT_NEAR(g2.getNode(sCopper)->machine_count, 1.0, 1e-6);
+    EXPECT_DOUBLE_EQ(g2.getPortBySlot(sCopper, "out:0")->excess_rate, 0.0);
+}
+
+TEST_F(FactorySolverTest, MachineConstraint_AutoResolution_SinkNode) {
+    uint64_t nMine = addNode("mine_ore");
+    uint64_t nSmelt = addNode("smelt_ingot");
+    uint64_t nSink = addNode("sink_ingot");
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmelt, "iron_ore", true));
+    addConnection(getPort(nSmelt, "iron_ingot", false), getPort(nSink, "iron_ingot", true));
+
+    // Standalone sink AUTO resolves to TARGET.
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nSink, 30.0, ConstraintMode::AUTO));
+    auto res1 = solver->solve(*graph);
+    ASSERT_EQ(res1.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSink), ConstraintMode::TARGET);
+    EXPECT_NEAR(graph->getNode(nSink)->machine_count, 30.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 1.0, 1e-6);
+
+    // With explicit upstream PUSH, sink AUTO resolves to LIMIT.
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nMine, 0.5, ConstraintMode::PUSH));
+    auto res2 = solver->solve(*graph);
+    ASSERT_EQ(res2.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSink), ConstraintMode::LIMIT);
+    EXPECT_NEAR(graph->getNode(nSink)->machine_count, 15.0, 1e-6);
+    EXPECT_FALSE(solver->isNodeGoalBottlenecked(nSink));
+}
+
+TEST_F(FactorySolverTest, MachineConstraint_ExplicitModes_LimitTargetPushZeroAndUnratedPushIgnored) {
+    defResource(testGameData, "oil", "Oil");
+    defResource(testGameData, "fuel", "Fuel");
+    defResource(testGameData, "rubber", "Rubber");
+    defRecipe(testGameData, "split_oil", "Split Oil", {"assembler"},
+              {}, {{"fuel", 10.0}, {"rubber", 20.0}}, 1.0);
+    defRecipe(testGameData, "burn_fuel", "Burn Fuel", {"sink"}, {{"fuel", 10.0}}, {}, 1.0);
+    defRecipe(testGameData, "use_rubber", "Use Rubber", {"sink"}, {{"rubber", 20.0}}, {}, 1.0);
+
+    FactoryGraph g(testGameData);
+    uint64_t nSplit = g.addNode("Split", "split_oil");
+    uint64_t nBurn = g.addNode("Burn", "burn_fuel");
+    uint64_t nUse = g.addNode("Use", "use_rubber");
+    uint64_t c1 = g.addConnection(g.getPortBySlot(nSplit, "out:0")->id, g.getPortBySlot(nBurn, "in:0")->id);
+    uint64_t c2 = g.addConnection(g.getPortBySlot(nSplit, "out:1")->id, g.getPortBySlot(nUse, "in:0")->id);
+    ASSERT_NE(c1, static_cast<uint64_t>(-1));
+    ASSERT_NE(c2, static_cast<uint64_t>(-1));
+
+    // 1. Explicit LIMIT standalone never pulls.
+    ASSERT_TRUE(g.setNodeMachineConstraint(nSplit, 3.0, ConstraintMode::LIMIT));
+    ASSERT_EQ(solver->solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_DOUBLE_EQ(g.getNode(nSplit)->machine_count, 0.0);
+
+    // 2. Explicit PUSH on multi-output node seeds Z_K on ALL active outputs.
+    ASSERT_TRUE(g.setNodeMachineConstraint(nSplit, 3.0, ConstraintMode::PUSH));
+    ASSERT_EQ(solver->solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSplit), ConstraintMode::PUSH);
+    EXPECT_NEAR(g.getNode(nSplit)->machine_count, 3.0, 1e-6);
+    EXPECT_NEAR(g.getNode(nBurn)->machine_count, 3.0, 1e-6);
+    EXPECT_NEAR(g.getNode(nUse)->machine_count, 3.0, 1e-6);
+    EXPECT_DOUBLE_EQ(g.getPortBySlot(nSplit, "out:0")->excess_rate, 0.0);
+    EXPECT_DOUBLE_EQ(g.getPortBySlot(nSplit, "out:1")->excess_rate, 0.0);
+
+    // 3. Unrated node PUSH (machine_constraint < 0) is ignored cleanly.
+    ASSERT_TRUE(g.setNodeMachineConstraint(nSplit, -1.0, ConstraintMode::PUSH));
+    ASSERT_EQ(solver->solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_DOUBLE_EQ(g.getNode(nSplit)->machine_count, 0.0);
+
+    // 4. Zero machine constraint enforces M_n == 0 without muting wires.
+    ASSERT_TRUE(g.setNodeMachineConstraint(nBurn, 2.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(g.setNodeMachineConstraint(nSplit, 0.0, ConstraintMode::AUTO));
+    ASSERT_EQ(solver->solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(solver->getResolvedNodeConstraintMode(nSplit), ConstraintMode::LIMIT);
+    EXPECT_DOUBLE_EQ(g.getNode(nSplit)->machine_count, 0.0);
+    EXPECT_DOUBLE_EQ(g.getNode(nBurn)->machine_count, 0.0);
+    EXPECT_EQ(g.getConnection(c1)->state, WireState::OK);
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::OK);
+}
+
+TEST_F(FactorySolverTest, MachineConstraint_RateScalingConditioning) {
+    uint64_t nMine = addNode("mine_ore");
+    uint64_t nSmelt = addNode("smelt_ingot");
+    uint64_t nPlate = addNode("make_plates");
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmelt, "iron_ore", true));
+    addConnection(getPort(nSmelt, "iron_ingot", false), getPort(nPlate, "iron_ingot", true));
+
+    // Tiny machine count (only constraint in component -> exercises sigma_K inclusion of g_n^ref)
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nPlate, 1e-5, ConstraintMode::TARGET));
+    ASSERT_EQ(solver->solve(*graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(graph->getNode(nPlate)->machine_count, 1e-5, 1e-10);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 1e-5, 1e-10);
+
+    // Huge machine count (only constraint in component)
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nPlate, 1e7, ConstraintMode::TARGET));
+    ASSERT_EQ(solver->solve(*graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(graph->getNode(nPlate)->machine_count, 1e7, 1.0);
+    EXPECT_NEAR(graph->getNode(nMine)->machine_count, 1e7, 1.0);
+}
+
+TEST_F(FactorySolverTest, MachineConstraint_Rule3NoOverflowExcessShedding) {
+    defResource(testGameData, "oil", "Oil");
+    defResource(testGameData, "fuel", "Fuel");
+    defResource(testGameData, "rubber", "Rubber");
+    defRecipe(testGameData, "extract_oil", "Extract Oil", {"miner"}, {}, {{"oil", 50.0}}, 1.0);
+    defRecipe(testGameData, "refine_oil", "Refine Oil", {"assembler"},
+              {{"oil", 50.0}}, {{"fuel", 50.0}, {"rubber", 50.0}}, 1.0);
+    defRecipe(testGameData, "burn_fuel", "Burn Fuel", {"sink"}, {{"fuel", 50.0}}, {}, 1.0);
+    defRecipe(testGameData, "use_rubber", "Use Rubber", {"sink"}, {{"rubber", 50.0}}, {}, 1.0);
+
+    FactoryGraph g(testGameData);
+    uint64_t nOil = g.addNode("Oil", "extract_oil");
+    uint64_t nRef = g.addNode("Ref", "refine_oil");
+    uint64_t nBurn = g.addNode("Burn", "burn_fuel");
+    uint64_t nUse = g.addNode("Use", "use_rubber");
+    g.addConnection(g.getPortBySlot(nOil, "out:0")->id, g.getPortBySlot(nRef, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nRef, "out:0")->id, g.getPortBySlot(nBurn, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nRef, "out:1")->id, g.getPortBySlot(nUse, "in:0")->id);
+
+    // Target 2 refineries (100 fuel/s + 100 rubber/s), but cap fuel burner to 40 fuel/s.
+    // Rule 3 must allow shedding 60 fuel/s excess rather than stalling nRef at 0.8 machines.
+    ASSERT_TRUE(g.setNodeMachineConstraint(nRef, 2.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(g.setPortConstraint(g.getPortBySlot(nBurn, "in:0")->id, 40.0, ConstraintMode::LIMIT));
+
+    ASSERT_EQ(solver->solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(g.getNode(nRef)->machine_count, 2.0, 1e-6);
+    EXPECT_NEAR(g.getPortBySlot(nBurn, "in:0")->rate, 40.0, 1e-6);
+    EXPECT_NEAR(g.getPortBySlot(nRef, "out:0")->excess_rate, 60.0, 1e-6);
+    EXPECT_NEAR(g.getPortBySlot(nUse, "in:0")->rate, 100.0, 1e-6);
+    EXPECT_DOUBLE_EQ(g.getPortBySlot(nRef, "out:1")->excess_rate, 0.0);
+}
+
+TEST_F(FactorySolverTest, MachineConstraint_WaterFillingMixedPortAndSameNodeGoals) {
+    // 1. Fair water-filling between a node machine TARGET and a port TARGET competing for a capped miner.
+    uint64_t nMine = addNode("mine_ore");
+    uint64_t nSmeltA = addNode("smelt_ingot");
+    uint64_t nSmeltB = addNode("smelt_ingot");
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmeltA, "iron_ore", true));
+    addConnection(getPort(nMine, "iron_ore", false), getPort(nSmeltB, "iron_ore", true));
+
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nMine, 1.0, ConstraintMode::LIMIT)); // 30 ore/s total
+    ASSERT_TRUE(graph->setNodeMachineConstraint(nSmeltA, 2.0, ConstraintMode::TARGET)); // wants 60 ore/s
+    Port* pSmeltBOut = getPort(nSmeltB, "iron_ingot", false);
+    ASSERT_TRUE(graph->setPortConstraint(pSmeltBOut->id, 60.0, ConstraintMode::TARGET)); // wants 60 ore/s
+
+    ASSERT_EQ(solver->solve(*graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(graph->getNode(nSmeltA)->machine_count, 0.5, 1e-6);
+    EXPECT_NEAR(graph->getNode(nSmeltB)->machine_count, 0.5, 1e-6);
+    EXPECT_NEAR(solver->getNodeGoalSaturation(nSmeltA), 0.25, 1e-6);
+    EXPECT_TRUE(solver->isNodeGoalBottlenecked(nSmeltA));
+    EXPECT_NEAR(solver->getGoalSaturation(pSmeltBOut->id), 0.25, 1e-6);
+    EXPECT_TRUE(solver->isGoalBottlenecked(pSmeltBOut->id));
+
+    // 2. Both a port TARGET AND a node machine TARGET on the SAME node sharing ref_port (no key collision).
+    FactoryGraph gSame(testGameData);
+    uint64_t nSolo = gSame.addNode("Smelt", "smelt_ingot");
+    Port* pSoloOut = gSame.getPortBySlot(nSolo, "out:0");
+    // Port target = 60 ingot/s (2 machines), node machine target = 4 machines -> stricter cap = 2 machines!
+    ASSERT_TRUE(gSame.setPortConstraint(pSoloOut->id, 60.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(gSame.setNodeMachineConstraint(nSolo, 4.0, ConstraintMode::TARGET));
+    ASSERT_EQ(solver->solve(gSame).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(gSame.getNode(nSolo)->machine_count, 2.0, 1e-6);
+    EXPECT_NEAR(solver->getGoalSaturation(pSoloOut->id), 1.0, 1e-6);
+    EXPECT_FALSE(solver->isGoalBottlenecked(pSoloOut->id));
+    EXPECT_NEAR(solver->getNodeGoalSaturation(nSolo), 0.5, 1e-6);
+    EXPECT_TRUE(solver->isNodeGoalBottlenecked(nSolo));
+}
+
+TEST_F(FactorySolverTest, MutedNode_ExactDeleteEquivalenceInvariant) {
+    // Build a v4 package with a power metric so totals & node metrics are also checked.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "mute_inv_test", "name": "Mute Invariant Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "iron_ore", "name": "Iron Ore" },
+        { "id": "iron_ingot", "name": "Iron Ingot" },
+        { "id": "iron_plate", "name": "Iron Plate" },
+        { "id": "screw", "name": "Screw" },
+        { "id": "reinforced", "name": "Reinforced Plate" }
+      ],
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals", "body"] }
+      },
+      "profiles": {
+        "powered": {
+          "metrics": { "power": { "value": "node.machines * 10.0" } }
+        }
+      },
+      "machines": [
+        { "id": "miner", "name": "Miner", "profile": "powered" },
+        { "id": "smelter", "name": "Smelter", "profile": "powered" },
+        { "id": "constructor", "name": "Constructor", "profile": "powered" },
+        { "id": "assembler", "name": "Assembler", "profile": "powered" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["iron_ore", 30.0]] },
+        { "id": "smelt_ingot", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["iron_ore", 30.0]], "out": [["iron_ingot", 30.0]] },
+        { "id": "make_plates", "name": "Plates", "time": 1.0, "machines": ["constructor"],
+          "in": [["iron_ingot", 30.0]], "out": [["iron_plate", 20.0]] },
+        { "id": "make_screws", "name": "Screws", "time": 1.0, "machines": ["constructor"],
+          "in": [["iron_ingot", 10.0]], "out": [["screw", 40.0]] },
+        { "id": "make_reinf", "name": "Reinf", "time": 1.0, "machines": ["assembler"],
+          "in": [["iron_plate", 30.0], ["screw", 60.0]], "out": [["reinforced", 5.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    auto buildScenario = [&]() {
+        auto g = std::make_unique<FactoryGraph>(pkg);
+        const uint64_t nMineA = g->addNode("MineA", "mine_ore");
+        const uint64_t nMineB = g->addNode("MineB", "mine_ore");
+        const uint64_t nSmeltA = g->addNode("SmeltA", "smelt_ingot");
+        const uint64_t nSmeltB = g->addNode("SmeltB", "smelt_ingot");
+        const uint64_t nPlates = g->addNode("Plates", "make_plates");
+        const uint64_t nScrews = g->addNode("Screws", "make_screws");
+        const uint64_t nReinf = g->addNode("Reinf", "make_reinf");
+
+        g->addConnection(g->getPortBySlot(nMineA, "out:0")->id, g->getPortBySlot(nSmeltA, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nMineB, "out:0")->id, g->getPortBySlot(nSmeltB, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nSmeltA, "out:0")->id, g->getPortBySlot(nPlates, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nSmeltB, "out:0")->id, g->getPortBySlot(nPlates, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nSmeltB, "out:0")->id, g->getPortBySlot(nScrews, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nPlates, "out:0")->id, g->getPortBySlot(nReinf, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nScrews, "out:0")->id, g->getPortBySlot(nReinf, "in:1")->id);
+
+        g->setNodeMachineConstraint(nSmeltA, 1.0, ConstraintMode::LIMIT);
+        g->setPortConstraint(g->getPortBySlot(nReinf, "out:0")->id, 10.0, ConstraintMode::TARGET);
+        return std::tuple{std::move(g), std::vector<uint64_t>{nMineA, nMineB, nSmeltA, nSmeltB, nPlates, nScrews, nReinf}};
+    };
+
+    auto [gMuted, idsMuted] = buildScenario();
+    auto [gDeleted, idsDeleted] = buildScenario();
+    const uint64_t targetIdx = 2; // nSmeltA (has both incoming and outgoing wires + machine constraint)
+    const uint64_t mutedNodeId = idsMuted[targetIdx];
+    const uint64_t deletedNodeId = idsDeleted[targetIdx];
+
+    // Baseline solve before muting
+    FactorySolver baselineSolver;
+    ASSERT_EQ(baselineSolver.solve(*gMuted).status, FactorySolver::SolverResultStatus::SUCCESS);
+    const double baselinePower = baselineSolver.getTotals()[0].value;
+    const double baselineSmeltAMachines = gMuted->getNode(mutedNodeId)->machine_count;
+    ASSERT_GT(baselineSmeltAMachines, 0.0);
+
+    // Mute node in gMuted; delete node in gDeleted
+    ASSERT_TRUE(gMuted->setNodeMuted(mutedNodeId, true));
+    ASSERT_TRUE(gDeleted->removeNode(deletedNodeId));
+
+    FactorySolver mutedSolver;
+    FactorySolver deletedSolver;
+    ASSERT_EQ(mutedSolver.solve(*gMuted).status, FactorySolver::SolverResultStatus::SUCCESS);
+    ASSERT_EQ(deletedSolver.solve(*gDeleted).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    // Muted node itself is zeroed and incident wires are INACTIVE with zero flow
+    const Node* mutedNode = gMuted->getNode(mutedNodeId);
+    ASSERT_NE(mutedNode, nullptr);
+    EXPECT_DOUBLE_EQ(mutedNode->machine_count, 0.0);
+    for (uint64_t pid : mutedNode->input_ports) {
+        EXPECT_DOUBLE_EQ(gMuted->getPort(pid)->rate, 0.0);
+        for (const Connection* c : gMuted->getConnectionsForPort(pid)) {
+            EXPECT_EQ(c->state, WireState::INACTIVE);
+            EXPECT_DOUBLE_EQ(c->rate, 0.0);
+        }
+    }
+    for (uint64_t pid : mutedNode->output_ports) {
+        EXPECT_DOUBLE_EQ(gMuted->getPort(pid)->rate, 0.0);
+        EXPECT_DOUBLE_EQ(gMuted->getPort(pid)->excess_rate, 0.0);
+        for (const Connection* c : gMuted->getConnectionsForPort(pid)) {
+            EXPECT_EQ(c->state, WireState::INACTIVE);
+            EXPECT_DOUBLE_EQ(c->rate, 0.0);
+        }
+    }
+
+    // Surviving nodes, ports, and totals MUST match the deleted-node graph identically!
+    for (size_t i = 0; i < idsMuted.size(); ++i) {
+        if (i == targetIdx) continue;
+        const Node* nm = gMuted->getNode(idsMuted[i]);
+        const Node* nd = gDeleted->getNode(idsDeleted[i]);
+        ASSERT_NE(nm, nullptr);
+        ASSERT_NE(nd, nullptr);
+        EXPECT_NEAR(nm->machine_count, nd->machine_count, 1e-9) << "node=" << nm->name;
+        ASSERT_EQ(nm->input_ports.size(), nd->input_ports.size());
+        for (size_t pi = 0; pi < nm->input_ports.size(); ++pi) {
+            EXPECT_NEAR(gMuted->getPort(nm->input_ports[pi])->rate,
+                        gDeleted->getPort(nd->input_ports[pi])->rate, 1e-9);
+        }
+        ASSERT_EQ(nm->output_ports.size(), nd->output_ports.size());
+        for (size_t pi = 0; pi < nm->output_ports.size(); ++pi) {
+            EXPECT_NEAR(gMuted->getPort(nm->output_ports[pi])->rate,
+                        gDeleted->getPort(nd->output_ports[pi])->rate, 1e-9);
+            EXPECT_NEAR(gMuted->getPort(nm->output_ports[pi])->excess_rate,
+                        gDeleted->getPort(nd->output_ports[pi])->excess_rate, 1e-9);
+        }
+    }
+    ASSERT_EQ(mutedSolver.getTotals().size(), deletedSolver.getTotals().size());
+    for (size_t ti = 0; ti < mutedSolver.getTotals().size(); ++ti) {
+        EXPECT_NEAR(mutedSolver.getTotals()[ti].value, deletedSolver.getTotals()[ti].value, 1e-9);
+        EXPECT_EQ(mutedSolver.getTotals()[ti].contributing_nodes,
+                  deletedSolver.getTotals()[ti].contributing_nodes);
+    }
+
+    // Unmuting restores exact baseline solution and preserves all wires/constraints!
+    ASSERT_TRUE(gMuted->setNodeMuted(mutedNodeId, false));
+    ASSERT_EQ(mutedSolver.solve(*gMuted).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(gMuted->getNode(mutedNodeId)->machine_count, baselineSmeltAMachines, 1e-9);
+    EXPECT_NEAR(mutedSolver.getTotals()[0].value, baselinePower, 1e-9);
+    EXPECT_DOUBLE_EQ(gMuted->getNode(mutedNodeId)->machine_constraint, 1.0);
+    EXPECT_EQ(gMuted->getConnections().size(), 7u);
+}
+
 
 
 
