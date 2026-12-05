@@ -165,8 +165,10 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
         case ResolvedAccessKind::RecipeOutputFluidsTotal:
             return checkedNumber(env.recipe.output_fluids_total, "non-finite recipe.output_fluids_total");
         case ResolvedAccessKind::RecipeAttr: {
+            const auto& recipeAttrs =
+                (env.recipe.attrs_ptr != nullptr) ? *env.recipe.attrs_ptr : env.recipe.attrs;
             EvalValue val = lookupAttrWithDefault(
-                env.recipe.attrs, env.packEnv().recipe_attr_defaults, node.resolved_key, node.resolved_type);
+                recipeAttrs, env.packEnv().recipe_attr_defaults, node.resolved_key, node.resolved_type);
             if (val.isNumber()) {
                 return checkedNumber(val.asNumber(), "non-finite recipe attribute");
             }

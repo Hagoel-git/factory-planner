@@ -11,12 +11,14 @@
 #include "services/IconSourceResolver.h"
 #include "services/SettingsManager.h"
 
+#include <absl/log/log.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -160,16 +162,33 @@ std::filesystem::path findTestDataDir(const std::string& subPath) {
     return {};
 }
 
-// Legacy linear filter matching pre-4c FactoryNodeEditor recipe picker logic verbatim.
-std::vector<uint32_t> legacyLinearRecipeFilter(
+// Reference multi-field AND filter matching REV-4 RecipeSearchIndex semantics (name/id,
+// inputs/outputs name/id, compatible machines name/id, category, and setup items name/id).
+std::vector<uint32_t> referenceMultiFieldRecipeFilter(
     const gamedata::GamePackage& pkg,
     std::string_view rawQuery,
     gamedata::RecipeSearchContextKind ctxKind,
     std::string_view ctxResKey) {
-    std::string filter(rawQuery);
-    std::transform(filter.begin(), filter.end(), filter.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
+    auto lowerStr = [](std::string_view s) {
+        std::string out(s);
+        std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return out;
+    };
+
+    std::vector<std::string> tokens;
+    {
+        size_t pos = 0;
+        while (pos < rawQuery.size()) {
+            while (pos < rawQuery.size() && std::isspace(static_cast<unsigned char>(rawQuery[pos]))) ++pos;
+            const size_t start = pos;
+            while (pos < rawQuery.size() && !std::isspace(static_cast<unsigned char>(rawQuery[pos]))) ++pos;
+            if (pos > start) {
+                tokens.push_back(lowerStr(rawQuery.substr(start, pos - start)));
+            }
+        }
+    }
 
     std::vector<uint32_t> out;
     for (size_t idx = 0; idx < pkg.recipes.size(); ++idx) {
@@ -189,49 +208,49 @@ std::vector<uint32_t> legacyLinearRecipeFilter(
             if (!compatible) continue;
         }
 
-        bool match = false;
-        if (filter.empty()) {
-            match = true;
-        } else {
-            std::string nameLower = recipe.name;
-            std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), [](unsigned char c) {
-                return static_cast<char>(std::tolower(c));
-            });
-            if (nameLower.find(filter) != std::string::npos) match = true;
-
-            if (!match) {
-                for (const auto& p : recipe.in) {
-                    std::string rKey = p.res.value_or("");
-                    if (const auto* res = pkg.findResource(rKey)) {
-                        std::string resName = res->name;
-                        std::transform(resName.begin(), resName.end(), resName.begin(), [](unsigned char c) {
-                            return static_cast<char>(std::tolower(c));
-                        });
-                        if (resName.find(filter) != std::string::npos) {
-                            match = true;
-                            break;
-                        }
-                    }
+        auto tokenMatchesRecipe = [&](const std::string& tok) -> bool {
+            if (lowerStr(recipe.name).find(tok) != std::string::npos) return true;
+            if (lowerStr(recipe.id).find(tok) != std::string::npos) return true;
+            if (recipe.category.has_value() && lowerStr(*recipe.category).find(tok) != std::string::npos) return true;
+            for (const auto& p : recipe.in) {
+                std::string rKey = p.res.value_or("");
+                if (rKey.empty()) continue;
+                if (lowerStr(rKey).find(tok) != std::string::npos) return true;
+                if (const auto* res = pkg.findResource(rKey)) {
+                    if (lowerStr(res->name).find(tok) != std::string::npos) return true;
                 }
             }
-            if (!match) {
-                for (const auto& p : recipe.out) {
-                    std::string rKey = p.res.value_or("");
-                    if (const auto* res = pkg.findResource(rKey)) {
-                        std::string resName = res->name;
-                        std::transform(resName.begin(), resName.end(), resName.begin(), [](unsigned char c) {
-                            return static_cast<char>(std::tolower(c));
-                        });
-                        if (resName.find(filter) != std::string::npos) {
-                            match = true;
-                            break;
-                        }
-                    }
+            for (const auto& p : recipe.out) {
+                std::string rKey = p.res.value_or("");
+                if (rKey.empty()) continue;
+                if (lowerStr(rKey).find(tok) != std::string::npos) return true;
+                if (const auto* res = pkg.findResource(rKey)) {
+                    if (lowerStr(res->name).find(tok) != std::string::npos) return true;
                 }
+            }
+            for (const auto& mId : recipe.compatible_machine_ids) {
+                if (lowerStr(mId).find(tok) != std::string::npos) return true;
+                if (const auto* m = pkg.findMachine(mId)) {
+                    if (lowerStr(m->name).find(tok) != std::string::npos) return true;
+                }
+            }
+            for (const auto& s : recipe.setup) {
+                if (lowerStr(s.resource).find(tok) != std::string::npos) return true;
+                if (const auto* res = pkg.findResource(s.resource)) {
+                    if (lowerStr(res->name).find(tok) != std::string::npos) return true;
+                }
+            }
+            return false;
+        };
+
+        bool allMatch = true;
+        for (const auto& tok : tokens) {
+            if (!tokenMatchesRecipe(tok)) {
+                allMatch = false;
+                break;
             }
         }
-
-        if (match) {
+        if (allMatch) {
             out.push_back(static_cast<uint32_t>(idx));
         }
     }
@@ -1289,7 +1308,7 @@ TEST(RecipeSearchIndexTest, MatchesLegacyLinearFilterOnRealFixtures) {
         EXPECT_EQ(index.recipeCount(), pkg.recipes.size());
 
         const std::vector<std::string> queries = {
-            "", "iron", "IRON", "plate", "water", "smelt", "copper", "zz_no_match_zz"
+            "", "iron", "IRON", "plate", "water", "smelt", "iron smelt", "copper", "zz_no_match_zz"
         };
 
         // Pick a couple of real resources for producing/consuming context parity checks.
@@ -1303,20 +1322,20 @@ TEST(RecipeSearchIndexTest, MatchesLegacyLinearFilterOnRealFixtures) {
             state.reset();
             state.update(index, q, gamedata::RecipeSearchContextKind::All);
             EXPECT_EQ(state.results(),
-                      legacyLinearRecipeFilter(pkg, q, gamedata::RecipeSearchContextKind::All, ""))
+                      referenceMultiFieldRecipeFilter(pkg, q, gamedata::RecipeSearchContextKind::All, ""))
                 << "Fixture=" << name << " query=" << q;
 
             for (const auto& resId : sampleRes) {
                 state.reset();
                 state.update(index, q, gamedata::RecipeSearchContextKind::ProducingResource, resId);
                 EXPECT_EQ(state.results(),
-                          legacyLinearRecipeFilter(pkg, q, gamedata::RecipeSearchContextKind::ProducingResource, resId))
+                          referenceMultiFieldRecipeFilter(pkg, q, gamedata::RecipeSearchContextKind::ProducingResource, resId))
                     << "Fixture=" << name << " Producing=" << resId << " query=" << q;
 
                 state.reset();
                 state.update(index, q, gamedata::RecipeSearchContextKind::ConsumingResource, resId);
                 EXPECT_EQ(state.results(),
-                          legacyLinearRecipeFilter(pkg, q, gamedata::RecipeSearchContextKind::ConsumingResource, resId))
+                          referenceMultiFieldRecipeFilter(pkg, q, gamedata::RecipeSearchContextKind::ConsumingResource, resId))
                     << "Fixture=" << name << " Consuming=" << resId << " query=" << q;
             }
         }
@@ -1449,10 +1468,43 @@ TEST(RecipeSearchIndexTest, Synthetic50kPickerBenchmark) {
     const auto gen = test_helpers::writeSyntheticPackage(tmp.path(), cfg);
     ASSERT_TRUE(gen.ok) << gen.error;
 
+    // Append a realistic recipe_picker shard to the 50k synthetic package to exercise
+    // lazy-cached filters, custom sorts, and visible-row-only row_meta at GTNH scale.
+    {
+        const std::string pickerShard = R"JSON({
+          "recipe_picker": {
+            "tabs": { "by": "machine" },
+            "filters": [
+              { "id": "max_tier", "label": "Max Tier", "type": "enum", "option_set": "gt_tiers",
+                "allow_none": true, "match": "recipe.eut <= option.v" }
+            ],
+            "row_meta": [
+              { "label": "EU/t", "expr": "recipe.eut", "format": "%.0f EU/t", "visible_if": "recipe.eut > 0" }
+            ],
+            "sorts": [
+              { "id": "eut", "label": "EU/t", "expr": "recipe.eut" }
+            ]
+          }
+        })JSON";
+        std::string err;
+        ASSERT_TRUE(atomicWriteFile(tmp.path() / "picker_ui.json", pickerShard, &err)) << err;
+        std::ifstream mfIn(tmp.path() / "game.json");
+        std::string mfText((std::istreambuf_iterator<char>(mfIn)), std::istreambuf_iterator<char>());
+        mfIn.close();
+        const std::string needle = "\"include\": [\"resources.json\", \"machines.json\", \"recipes/\"]";
+        const size_t pos = mfText.find(needle);
+        ASSERT_NE(pos, std::string::npos);
+        mfText.replace(pos, needle.size(),
+                       "\"include\": [\"resources.json\", \"machines.json\", \"recipes/\", \"picker_ui.json\"]");
+        ASSERT_TRUE(atomicWriteFile(tmp.path() / "game.json", mfText, &err)) << err;
+    }
+
     gamedata::GamePackage pkg;
     gamedata::LoadReport report;
-    ASSERT_TRUE(gamedata::loadGamePackage(tmp.path(), pkg, report));
+    ASSERT_TRUE(gamedata::loadGamePackage(tmp.path(), pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
     ASSERT_EQ(pkg.recipes.size(), 50000u);
+    ASSERT_TRUE(pkg.recipe_picker.is_present);
 
     auto msSince = [](std::chrono::steady_clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(
@@ -1464,52 +1516,135 @@ TEST(RecipeSearchIndexTest, Synthetic50kPickerBenchmark) {
     const double buildMs = msSince(tBuild);
 
     gamedata::RecipeSearchState state;
+    const gamedata::ResolvedGlobals globals = gamedata::resolveProjectGlobals(pkg, {});
 
-    // 1. Cold full-index filter ("iron")
+    // Structural complexity invariant (§7.3): 0 row_meta, filter, or sort evals at index build time.
+    EXPECT_EQ(state.stats().row_meta_evaluations, 0u);
+    EXPECT_EQ(state.stats().filter_eval_runs, 0u);
+    EXPECT_EQ(state.stats().sort_eval_runs, 0u);
+
+    // 1. Cold full-index multi-token filter ("iron plate")
     const auto tCold = std::chrono::steady_clock::now();
-    state.update(index, "iron");
+    gamedata::RecipePickerRequest req;
+    req.raw_query = "iron";
+    req.globals = &globals;
+    req.globals_revision = 1;
+    state.update(pkg, index, req);
     const double coldFilterMs = msSince(tCold);
     const size_t ironMatches = state.results().size();
     EXPECT_GT(ironMatches, 0u);
     EXPECT_FALSE(state.lastSearchWasIncremental());
+    EXPECT_EQ(state.stats().row_meta_evaluations, 0u);
+    EXPECT_EQ(state.tabCounts().size(), 200u);
 
-    // 2. Incremental keystroke narrowing ("iron" -> "iron plate" -> "iron plate 1")
+    // 2. Incremental multi-token narrowing ("iron" -> "iron plate" -> "iron plate m:machine")
     const auto tInc1 = std::chrono::steady_clock::now();
-    state.update(index, "iron plate");
+    req.raw_query = "iron plate";
+    state.update(pkg, index, req);
     const double inc1Ms = msSince(tInc1);
     const size_t ironPlateMatches = state.results().size();
     EXPECT_TRUE(state.lastSearchWasIncremental());
     EXPECT_GT(ironPlateMatches, 0u);
 
     const auto tInc2 = std::chrono::steady_clock::now();
-    state.update(index, "iron plate 1");
+    req.raw_query = "iron plate m:mach-010";
+    state.update(pkg, index, req);
     const double inc2Ms = msSince(tInc2);
-    const size_t ironPlate1Matches = state.results().size();
+    const size_t ironPlateMachMatches = state.results().size();
     EXPECT_TRUE(state.lastSearchWasIncremental());
+    EXPECT_LE(ironPlateMachMatches, ironPlateMatches);
 
-    // 3. Port-drag context filter (direct producing lookup + substring filter)
+    // 3. Machine tab switch (Stage A skipped completely!)
+    req.raw_query = "iron";
+    state.update(pkg, index, req);
+    const auto tTab = std::chrono::steady_clock::now();
+    req.active_tab_index = 0;
+    state.update(pkg, index, req);
+    const double tabSwitchMs = msSince(tTab);
+    EXPECT_EQ(state.results().size(), state.tabCounts()[0]);
+
+    // 4. Lazy-cached enum filter (fast-path recipe.eut <= option.v) + custom sort (eut)
+    req.raw_query = "";
+    req.active_tab_index = -1;
+    req.enum_filters["max_tier"] = "mv";
+    const auto tFilterCold = std::chrono::steady_clock::now();
+    state.update(pkg, index, req);
+    const double enumFilterColdMs = msSince(tFilterCold);
+    EXPECT_EQ(state.stats().filter_eval_runs, 1u);
+    EXPECT_GE(state.stats().fast_path_runs, 1u);
+    EXPECT_EQ(state.stats().fallback_eval_runs, 0u);
+    EXPECT_EQ(state.results().size(), 37500u); // eut in {16, 30, 120} <= 128 -> 3/4 of 50,000
+
+    // Re-query with same active filter -> 0 additional filter evals!
+    req.raw_query = "copper";
+    const auto tFilterWarm = std::chrono::steady_clock::now();
+    state.update(pkg, index, req);
+    const double enumFilterWarmMs = msSince(tFilterWarm);
+    EXPECT_EQ(state.stats().filter_eval_runs, 1u);
+
+    // Custom sort (eut)
+    req.sort_kind = gamedata::RecipePickerSortKind::Custom;
+    req.custom_sort_index = 0;
+    const auto tSort = std::chrono::steady_clock::now();
+    state.update(pkg, index, req);
+    const double sortColdMs = msSince(tSort);
+    EXPECT_EQ(state.stats().sort_eval_runs, 1u);
+
+    // 5. Visible-row-only row_meta evaluation (15 visible rows out of 50,000!)
+    EXPECT_EQ(state.stats().row_meta_evaluations, 0u);
+    const size_t visibleSlice = std::min<size_t>(15u, state.results().size());
+    for (size_t i = 0; i < visibleSlice; ++i) {
+        const auto& meta = state.evaluateVisibleRowMeta(pkg, state.results()[i], &globals, 1);
+        EXPECT_EQ(meta.size(), 1u);
+    }
+    EXPECT_EQ(state.stats().row_meta_evaluations, visibleSlice);
+    // Idle frame over same visible rows -> 0 extra evaluations!
+    for (size_t i = 0; i < visibleSlice; ++i) {
+        (void)state.evaluateVisibleRowMeta(pkg, state.results()[i], &globals, 1);
+    }
+    EXPECT_EQ(state.stats().row_meta_evaluations, visibleSlice);
+
+    // 6. Port-drag context filter (direct producing lookup + substring filter)
     const auto tCtx = std::chrono::steady_clock::now();
     state.update(index, "process", gamedata::RecipeSearchContextKind::ProducingResource, "res-0001");
     const double ctxFilterMs = msSince(tCtx);
     const size_t ctxMatches = state.results().size();
     EXPECT_GT(ctxMatches, 0u);
 
-    // Report timing metrics (not brittle-asserted per §9).
+    // Log timings & record properties (§7.3: non-flaky in CI, strict gate behind FP_STRICT_PERF=1)
     RecordProperty("recipes", static_cast<int>(pkg.recipes.size()));
     RecordProperty("index_build_ms", std::to_string(buildMs));
     RecordProperty("cold_filter_iron_ms", std::to_string(coldFilterMs));
     RecordProperty("incremental_filter_iron_plate_ms", std::to_string(inc1Ms));
-    RecordProperty("incremental_filter_iron_plate_1_ms", std::to_string(inc2Ms));
+    RecordProperty("incremental_filter_prefixed_ms", std::to_string(inc2Ms));
+    RecordProperty("tab_switch_ms", std::to_string(tabSwitchMs));
+    RecordProperty("enum_filter_cold_ms", std::to_string(enumFilterColdMs));
+    RecordProperty("enum_filter_warm_ms", std::to_string(enumFilterWarmMs));
+    RecordProperty("sort_eut_cold_ms", std::to_string(sortColdMs));
     RecordProperty("context_filter_producing_ms", std::to_string(ctxFilterMs));
 
-    std::cout << std::fixed << std::setprecision(3)
-              << "[Synthetic50kPickerBenchmark] recipes=" << pkg.recipes.size()
+    LOG(INFO) << "[Synthetic50kPickerBenchmark] recipes=" << pkg.recipes.size()
               << " build=" << buildMs << " ms"
               << " | cold('iron')=" << coldFilterMs << " ms (" << ironMatches << " matches)"
               << " | inc('iron plate')=" << inc1Ms << " ms (" << ironPlateMatches << " matches)"
-              << " | inc('iron plate 1')=" << inc2Ms << " ms (" << ironPlate1Matches << " matches)"
-              << " | context(producing 'res-0001', 'process')=" << ctxFilterMs
-              << " ms (" << ctxMatches << " matches)\n";
+              << " | inc('iron plate m:mach-010')=" << inc2Ms << " ms (" << ironPlateMachMatches << " matches)"
+              << " | tabSwitch=" << tabSwitchMs << " ms"
+              << " | enumCold=" << enumFilterColdMs << " ms | enumWarm=" << enumFilterWarmMs << " ms"
+              << " | sortEut=" << sortColdMs << " ms"
+              << " | ctx=" << ctxFilterMs << " ms (" << ctxMatches << " matches)";
+
+    // Generous catastrophic-regression guard in normal ctest
+    EXPECT_LT(coldFilterMs, 500.0);
+    EXPECT_LT(enumFilterColdMs, 500.0);
+
+    // Opt-in strict target budget (§7.3)
+    if (const char* strictEnv = std::getenv("FP_STRICT_PERF");
+        strictEnv != nullptr && std::string_view(strictEnv) == "1") {
+        EXPECT_LT(inc1Ms, 5.0);
+        EXPECT_LT(inc2Ms, 5.0);
+        EXPECT_LT(tabSwitchMs, 5.0);
+        EXPECT_LT(ctxFilterMs, 5.0);
+    }
 }
 
 TEST(RecipeSearchIndexTest, VisibilityFilterUpdatesOnRevisionAndRespectsContext) {
@@ -1582,6 +1717,438 @@ TEST(RecipeSearchIndexTest, VisibilityFilterUpdatesOnRevisionAndRespectsContext)
     vis.recipe_visible = {1, 0};
     EXPECT_TRUE(state.update(index, "debug", gamedata::RecipeSearchContextKind::All, {}, &vis));
     EXPECT_TRUE(state.results().empty());
+}
+
+TEST(RecipeSearchIndexTest, MultiTokenFieldPrefixesQuotedAndQuickScope) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "picker-query-test", "name": "Picker Query Test" },
+      "units": { "recipe_time": "tick", "ticks_per_second": 20, "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",  "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L", "display_scale": 1 }
+      },
+      "resources": [
+        { "id": "ethylene", "name": "Ethylene", "kind": "fluid" },
+        { "id": "oxygen", "name": "Oxygen", "kind": "fluid" },
+        { "id": "polyethylene", "name": "Molten Polyethylene", "kind": "fluid" },
+        { "id": "iron-ore", "name": "Iron Ore", "kind": "item" },
+        { "id": "iron-dust", "name": "Iron Dust", "kind": "item" },
+        { "id": "circuit-1", "name": "Programmed Circuit #1", "kind": "item" },
+        { "id": "circuit-2", "name": "Programmed Circuit #2", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "chem-reactor", "name": "Chemical Reactor", "categories": ["petrochem"] },
+        { "id": "macerator", "name": "Macerator", "categories": ["crushing"] }
+      ],
+      "recipes": [
+        {
+          "id": "make-poly",
+          "name": "Polymerize Ethylene",
+          "category": "petrochem",
+          "time": 160,
+          "in": [["ethylene", 144], ["oxygen", 1000]],
+          "out": [["polyethylene", 144]],
+          "setup": [["circuit-1", 1]]
+        },
+        {
+          "id": "crush-iron",
+          "name": "Crush Iron Ore",
+          "category": "crushing",
+          "time": 40,
+          "in": [["iron-ore", 1]],
+          "out": [["iron-dust", 2]],
+          "setup": [["circuit-2", 1]]
+        },
+        {
+          "id": "oxidize-iron",
+          "name": "Oxidize Iron",
+          "category": "petrochem",
+          "time": 80,
+          "in": [["iron-dust", 1], ["oxygen", 500]],
+          "out": [["iron-ore", 1]],
+          "setup": [["circuit-1", 1]]
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    const auto index = gamedata::RecipeSearchIndex::build(pkg);
+    gamedata::RecipeSearchState state;
+
+    // Multi-token AND across fields: "poly" (output/name) + "eth" (input/name) + "chem" (machine/cat)
+    gamedata::RecipePickerRequest req;
+    req.raw_query = "poly eth chem";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+
+    // Explicit prefixes: in:, out:, m:, cat:, setup:, name:
+    // Relevance tie-breaker ranks shorter recipe names first ("Oxidize Iron" < "Crush Iron Ore" < "Polymerize Ethylene").
+    req.raw_query = "in:oxygen";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{2, 0}));
+
+    req.raw_query = "out:iron";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{2, 1}));
+
+    req.raw_query = "in:\"iron ore\"";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1}));
+
+    req.raw_query = "m:\"chemical reactor\" setup:circuit-1";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{2, 0}));
+
+    req.raw_query = "cat:crushing";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1}));
+
+    req.raw_query = "setup:#2";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1}));
+
+    // Incomplete trailing prefix ("in:") is ignored cleanly so list doesn't drop to 0 while typing.
+    req.raw_query = "in:";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1, 2}));
+
+    // Quick scope restricts unprefixed tokens while explicit prefixes override quick scope.
+    req.raw_query = "iron";
+    req.quick_scope = gamedata::RecipeSearchScope::Input;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{2, 1}));
+
+    req.raw_query = "macerator";
+    req.quick_scope = gamedata::RecipeSearchScope::Machine;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1}));
+
+    // Explicit out: prefix overrides quick_scope = Machine
+    req.raw_query = "out:polyethylene";
+    req.quick_scope = gamedata::RecipeSearchScope::Machine;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+}
+
+TEST(RecipeSearchIndexTest, MachineCategoryAndCustomTabCountsAndLazyCaching) {
+    // 1. Machine tabs + live pre-tab counts preserved when selecting a tab
+    const std::string machineManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "picker-tabs-mach", "name": "Picker Tabs Mach" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" },
+        { "id": "plate", "name": "Plate" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "categories": ["smelt"] },
+        { "id": "bender",  "name": "Bender",  "categories": ["bend"] },
+        { "id": "multi",   "name": "Multi",   "categories": ["smelt", "bend"] }
+      ],
+      "recipes": [
+        { "id": "r0", "name": "Smelt Ore",   "category": "smelt", "time": 2, "in": [["ore", 1]],   "out": [["ingot", 1]] },
+        { "id": "r1", "name": "Bend Ingot",  "category": "bend",  "time": 1, "in": [["ingot", 1]], "out": [["plate", 1]] },
+        { "id": "r2", "name": "Bend Heavy",  "category": "bend",  "time": 4, "in": [["ingot", 2]], "out": [["plate", 1]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(machineManifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    const auto index = gamedata::RecipeSearchIndex::build(pkg);
+    EXPECT_EQ(index.byMachine("smelter"), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(index.byMachine("bender"), (std::vector<uint32_t>{1, 2}));
+    EXPECT_EQ(index.byMachine("multi"), (std::vector<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(index.byCategory("bend"), (std::vector<uint32_t>{1, 2}));
+
+    gamedata::RecipeSearchState state;
+    gamedata::RecipePickerRequest req;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_TRUE(state.hasTabs());
+    EXPECT_EQ(state.effectiveTabMode(), gamedata::RecipePickerTabMode::ByMachine);
+    EXPECT_EQ(state.tabCounts(), (std::vector<size_t>{1, 2, 3}));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1, 2}));
+
+    // Selecting Smelter tab (0) filters results to {0} while preserving live pre-tab counts for all tabs!
+    req.active_tab_index = 0;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(state.tabCounts(), (std::vector<size_t>{1, 2, 3}));
+
+    // Filtering by query "bend" updates counts to {0, 2, 2} (Smelter drops to 0).
+    req.raw_query = "bend";
+    req.active_tab_index = -1;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.tabCounts(), (std::vector<size_t>{0, 2, 2}));
+
+    // 2. Custom tabs with global dependency -> lazy evaluated and invalidated only on globals change
+    const std::string customManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "picker-tabs-custom", "name": "Picker Tabs Custom" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": { "recipe": { "eut": { "type": "number", "default": 30 } } },
+      "globals": { "tier_cap": { "type": "number", "default": 128 } },
+      "resources": [{ "id": "a", "name": "A" }],
+      "machines": [{ "id": "m", "name": "M", "categories": ["c"] }],
+      "recipes": [
+        { "id": "r0", "name": "Low",  "category": "c", "time": 1, "attrs": { "eut": 30 },  "out": [["a", 1]] },
+        { "id": "r1", "name": "Mid",  "category": "c", "time": 1, "attrs": { "eut": 120 }, "out": [["a", 1]] },
+        { "id": "r2", "name": "High", "category": "c", "time": 1, "attrs": { "eut": 480 }, "out": [["a", 1]] }
+      ],
+      "recipe_picker": {
+        "tabs": {
+          "custom": [
+            { "id": "static-hi", "label": "High Static", "match": "recipe.eut >= 100" },
+            { "id": "in-cap",    "label": "Within Cap",  "match": "recipe.eut <= global.tier_cap" }
+          ]
+        }
+      }
+    })JSON";
+
+    gamedata::GamePackage cPkg;
+    gamedata::LoadReport cRep;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(customManifest, {}, cPkg, cRep))
+        << (cRep.errors.empty() ? "" : cRep.errors.front().formatted);
+    const auto cIdx = gamedata::RecipeSearchIndex::build(cPkg);
+    gamedata::RecipeSearchState cState;
+    EXPECT_EQ(cState.stats().custom_tab_eval_runs, 0u);
+
+    auto g1 = gamedata::resolveProjectGlobals(cPkg, {{"tier_cap", gamedata::ParamValue(128.0)}});
+    gamedata::RecipePickerRequest cReq;
+    cReq.globals = &g1;
+    cReq.globals_revision = 1;
+    EXPECT_TRUE(cState.update(cPkg, cIdx, cReq));
+    EXPECT_EQ(cState.effectiveTabMode(), gamedata::RecipePickerTabMode::Custom);
+    EXPECT_EQ(cState.tabCounts(), (std::vector<size_t>{2, 2}));
+    EXPECT_EQ(cState.stats().custom_tab_eval_runs, 2u);
+    EXPECT_EQ(cState.stats().fast_path_runs, 2u);
+
+    // Switching tabs does NOT re-evaluate custom tab predicates.
+    cReq.active_tab_index = 1;
+    EXPECT_TRUE(cState.update(cPkg, cIdx, cReq));
+    EXPECT_EQ(cState.results(), (std::vector<uint32_t>{0, 1}));
+    EXPECT_EQ(cState.stats().custom_tab_eval_runs, 2u);
+
+    // Changing global tier_cap to 512 invalidates ONLY the global-dependent tab ("in-cap"), not "static-hi"!
+    auto g2 = gamedata::resolveProjectGlobals(cPkg, {{"tier_cap", gamedata::ParamValue(512.0)}});
+    cReq.globals = &g2;
+    cReq.globals_revision = 2;
+    EXPECT_TRUE(cState.update(cPkg, cIdx, cReq));
+    EXPECT_EQ(cState.tabCounts(), (std::vector<size_t>{2, 3}));
+    EXPECT_EQ(cState.results(), (std::vector<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(cState.stats().custom_tab_eval_runs, 3u); // Only 1 tab re-evaluated!
+}
+
+TEST(RecipeSearchIndexTest, LazyFiltersSortsFastPathFallbackAndRowMetaVisibility) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "picker-filters-sorts", "name": "Picker Filters & Sorts" },
+      "units": { "recipe_time": "tick", "ticks_per_second": 20, "default_rate": "s" },
+      "attributes": {
+        "recipe": {
+          "eut": { "type": "number", "default": 30 },
+          "coil_heat": { "type": "number", "default": 0 },
+          "cleanroom": { "type": "bool", "default": false }
+        }
+      },
+      "globals": {
+        "eut_mult": { "type": "number", "default": 1 }
+      },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "v": { "type": "number", "default": 0 } },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "v": 32 } },
+            { "key": "mv", "label": "MV", "attrs": { "v": 128 } },
+            { "key": "hv", "label": "HV", "attrs": { "v": 512 } }
+          ]
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "dust", "name": "Dust" }
+      ],
+      "machines": [
+        { "id": "mac", "name": "Macerator", "categories": ["mac"] }
+      ],
+      "recipes": [
+        { "id": "r0", "name": "Item 10", "category": "mac", "time": 100,
+          "attrs": { "eut": 120, "coil_heat": 1800, "cleanroom": true },
+          "in": [["ore", 2]], "out": [["dust", 1]] },
+        { "id": "r1", "name": "Item 2",  "category": "mac", "time": 40,
+          "attrs": { "eut": 30, "coil_heat": 0, "cleanroom": false },
+          "in": [["ore", 1]], "out": [["dust", 1]] },
+        { "id": "r2", "name": "Item 1",  "category": "mac", "time": 200,
+          "attrs": { "eut": 480, "coil_heat": 2700, "cleanroom": true },
+          "in": [["ore", 1], ["dust", 1]], "out": [["dust", 3]] }
+      ],
+      "recipe_picker": {
+        "filters": [
+          { "id": "max_tier",  "label": "Max Tier",  "type": "enum",     "option_set": "tiers", "allow_none": true, "match": "recipe.eut <= option.v" },
+          { "id": "cleanroom", "label": "Cleanroom", "type": "tristate", "match": "recipe.cleanroom" },
+          { "id": "heat",      "label": "Heat",      "type": "range",    "unit": "K", "match": "recipe.coil_heat" },
+          { "id": "scaled",    "label": "Scaled",    "type": "tristate", "match": "max(1, recipe.eut * global.eut_mult) >= 100" }
+        ],
+        "row_meta": [
+          { "label": "EU/t", "expr": "recipe.eut", "format": "%.0f EU/t", "visible_if": "recipe.eut > 0" },
+          { "label": "Heat", "expr": "recipe.coil_heat", "format": "%.0fK", "visible_if": "recipe.coil_heat > 0" }
+        ],
+        "sorts": [
+          { "id": "eut", "label": "EU/t", "expr": "recipe.eut" }
+        ]
+      }
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    const auto index = gamedata::RecipeSearchIndex::build(pkg);
+
+    gamedata::RecipeSearchState state;
+    auto g1 = gamedata::resolveProjectGlobals(pkg, {{"eut_mult", gamedata::ParamValue(1.0)}});
+
+    // 1. Default update: 0 filter evals, 0 sort evals, 0 row_meta evals!
+    gamedata::RecipePickerRequest req;
+    req.globals = &g1;
+    req.globals_revision = 1;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1, 2}));
+    EXPECT_EQ(state.stats().filter_eval_runs, 0u);
+    EXPECT_EQ(state.stats().sort_eval_runs, 0u);
+    EXPECT_EQ(state.stats().row_meta_evaluations, 0u);
+
+    // 2. Enum filter ("mv": <= 128) -> fast path, 1 eval run
+    req.enum_filters["max_tier"] = "mv";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1}));
+    EXPECT_EQ(state.stats().filter_eval_runs, 1u);
+    EXPECT_EQ(state.stats().fast_path_runs, 1u);
+
+    // 3. Tristate filter ("cleanroom" Yes -> No) -> evaluates ONCE, switching Yes->No reuses cache!
+    req.tristate_filters["cleanroom"] = gamedata::RecipePickerTristate::Yes;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(state.stats().filter_eval_runs, 2u);
+    EXPECT_EQ(state.stats().fast_path_runs, 2u);
+
+    req.tristate_filters["cleanroom"] = gamedata::RecipePickerTristate::No;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1}));
+    EXPECT_EQ(state.stats().filter_eval_runs, 2u); // Cached!
+
+    // 4. Range filter ("heat": 1000..2000 -> 1500..3000) -> evaluates ONCE!
+    req.enum_filters.clear();
+    req.tristate_filters.clear();
+    req.range_filters["heat"] = gamedata::RecipePickerRangeValue{1000.0, 2000.0};
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(state.stats().filter_eval_runs, 3u);
+    EXPECT_EQ(state.stats().fast_path_runs, 3u);
+
+    req.range_filters["heat"] = gamedata::RecipePickerRangeValue{1500.0, 3000.0};
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(state.stats().filter_eval_runs, 3u); // Cached!
+
+    // 5. Fallback general expression referencing global.eut_mult (max(...) uses fallback path)
+    req.range_filters.clear();
+    req.tristate_filters["scaled"] = gamedata::RecipePickerTristate::Yes;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(state.stats().fallback_eval_runs, 1u);
+
+    auto g2 = gamedata::resolveProjectGlobals(pkg, {{"eut_mult", gamedata::ParamValue(4.0)}});
+    req.globals = &g2;
+    req.globals_revision = 2;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1, 2})); // 30*4 = 120 >= 100!
+    EXPECT_EQ(state.stats().fallback_eval_runs, 2u);
+
+    // 6. Built-in & Custom Sorts (Name natural sort, CraftTime, Inputs, Custom EU/t)
+    req.tristate_filters.clear();
+    req.sort_kind = gamedata::RecipePickerSortKind::Name;
+    req.sort_descending = false;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{2, 1, 0})); // Item 1, Item 2, Item 10
+
+    req.sort_descending = true;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1, 2}));
+
+    req.sort_kind = gamedata::RecipePickerSortKind::CraftTime;
+    req.sort_descending = false;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 0, 2})); // 40t, 100t, 200t
+
+    req.sort_kind = gamedata::RecipePickerSortKind::Inputs;
+    req.sort_descending = false;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 0, 2})); // 1(amt1), 1(amt2), 2 inputs
+
+    req.sort_kind = gamedata::RecipePickerSortKind::Custom;
+    req.custom_sort_index = 0;
+    req.sort_descending = true;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{2, 0, 1})); // 480, 120, 30
+    EXPECT_EQ(state.stats().sort_eval_runs, 1u);
+
+    // 7. Visible-row-only row_meta evaluation
+    EXPECT_EQ(state.stats().row_meta_evaluations, 0u);
+    const auto& m0 = state.evaluateVisibleRowMeta(pkg, 0, &g2, 2);
+    ASSERT_EQ(m0.size(), 2u);
+    EXPECT_EQ(m0[0].text, "120 EU/t");
+    EXPECT_EQ(m0[1].text, "1800K");
+    EXPECT_EQ(state.stats().row_meta_evaluations, 1u);
+    // Repeat call for same row + revision hits cache -> 0 new evals
+    (void)state.evaluateVisibleRowMeta(pkg, 0, &g2, 2);
+    EXPECT_EQ(state.stats().row_meta_evaluations, 1u);
+}
+
+TEST(RecipeSearchIndexTest, PurePerCraftFormattingAndHighlightNavigation) {
+    gamedata::GamePackage pkg;
+    pkg.units.recipe_time = gamedata::RecipeTimeUnit::Ticks;
+    pkg.units.ticks_per_second = 20.0;
+    gamedata::ResourceKindDef fluidKind;
+    fluidKind.id = "fluid";
+    fluidKind.display_unit = "L";
+    fluidKind.display_scale = 1.0;
+    pkg.resource_kind_index["fluid"] = 0;
+    pkg.resource_kinds.push_back(fluidKind);
+
+    gamedata::Resource water;
+    water.id = "water";
+    water.name = "Water";
+    water.kind = "fluid";
+    pkg.resource_index["water"] = 0;
+    pkg.resources.push_back(water);
+
+    gamedata::Recipe rec;
+    rec.id = "r0";
+    rec.time_raw = 50.0;
+    rec.time_seconds = 2.5;
+
+    gamedata::RecipePort pFluid;
+    pFluid.res = "water";
+    pFluid.amount = 144.0;
+    EXPECT_EQ(gamedata::formatRecipePortAmount(pkg, pFluid), "144L");
+    EXPECT_EQ(gamedata::formatRecipeCraftTime(pkg, rec), "2.5s (50t)");
+
+    pkg.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    EXPECT_EQ(gamedata::formatRecipeCraftTime(pkg, rec), "2.5s");
+
+    EXPECT_EQ(gamedata::stepRecipePickerHighlight(0, 0, 1), 0);
+    EXPECT_EQ(gamedata::stepRecipePickerHighlight(0, 5, -1), 0);
+    EXPECT_EQ(gamedata::stepRecipePickerHighlight(0, 5, 1), 1);
+    EXPECT_EQ(gamedata::stepRecipePickerHighlight(3, 5, 10), 4);
+    EXPECT_EQ(gamedata::stepRecipePickerHighlight(4, 5, -10), 0);
 }
 
 } // namespace

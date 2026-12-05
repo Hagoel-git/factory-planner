@@ -475,6 +475,7 @@ void restoreNodeSnapshot(FactoryGraph& graph, uint64_t nodeId,
     node = graph.getNode(nodeId);
     if (!node) return;
 
+    node->name = beforeNode.name;
     node->machine_key = beforeNode.machine_key;
     node->selected_recipe_key = beforeNode.selected_recipe_key;
     node->params = beforeNode.params;

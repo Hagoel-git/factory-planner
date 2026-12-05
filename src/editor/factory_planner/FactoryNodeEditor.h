@@ -101,6 +101,11 @@ public:
     void setNavigationAnimationUntil(double until) { m_navigationAnimationUntil = until; }
 
     bool isFocused() const { return m_isFocused; }
+    bool isCanvasFocused() const { return m_isFocused && !m_sidePanelFocused; }
+
+    void openRecipePickerAtCursor(bool fromKeyboard = true);
+    void openChangeRecipePicker(uint64_t nodeId);
+    bool isRecipePickerOpen() const { return m_recipePickerOpen; }
 
     bool isDirty() const { return m_isDirty || hasPendingParamEdit() || hasPendingPinConstraintEdit(); }
     void setDirty(bool dirty) { m_isDirty = dirty; }
@@ -169,6 +174,8 @@ private:
     bool m_loadedSuccessfully = true;
     bool m_isDirty = false;
     bool m_isFocused = false;
+    bool m_sidePanelFocused = false;
+    bool m_recipePickerOpen = false;
     bool m_autosaveSuspended = false;
 
     std::chrono::time_point<std::chrono::steady_clock> m_nextAutosaveTime;
@@ -181,7 +188,48 @@ private:
     double m_contextPinCurrentConstraint = 0.0;
     bool m_isContextMenuInitialized = false;
 
-    char m_recipeSearchBuffer[128] = "";
+    enum class RecipePickerMode {
+        CreateNode,
+        ChangeRecipe
+    };
+
+    enum class RecipePickerFocusZone {
+        Search,
+        Filters,
+        Rail
+    };
+
+    struct RecipePickerUiState {
+        RecipePickerMode mode = RecipePickerMode::CreateNode;
+        uint64_t replaceNodeId = static_cast<uint64_t>(-1);
+        bool pendingOpen = false;
+        bool openedViaKeyboard = false;
+        bool contextDismissed = false;
+        bool railCollapsed = false;
+        ImVec2 popupSize = ImVec2(920.0f, 560.0f);
+
+        char searchBuffer[256] = "";
+        gamedata::RecipeSearchScope quickScope = gamedata::RecipeSearchScope::Any;
+        int activeTabIndex = -1; // -1 = All
+        std::unordered_map<std::string, std::string> enumFilters;
+        std::unordered_map<std::string, gamedata::RecipePickerTristate> tristateFilters;
+        std::unordered_map<std::string, gamedata::RecipePickerRangeValue> rangeFilters;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> rangeTextBufs;
+
+        gamedata::RecipePickerSortKind sortKind = gamedata::RecipePickerSortKind::Relevance;
+        int customSortIndex = -1;
+        bool sortDescending = false;
+
+        int highlightRow = 0;
+        bool scrollToHighlight = false;
+        RecipePickerFocusZone focusZone = RecipePickerFocusZone::Search;
+        bool focusSearchNextFrame = false;
+        bool focusFiltersNextFrame = false;
+        bool focusRailNextFrame = false;
+        int lastVisibleRowCount = 10;
+    };
+
+    RecipePickerUiState m_recipePicker;
     std::string m_iconPackageId;
     gamedata::RecipeSearchIndex m_recipeSearchIndex;
     gamedata::RecipeSearchState m_recipeSearchState;
@@ -268,4 +316,7 @@ private:
     void handleUserInteractions();
     void handleContextMenus();
     void handlePopups();
+    void drawRecipePickerPopup();
+    void confirmRecipeSelection(const Recipe& recipe, bool hasActiveContext,
+                                const std::string& portResourceKey, bool portIsInput);
 };

@@ -164,6 +164,14 @@ protected:
         editor.m_isFocused = focused;
     }
 
+    void setEditorSidePanelFocused(FactoryNodeEditor& editor, bool focused) {
+        editor.m_sidePanelFocused = focused;
+    }
+
+    bool isRecipePickerPendingOpen(const FactoryNodeEditor& editor) const {
+        return editor.m_recipePicker.pendingOpen;
+    }
+
     void handleApplicationShortcuts(Application& app) {
         app.handleShortcuts();
     }
@@ -327,6 +335,14 @@ protected:
 
     size_t getLastRecipePickerDrawnRows(const FactoryNodeEditor& editor) const {
         return editor.m_lastRecipePickerDrawnRows;
+    }
+
+    size_t getRecipePickerRowMetaEvals(const FactoryNodeEditor& editor) const {
+        return editor.m_recipeSearchState.stats().row_meta_evaluations;
+    }
+
+    std::string getRecipePickerSearchBuffer(const FactoryNodeEditor& editor) const {
+        return editor.m_recipePicker.searchBuffer;
     }
 
     void drawRecipePickerPopupFrame(FactoryNodeEditor& editor, bool openPopupThisFrame) {
@@ -2435,7 +2451,8 @@ TEST_F(ApplicationLifecycleTest, Audit14_PinDragAndBackgroundMenu_StoreScreenPop
 
     ImGuiWindow* tableWin = findEditorWindowContaining("RecipeList");
     ASSERT_NE(tableWin, nullptr);
-    const ImVec2 row0ClickPos(tableWin->Pos.x + tableWin->Size.x * 0.5f, tableWin->Pos.y + 10.0f);
+    const ImVec2 row0ClickPos(tableWin->Pos.x + tableWin->Size.x * 0.5f,
+                              tableWin->Pos.y + ImGui::GetFrameHeight() + 20.0f);
     io.AddMousePosEvent(row0ClickPos.x, row0ClickPos.y);
     renderEditorFrame(editor);
     io.AddMouseButtonEvent(0, true);
@@ -4836,6 +4853,200 @@ TEST_F(ApplicationLifecycleTest, NodeEditor_QueryDraggedNodesLiveAndCommitUndo) 
     EXPECT_EQ(graph->getNode(nodeId)->position, startPos);
     editor.redo();
     EXPECT_EQ(graph->getNode(nodeId)->position, finalPos);
+}
+
+TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_RecipePicker_SpaceTriggerKeyboardAndVisibleRowMeta) {
+    // Build a 300-recipe package with recipe_picker row_meta to verify:
+    // 1. Space triggers the popup cleanly with zero stray space character in search box,
+    // 2. Visible-row-only row_meta evaluations <= drawn rows (never all 300!),
+    // 3. Keyboard Down + Enter places the 2nd recipe node, and Esc cancels cleanly.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "picker_ui_test", "name": "Picker UI Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": { "recipe": { "eut": { "type": "number", "default": 32 } } },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "categories": ["smelt"] },
+        { "id": "press",   "name": "Press",   "categories": ["press"] }
+      ],
+      "recipes": [
+        { "id": "r0", "name": "First Smelt",  "category": "smelt", "time": 2, "attrs": { "eut": 32 },  "in": [["ore", 1]],   "out": [["plate", 1]] },
+        { "id": "r1", "name": "Second Press", "category": "press", "time": 3, "attrs": { "eut": 128 }, "in": [["plate", 1]], "out": [["plate", 2]] }
+      ],
+      "recipe_picker": {
+        "tabs": { "by": "machine" },
+        "row_meta": [
+          { "label": "EU/t", "expr": "recipe.eut", "format": "%.0f EU/t", "visible_if": "recipe.eut > 0" }
+        ]
+      }
+    })JSON";
+
+    gamedata::GamePackage gd;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, gd, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    // Append 298 more recipes so the list far exceeds one viewport.
+    for (int i = 2; i < 300; ++i) {
+        gamedata::Recipe r = gd.recipes[0];
+        r.id = "r" + std::to_string(i);
+        r.name = "Extra Recipe " + std::to_string(i);
+        gd.recipe_index[r.id] = gd.recipes.size();
+        gd.recipes.push_back(std::move(r));
+    }
+
+    FactoryNodeEditor editor(gd, dirA / "picker_ui.fpp", "PickerUiTest");
+    ASSERT_TRUE(editor.isLoadedSuccessfully());
+    // 0 row_meta evaluations at index build time!
+    EXPECT_EQ(getRecipePickerRowMetaEvals(editor), 0u);
+
+    // Trigger via openRecipePickerAtCursor (same entry point as Space shortcut)
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddInputCharacter(' ');
+    editor.openRecipePickerAtCursor(/*fromKeyboard=*/true);
+
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+    EXPECT_TRUE(editor.isRecipePickerOpen());
+    EXPECT_TRUE(getRecipePickerSearchBuffer(editor).empty());
+
+    // Structural invariant (§7.3): row_meta evaluated ONLY for visible clipped rows, never all 300!
+    const size_t drawnRows = getLastRecipePickerDrawnRows(editor);
+    const size_t metaEvals = getRecipePickerRowMetaEvals(editor);
+    EXPECT_GT(drawnRows, 0u);
+    EXPECT_LT(drawnRows, 60u);
+    EXPECT_LE(metaEvals, drawnRows);
+
+    // Idle frame over same viewport -> 0 additional row_meta evaluations!
+    renderEditorFrame(editor);
+    EXPECT_EQ(getRecipePickerRowMetaEvals(editor), metaEvals);
+
+    // Keyboard Down -> highlights row 1 ("Second Press"), Enter -> places node and closes popup!
+    io.AddKeyEvent(ImGuiKey_DownArrow, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_DownArrow, false);
+    renderEditorFrame(editor);
+
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderEditorFrame(editor);
+
+    EXPECT_FALSE(editor.isRecipePickerOpen());
+    ASSERT_EQ(editor.getGraph()->getNodes().size(), 1u);
+    EXPECT_EQ(editor.getGraph()->getNodes()[0].selected_recipe_key, "r1");
+
+    // Re-open and press Esc -> closes without adding any node
+    editor.openRecipePickerAtCursor(/*fromKeyboard=*/true);
+    renderEditorFrame(editor);
+    EXPECT_TRUE(editor.isRecipePickerOpen());
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    renderEditorFrame(editor);
+    EXPECT_FALSE(editor.isRecipePickerOpen());
+    EXPECT_EQ(editor.getGraph()->getNodes().size(), 1u);
+}
+
+TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_RecipePicker_ChangeRecipeModeExecutesUndoableSwap) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "picker_replace_test", "name": "Picker Replace Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner",   "categories": ["mine"] },
+        { "id": "smelter", "name": "Smelter", "categories": ["smelt"] }
+      ],
+      "recipes": [
+        { "id": "alt_smelt", "name": "Alt Smelt",   "category": "smelt", "time": 1, "in": [["ore", 2]], "out": [["plate", 3]] },
+        { "id": "smelt",     "name": "Basic Smelt", "category": "smelt", "time": 2, "in": [["ore", 1]], "out": [["plate", 1]] },
+        { "id": "mine",      "name": "Mine Ore",    "category": "mine",  "time": 1, "in": [],           "out": [["ore", 5]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage gd;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, gd, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryNodeEditor editor(gd, dirA / "picker_replace.fpp", "PickerReplaceTest");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    executeEditorCommand(editor, std::make_unique<AddNodeCommand>("Mine Ore", "mine", static_cast<uint64_t>(-1), Vec2{0, 0}));
+    executeEditorCommand(editor, std::make_unique<AddNodeCommand>("Basic Smelt", "smelt", static_cast<uint64_t>(-1), Vec2{250, 0}));
+    const uint64_t mineId = graph->getNodes()[0].id;
+    const uint64_t smeltId = graph->getNodes()[1].id;
+    const uint64_t connId = graph->addConnection(
+        graph->getPortBySlot(mineId, "out:0")->id,
+        graph->getPortBySlot(smeltId, "in:0")->id);
+    ASSERT_NE(connId, static_cast<uint64_t>(-1));
+
+    // Open picker in ChangeRecipe mode on smeltId; row 0 is "alt_smelt" -> Enter swaps recipe in place!
+    editor.openChangeRecipePicker(smeltId);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+    ASSERT_TRUE(editor.isRecipePickerOpen());
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderEditorFrame(editor);
+
+    EXPECT_FALSE(editor.isRecipePickerOpen());
+    EXPECT_EQ(graph->getNode(smeltId)->selected_recipe_key, "alt_smelt");
+    EXPECT_EQ(graph->getNode(smeltId)->name, "Alt Smelt");
+    ASSERT_NE(graph->getConnection(connId), nullptr);
+    EXPECT_EQ(graph->getConnection(connId)->to_port, graph->getPortBySlot(smeltId, "in:0")->id);
+
+    // Undo swaps back cleanly with wire intact!
+    editor.undo();
+    EXPECT_EQ(graph->getNode(smeltId)->selected_recipe_key, "smelt");
+    EXPECT_EQ(graph->getNode(smeltId)->name, "Basic Smelt");
+    ASSERT_NE(graph->getConnection(connId), nullptr);
+}
+
+TEST_F(ApplicationLifecycleTest, Application_SpaceShortcutRespectsCanvasFocusAndWantTextInput) {
+    Application app;
+    app.createNewEditor("", dirA / "space_proj.fpp", "SpaceProj", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor* editor = app.getEditor(0);
+    ASSERT_NE(editor, nullptr);
+
+    ImGuiIO& io = ImGui::GetIO();
+
+    auto pressSpaceWithFlags = [&](bool editorFocused, bool sidePanelFocused, bool wantTextInput) {
+        setEditorFocused(*editor, editorFocused);
+        setEditorSidePanelFocused(*editor, sidePanelFocused);
+        io.AddKeyEvent(ImGuiKey_Space, true);
+        ImGui::NewFrame();
+        io.WantTextInput = wantTextInput;
+        handleApplicationShortcuts(app);
+        ImGui::EndFrame();
+        io.AddKeyEvent(ImGuiKey_Space, false);
+        ImGui::NewFrame();
+        ImGui::EndFrame();
+    };
+
+    // 1. Side panel focused -> Space must NOT open Recipe Picker
+    pressSpaceWithFlags(/*editorFocused=*/true, /*sidePanelFocused=*/true, /*wantTextInput=*/false);
+    EXPECT_FALSE(isRecipePickerPendingOpen(*editor));
+
+    // 2. WantTextInput true -> Space must NOT open Recipe Picker
+    pressSpaceWithFlags(/*editorFocused=*/true, /*sidePanelFocused=*/false, /*wantTextInput=*/true);
+    EXPECT_FALSE(isRecipePickerPendingOpen(*editor));
+
+    // 3. Canvas focused and !WantTextInput -> Space opens Recipe Picker!
+    pressSpaceWithFlags(/*editorFocused=*/true, /*sidePanelFocused=*/false, /*wantTextInput=*/false);
+    EXPECT_TRUE(isRecipePickerPendingOpen(*editor));
 }
 
 

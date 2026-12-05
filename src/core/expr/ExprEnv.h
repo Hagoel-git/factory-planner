@@ -166,6 +166,8 @@ struct RecipeEvalInfo {
     double output_items_total = 0.0;
     double output_fluids_total = 0.0;
     std::unordered_map<std::string, EvalValue> attrs;
+    // Optional non-owning pointer for zero-copy batch evaluation over large recipe catalogs.
+    const std::unordered_map<std::string, EvalValue>* attrs_ptr = nullptr;
 };
 
 struct PortEvalInfo {

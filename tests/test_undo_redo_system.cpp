@@ -1489,6 +1489,147 @@ TEST(UndoRedoV4Test, SetGlobalParamCommand_CreateClearAndUndoRedo) {
     EXPECT_FALSE(g.serialize()["globals"].contains("difficulty"));
 }
 
+TEST(UndoRedoV4Test, ChangeRecipeCommand_PreservesMatchingResourceWiresMachineAndName_UndoRedoSymmetric) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "change_recipe_wires", "name": "Change Recipe Wires" },
+        "units": { "recipe_time": "s", "default_rate": "s" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "water", "name": "Water" },
+            { "id": "iron_ingot", "name": "Iron Ingot" },
+            { "id": "coal", "name": "Coal" }
+        ],
+        "parameters": {
+            "clock": { "label": "Clock", "type": "number", "default": 100.0, "min": 1.0, "max": 250.0 }
+        },
+        "profiles": {
+            "burner_prof": {
+                "params": ["clock"],
+                "craft_time": "recipe.time / (param.clock / 100.0)",
+                "extra_ports": [
+                    { "id": "fuel", "dir": "in", "resource": "coal", "amount": "1.0" }
+                ]
+            },
+            "elec_prof": {
+                "params": ["clock"],
+                "craft_time": "recipe.time / (param.clock / 100.0)"
+            }
+        },
+        "machines": [
+            { "id": "burner_smelter", "name": "Burner Smelter", "profile": "burner_prof" },
+            { "id": "elec_smelter_mk1", "name": "Elec Smelter Mk1", "profile": "elec_prof" },
+            { "id": "elec_smelter_mk2", "name": "Elec Smelter Mk2", "profile": "elec_prof", "speed": 2.0 }
+        ],
+        "recipes": [
+            { "id": "mine_ore",  "name": "Mine Ore",  "time": 1.0, "machines": ["elec_smelter_mk1"],
+              "in": [], "out": [{ "res": "iron_ore", "amount": 10.0 }] },
+            { "id": "mine_coal", "name": "Mine Coal", "time": 1.0, "machines": ["elec_smelter_mk1"],
+              "in": [], "out": [{ "res": "coal", "amount": 10.0 }] },
+            { "id": "smelt_basic", "name": "Smelt Basic", "time": 2.0,
+              "machines": ["burner_smelter", "elec_smelter_mk1", "elec_smelter_mk2"],
+              "in": [{ "res": "iron_ore", "amount": 1.0 }],
+              "out": [{ "res": "iron_ingot", "amount": 1.0 }] },
+            { "id": "smelt_pure", "name": "Pure Iron Ingot", "time": 2.0,
+              "machines": ["elec_smelter_mk1", "elec_smelter_mk2"],
+              "in": [{ "res": "water", "amount": 5.0 }, { "res": "iron_ore", "amount": 2.0 }],
+              "out": [{ "res": "iron_ingot", "amount": 3.0 }] },
+            { "id": "use_ingot", "name": "Use Ingot", "time": 1.0, "machines": ["elec_smelter_mk1"],
+              "in": [{ "res": "iron_ingot", "amount": 1.0 }], "out": [] }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr(20);
+
+    const uint64_t nOre = g.addNode("Mine Ore", "mine_ore");
+    const uint64_t nCoal = g.addNode("Mine Coal", "mine_coal");
+    const uint64_t nSmelt = g.addNode("Smelt Basic", "smelt_basic");
+    const uint64_t nUse = g.addNode("Use Ingot", "use_ingot");
+
+    const uint64_t pOreOut = g.getPortBySlot(nOre, "out:0")->id;
+    const uint64_t pCoalOut = g.getPortBySlot(nCoal, "out:0")->id;
+    const uint64_t pUseIn = g.getPortBySlot(nUse, "in:0")->id;
+
+    const uint64_t pSmeltOreIn = g.getPortBySlot(nSmelt, "in:0")->id;
+    const uint64_t pSmeltCoalIn = g.getPortBySlot(nSmelt, "xin:fuel")->id;
+    const uint64_t pSmeltIngotOut = g.getPortBySlot(nSmelt, "out:0")->id;
+
+    const uint64_t cOre = g.addConnection(pOreOut, pSmeltOreIn);
+    const uint64_t cCoal = g.addConnection(pCoalOut, pSmeltCoalIn);
+    const uint64_t cIngot = g.addConnection(pSmeltIngotOut, pUseIn);
+    ASSERT_NE(cOre, static_cast<uint64_t>(-1));
+    ASSERT_NE(cCoal, static_cast<uint64_t>(-1));
+    ASSERT_NE(cIngot, static_cast<uint64_t>(-1));
+
+    // Switch smelt_basic -> smelt_pure (iron_ore moves from in:0 to in:1, coal fuel disappears).
+    mgr.executeCommand(std::make_unique<ChangeRecipeCommand>(nSmelt, "smelt_basic", "smelt_pure"), g);
+
+    const Node* node = g.getNode(nSmelt);
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->selected_recipe_key, "smelt_pure");
+    EXPECT_EQ(node->name, "Pure Iron Ingot");
+
+    // Matching wires (iron_ore input -> in:1, iron_ingot output -> out:0) MUST be preserved with exact IDs!
+    const Port* newOrePort = g.getPortBySlot(nSmelt, "in:1");
+    const Port* newIngotPort = g.getPortBySlot(nSmelt, "out:0");
+    ASSERT_NE(newOrePort, nullptr);
+    ASSERT_NE(newIngotPort, nullptr);
+    const uint64_t expectedNewOreId = newOrePort->id;
+    const uint64_t expectedNewIngotId = newIngotPort->id;
+    ASSERT_NE(g.getConnection(cOre), nullptr);
+    EXPECT_EQ(g.getConnection(cOre)->from_port, pOreOut);
+    EXPECT_EQ(g.getConnection(cOre)->to_port, expectedNewOreId);
+    EXPECT_EQ(g.getConnection(cOre)->state, WireState::OK);
+    ASSERT_NE(g.getConnection(cIngot), nullptr);
+    EXPECT_EQ(g.getConnection(cIngot)->from_port, expectedNewIngotId);
+    EXPECT_EQ(g.getConnection(cIngot)->to_port, pUseIn);
+    EXPECT_EQ(g.getConnection(cIngot)->state, WireState::OK);
+    // Unmatched coal fuel wire MUST be removed.
+    EXPECT_EQ(g.getConnection(cCoal), nullptr);
+
+    // Undo restores exact original recipe, name, machine, coal port & wire, and original port IDs!
+    mgr.undo(g);
+    node = g.getNode(nSmelt);
+    EXPECT_EQ(node->selected_recipe_key, "smelt_basic");
+    EXPECT_EQ(node->name, "Smelt Basic");
+    EXPECT_EQ(node->machine_key, "burner_smelter");
+    ASSERT_NE(g.getConnection(cCoal), nullptr);
+    EXPECT_EQ(g.getConnection(cCoal)->to_port, pSmeltCoalIn);
+    ASSERT_NE(g.getConnection(cOre), nullptr);
+    EXPECT_EQ(g.getConnection(cOre)->to_port, pSmeltOreIn);
+    ASSERT_NE(g.getConnection(cIngot), nullptr);
+    EXPECT_EQ(g.getConnection(cIngot)->from_port, pSmeltIngotOut);
+
+    // Redo re-applies deterministically with identical preserved connection IDs and port IDs!
+    mgr.redo(g);
+    node = g.getNode(nSmelt);
+    EXPECT_EQ(node->selected_recipe_key, "smelt_pure");
+    EXPECT_EQ(node->name, "Pure Iron Ingot");
+    ASSERT_NE(g.getConnection(cOre), nullptr);
+    EXPECT_EQ(g.getConnection(cOre)->to_port, expectedNewOreId);
+    ASSERT_NE(g.getConnection(cIngot), nullptr);
+    EXPECT_EQ(g.getConnection(cIngot)->from_port, expectedNewIngotId);
+    EXPECT_EQ(g.getConnection(cCoal), nullptr);
+
+    // Compatible non-default machine (elec_smelter_mk2) and custom node name are preserved across swap!
+    ASSERT_TRUE(g.changeMachine(nSmelt, "elec_smelter_mk2"));
+    g.setNodeParam(nSmelt, "clock", gamedata::ParamValue(150.0));
+    g.getNode(nSmelt)->name = "My Main Iron Line";
+    mgr.executeCommand(std::make_unique<ChangeRecipeCommand>(nSmelt, "smelt_pure", "smelt_basic"), g);
+    EXPECT_EQ(g.getNode(nSmelt)->machine_key, "elec_smelter_mk2");
+    EXPECT_EQ(g.getNode(nSmelt)->name, "My Main Iron Line");
+    ASSERT_TRUE(g.getNodeParam(nSmelt, "clock").has_value());
+    EXPECT_DOUBLE_EQ(g.getNodeParam(nSmelt, "clock")->asNumber(), 150.0);
+    ASSERT_NE(g.getConnection(cOre), nullptr);
+    ASSERT_NE(g.getConnection(cIngot), nullptr);
+}
+
 
 
 

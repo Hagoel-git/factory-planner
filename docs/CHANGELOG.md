@@ -6,8 +6,10 @@ This document holds the user-facing changelog that is also used in release notes
 
 ### Added
 - **GameData v4 UI schema extensions & `gamedata_tool` support:** Added declarative `icon_param`, `icon_badge`, option `badge_color`/`badge_label`, `resource_kinds.<kind>.color`, `Profile::node_view`, and `recipe_picker` (tabs, filters, row metadata, and custom sorts) with `V-UI-1..4` validation rules, local base-icon fallback before cross-pack fallback, and static optional variant handling in `gamedata_tool` (`validate`, `check-icons`, `prune-icons`, `pack-icons`, and embedded `guide reference`).
+- **Quick Recipe Picker trigger (`Space`) & in-place Change Recipe:** Pressing `Space` on the focused canvas (or selecting **Edit → Add Recipe...**) opens the Recipe Picker at the cursor; **Change Recipe...** in the Node Context Menu and Node Properties panel opens the picker in replace mode, preserving matching resource connections and compatible machines with full undo/redo support.
 
 ### Changed
+- **GTNH-grade Recipe Picker:** Replaced the 3-column icon-only popup with a resizable GameData-driven Canvas Popup featuring a collapsible vertical Machine/Category/Custom tab rail with live match counts (auto-hiding 0-match tabs while filtering), multi-token AND and field-prefixed search (`in:`, `out:`, `m:`, `cat:`, `setup:`), quick-scope chips, pack-defined filters and sorts, strictly Per-Craft I/O amounts/chances/setup chips, compatible machine icons, craft time, visible-row metadata badges, and full keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Enter`/`Tab`/`Esc`).
 - **Project format v2:** Bumped `.fpp` `format_version` from `1` to `2` to store node positions directly on graph nodes and camera scroll/zoom as clean JSON (replacing legacy `editor_settings`); older v1 `.fpp` files are now rejected with a version error.
 
 ## v0.12.1-alpha 2026-Nov-30

@@ -140,6 +140,8 @@ private:
 
     void fitViewActiveEditor();
 
+    void openRecipePickerActiveEditor(bool fromKeyboard = true);
+
     void closeActiveEditor();
 
     // Utility
