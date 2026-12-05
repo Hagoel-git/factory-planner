@@ -183,44 +183,9 @@ void ax::NodeEditor::EndPin()
     s_Editor->GetNodeBuilder().EndPin();
 }
 
-void ax::NodeEditor::Group(const ImVec2& size)
-{
-    s_Editor->GetNodeBuilder().Group(size);
-}
-
 void ax::NodeEditor::EndNode()
 {
     s_Editor->GetNodeBuilder().End();
-}
-
-bool ax::NodeEditor::BeginGroupHint(NodeId nodeId)
-{
-    return s_Editor->GetHintBuilder().Begin(nodeId);
-}
-
-ImVec2 ax::NodeEditor::GetGroupMin()
-{
-    return s_Editor->GetHintBuilder().GetGroupMin();
-}
-
-ImVec2 ax::NodeEditor::GetGroupMax()
-{
-    return s_Editor->GetHintBuilder().GetGroupMax();
-}
-
-ImDrawList* ax::NodeEditor::GetHintForegroundDrawList()
-{
-    return s_Editor->GetHintBuilder().GetForegroundDrawList();
-}
-
-ImDrawList* ax::NodeEditor::GetHintBackgroundDrawList()
-{
-    return s_Editor->GetHintBuilder().GetBackgroundDrawList();
-}
-
-void ax::NodeEditor::EndGroupHint()
-{
-    s_Editor->GetHintBuilder().End();
 }
 
 ImDrawList* ax::NodeEditor::GetNodeBackgroundDrawList(NodeId nodeId)
@@ -390,11 +355,6 @@ void ax::NodeEditor::EndDelete()
 void ax::NodeEditor::SetNodePosition(NodeId nodeId, const ImVec2& position)
 {
     s_Editor->SetNodePosition(nodeId, position);
-}
-
-void ax::NodeEditor::SetGroupSize(NodeId nodeId, const ImVec2& size)
-{
-    s_Editor->SetGroupSize(nodeId, size);
 }
 
 ImVec2 ax::NodeEditor::GetNodePosition(NodeId nodeId)
@@ -609,62 +569,6 @@ void ax::NodeEditor::EnableShortcuts(bool enable)
 bool ax::NodeEditor::AreShortcutsEnabled()
 {
     return s_Editor->AreShortcutsEnabled();
-}
-
-bool ax::NodeEditor::BeginShortcut()
-{
-    return s_Editor->GetShortcut().Begin();
-}
-
-bool ax::NodeEditor::AcceptCut()
-{
-    return s_Editor->GetShortcut().AcceptCut();
-}
-
-bool ax::NodeEditor::AcceptCopy()
-{
-    return s_Editor->GetShortcut().AcceptCopy();
-}
-
-bool ax::NodeEditor::AcceptPaste()
-{
-    return s_Editor->GetShortcut().AcceptPaste();
-}
-
-bool ax::NodeEditor::AcceptDuplicate()
-{
-    return s_Editor->GetShortcut().AcceptDuplicate();
-}
-
-bool ax::NodeEditor::AcceptCreateNode()
-{
-    return s_Editor->GetShortcut().AcceptCreateNode();
-}
-
-int ax::NodeEditor::GetActionContextSize()
-{
-    return static_cast<int>(s_Editor->GetShortcut().m_Context.size());
-}
-
-int ax::NodeEditor::GetActionContextNodes(NodeId* nodes, int size)
-{
-    return BuildIdList(s_Editor->GetSelectedObjects(), nodes, size, [](auto object)
-    {
-        return object->AsNode() != nullptr;
-    });
-}
-
-int ax::NodeEditor::GetActionContextLinks(LinkId* links, int size)
-{
-    return BuildIdList(s_Editor->GetSelectedObjects(), links, size, [](auto object)
-    {
-        return object->AsLink() != nullptr;
-    });
-}
-
-void ax::NodeEditor::EndShortcut()
-{
-    return s_Editor->GetShortcut().End();
 }
 
 float ax::NodeEditor::GetCurrentZoom()

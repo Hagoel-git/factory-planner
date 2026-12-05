@@ -3,7 +3,7 @@
 #include <GLFW/glfw3.h>
 #include "TextureUtils.h"
 
-#include "imgui-node-editor/external/stb_image/stb_image.h"
+#include "stb/stb_image.h"
 
 #include <climits>
 #include <cstring>

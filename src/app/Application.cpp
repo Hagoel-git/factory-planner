@@ -465,10 +465,8 @@ void Application::applyThemeToAllEditors() {
                 ed_style.Colors[ed::StyleColor_SelLinkBorder] = ImColor(255, 130, 255, 255);
             }
 
-            if (!SettingsManager::instance().getSettings().showGrid) {
-                ed_style.Colors[ed::StyleColor_Grid] = ed_style.Colors[ed::StyleColor_Bg];
-            }
             auto& config = const_cast<ed::Config&>(ed::GetConfig());
+            config.ShowGrid = SettingsManager::instance().getSettings().showGrid;
             config.NavigateButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
             ed::SetCurrentEditor(nullptr);
         }

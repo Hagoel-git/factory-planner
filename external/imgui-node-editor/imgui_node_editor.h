@@ -112,6 +112,7 @@ struct Config
     float                   SmoothZoomPower;
     bool                    AutoSaveEnabled; // Automatically save editor state on each action (navigation, position, size, selection, add/remove node)
     bool                    DisableInternalFitView;
+    bool                    ShowGrid;
     Config()
         : SettingsFile("NodeEditor.json")
         , BeginSaveSession(nullptr)
@@ -130,6 +131,7 @@ struct Config
         , EnableSmoothZoom(false)
         , AutoSaveEnabled(true)
         , DisableInternalFitView(false)
+        , ShowGrid(true)
     # ifdef __APPLE__
         , SmoothZoomPower(1.1f)
     # else
@@ -160,8 +162,6 @@ enum StyleColor
     StyleColor_PinRectBorder,
     StyleColor_Flow,
     StyleColor_FlowMarker,
-    StyleColor_GroupBg,
-    StyleColor_GroupBorder,
 
     StyleColor_Count
 };
@@ -189,8 +189,6 @@ enum StyleVar
     StyleVar_PinRadius,
     StyleVar_PinArrowSize,
     StyleVar_PinArrowWidth,
-    StyleVar_GroupRounding,
-    StyleVar_GroupBorderWidth,
     StyleVar_HighlightConnectedLinks,
     StyleVar_SnapLinkToPinDir,
     StyleVar_HoveredNodeBorderOffset,
@@ -224,8 +222,6 @@ struct Style
     float   PinRadius;
     float   PinArrowSize;
     float   PinArrowWidth;
-    float   GroupRounding;
-    float   GroupBorderWidth;
     float   HighlightConnectedLinks;
     float   SnapLinkToPinDir; // when true link will start on the line defined by pin direction
     ImVec4  Colors[StyleColor_Count];
@@ -259,8 +255,6 @@ struct Style
         PinRadius                = 0.0f;
         PinArrowSize             = 0.0f;
         PinArrowWidth            = 0.0f;
-        GroupRounding            = 6.0f;
-        GroupBorderWidth         = 1.0f;
         HighlightConnectedLinks  = 0.0f;
         SnapLinkToPinDir         = 0.0f;
 
@@ -281,8 +275,6 @@ struct Style
         Colors[StyleColor_PinRectBorder]      = ImColor( 60, 180, 255, 128);
         Colors[StyleColor_Flow]               = ImColor(255, 128,  64, 255);
         Colors[StyleColor_FlowMarker]         = ImColor(255, 128,  64, 255);
-        Colors[StyleColor_GroupBg]            = ImColor(  0,   0,   0, 160);
-        Colors[StyleColor_GroupBorder]        = ImColor(255, 255, 255,  32);
     }
 };
 
@@ -327,15 +319,7 @@ IMGUI_NODE_EDITOR_API void PinPivotSize(const ImVec2& size);
 IMGUI_NODE_EDITOR_API void PinPivotScale(const ImVec2& scale);
 IMGUI_NODE_EDITOR_API void PinPivotAlignment(const ImVec2& alignment);
 IMGUI_NODE_EDITOR_API void EndPin();
-IMGUI_NODE_EDITOR_API void Group(const ImVec2& size);
 IMGUI_NODE_EDITOR_API void EndNode();
-
-IMGUI_NODE_EDITOR_API bool BeginGroupHint(NodeId nodeId);
-IMGUI_NODE_EDITOR_API ImVec2 GetGroupMin();
-IMGUI_NODE_EDITOR_API ImVec2 GetGroupMax();
-IMGUI_NODE_EDITOR_API ImDrawList* GetHintForegroundDrawList();
-IMGUI_NODE_EDITOR_API ImDrawList* GetHintBackgroundDrawList();
-IMGUI_NODE_EDITOR_API void EndGroupHint();
 
 // TODO: Add a way to manage node background channels
 IMGUI_NODE_EDITOR_API ImDrawList* GetNodeBackgroundDrawList(NodeId nodeId);
@@ -363,7 +347,6 @@ IMGUI_NODE_EDITOR_API void RejectDeletedItem();
 IMGUI_NODE_EDITOR_API void EndDelete();
 
 IMGUI_NODE_EDITOR_API void SetNodePosition(NodeId nodeId, const ImVec2& editorPosition);
-IMGUI_NODE_EDITOR_API void SetGroupSize(NodeId nodeId, const ImVec2& size);
 IMGUI_NODE_EDITOR_API ImVec2 GetNodePosition(NodeId nodeId);
 IMGUI_NODE_EDITOR_API ImVec2 GetNodeSize(NodeId nodeId);
 IMGUI_NODE_EDITOR_API void CenterNodeOnScreen(NodeId nodeId);
@@ -409,17 +392,6 @@ IMGUI_NODE_EDITOR_API bool ShowBackgroundContextMenu();
 
 IMGUI_NODE_EDITOR_API void EnableShortcuts(bool enable);
 IMGUI_NODE_EDITOR_API bool AreShortcutsEnabled();
-
-IMGUI_NODE_EDITOR_API bool BeginShortcut();
-IMGUI_NODE_EDITOR_API bool AcceptCut();
-IMGUI_NODE_EDITOR_API bool AcceptCopy();
-IMGUI_NODE_EDITOR_API bool AcceptPaste();
-IMGUI_NODE_EDITOR_API bool AcceptDuplicate();
-IMGUI_NODE_EDITOR_API bool AcceptCreateNode();
-IMGUI_NODE_EDITOR_API int  GetActionContextSize();
-IMGUI_NODE_EDITOR_API int  GetActionContextNodes(NodeId* nodes, int size);
-IMGUI_NODE_EDITOR_API int  GetActionContextLinks(LinkId* links, int size);
-IMGUI_NODE_EDITOR_API void EndShortcut();
 
 IMGUI_NODE_EDITOR_API float GetCurrentZoom();
 

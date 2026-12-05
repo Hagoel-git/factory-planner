@@ -59,26 +59,15 @@ namespace Detail {
     }
 
 DECLARE_KEY_TESTER(ImGuiKey_F);
-DECLARE_KEY_TESTER(ImGuiKey_D);
 
 static inline int GetKeyIndexForF()
 {
     return KeyTester_ImGuiKey_F::Get<ImGuiKey_>(nullptr);
 }
-
-static inline int GetKeyIndexForD()
-{
-    return KeyTester_ImGuiKey_D::Get<ImGuiKey_>(nullptr);
-}
 # else
 static inline ImGuiKey GetKeyIndexForF()
 {
     return ImGuiKey_F;
-}
-
-static inline ImGuiKey GetKeyIndexForD()
-{
-    return ImGuiKey_D;
 }
 # endif
 
@@ -104,7 +93,7 @@ namespace ed = ax::NodeEditor::Detail;
 //------------------------------------------------------------------------------
 static const int c_BackgroundChannelCount = 1;
 static const int c_LinkChannelCount       = 4;
-static const int c_UserLayersCount        = 5;
+static const int c_UserLayersCount        = 3;
 
 static const int c_UserLayerChannelStart  = 0;
 static const int c_BackgroundChannelStart = c_UserLayerChannelStart  + c_UserLayersCount;
@@ -115,8 +104,6 @@ static const int c_BackgroundChannel_SelectionRect = c_BackgroundChannelStart + 
 
 static const int c_UserChannel_Content         = c_UserLayerChannelStart + 1;
 static const int c_UserChannel_Grid            = c_UserLayerChannelStart + 2;
-static const int c_UserChannel_HintsBackground = c_UserLayerChannelStart + 3;
-static const int c_UserChannel_Hints           = c_UserLayerChannelStart + 4;
 
 static const int c_LinkChannel_Selection  = c_LinkStartChannel + 0;
 static const int c_LinkChannel_Links      = c_LinkStartChannel + 1;
@@ -130,7 +117,6 @@ static const int c_NodeUserBackgroundChannel = 2;
 static const int c_NodePinChannel            = 3;
 static const int c_NodeContentChannel        = 4;
 
-static const float c_GroupSelectThickness       = 6.0f;  // canvas pixels
 static const float c_LinkSelectThickness        = 5.0f;  // canvas pixels
 static const float c_NavigationZoomMargin       = 0.1f;  // percentage of visible bounds
 static const float c_MouseZoomDuration          = 0.15f; // seconds
@@ -174,16 +160,6 @@ void ed::Log(const char* fmt, ...)
     LogV(fmt, args);
     va_end(args);
 # endif
-}
-
-
-//------------------------------------------------------------------------------
-static bool IsGroup(const ed::Node* node)
-{
-    if (node && node->m_Type == ed::NodeType::Group)
-        return true;
-    else
-        return false;
 }
 
 
@@ -663,44 +639,6 @@ void ed::Node::Draw(ImDrawList* drawList, DrawFlags flags)
             m_Bounds.Max,
             m_Color, m_Rounding);
 
-        if (IsGroup(this))
-        {
-            drawList->AddRectFilled(
-                m_GroupBounds.Min,
-                m_GroupBounds.Max,
-                m_GroupColor, m_GroupRounding);
-
-            if (m_GroupBorderWidth > 0.0f)
-            {
-                FringeScaleScope fringe(1.0f);
-
-                drawList->AddRect(
-                    m_GroupBounds.Min,
-                    m_GroupBounds.Max,
-                    m_GroupBorderColor, m_GroupRounding, c_AllRoundCornersFlags, m_GroupBorderWidth);
-            }
-        }
-
-# if 0
-        // #debug: highlight group regions
-        auto drawRect = [drawList](const ImRect& rect, ImU32 color)
-        {
-            if (ImRect_IsEmpty(rect)) return;
-            drawList->AddRectFilled(rect.Min, rect.Max, color);
-        };
-
-        drawRect(GetRegionBounds(NodeRegion::Top), IM_COL32(255, 0, 0, 64));
-        drawRect(GetRegionBounds(NodeRegion::Bottom), IM_COL32(255, 0, 0, 64));
-        drawRect(GetRegionBounds(NodeRegion::Left), IM_COL32(0, 255, 0, 64));
-        drawRect(GetRegionBounds(NodeRegion::Right), IM_COL32(0, 255, 0, 64));
-        drawRect(GetRegionBounds(NodeRegion::TopLeft), IM_COL32(255, 0, 255, 64));
-        drawRect(GetRegionBounds(NodeRegion::TopRight), IM_COL32(255, 0, 255, 64));
-        drawRect(GetRegionBounds(NodeRegion::BottomLeft), IM_COL32(255, 0, 255, 64));
-        drawRect(GetRegionBounds(NodeRegion::BottomRight), IM_COL32(255, 0, 255, 64));
-        drawRect(GetRegionBounds(NodeRegion::Center), IM_COL32(0, 0, 255, 64));
-        drawRect(GetRegionBounds(NodeRegion::Header), IM_COL32(0, 255, 255, 64));
-# endif
-
         DrawBorder(drawList, m_BorderColor, m_BorderWidth);
     }
     else if (flags & Selected)
@@ -712,7 +650,7 @@ void ed::Node::Draw(ImDrawList* drawList, DrawFlags flags)
 
         DrawBorder(drawList, borderColor, editorStyle.SelectedNodeBorderWidth, editorStyle.SelectedNodeBorderOffset);
     }
-    else if (!IsGroup(this) && (flags & Hovered))
+    else if (flags & Hovered)
     {
         const auto  borderColor = Editor->GetColor(StyleColor_HovNodeBorder);
         const auto& editorStyle = Editor->GetStyle();
@@ -732,151 +670,6 @@ void ed::Node::DrawBorder(ImDrawList* drawList, ImU32 color, float thickness, fl
         drawList->AddRect(m_Bounds.Min - extraOffset, m_Bounds.Max + extraOffset,
             color, ImMax(0.0f, m_Rounding + offset), c_AllRoundCornersFlags, thickness);
     }
-}
-
-void ed::Node::GetGroupedNodes(std::vector<Node*>& result, bool append)
-{
-    if (!append)
-        result.resize(0);
-
-    if (!IsGroup(this))
-        return;
-
-    const auto firstNodeIndex = result.size();
-    Editor->FindNodesInRect(m_GroupBounds, result, true, false);
-
-    for (auto index = firstNodeIndex; index < result.size(); ++index)
-        result[index]->GetGroupedNodes(result, true);
-}
-
-ImRect ed::Node::GetRegionBounds(NodeRegion region) const
-{
-    if (m_Type == NodeType::Node)
-    {
-        if (region == NodeRegion::Header)
-            return m_Bounds;
-    }
-    else if (m_Type == NodeType::Group)
-    {
-        const float activeAreaMinimumSize = ImMax(ImMax(
-            Editor->GetView().InvScale * c_GroupSelectThickness,
-            m_GroupBorderWidth), c_GroupSelectThickness);
-        const float minimumSize = activeAreaMinimumSize * 5;
-
-        auto bounds = m_Bounds;
-        if (bounds.GetWidth() < minimumSize)
-            bounds.Expand(ImVec2(minimumSize - bounds.GetWidth(), 0.0f));
-        if (bounds.GetHeight() < minimumSize)
-            bounds.Expand(ImVec2(0.0f, minimumSize - bounds.GetHeight()));
-
-        if (region == NodeRegion::Top)
-        {
-            bounds.Max.y = bounds.Min.y + activeAreaMinimumSize;
-            bounds.Min.x += activeAreaMinimumSize;
-            bounds.Max.x -= activeAreaMinimumSize;
-            return bounds;
-        }
-        else if (region == NodeRegion::Bottom)
-        {
-            bounds.Min.y = bounds.Max.y - activeAreaMinimumSize;
-            bounds.Min.x += activeAreaMinimumSize;
-            bounds.Max.x -= activeAreaMinimumSize;
-            return bounds;
-        }
-        else if (region == NodeRegion::Left)
-        {
-            bounds.Max.x = bounds.Min.x + activeAreaMinimumSize;
-            bounds.Min.y += activeAreaMinimumSize;
-            bounds.Max.y -= activeAreaMinimumSize;
-            return bounds;
-        }
-        else if (region == NodeRegion::Right)
-        {
-            bounds.Min.x = bounds.Max.x - activeAreaMinimumSize;
-            bounds.Min.y += activeAreaMinimumSize;
-            bounds.Max.y -= activeAreaMinimumSize;
-            return bounds;
-        }
-        else if (region == NodeRegion::TopLeft)
-        {
-            bounds.Max.x = bounds.Min.x + activeAreaMinimumSize * 2;
-            bounds.Max.y = bounds.Min.y + activeAreaMinimumSize * 2;
-            return bounds;
-        }
-        else if (region == NodeRegion::TopRight)
-        {
-            bounds.Min.x = bounds.Max.x - activeAreaMinimumSize * 2;
-            bounds.Max.y = bounds.Min.y + activeAreaMinimumSize * 2;
-            return bounds;
-        }
-        else if (region == NodeRegion::BottomRight)
-        {
-            bounds.Min.x = bounds.Max.x - activeAreaMinimumSize * 2;
-            bounds.Min.y = bounds.Max.y - activeAreaMinimumSize * 2;
-            return bounds;
-        }
-        else if (region == NodeRegion::BottomLeft)
-        {
-            bounds.Max.x = bounds.Min.x + activeAreaMinimumSize * 2;
-            bounds.Min.y = bounds.Max.y - activeAreaMinimumSize * 2;
-            return bounds;
-        }
-        else if (region == NodeRegion::Header)
-        {
-            bounds.Min.x += activeAreaMinimumSize;
-            bounds.Max.x -= activeAreaMinimumSize;
-            bounds.Min.y += activeAreaMinimumSize;
-            bounds.Max.y  = ImMax(bounds.Min.y + activeAreaMinimumSize, m_GroupBounds.Min.y);
-            return bounds;
-        }
-        else if (region == NodeRegion::Center)
-        {
-            bounds.Max.x -= activeAreaMinimumSize;
-            bounds.Min.y  = ImMax(bounds.Min.y + activeAreaMinimumSize, m_GroupBounds.Min.y);
-            bounds.Min.x += activeAreaMinimumSize;
-            bounds.Max.y -= activeAreaMinimumSize;
-            return bounds;
-        }
-    }
-
-    return ImRect();
-}
-
-ed::NodeRegion ed::Node::GetRegion(const ImVec2& point) const
-{
-    if (m_Type == NodeType::Node)
-    {
-        if (m_Bounds.Contains(point))
-            return NodeRegion::Header;
-        else
-            return NodeRegion::None;
-    }
-    else if (m_Type == NodeType::Group)
-    {
-        static const NodeRegion c_Regions[] =
-        {
-            // Corners first, they may overlap other regions.
-            NodeRegion::TopLeft,
-            NodeRegion::TopRight,
-            NodeRegion::BottomLeft,
-            NodeRegion::BottomRight,
-            NodeRegion::Header,
-            NodeRegion::Top,
-            NodeRegion::Bottom,
-            NodeRegion::Left,
-            NodeRegion::Right,
-            NodeRegion::Center
-        };
-
-        for (auto region : c_Regions)
-        {
-            auto bounds = GetRegionBounds(region);
-            if (bounds.Contains(point))
-                return region;
-        }
-    }
-
-    return NodeRegion::None;
 }
 
 
@@ -1094,14 +887,11 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
     , m_Canvas()
     , m_IsCanvasVisible(false)
     , m_NodeBuilder(this)
-    , m_HintBuilder(this)
     , m_CurrentAction(nullptr)
     , m_NavigateAction(this, m_Canvas)
-    , m_SizeAction(this)
     , m_DragAction(this)
     , m_SelectAction(this)
     , m_ContextMenuAction(this)
-    , m_ShortcutAction(this)
     , m_CreateItemAction(this)
     , m_DeleteItemsAction(this)
     , m_AnimationControllers{ &m_FlowAnimationController }
@@ -1281,8 +1071,6 @@ void ed::EditorContext::End()
     //if (BackgroundDoubleClicked) LOG_TRACE(0, "DOUBLE CLICK BACKGROUND", DoubleClickedLink);
 
     const bool isSelecting = m_CurrentAction && m_CurrentAction->AsSelect() != nullptr;
-    const bool isDragging  = m_CurrentAction && m_CurrentAction->AsDrag()   != nullptr;
-    //const bool isSizing    = CurrentAction && CurrentAction->AsSize()   != nullptr;
 
     // Draw nodes
     for (auto node : m_Nodes)
@@ -1330,8 +1118,6 @@ void ed::EditorContext::End()
         auto hoveredObject = control.HotObject;
         if (auto dragAction = m_CurrentAction ? m_CurrentAction->AsDrag() : nullptr)
             hoveredObject = dragAction->m_DraggedObject;
-        if (auto sizeAction = m_CurrentAction ? m_CurrentAction->AsSize() : nullptr)
-            hoveredObject = sizeAction->m_SizedNode;
 
         if (hoveredObject && !IsSelected(hoveredObject) && hoveredObject->IsVisible())
             hoveredObject->Draw(m_DrawList, Object::Hovered);
@@ -1369,10 +1155,6 @@ void ed::EditorContext::End()
 
         if (accept(m_ContextMenuAction))
             m_CurrentAction = &m_ContextMenuAction;
-        else if (accept(m_ShortcutAction))
-            m_CurrentAction = &m_ShortcutAction;
-        else if (accept(m_SizeAction))
-            m_CurrentAction = &m_SizeAction;
         else if (accept(m_DragAction))
             m_CurrentAction = &m_DragAction;
         else if (accept(m_CreateItemAction))
@@ -1395,47 +1177,11 @@ void ed::EditorContext::End()
     // Draw selection rectangle
     m_SelectAction.Draw(m_DrawList);
 
-    bool sortGroups = false;
     if (control.ActiveNode)
     {
-        if (!IsGroup(control.ActiveNode))
-        {
-            // Bring active node to front
-            auto activeNodeIt = std::find(m_Nodes.begin(), m_Nodes.end(), control.ActiveNode);
-            std::rotate(activeNodeIt, activeNodeIt + 1, m_Nodes.end());
-        }
-        else if (!isDragging && m_CurrentAction && m_CurrentAction->AsDrag())
-        {
-            // Bring content of dragged group to front
-            std::vector<Node*> nodes;
-            control.ActiveNode->GetGroupedNodes(nodes);
-
-            std::stable_partition(m_Nodes.begin(), m_Nodes.end(), [&nodes](Node* node)
-            {
-                return std::find(nodes.begin(), nodes.end(), node) == nodes.end();
-            });
-
-            sortGroups = true;
-        }
-    }
-
-    // Sort nodes if bounds of node changed
-    if (sortGroups || ((m_Settings.m_DirtyReason & (SaveReasonFlags::Position | SaveReasonFlags::Size)) != SaveReasonFlags::None))
-    {
-        // Bring all groups before regular nodes
-        auto groupsItEnd = std::stable_partition(m_Nodes.begin(), m_Nodes.end(), IsGroup);
-
-        // Sort groups by area
-        std::sort(m_Nodes.begin(), groupsItEnd, [this](Node* lhs, Node* rhs)
-        {
-            const auto& lhsSize = lhs == m_SizeAction.m_SizedNode ? m_SizeAction.GetStartGroupBounds().GetSize() : lhs->m_GroupBounds.GetSize();
-            const auto& rhsSize = rhs == m_SizeAction.m_SizedNode ? m_SizeAction.GetStartGroupBounds().GetSize() : rhs->m_GroupBounds.GetSize();
-
-            const auto lhsArea = lhsSize.x * lhsSize.y;
-            const auto rhsArea = rhsSize.x * rhsSize.y;
-
-            return lhsArea > rhsArea;
-        });
+        // Bring active node to front
+        auto activeNodeIt = std::find(m_Nodes.begin(), m_Nodes.end(), control.ActiveNode);
+        std::rotate(activeNodeIt, activeNodeIt + 1, m_Nodes.end());
     }
 
     // Apply Z order
@@ -1449,10 +1195,9 @@ void ed::EditorContext::End()
     // to hold twice as much of channels and place them in
     // node drawing order.
     {
-        // Copy group nodes
         auto liveNodeCount = static_cast<int>(std::count_if(m_Nodes.begin(), m_Nodes.end(), [](Node* node) { return node->m_IsLive; }));
 
-        // Reserve two additional channels for sorted list of channels
+        // Reserve additional channels for sorted list of channels
         auto nodeChannelCount = m_DrawList->_Splitter._Count;
         ImDrawList_ChannelsGrow(m_DrawList, m_DrawList->_Splitter._Count + c_ChannelsPerNode * liveNodeCount + c_LinkChannelCount);
 
@@ -1470,17 +1215,12 @@ void ed::EditorContext::End()
             targetChannel += c_ChannelsPerNode;
         };
 
-        auto groupsItEnd = std::find_if(m_Nodes.begin(), m_Nodes.end(), [](Node* node) { return !IsGroup(node); });
-
-        // Copy group nodes
-        std::for_each(m_Nodes.begin(), groupsItEnd, copyNode);
-
         // Copy links
         for (int i = 0; i < c_LinkChannelCount; ++i, ++targetChannel)
             ImDrawList_SwapChannels(m_DrawList, c_LinkStartChannel + i, targetChannel);
 
-        // Copy normal nodes
-        std::for_each(groupsItEnd, m_Nodes.end(), copyNode);
+        // Copy nodes
+        std::for_each(m_Nodes.begin(), m_Nodes.end(), copyNode);
     }
 # endif
 
@@ -1489,23 +1229,28 @@ void ed::EditorContext::End()
     // Draw grid
 # if 1 // #FIXME
     {
-        //auto& style = ImGui::GetStyle();
-
         m_DrawList->ChannelsSetCurrent(c_UserChannel_Grid);
 
-        ImVec2 offset    = m_Canvas.ViewOrigin() * (1.0f / m_Canvas.ViewScale());
-        ImU32 GRID_COLOR = GetColor(StyleColor_Grid, ImClamp(m_Canvas.ViewScale() * m_Canvas.ViewScale(), 0.0f, 1.0f));
-        float GRID_SX    = 32.0f;// * m_Canvas.ViewScale();
-        float GRID_SY    = 32.0f;// * m_Canvas.ViewScale();
         ImVec2 VIEW_POS  = m_Canvas.ViewRect().Min;
         ImVec2 VIEW_SIZE = m_Canvas.ViewRect().GetSize();
 
         m_DrawList->AddRectFilled(VIEW_POS, VIEW_POS + VIEW_SIZE, GetColor(StyleColor_Bg));
 
-        for (float x = fmodf(offset.x, GRID_SX); x < VIEW_SIZE.x; x += GRID_SX)
-            m_DrawList->AddLine(ImVec2(x, 0.0f) + VIEW_POS, ImVec2(x, VIEW_SIZE.y) + VIEW_POS, GRID_COLOR);
-        for (float y = fmodf(offset.y, GRID_SY); y < VIEW_SIZE.y; y += GRID_SY)
-            m_DrawList->AddLine(ImVec2(0.0f, y) + VIEW_POS, ImVec2(VIEW_SIZE.x, y) + VIEW_POS, GRID_COLOR);
+        if (m_Config.ShowGrid)
+        {
+            ImU32 GRID_COLOR = GetColor(StyleColor_Grid, ImClamp(m_Canvas.ViewScale() * m_Canvas.ViewScale(), 0.0f, 1.0f));
+            if ((GRID_COLOR & IM_COL32_A_MASK) != 0)
+            {
+                ImVec2 offset    = m_Canvas.ViewOrigin() * (1.0f / m_Canvas.ViewScale());
+                float GRID_SX    = 32.0f;// * m_Canvas.ViewScale();
+                float GRID_SY    = 32.0f;// * m_Canvas.ViewScale();
+
+                for (float x = fmodf(offset.x, GRID_SX); x < VIEW_SIZE.x; x += GRID_SX)
+                    m_DrawList->AddLine(ImVec2(x, 0.0f) + VIEW_POS, ImVec2(x, VIEW_SIZE.y) + VIEW_POS, GRID_COLOR);
+                for (float y = fmodf(offset.y, GRID_SY); y < VIEW_SIZE.y; y += GRID_SY)
+                    m_DrawList->AddLine(ImVec2(0.0f, y) + VIEW_POS, ImVec2(VIEW_SIZE.x, y) + VIEW_POS, GRID_COLOR);
+            }
+        }
     }
 # endif
 
@@ -1563,14 +1308,10 @@ void ed::EditorContext::End()
         m_DrawList->ChannelsSetCurrent(0);
 
         auto channelCount = m_DrawList->_Splitter._Count;
-        ImDrawList_ChannelsGrow(m_DrawList, channelCount + 3);
-        ImDrawList_SwapChannels(m_DrawList, c_UserChannel_HintsBackground, channelCount + 0);
-        ImDrawList_SwapChannels(m_DrawList, c_UserChannel_Hints,           channelCount + 1);
-        ImDrawList_SwapChannels(m_DrawList, c_UserChannel_Content,         channelCount + 2);
+        ImDrawList_ChannelsGrow(m_DrawList, channelCount + 1);
+        ImDrawList_SwapChannels(m_DrawList, c_UserChannel_Content, channelCount + 0);
 
         preTransformClipRect(channelCount + 0);
-        preTransformClipRect(channelCount + 1);
-        preTransformClipRect(channelCount + 2);
     }
 # endif
 
@@ -1663,26 +1404,6 @@ void ed::EditorContext::SetNodePosition(NodeId nodeId, const ImVec2& position)
     }
 }
 
-void ed::EditorContext::SetGroupSize(NodeId nodeId, const ImVec2& size)
-{
-    auto node = FindNode(nodeId);
-    if (!node)
-    {
-        node = CreateNode(nodeId);
-        node->m_IsLive = false;
-    }
-
-    node->m_Type = NodeType::Group;
-
-    if (node->m_GroupBounds.GetSize() != size)
-    {
-        node->m_GroupBounds.Min = node->m_Bounds.Min;
-        node->m_GroupBounds.Max = node->m_Bounds.Min + size;
-        ImRect_Floor(node->m_GroupBounds);
-        MakeDirty(NodeEditor::SaveReasonFlags::Size, node);
-    }
-}
-
 ImVec2 ed::EditorContext::GetNodePosition(NodeId nodeId)
 {
     auto node = FindNode(nodeId);
@@ -1757,9 +1478,6 @@ void ed::EditorContext::UpdateNodeState(Node* node)
     node->m_Bounds.Min      = settings->m_Location;
     node->m_Bounds.Max      = node->m_Bounds.Min + settings->m_Size;
     ImRect_Floor(node->m_Bounds);
-    node->m_GroupBounds.Min = settings->m_Location;
-    node->m_GroupBounds.Max = node->m_GroupBounds.Min + settings->m_GroupSize;
-    ImRect_Floor(node->m_GroupBounds);
 }
 
 void ed::EditorContext::RemoveSettings(Object* object)
@@ -2056,9 +1774,6 @@ ed::Node* ed::EditorContext::CreateNode(NodeId id)
 
     UpdateNodeState(node);
 
-    if (settings->m_GroupSize.x > 0 || settings->m_GroupSize.y > 0)
-        node->m_Type = NodeType::Group;
-
     node->m_IsLive = false;
 
     return node;
@@ -2196,8 +1911,6 @@ void ed::EditorContext::SaveSettings()
         auto settings = m_Settings.FindNode(node->m_ID);
         settings->m_Location = node->m_Bounds.Min;
         settings->m_Size     = node->m_Bounds.GetSize();
-        if (IsGroup(node))
-            settings->m_GroupSize = node->m_GroupBounds.GetSize();
 
         if (!node->m_RestoreState && settings->m_IsDirty && m_Config.SaveNodeSettings)
         {
@@ -2229,8 +1942,6 @@ std::string ed::EditorContext::SerializeSettingsToString()
         auto settings = m_Settings.FindNode(node->m_ID);
         settings->m_Location = node->m_Bounds.Min;
         settings->m_Size     = node->m_Bounds.GetSize();
-        if (IsGroup(node))
-            settings->m_GroupSize = node->m_GroupBounds.GetSize();
     }
 
     m_Settings.m_Selection.resize(0);
@@ -2495,36 +2206,7 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
         }
 
         // Check for interactions with node.
-        if (node->m_Type == NodeType::Group)
-        {
-            // Node with a hole
-            ImGui::PushID(node->m_ID.AsPointer());
-
-            static const NodeRegion c_Regions[] =
-            {
-                NodeRegion::TopLeft,
-                NodeRegion::TopRight,
-                NodeRegion::BottomLeft,
-                NodeRegion::BottomRight,
-                NodeRegion::Top,
-                NodeRegion::Bottom,
-                NodeRegion::Left,
-                NodeRegion::Right,
-                NodeRegion::Header,
-            };
-
-            for (auto region : c_Regions)
-            {
-                auto bounds = node->GetRegionBounds(region);
-                if (ImRect_IsEmpty(bounds))
-                    continue;
-                checkInteractionsInArea(NodeId(static_cast<int>(region)), bounds, node);
-            }
-
-            ImGui::PopID();
-        }
-        else
-            checkInteractionsInArea(node->m_ID, node->m_Bounds, node);
+        checkInteractionsInArea(node->m_ID, node->m_Bounds, node);
     }
 
     // Links are not regular widgets and must be done manually since
@@ -2698,7 +2380,6 @@ void ed::EditorContext::ShowMetrics(const Control& control)
     ImGui::Text("Action: %s", m_CurrentAction ? m_CurrentAction->GetName() : "<none>");
     ImGui::Text("Action Is Dragging: %s", m_CurrentAction && m_CurrentAction->IsDragging() ? "Yes" : "No");
     m_NavigateAction.ShowMetrics();
-    m_SizeAction.ShowMetrics();
     m_DragAction.ShowMetrics();
     m_SelectAction.ShowMetrics();
     m_ContextMenuAction.ShowMetrics();
@@ -2732,12 +2413,6 @@ ed::json::value ed::NodeSettings::Serialize()
     json::value result;
     result["location"]["x"] = m_Location.x;
     result["location"]["y"] = m_Location.y;
-
-    if (m_GroupSize.x > 0 || m_GroupSize.y > 0)
-    {
-        result["group_size"]["x"] = m_GroupSize.x;
-        result["group_size"]["y"] = m_GroupSize.y;
-    }
 
     return result;
 }
@@ -2776,9 +2451,6 @@ bool ed::NodeSettings::Parse(const json::value& data, NodeSettings& result)
     };
 
     if (!tryParseVector(data["location"], result.m_Location))
-        return false;
-
-    if (data.contains("group_size") && !tryParseVector(data["group_size"], result.m_GroupSize))
         return false;
 
     return true;
@@ -3396,7 +3068,7 @@ ed::EditorAction::AcceptResult ed::NavigateAction::Accept(const Control& control
     {
         const auto zoomMode = io.KeyShift ? NavigateAction::ZoomMode::WithMargin : NavigateAction::ZoomMode::None;
 
-        auto findHotObjectToZoom = [this, &control, &io]() -> Object*
+        auto findHotObjectToZoom = [&control]() -> Object*
         {
             if (control.HotObject)
             {
@@ -3404,12 +3076,6 @@ ed::EditorAction::AcceptResult ed::NavigateAction::Accept(const Control& control
                     return pin->m_Node;
                 else
                     return control.HotObject;
-            }
-            else if (control.BackgroundHot)
-            {
-                auto node = Editor->FindNodeAt(io.MousePos);
-                if (IsGroup(node))
-                    return node;
             }
 
             return nullptr;
@@ -3773,180 +3439,6 @@ int ed::NavigateAction::MatchZoomIndex(int direction)
 
 //------------------------------------------------------------------------------
 //
-// Size Action
-//
-//------------------------------------------------------------------------------
-ed::SizeAction::SizeAction(EditorContext* editor):
-    EditorAction(editor),
-    m_IsActive(false),
-    m_Clean(false),
-    m_SizedNode(nullptr),
-    m_Pivot(NodeRegion::None),
-    m_Cursor(ImGuiMouseCursor_Arrow)
-{
-}
-
-ed::EditorAction::AcceptResult ed::SizeAction::Accept(const Control& control)
-{
-    IM_ASSERT(!m_IsActive);
-
-    if (m_IsActive)
-        return False;
-
-    if (control.ActiveNode && IsGroup(control.ActiveNode) && ImGui::IsMouseDragging(Editor->GetConfig().DragButtonIndex, 1))
-    {
-        //const auto mousePos     = to_point(ImGui::GetMousePos());
-        //const auto closestPoint = control.ActiveNode->Bounds.get_closest_point_hollow(mousePos, static_cast<int>(control.ActiveNode->Rounding));
-
-        auto pivot = GetRegion(control.ActiveNode);
-        if (pivot != NodeRegion::Header && pivot != NodeRegion::Center)
-        {
-            m_StartBounds      = control.ActiveNode->m_Bounds;
-            m_StartGroupBounds = control.ActiveNode->m_GroupBounds;
-            m_LastSize         = control.ActiveNode->m_Bounds.GetSize();
-            m_MinimumSize      = ImVec2(0, 0);
-            m_LastDragOffset   = ImVec2(0, 0);
-            m_Pivot            = pivot;
-            m_Cursor           = ChooseCursor(m_Pivot);
-            m_SizedNode        = control.ActiveNode;
-            m_IsActive         = true;
-        }
-    }
-    else if (control.HotNode && IsGroup(control.HotNode))
-    {
-        m_Cursor = ChooseCursor(GetRegion(control.HotNode));
-        return Possible;
-    }
-
-    return m_IsActive ? True : False;
-}
-
-bool ed::SizeAction::Process(const Control& control)
-{
-    if (m_Clean)
-    {
-        m_Clean = false;
-
-        if (m_SizedNode->m_Bounds.Min != m_StartBounds.Min || m_SizedNode->m_GroupBounds.Min != m_StartGroupBounds.Min)
-            Editor->MakeDirty(SaveReasonFlags::Position | SaveReasonFlags::User, m_SizedNode);
-
-        if (m_SizedNode->m_Bounds.GetSize() != m_StartBounds.GetSize() || m_SizedNode->m_GroupBounds.GetSize() != m_StartGroupBounds.GetSize())
-            Editor->MakeDirty(SaveReasonFlags::Size | SaveReasonFlags::User, m_SizedNode);
-
-        m_SizedNode = nullptr;
-    }
-
-    if (!m_IsActive)
-        return false;
-
-    if (control.ActiveNode == m_SizedNode)
-    {
-        const auto dragOffset = (control.ActiveNode == m_SizedNode) ? Editor->GetMouseDragDelta(0, 0.0f) : m_LastDragOffset;
-        m_LastDragOffset = dragOffset;
-
-        if (m_MinimumSize.x == 0.0f && m_LastSize.x != m_SizedNode->m_Bounds.GetWidth())
-            m_MinimumSize.x = m_SizedNode->m_Bounds.GetWidth();
-        if (m_MinimumSize.y == 0.0f && m_LastSize.y != m_SizedNode->m_Bounds.GetHeight())
-            m_MinimumSize.y = m_SizedNode->m_Bounds.GetHeight();
-
-        auto minimumSize = ImMax(m_MinimumSize, m_StartBounds.GetSize() - m_StartGroupBounds.GetSize());
-
-
-        auto newBounds = m_StartBounds;
-
-        if ((m_Pivot & NodeRegion::Top) == NodeRegion::Top)
-            newBounds.Min.y = ImMin(newBounds.Max.y - minimumSize.y, Editor->AlignPointToGrid(newBounds.Min.y + dragOffset.y));
-        if ((m_Pivot & NodeRegion::Bottom) == NodeRegion::Bottom)
-            newBounds.Max.y = ImMax(newBounds.Min.y + minimumSize.y, Editor->AlignPointToGrid(newBounds.Max.y + dragOffset.y));
-        if ((m_Pivot & NodeRegion::Left) == NodeRegion::Left)
-            newBounds.Min.x = ImMin(newBounds.Max.x - minimumSize.x, Editor->AlignPointToGrid(newBounds.Min.x + dragOffset.x));
-        if ((m_Pivot & NodeRegion::Right) == NodeRegion::Right)
-            newBounds.Max.x = ImMax(newBounds.Min.x + minimumSize.x, Editor->AlignPointToGrid(newBounds.Max.x + dragOffset.x));
-
-        ImRect_Floor(newBounds);
-
-        m_LastSize = newBounds.GetSize();
-
-        m_SizedNode->m_Bounds      = newBounds;
-        m_SizedNode->m_GroupBounds = newBounds;
-        m_SizedNode->m_GroupBounds.Min.x -= m_StartBounds.Min.x - m_StartGroupBounds.Min.x;
-        m_SizedNode->m_GroupBounds.Min.y -= m_StartBounds.Min.y - m_StartGroupBounds.Min.y;
-        m_SizedNode->m_GroupBounds.Max.x -= m_StartBounds.Max.x - m_StartGroupBounds.Max.x;
-        m_SizedNode->m_GroupBounds.Max.y -= m_StartBounds.Max.y - m_StartGroupBounds.Max.y;
-    }
-    else if (!control.ActiveNode)
-    {
-        m_Clean = true;
-        m_IsActive = false;
-        return true;
-    }
-
-    return m_IsActive;
-}
-
-void ed::SizeAction::ShowMetrics()
-{
-    EditorAction::ShowMetrics();
-
-    auto getObjectName = [](Object* object)
-    {
-        if (!object) return "";
-        else if (object->AsNode())  return "Node";
-        else if (object->AsPin())   return "Pin";
-        else if (object->AsLink())  return "Link";
-        else return "";
-    };
-
-    ImGui::Text("%s:", GetName());
-    ImGui::Text("    Active: %s", m_IsActive ? "yes" : "no");
-    ImGui::Text("    Node: %s (%p)", getObjectName(m_SizedNode), m_SizedNode ? m_SizedNode->m_ID.AsPointer() : nullptr);
-    if (m_SizedNode && m_IsActive)
-    {
-        ImGui::Text("    Bounds: { x=%g y=%g w=%g h=%g }", m_SizedNode->m_Bounds.Min.x, m_SizedNode->m_Bounds.Min.y, m_SizedNode->m_Bounds.GetWidth(), m_SizedNode->m_Bounds.GetHeight());
-        ImGui::Text("    Group Bounds: { x=%g y=%g w=%g h=%g }", m_SizedNode->m_GroupBounds.Min.x, m_SizedNode->m_GroupBounds.Min.y, m_SizedNode->m_GroupBounds.GetWidth(), m_SizedNode->m_GroupBounds.GetHeight());
-        ImGui::Text("    Start Bounds: { x=%g y=%g w=%g h=%g }", m_StartBounds.Min.x, m_StartBounds.Min.y, m_StartBounds.GetWidth(), m_StartBounds.GetHeight());
-        ImGui::Text("    Start Group Bounds: { x=%g y=%g w=%g h=%g }", m_StartGroupBounds.Min.x, m_StartGroupBounds.Min.y, m_StartGroupBounds.GetWidth(), m_StartGroupBounds.GetHeight());
-        ImGui::Text("    Minimum Size: { w=%g h=%g }", m_MinimumSize.x, m_MinimumSize.y);
-        ImGui::Text("    Last Size: { w=%g h=%g }", m_LastSize.x, m_LastSize.y);
-    }
-}
-
-ed::NodeRegion ed::SizeAction::GetRegion(Node* node)
-{
-    return node->GetRegion(ImGui::GetMousePos());
-}
-
-ImGuiMouseCursor ed::SizeAction::ChooseCursor(NodeRegion region)
-{
-    switch (region)
-    {
-        default:
-        case NodeRegion::Center:
-            return ImGuiMouseCursor_Arrow;
-
-        case NodeRegion::Top:
-        case NodeRegion::Bottom:
-            return ImGuiMouseCursor_ResizeNS;
-
-        case NodeRegion::Left:
-        case NodeRegion::Right:
-            return ImGuiMouseCursor_ResizeEW;
-
-        case NodeRegion::TopLeft:
-        case NodeRegion::BottomRight:
-            return ImGuiMouseCursor_ResizeNWSE;
-
-        case NodeRegion::TopRight:
-        case NodeRegion::BottomLeft:
-            return ImGuiMouseCursor_ResizeNESW;
-    }
-}
-
-
-
-
-//------------------------------------------------------------------------------
-//
 // Drag Action
 //
 //------------------------------------------------------------------------------
@@ -3983,29 +3475,7 @@ ed::EditorAction::AcceptResult ed::DragAction::Accept(const Control& control)
                         m_Objects.push_back(selectedNode);
         }
 
-        auto& io = ImGui::GetIO();
-        if (!io.KeyShift)
-        {
-            std::vector<Node*> groupedNodes;
-            for (auto object : m_Objects)
-                if (auto node = object->AsNode())
-                    node->GetGroupedNodes(groupedNodes, true);
-
-            auto isAlreadyPicked = [this](Node* node)
-            {
-                return std::find(m_Objects.begin(), m_Objects.end(), node) != m_Objects.end();
-            };
-
-            for (auto candidate : groupedNodes)
-                if (!isAlreadyPicked(candidate) && candidate->AcceptDrag())
-                    m_Objects.push_back(candidate);
-        }
-
         m_IsActive = true;
-    }
-    else if (control.HotNode && IsGroup(control.HotNode) && control.HotNode->GetRegion(ImGui::GetMousePos()) == NodeRegion::Header)
-    {
-        return Possible;
     }
 
     return m_IsActive ? True : False;
@@ -4119,7 +3589,6 @@ void ed::DragAction::ShowMetrics()
 ed::SelectAction::SelectAction(EditorContext* editor):
     EditorAction(editor),
     m_IsActive(false),
-    m_SelectGroups(false),
     m_SelectLinkMode(false),
     m_CommitSelection(false),
     m_StartPoint(),
@@ -4135,7 +3604,6 @@ ed::EditorAction::AcceptResult ed::SelectAction::Accept(const Control& control)
         return False;
 
     auto& io = ImGui::GetIO();
-    m_SelectGroups   = io.KeyShift;
     m_SelectLinkMode = io.KeyAlt;
 
     m_SelectedObjectsAtStart.clear();
@@ -4228,17 +3696,6 @@ bool ed::SelectAction::Process(const Control& control)
         {
             Editor->FindNodesInRect(rect, nodes);
             m_CandidateObjects.assign(nodes.begin(), nodes.end());
-
-            if (m_SelectGroups)
-            {
-                auto endIt = std::remove_if(m_CandidateObjects.begin(), m_CandidateObjects.end(), [](Object* object) { return !IsGroup(object->AsNode()); });
-                m_CandidateObjects.erase(endIt, m_CandidateObjects.end());
-            }
-            else
-            {
-                auto endIt = std::remove_if(m_CandidateObjects.begin(), m_CandidateObjects.end(), [](Object* object) { return IsGroup(object->AsNode()); });
-                m_CandidateObjects.erase(endIt, m_CandidateObjects.end());
-            }
         }
 
         m_CandidateObjects.insert(m_CandidateObjects.end(), m_SelectedObjectsAtStart.begin(), m_SelectedObjectsAtStart.end());
@@ -4429,214 +3886,6 @@ bool ed::ContextMenuAction::ShowBackgroundContextMenu()
 
     Editor->SetUserContext();
     return true;
-}
-
-
-
-
-//------------------------------------------------------------------------------
-//
-// Cut/Copy/Paste Action
-//
-//------------------------------------------------------------------------------
-ed::ShortcutAction::ShortcutAction(EditorContext* editor):
-    EditorAction(editor),
-    m_IsActive(false),
-    m_InAction(false),
-    m_CurrentAction(Action::None),
-    m_Context()
-{
-}
-
-ed::EditorAction::AcceptResult ed::ShortcutAction::Accept(const Control& control)
-{
-    if (!Editor->IsFocused() || !Editor->AreShortcutsEnabled())
-        return False;
-
-    Action candidateAction = None;
-
-    auto& io = ImGui::GetIO();
-    if (io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_X))
-        candidateAction = Cut;
-    if (io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_C))
-        candidateAction = Copy;
-    if (io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_V))
-        candidateAction = Paste;
-    if (io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(GetKeyIndexForD()))
-        candidateAction = Duplicate;
-    if (!io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Space))
-        candidateAction = CreateNode;
-
-    if (candidateAction != None)
-    {
-        if (candidateAction != Paste && candidateAction != CreateNode)
-        {
-            auto& selection = Editor->GetSelectedObjects();
-            if (!selection.empty())
-            {
-                // #TODO: Find a way to simplify logic.
-
-                m_Context.assign(selection.begin(), selection.end());
-
-                // Expand groups
-                vector<Node*> extra;
-                for (auto object : m_Context)
-                {
-                    auto node = object->AsNode();
-                    if (IsGroup(node))
-                        node->GetGroupedNodes(extra, true);
-                }
-
-                // Apply groups and remove duplicates
-                if (!extra.empty())
-                {
-                    m_Context.insert(m_Context.end(), extra.begin(), extra.end());
-                    std::sort(m_Context.begin(), m_Context.end());
-                    m_Context.erase(std::unique(m_Context.begin(), m_Context.end()), m_Context.end());
-                }
-            }
-            else if (control.HotObject && control.HotObject->IsSelectable() && !IsGroup(control.HotObject->AsNode()))
-            {
-                m_Context.push_back(control.HotObject);
-            }
-
-            if (m_Context.empty())
-                return False;
-
-            // Does copying only links make sense?
-            //const auto hasOnlyLinks = std::all_of(Context.begin(), Context.end(), [](Object* object) { return object->AsLink() != nullptr; });
-            //if (hasOnlyLinks)
-            //    return False;
-
-            // If no links are selected, pick all links between nodes within context
-            const auto hasAnyLinks = std::any_of(m_Context.begin(), m_Context.end(), [](Object* object) { return object->AsLink() != nullptr; });
-            if (!hasAnyLinks && m_Context.size() > 1) // one node cannot make connection to anything
-            {
-                // Collect nodes in sorted vector viable for binary search
-                std::vector<ObjectWrapper<Node>> nodes;
-
-                nodes.reserve(m_Context.size());
-                std::for_each(m_Context.begin(), m_Context.end(), [&nodes](Object* object) { if (auto node = object->AsNode()) nodes.push_back({node->m_ID, node}); });
-
-                std::sort(nodes.begin(), nodes.end());
-
-                auto isNodeInContext = [&nodes](NodeId nodeId)
-                {
-                    return std::binary_search(nodes.begin(), nodes.end(), ObjectWrapper<Node>{nodeId, nullptr});
-                };
-
-                // Collect links connected to nodes and drop those reaching out of context
-                std::vector<Link*> links;
-
-                for (auto node : nodes)
-                    Editor->FindLinksForNode(node.m_ID, links, true);
-
-                // Remove duplicates
-                std::sort(links.begin(), links.end());
-                links.erase(std::unique(links.begin(), links.end()), links.end());
-
-                // Drop out of context links
-                links.erase(std::remove_if(links.begin(), links.end(), [&isNodeInContext](Link* link)
-                {
-                    return !isNodeInContext(link->m_StartPin->m_Node->m_ID) || !isNodeInContext(link->m_EndPin->m_Node->m_ID);
-                }), links.end());
-
-                // Append links and remove duplicates
-                m_Context.insert(m_Context.end(), links.begin(), links.end());
-            }
-        }
-        else
-            m_Context.resize(0);
-
-        m_IsActive      = true;
-        m_CurrentAction = candidateAction;
-
-        return True;
-    }
-
-    return False;
-}
-
-bool ed::ShortcutAction::Process(const Control& control)
-{
-    IM_UNUSED(control);
-
-    m_IsActive        = false;
-    m_CurrentAction   = None;
-    m_Context.resize(0);
-    return false;
-}
-
-void ed::ShortcutAction::Reject()
-{
-    m_IsActive        = false;
-    m_CurrentAction   = None;
-    m_Context.resize(0);
-}
-
-void ed::ShortcutAction::ShowMetrics()
-{
-    EditorAction::ShowMetrics();
-
-    auto getActionName = [](Action action)
-    {
-        switch (action)
-        {
-            default:
-            case None:       return "None";
-            case Cut:        return "Cut";
-            case Copy:       return "Copy";
-            case Paste:      return "Paste";
-            case Duplicate:  return "Duplicate";
-            case CreateNode: return "CreateNode";
-        }
-    };
-
-    ImGui::Text("%s:", GetName());
-    ImGui::Text("    Action: %s", getActionName(m_CurrentAction));
-}
-
-bool ed::ShortcutAction::Begin()
-{
-    if (m_IsActive)
-        m_InAction = true;
-    return m_IsActive;
-}
-
-void ed::ShortcutAction::End()
-{
-    if (m_IsActive)
-        m_InAction = false;
-}
-
-bool ed::ShortcutAction::AcceptCut()
-{
-    IM_ASSERT(m_InAction);
-    return m_CurrentAction == Cut;
-}
-
-bool ed::ShortcutAction::AcceptCopy()
-{
-    IM_ASSERT(m_InAction);
-    return m_CurrentAction == Copy;
-}
-
-bool ed::ShortcutAction::AcceptPaste()
-{
-    IM_ASSERT(m_InAction);
-    return m_CurrentAction == Paste;
-}
-
-bool ed::ShortcutAction::AcceptDuplicate()
-{
-    IM_ASSERT(m_InAction);
-    return m_CurrentAction == Duplicate;
-}
-
-bool ed::ShortcutAction::AcceptCreateNode()
-{
-    IM_ASSERT(m_InAction);
-    return m_CurrentAction == CreateNode;
 }
 
 
@@ -5280,25 +4529,8 @@ void ed::NodeBuilder::Begin(NodeId nodeId)
 
         if (ImLengthSqr(offset) > 0)
         {
-            if (::IsGroup(m_CurrentNode))
-            {
-                std::vector<Node*> groupedNodes;
-                m_CurrentNode->GetGroupedNodes(groupedNodes);
-                groupedNodes.push_back(m_CurrentNode);
-
-                for (auto node : groupedNodes)
-                {
-                    node->m_Bounds.Translate(ImFloor(offset));
-                    node->m_GroupBounds.Translate(ImFloor(offset));
-                    Editor->MakeDirty(SaveReasonFlags::Position | SaveReasonFlags::User, node);
-                }
-            }
-            else
-            {
-                m_CurrentNode->m_Bounds.Translate(ImFloor(offset));
-                m_CurrentNode->m_GroupBounds.Translate(ImFloor(offset));
-                Editor->MakeDirty(SaveReasonFlags::Position | SaveReasonFlags::User, m_CurrentNode);
-            }
+            m_CurrentNode->m_Bounds.Translate(ImFloor(offset));
+            Editor->MakeDirty(SaveReasonFlags::Position | SaveReasonFlags::User, m_CurrentNode);
         }
 
         m_CurrentNode->m_CenterOnScreen = false;
@@ -5317,13 +4549,7 @@ void ed::NodeBuilder::Begin(NodeId nodeId)
     m_CurrentNode->m_BorderColor      = Editor->GetColor(StyleColor_NodeBorder, alpha);
     m_CurrentNode->m_BorderWidth      = editorStyle.NodeBorderWidth;
     m_CurrentNode->m_Rounding         = editorStyle.NodeRounding;
-    m_CurrentNode->m_GroupColor       = Editor->GetColor(StyleColor_GroupBg, alpha);
-    m_CurrentNode->m_GroupBorderColor = Editor->GetColor(StyleColor_GroupBorder, alpha);
-    m_CurrentNode->m_GroupBorderWidth = editorStyle.GroupBorderWidth;
-    m_CurrentNode->m_GroupRounding    = editorStyle.GroupRounding;
     m_CurrentNode->m_HighlightConnectedLinks = editorStyle.HighlightConnectedLinks != 0.0f;
-
-    m_IsGroup = false;
 
     // Grow channel list and select user channel
     if (auto drawList = Editor->GetDrawList())
@@ -5382,19 +4608,6 @@ void ed::NodeBuilder::End()
         Editor->MakeDirty(SaveReasonFlags::Size, m_CurrentNode);
     }
 
-    if (m_IsGroup)
-    {
-        // Groups cannot have pins. Discard them.
-        for (auto pin = m_CurrentNode->m_LastPin; pin; pin = pin->m_PreviousPin)
-            pin->Reset();
-
-        m_CurrentNode->m_Type        = NodeType::Group;
-        m_CurrentNode->m_GroupBounds = m_GroupBounds;
-        m_CurrentNode->m_LastPin     = nullptr;
-    }
-    else
-        m_CurrentNode->m_Type        = NodeType::Node;
-
     m_CurrentNode = nullptr;
 }
 
@@ -5402,7 +4615,6 @@ void ed::NodeBuilder::BeginPin(PinId pinId, PinKind kind)
 {
     IM_ASSERT(nullptr != m_CurrentNode);
     IM_ASSERT(nullptr == m_CurrentPin);
-    IM_ASSERT(false   == m_IsGroup);
 
     auto& editorStyle = Editor->GetStyle();
 
@@ -5518,23 +4730,6 @@ void ed::NodeBuilder::PinPivotAlignment(const ImVec2& alignment)
     m_ResolvePivot   = true;
 }
 
-void ed::NodeBuilder::Group(const ImVec2& size)
-{
-    IM_ASSERT(nullptr != m_CurrentNode);
-    IM_ASSERT(nullptr == m_CurrentPin);
-    IM_ASSERT(false   == m_IsGroup);
-
-    m_IsGroup = true;
-
-    if (IsGroup(m_CurrentNode))
-        ImGui::Dummy(m_CurrentNode->m_GroupBounds.GetSize());
-    else
-        ImGui::Dummy(size);
-
-    m_GroupBounds = ImGui_GetItemRect();
-    ImRect_Floor(m_GroupBounds);
-}
-
 ImDrawList* ed::NodeBuilder::GetUserBackgroundDrawList() const
 {
     return GetUserBackgroundDrawList(m_CurrentNode);
@@ -5550,116 +4745,6 @@ ImDrawList* ed::NodeBuilder::GetUserBackgroundDrawList(Node* node) const
     }
     else
         return nullptr;
-}
-
-
-
-
-//------------------------------------------------------------------------------
-//
-// Node Builder
-//
-//------------------------------------------------------------------------------
-ed::HintBuilder::HintBuilder(EditorContext* editor):
-    Editor(editor),
-    m_IsActive(false),
-    m_CurrentNode(nullptr)
-{
-}
-
-bool ed::HintBuilder::Begin(NodeId nodeId)
-{
-    IM_ASSERT(nullptr == m_CurrentNode);
-
-    auto& view = Editor->GetView();
-    auto& rect = Editor->GetRect();
-
-    const float c_min_zoom = 0.75f;
-    const float c_max_zoom = 0.50f;
-
-    if (view.Scale > 0.75f)
-        return false;
-
-    auto node = Editor->FindNode(nodeId);
-    if (!IsGroup(node))
-        return false;
-
-    m_CurrentNode = node;
-
-    m_LastChannel = Editor->GetDrawList()->_Splitter._Current;
-
-    Editor->Suspend(SuspendFlags::KeepSplitter);
-
-    const auto alpha = ImMax(0.0f, std::min(1.0f, (view.Scale - c_min_zoom) / (c_max_zoom - c_min_zoom)));
-
-    Editor->GetDrawList()->ChannelsSetCurrent(c_UserChannel_HintsBackground);
-    ImGui::PushClipRect(rect.Min + ImVec2(1, 1), rect.Max - ImVec2(1, 1), false);
-
-    Editor->GetDrawList()->ChannelsSetCurrent(c_UserChannel_Hints);
-    ImGui::PushClipRect(rect.Min + ImVec2(1, 1), rect.Max - ImVec2(1, 1), false);
-
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
-
-    m_IsActive = true;
-
-    return true;
-}
-
-void ed::HintBuilder::End()
-{
-    if (!m_IsActive)
-        return;
-
-    ImGui::PopStyleVar();
-
-    Editor->GetDrawList()->ChannelsSetCurrent(c_UserChannel_Hints);
-    ImGui::PopClipRect();
-
-    Editor->GetDrawList()->ChannelsSetCurrent(c_UserChannel_HintsBackground);
-    ImGui::PopClipRect();
-
-    Editor->GetDrawList()->ChannelsSetCurrent(m_LastChannel);
-
-    Editor->Resume(SuspendFlags::KeepSplitter);
-
-    m_IsActive    = false;
-    m_CurrentNode = nullptr;
-}
-
-ImVec2 ed::HintBuilder::GetGroupMin()
-{
-    IM_ASSERT(nullptr != m_CurrentNode);
-
-    return Editor->ToScreen(m_CurrentNode->m_Bounds.Min);
-}
-
-ImVec2 ed::HintBuilder::GetGroupMax()
-{
-    IM_ASSERT(nullptr != m_CurrentNode);
-
-    return Editor->ToScreen(m_CurrentNode->m_Bounds.Max);
-}
-
-ImDrawList* ed::HintBuilder::GetForegroundDrawList()
-{
-    IM_ASSERT(nullptr != m_CurrentNode);
-
-    auto drawList = Editor->GetDrawList();
-
-    drawList->ChannelsSetCurrent(c_UserChannel_Hints);
-
-    return drawList;
-}
-
-ImDrawList* ed::HintBuilder::GetBackgroundDrawList()
-{
-    IM_ASSERT(nullptr != m_CurrentNode);
-
-    auto drawList = Editor->GetDrawList();
-
-    drawList->ChannelsSetCurrent(c_UserChannel_HintsBackground);
-
-    return drawList;
 }
 
 
@@ -5760,8 +4845,6 @@ const char* ed::Style::GetColorName(StyleColor colorIndex) const
         case StyleColor_PinRectBorder: return "PinRectBorder";
         case StyleColor_Flow: return "Flow";
         case StyleColor_FlowMarker: return "FlowMarker";
-        case StyleColor_GroupBg: return "GroupBg";
-        case StyleColor_GroupBorder: return "GroupBorder";
         case StyleColor_Count: break;
     }
 
@@ -5788,8 +4871,6 @@ float* ed::Style::GetVarFloatAddr(StyleVar idx)
         case StyleVar_PinRadius:                return &PinRadius;
         case StyleVar_PinArrowSize:             return &PinArrowSize;
         case StyleVar_PinArrowWidth:            return &PinArrowWidth;
-        case StyleVar_GroupRounding:            return &GroupRounding;
-        case StyleVar_GroupBorderWidth:         return &GroupBorderWidth;
         case StyleVar_HighlightConnectedLinks:  return &HighlightConnectedLinks;
         case StyleVar_SnapLinkToPinDir:         return &SnapLinkToPinDir;
         case StyleVar_HoveredNodeBorderOffset:  return &HoverNodeBorderOffset;

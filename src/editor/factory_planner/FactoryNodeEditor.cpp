@@ -311,6 +311,7 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
         cfg.SaveNodeSettings = nullptr;
         cfg.LoadNodeSettings = nullptr;
         cfg.UserPointer = nullptr;
+        cfg.ShowGrid = SettingsManager::instance().getSettings().showGrid;
         cfg.NavigateButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
         m_context = ed::CreateEditor(&cfg);
         ed::SetCurrentEditor(m_context);

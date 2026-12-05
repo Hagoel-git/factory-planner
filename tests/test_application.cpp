@@ -4464,5 +4464,101 @@ TEST_F(ApplicationLifecycleTest, Application_ShowsNoGameDataNoticeWhenEmptyAndCl
 #endif
 }
 
+TEST_F(ApplicationLifecycleTest, NodeEditor_SpaceAndCtrlDNotCapturedByEnd) {
+    ed::Config cfg;
+    cfg.SettingsFile = nullptr;
+    cfg.AutoSaveEnabled = false;
+    ed::EditorContext* ctx = ed::CreateEditor(&cfg);
+    ASSERT_NE(ctx, nullptr);
+    auto* detail = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(ctx);
+    ed::SetCurrentEditor(ctx);
+
+    auto runFrame = [&](ImGuiKey key, bool ctrl) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(800, 600);
+        io.DeltaTime = 1.0f / 60.0f;
+        if (ctrl) {
+            io.AddKeyEvent(ImGuiMod_Ctrl, true);
+        }
+        if (key != ImGuiKey_None) {
+            io.AddKeyEvent(key, true);
+        }
+
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(800, 600));
+        ImGui::SetNextWindowFocus();
+        ImGui::Begin("TestCanvas");
+        ed::Begin("Canvas", ImVec2(640, 480));
+        ed::BeginNode(ed::NodeId(1));
+        ImGui::TextUnformatted("Node");
+        ed::EndNode();
+        ed::End();
+        EXPECT_EQ(detail->GetCurrentAction(), nullptr);
+        ImGui::End();
+        ImGui::EndFrame();
+
+        if (key != ImGuiKey_None) {
+            io.AddKeyEvent(key, false);
+        }
+        if (ctrl) {
+            io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        }
+    };
+
+    // Warm up focus and select the node so Ctrl+D would have had a selection context.
+    runFrame(ImGuiKey_None, false);
+    ed::SelectNode(ed::NodeId(1), false);
+    runFrame(ImGuiKey_None, false);
+
+    // Space and Ctrl+D must not be captured by a ShortcutAction inside ed::End().
+    runFrame(ImGuiKey_Space, false);
+    runFrame(ImGuiKey_D, true);
+
+    ed::SetCurrentEditor(nullptr);
+    ed::DestroyEditor(ctx);
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_ShowGridFalseSkipsGridLines) {
+    auto countCanvasDrawVerts = [](bool showGrid) -> int {
+        ed::Config cfg;
+        cfg.SettingsFile = nullptr;
+        cfg.AutoSaveEnabled = false;
+        cfg.ShowGrid = showGrid;
+        ed::EditorContext* ctx = ed::CreateEditor(&cfg);
+        ed::SetCurrentEditor(ctx);
+
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(800, 600);
+        io.DeltaTime = 1.0f / 60.0f;
+
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(800, 600));
+        ImGui::Begin("GridTestCanvas");
+        ed::Begin("Canvas", ImVec2(640, 480));
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const int vertsBefore = drawList->VtxBuffer.Size;
+        ed::End();
+        const int vertsAfter = drawList->VtxBuffer.Size;
+        ImGui::End();
+        ImGui::EndFrame();
+
+        ed::SetCurrentEditor(nullptr);
+        ed::DestroyEditor(ctx);
+        return vertsAfter - vertsBefore;
+    };
+
+    const int vertsOff = countCanvasDrawVerts(false);
+    const int vertsOn  = countCanvasDrawVerts(true);
+
+    // With ShowGrid=false, only the background fill rect is emitted (<= 12 vertices
+    // with AA fringe), whereas ShowGrid=true emits ~35 grid lines (> 100 extra verts).
+    EXPECT_GT(vertsOff, 0);
+    EXPECT_LE(vertsOff, 12);
+    EXPECT_GT(vertsOn, vertsOff + 100);
+}
+
+
 
 

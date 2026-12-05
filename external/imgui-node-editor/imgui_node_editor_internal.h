@@ -352,37 +352,11 @@ struct Pin final: Object
     virtual Pin* AsPin() override final { return this; }
 };
 
-enum class NodeType
-{
-    Node,
-    Group
-};
-
-enum class NodeRegion : uint8_t
-{
-    None        = 0x00,
-    Top         = 0x01,
-    Bottom      = 0x02,
-    Left        = 0x04,
-    Right       = 0x08,
-    Center      = 0x10,
-    Header      = 0x20,
-    TopLeft     = Top | Left,
-    TopRight    = Top | Right,
-    BottomLeft  = Bottom | Left,
-    BottomRight = Bottom | Right,
-};
-
-inline NodeRegion operator |(NodeRegion lhs, NodeRegion rhs) { return static_cast<NodeRegion>(static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs)); }
-inline NodeRegion operator &(NodeRegion lhs, NodeRegion rhs) { return static_cast<NodeRegion>(static_cast<uint8_t>(lhs) & static_cast<uint8_t>(rhs)); }
-
-
 struct Node final: Object
 {
     using IdType = NodeId;
 
     NodeId   m_ID;
-    NodeType m_Type;
     ImRect   m_Bounds;
     float    m_ZPosition;
     int      m_Channel;
@@ -394,12 +368,6 @@ struct Node final: Object
     float    m_BorderWidth;
     float    m_Rounding;
 
-    ImU32    m_GroupColor;
-    ImU32    m_GroupBorderColor;
-    float    m_GroupBorderWidth;
-    float    m_GroupRounding;
-    ImRect   m_GroupBounds;
-
     bool     m_HighlightConnectedLinks;
 
     bool     m_RestoreState;
@@ -408,7 +376,6 @@ struct Node final: Object
     Node(EditorContext* editor, NodeId id)
         : Object(editor)
         , m_ID(id)
-        , m_Type(NodeType::Node)
         , m_Bounds()
         , m_ZPosition(0.0f)
         , m_Channel(0)
@@ -418,7 +385,6 @@ struct Node final: Object
         , m_BorderColor(IM_COL32_BLACK)
         , m_BorderWidth(0)
         , m_Rounding(0)
-        , m_GroupBounds()
         , m_HighlightConnectedLinks(false)
         , m_RestoreState(false)
         , m_CenterOnScreen(false)
@@ -437,12 +403,7 @@ struct Node final: Object
     virtual void Draw(ImDrawList* drawList, DrawFlags flags = None) override final;
     void DrawBorder(ImDrawList* drawList, ImU32 color, float thickness = 1.0f, float offset = 0.0f);
 
-    void GetGroupedNodes(std::vector<Node*>& result, bool append = false);
-
     void CenterOnScreenInNextFrame() { m_CenterOnScreen = true; }
-
-    ImRect GetRegionBounds(NodeRegion region) const;
-    NodeRegion GetRegion(const ImVec2& point) const;
 
     virtual ImRect GetBounds() const override final { return m_Bounds; }
 
@@ -496,7 +457,6 @@ struct NodeSettings
     NodeId m_ID;
     ImVec2 m_Location;
     ImVec2 m_Size;
-    ImVec2 m_GroupSize;
     bool   m_WasUsed;
 
     bool            m_Saved;
@@ -507,7 +467,6 @@ struct NodeSettings
         : m_ID(id)
         , m_Location(0, 0)
         , m_Size(0, 0)
-        , m_GroupSize(0, 0)
         , m_WasUsed(false)
         , m_Saved(false)
         , m_IsDirty(false)
@@ -641,13 +600,11 @@ struct Control
 };
 
 struct NavigateAction;
-struct SizeAction;
 struct DragAction;
 struct SelectAction;
 struct CreateItemAction;
 struct DeleteItemsAction;
 struct ContextMenuAction;
-struct ShortcutAction;
 
 struct AnimationController;
 struct FlowAnimationController;
@@ -799,13 +756,11 @@ struct EditorAction
     virtual void ShowMetrics() {}
 
     virtual NavigateAction*     AsNavigate()     { return nullptr; }
-    virtual SizeAction*         AsSize()         { return nullptr; }
     virtual DragAction*         AsDrag()         { return nullptr; }
     virtual SelectAction*       AsSelect()       { return nullptr; }
     virtual CreateItemAction*   AsCreateItem()   { return nullptr; }
     virtual DeleteItemsAction*  AsDeleteItems()  { return nullptr; }
     virtual ContextMenuAction*  AsContextMenu()  { return nullptr; }
-    virtual ShortcutAction* AsCutCopyPaste() { return nullptr; }
 
     EditorContext* Editor;
 };
@@ -895,42 +850,6 @@ private:
     static const int   s_DefaultZoomLevelCount;
 };
 
-struct SizeAction final: EditorAction
-{
-    bool  m_IsActive;
-    bool  m_Clean;
-    Node* m_SizedNode;
-
-    SizeAction(EditorContext* editor);
-
-    virtual const char* GetName() const override final { return "Size"; }
-
-    virtual AcceptResult Accept(const Control& control) override final;
-    virtual bool Process(const Control& control) override final;
-
-    virtual ImGuiMouseCursor GetCursor() override final { return m_Cursor; }
-
-    virtual void ShowMetrics() override final;
-
-    virtual SizeAction* AsSize() override final { return this; }
-
-    virtual bool IsDragging() override final { return m_IsActive; }
-
-    const ImRect& GetStartGroupBounds() const { return m_StartGroupBounds; }
-
-private:
-    NodeRegion GetRegion(Node* node);
-    ImGuiMouseCursor ChooseCursor(NodeRegion region);
-
-    ImRect           m_StartBounds;
-    ImRect           m_StartGroupBounds;
-    ImVec2           m_LastSize;
-    ImVec2           m_MinimumSize;
-    ImVec2           m_LastDragOffset;
-    ed::NodeRegion   m_Pivot;
-    ImGuiMouseCursor m_Cursor;
-};
-
 struct DragAction final: EditorAction
 {
     bool            m_IsActive;
@@ -958,7 +877,6 @@ struct SelectAction final: EditorAction
 {
     bool            m_IsActive;
 
-    bool            m_SelectGroups;
     bool            m_SelectLinkMode;
     bool            m_CommitSelection;
     ImVec2          m_StartPoint;
@@ -1008,37 +926,6 @@ struct ContextMenuAction final: EditorAction
     bool ShowPinContextMenu(PinId* pinId);
     bool ShowLinkContextMenu(LinkId* linkId);
     bool ShowBackgroundContextMenu();
-};
-
-struct ShortcutAction final: EditorAction
-{
-    enum Action { None, Cut, Copy, Paste, Duplicate, CreateNode };
-
-    bool            m_IsActive;
-    bool            m_InAction;
-    Action          m_CurrentAction;
-    vector<Object*> m_Context;
-
-    ShortcutAction(EditorContext* editor);
-
-    virtual const char* GetName() const override final { return "Shortcut"; }
-
-    virtual AcceptResult Accept(const Control& control) override final;
-    virtual bool Process(const Control& control) override final;
-    virtual void Reject() override final;
-
-    virtual void ShowMetrics() override final;
-
-    virtual ShortcutAction* AsCutCopyPaste() override final { return this; }
-
-    bool Begin();
-    void End();
-
-    bool AcceptCut();
-    bool AcceptCopy();
-    bool AcceptPaste();
-    bool AcceptDuplicate();
-    bool AcceptCreateNode();
 };
 
 struct CreateItemAction final : EditorAction
@@ -1186,9 +1073,6 @@ struct NodeBuilder
     bool   m_ResolvePinRect;
     bool   m_ResolvePivot;
 
-    ImRect m_GroupBounds;
-    bool   m_IsGroup;
-
     ImDrawListSplitter m_Splitter;
     ImDrawListSplitter m_PinSplitter;
 
@@ -1207,30 +1091,8 @@ struct NodeBuilder
     void PinPivotScale(const ImVec2& scale);
     void PinPivotAlignment(const ImVec2& alignment);
 
-    void Group(const ImVec2& size);
-
     ImDrawList* GetUserBackgroundDrawList() const;
     ImDrawList* GetUserBackgroundDrawList(Node* node) const;
-};
-
-struct HintBuilder
-{
-    EditorContext* const Editor;
-    bool  m_IsActive;
-    Node* m_CurrentNode;
-    float m_LastFringe = 1.0f;
-    int   m_LastChannel = 0;
-
-    HintBuilder(EditorContext* editor);
-
-    bool Begin(NodeId nodeId);
-    void End();
-
-    ImVec2 GetGroupMin();
-    ImVec2 GetGroupMax();
-
-    ImDrawList* GetForegroundDrawList();
-    ImDrawList* GetBackgroundDrawList();
 };
 
 struct Style: ax::NodeEditor::Style
@@ -1305,14 +1167,12 @@ struct EditorContext
 
 
     NodeBuilder& GetNodeBuilder() { return m_NodeBuilder; }
-    HintBuilder& GetHintBuilder() { return m_HintBuilder; }
 
     EditorAction* GetCurrentAction() { return m_CurrentAction; }
 
     CreateItemAction& GetItemCreator() { return m_CreateItemAction; }
     DeleteItemsAction& GetItemDeleter() { return m_DeleteItemsAction; }
     ContextMenuAction& GetContextMenu() { return m_ContextMenuAction; }
-    ShortcutAction& GetShortcut() { return m_ShortcutAction; }
     NavigateAction& GetNavigateAction() { return m_NavigateAction; }
     const NavigateAction& GetNavigateAction() const { return m_NavigateAction; }
 
@@ -1351,7 +1211,6 @@ struct EditorContext
     const ImRect& GetRect() const { return m_Canvas.Rect(); }
 
     void SetNodePosition(NodeId nodeId, const ImVec2& screenPosition);
-    void SetGroupSize(NodeId nodeId, const ImVec2& size);
     ImVec2 GetNodePosition(NodeId nodeId);
     ImVec2 GetNodeSize(NodeId nodeId);
 
@@ -1549,15 +1408,12 @@ private:
     bool                m_IsCanvasVisible;
 
     NodeBuilder         m_NodeBuilder;
-    HintBuilder         m_HintBuilder;
 
     EditorAction*       m_CurrentAction;
     NavigateAction      m_NavigateAction;
-    SizeAction          m_SizeAction;
     DragAction          m_DragAction;
     SelectAction        m_SelectAction;
     ContextMenuAction   m_ContextMenuAction;
-    ShortcutAction      m_ShortcutAction;
     CreateItemAction    m_CreateItemAction;
     DeleteItemsAction   m_DeleteItemsAction;
 
