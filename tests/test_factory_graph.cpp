@@ -1328,8 +1328,10 @@ TEST_F(FactoryGraphTest, ProjectIOSaveHeadlessDoesNotCrash) {
     EXPECT_TRUE(j.contains("format_version"));
     EXPECT_TRUE(j["format_version"].is_number_integer());
     EXPECT_EQ(j["format_version"].get<int>(), ProjectIO::kFormatVersion);
+    EXPECT_EQ(ProjectIO::kFormatVersion, 2);
     EXPECT_TRUE(j.contains("graph_data"));
-    EXPECT_TRUE(j.contains("editor_settings"));
+    EXPECT_TRUE(j.contains("camera"));
+    EXPECT_FALSE(j.contains("editor_settings"));
     ifs.close();
 
     std::error_code ec;
@@ -1446,8 +1448,12 @@ TEST_F(FactoryGraphTest, ProjectIOLoadProject_ValidatesFormatVersion) {
         assertRejected(newerVer.dump(), "5000000000");
     }
 
-    // 4. Unknown / older versions
+    // 4. Unknown / older versions (including v1 .fpp files after v2 bump)
     {
+        nlohmann::json v1Ver = baseProject;
+        v1Ver["format_version"] = 1;
+        assertRejected(v1Ver.dump(), "Unsupported project format version 1");
+
         nlohmann::json zeroVer = baseProject;
         zeroVer["format_version"] = 0;
         assertRejected(zeroVer.dump(), "Unsupported project format version 0");
@@ -1561,37 +1567,26 @@ TEST_F(FactoryGraphTest, DeserializeNode_SafelyResolvesMissingOrDanglingMachineK
 }
 
 TEST_F(FactoryGraphTest, ProjectIOLoadProject_Supports64BitNodeIds) {
-    ImGuiContext* imguiCtx = ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = nullptr;
-    ax::NodeEditor::Config cfg;
-    cfg.SettingsFile = nullptr;
-    auto* edCtx = ax::NodeEditor::CreateEditor(&cfg);
-    ax::NodeEditor::SetCurrentEditor(edCtx);
-
     uint64_t largeNodeId = 0x100000005ULL; // > INT32_MAX
-    ed::NodeId savedEdNodeId = IdUtils::toNodeId(largeNodeId);
-    uintptr_t rawId = reinterpret_cast<uintptr_t>(savedEdNodeId.AsPointer());
 
     nlohmann::json projectJson = {
         {"format_version", ProjectIO::kFormatVersion},
+        {"camera", {
+            {"scroll", {0.0f, 0.0f}},
+            {"zoom", 1.0f}
+        }},
         {"graph_data", {
             {"game", {{"id", "test_game"}, {"data_version", "1.0"}}},
             {"nodes", {{
                 {"id", largeNodeId},
                 {"name", "Iron Ingot"},
                 {"recipe", "smelt_ingot"},
-                {"machine", "smelter"}
+                {"machine", "smelter"},
+                {"pos", {123.0f, 456.0f}}
             }}},
             {"connections", nlohmann::json::array()},
             {"preferred_machines", nlohmann::json::array()},
             {"next_node_id", largeNodeId + 1}
-        }},
-        {"editor_settings", {
-            {"nodes", {
-                {"node:" + std::to_string(rawId), {
-                    {"location", {{"x", 123.0f}, {"y", 456.0f}}}
-                }}
-            }}
         }}
     };
 
@@ -1606,20 +1601,19 @@ TEST_F(FactoryGraphTest, ProjectIOLoadProject_Supports64BitNodeIds) {
     if (loadOk) {
         ASSERT_EQ(g.getNodes().size(), 1);
         EXPECT_EQ(g.getNodes()[0].id, largeNodeId);
-        EXPECT_NE(g.getNode(largeNodeId), nullptr);
-        ImVec2 pos = ax::NodeEditor::GetNodePosition(savedEdNodeId);
-        EXPECT_FLOAT_EQ(pos.x, 123.0f);
-        EXPECT_FLOAT_EQ(pos.y, 456.0f);
+        const Node* loadedNode = g.getNode(largeNodeId);
+        ASSERT_NE(loadedNode, nullptr);
+        EXPECT_FLOAT_EQ(loadedNode->position.x, 123.0f);
+        EXPECT_FLOAT_EQ(loadedNode->position.y, 456.0f);
+        EXPECT_GT(loadedNode->size.x, 0.0f);
+        EXPECT_GT(loadedNode->size.y, 0.0f);
     }
 
     std::error_code ec;
     std::filesystem::remove(tempProject, ec);
-    ax::NodeEditor::SetCurrentEditor(nullptr);
-    ax::NodeEditor::DestroyEditor(edCtx);
-    ImGui::DestroyContext(imguiCtx);
 }
 
-TEST_F(FactoryGraphTest, FactoryNodeEditor_Paste_MissingPositionDoesNotThrowAndResolvesInvalidMachine) {
+TEST_F(FactoryGraphTest, FactoryNodeEditor_Paste_DefaultPositionDoesNotThrowAndResolvesInvalidMachine) {
     ImGuiContext* imguiCtx = ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
 
@@ -1635,7 +1629,6 @@ TEST_F(FactoryGraphTest, FactoryNodeEditor_Paste_MissingPositionDoesNotThrowAndR
     n.params["clock"] = gamedata::ParamValue{125.0};
     n.params["output_mult"] = gamedata::ParamValue{150.0};
     buffer.nodes[999] = n;
-    // Deliberately omit ID 999 from buffer.nodePositions to test Fix 1.21
 
     EXPECT_NO_THROW(editor.paste(buffer));
 
@@ -2194,7 +2187,6 @@ TEST(GraphPrimitivesTest, HeaderSelfSufficiency) {
     EXPECT_TRUE(buf.nodes.empty());
     EXPECT_TRUE(buf.ports.empty());
     EXPECT_TRUE(buf.connections.empty());
-    EXPECT_TRUE(buf.nodePositions.empty());
     buf.clear();
     EXPECT_TRUE(buf.isEmpty());
 }
@@ -2585,7 +2577,6 @@ TEST(ViewportDragStabilityTest, EditorContextMouseDragDeltaValidationAndExtremeC
     io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
 
     ax::NodeEditor::Config config;
-    config.SettingsFile = nullptr;
     ax::NodeEditor::Detail::EditorContext editor(&config);
 
     ImGui::NewFrame();

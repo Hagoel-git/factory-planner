@@ -8,6 +8,7 @@
 #include <vector>
 #include <nlohmann/json.hpp>
 #include "core/data/GameDataV4.h"
+#include "core/graph/GraphMath.h"
 
 struct Node {
     std::string name;
@@ -15,6 +16,9 @@ struct Node {
     uint64_t id = 0;
     std::string machine_key;
     std::string selected_recipe_key;
+
+    Vec2 position{0.0f, 0.0f};
+    Vec2 size{0.0f, 0.0f};
 
     std::unordered_map<std::string, gamedata::ParamValue> params;
     nlohmann::json unresolved_params = nlohmann::json::object();

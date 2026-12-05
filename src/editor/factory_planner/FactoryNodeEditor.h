@@ -170,11 +170,6 @@ private:
     bool m_isDirty = false;
     bool m_isFocused = false;
     bool m_autosaveSuspended = false;
-    bool m_wasDragging = false;
-    bool m_draggingNodes = false;
-    ed::NodeId m_draggedNodeId;
-    ImVec2 m_draggedNodeOriginalPos = ImVec2(0, 0);
-    ImVec2 m_draggedNodeNewPos = ImVec2(0, 0);
 
     std::chrono::time_point<std::chrono::steady_clock> m_nextAutosaveTime;
 

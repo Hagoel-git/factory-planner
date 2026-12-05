@@ -7,11 +7,11 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <imgui.h>
 
 #include "common/CopyBuffer.h"
 #include "common/NumberFormat.h"
 #include "core/data/GameDataV4.h"
+#include "core/graph/GraphMath.h"
 
 class FactoryGraph;
 
@@ -64,14 +64,14 @@ private:
     std::string nodeName;
     std::string recipeKey;
     uint64_t fromPort;
-    ImVec2 position;
+    Vec2 position;
 
     Node nodeData;
     std::vector<Port> ports_data;
     Connection connectionData;
     bool executed;
 public:
-    AddNodeCommand(std::string name, std::string recipeKey, uint64_t fromPort, const ImVec2& pos)
+    AddNodeCommand(std::string name, std::string recipeKey, uint64_t fromPort, const Vec2& pos)
         : nodeName(std::move(name)),
           recipeKey(std::move(recipeKey)),
           fromPort(fromPort),
@@ -94,11 +94,10 @@ private:
     Node nodeData;
     std::vector<Port> ports_data;
     std::vector<Connection> connections_data;
-    ImVec2 position;
     bool executed;
 public:
     explicit RemoveNodeCommand(uint64_t id)
-        : id(id), nodeName(), nodeData(), position(0, 0), executed(false) {
+        : id(id), nodeName(), nodeData(), executed(false) {
     }
     void execute(FactoryGraph& graph) override;
     void undo(FactoryGraph& graph) override;
@@ -149,16 +148,18 @@ class PasteCommand : public Command {
 private:
     CopyBuffer copy_buffer;
     bool mapExternalConnections;
+    std::optional<Vec2> pasteAnchor;
 
     std::vector<Node> pastedNodes;
     std::unordered_multimap<uint64_t, Port> pastedPorts;
     std::vector<Connection> pastedConnections;
-    std::unordered_map<uint64_t, ImVec2> pastedNodePositions;
     bool executed;
 public:
-    PasteCommand(CopyBuffer copy_buffer, bool map_external_connections)
+    PasteCommand(CopyBuffer copy_buffer, bool map_external_connections,
+                 std::optional<Vec2> paste_anchor = std::nullopt)
         : copy_buffer(std::move(copy_buffer)),
           mapExternalConnections(map_external_connections),
+          pasteAnchor(paste_anchor),
           executed(false) {
     }
 
@@ -168,6 +169,7 @@ public:
     std::string getDescription() const override {
         return "Pasted " + std::to_string(copy_buffer.nodes.size()) + " nodes";
     }
+    const std::vector<Node>& getPastedNodes() const { return pastedNodes; }
 };
 
 class ChangeNodeParamCommand : public Command {
@@ -253,11 +255,11 @@ public:
 
 class MoveNodeCommand : public Command {
 private:
-    ImVec2 oldPosition;
-    ImVec2 newPosition;
+    Vec2 oldPosition;
+    Vec2 newPosition;
     uint64_t nodeId;
 public:
-    MoveNodeCommand(uint64_t nodeId, const ImVec2& oldPosition, const ImVec2& newPosition)
+    MoveNodeCommand(uint64_t nodeId, const Vec2& oldPosition, const Vec2& newPosition)
         : oldPosition(oldPosition), newPosition(newPosition), nodeId(nodeId) {
     }
     void execute(FactoryGraph& graph) override;

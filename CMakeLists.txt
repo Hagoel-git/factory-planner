@@ -208,8 +208,11 @@ set(FACTORY_PLANNER_LIB_SRC
         src/common/NumberFormat.h
 
         src/core/graph/Connection.h
+        src/core/graph/GraphMath.h
         src/core/graph/Port.h
         src/core/graph/Node.h
+        src/core/graph/NodeLayout.h
+        src/core/graph/NodeLayout.cpp
         src/core/graph/FactoryGraph.h
         src/core/graph/FactoryGraph.cpp
 

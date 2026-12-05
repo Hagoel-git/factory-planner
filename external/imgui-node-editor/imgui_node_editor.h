@@ -17,7 +17,6 @@
 //------------------------------------------------------------------------------
 # include <imgui.h>
 # include <cstdint> // std::uintXX_t
-#include <string>
 # include <utility> // std::move
 
 
@@ -67,41 +66,10 @@ enum class CanvasSizeMode
 
 
 //------------------------------------------------------------------------------
-enum class SaveReasonFlags: uint32_t
-{
-    None       = 0x00000000,
-    Navigation = 0x00000001,
-    Position   = 0x00000002,
-    Size       = 0x00000004,
-    Selection  = 0x00000008,
-    AddNode    = 0x00000010,
-    RemoveNode = 0x00000020,
-    User       = 0x00000040
-};
-
-inline SaveReasonFlags operator |(SaveReasonFlags lhs, SaveReasonFlags rhs) { return static_cast<SaveReasonFlags>(static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs)); }
-inline SaveReasonFlags operator &(SaveReasonFlags lhs, SaveReasonFlags rhs) { return static_cast<SaveReasonFlags>(static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs)); }
-
-using ConfigSaveSettings     = bool   (*)(const char* data, size_t size, SaveReasonFlags reason, void* userPointer);
-using ConfigLoadSettings     = size_t (*)(char* data, void* userPointer);
-
-using ConfigSaveNodeSettings = bool   (*)(NodeId nodeId, const char* data, size_t size, SaveReasonFlags reason, void* userPointer);
-using ConfigLoadNodeSettings = size_t (*)(NodeId nodeId, char* data, void* userPointer);
-
-using ConfigSession          = void   (*)(void* userPointer);
-
 struct Config
 {
     using CanvasSizeModeAlias = ax::NodeEditor::CanvasSizeMode;
 
-    const char*             SettingsFile;
-    ConfigSession           BeginSaveSession;
-    ConfigSession           EndSaveSession;
-    ConfigSaveSettings      SaveSettings;
-    ConfigLoadSettings      LoadSettings;
-    ConfigSaveNodeSettings  SaveNodeSettings;
-    ConfigLoadNodeSettings  LoadNodeSettings;
-    void*                   UserPointer;
     ImVector<float>         CustomZoomLevels;
     CanvasSizeModeAlias     CanvasSizeMode;
     int                     DragButtonIndex;        // Mouse button index drag action will react to (0-left, 1-right, 2-middle)
@@ -110,33 +78,23 @@ struct Config
     int                     ContextMenuButtonIndex; // Mouse button index context menu action will react to (0-left, 1-right, 2-middle)
     bool                    EnableSmoothZoom;
     float                   SmoothZoomPower;
-    bool                    AutoSaveEnabled; // Automatically save editor state on each action (navigation, position, size, selection, add/remove node)
     bool                    DisableInternalFitView;
     bool                    ShowGrid;
     Config()
-        : SettingsFile("NodeEditor.json")
-        , BeginSaveSession(nullptr)
-        , EndSaveSession(nullptr)
-        , SaveSettings(nullptr)
-        , LoadSettings(nullptr)
-        , SaveNodeSettings(nullptr)
-        , LoadNodeSettings(nullptr)
-        , UserPointer(nullptr)
-        , CustomZoomLevels()
+        : CustomZoomLevels()
         , CanvasSizeMode(CanvasSizeModeAlias::FitVerticalView)
         , DragButtonIndex(0)
         , SelectButtonIndex(0)
         , NavigateButtonIndex(1)
         , ContextMenuButtonIndex(1)
         , EnableSmoothZoom(false)
-        , AutoSaveEnabled(true)
-        , DisableInternalFitView(false)
-        , ShowGrid(true)
     # ifdef __APPLE__
         , SmoothZoomPower(1.1f)
     # else
         , SmoothZoomPower(1.3f)
     # endif
+        , DisableInternalFitView(false)
+        , ShowGrid(true)
     {
     }
 };
@@ -281,16 +239,10 @@ struct Style
 
 //------------------------------------------------------------------------------
 struct EditorContext;
+struct DraggedNode;
 
 
 //------------------------------------------------------------------------------
-    // Return serialized editor settings as string without calling any Save callbacks.
-IMGUI_NODE_EDITOR_API std::string SerializeSettingsToString();
-
-    // Apply settings previously obtained from SerializeSettingsToString().
-    // This will update navigation (camera) and node settings as LoadSettings() does.
-IMGUI_NODE_EDITOR_API void ApplySettingsFromString(const std::string& serializedSettings);
-
 IMGUI_NODE_EDITOR_API void SetCurrentEditor(EditorContext* ctx);
 IMGUI_NODE_EDITOR_API EditorContext* GetCurrentEditor();
 IMGUI_NODE_EDITOR_API EditorContext* CreateEditor(const Config* config = nullptr);
@@ -311,7 +263,7 @@ IMGUI_NODE_EDITOR_API void PopStyleVar(int count = 1);
 IMGUI_NODE_EDITOR_API void Begin(const char* id, const ImVec2& size = ImVec2(0, 0));
 IMGUI_NODE_EDITOR_API void End();
 
-IMGUI_NODE_EDITOR_API void BeginNode(NodeId id);
+IMGUI_NODE_EDITOR_API void BeginNode(NodeId id, const ImVec2& position, const ImVec2& size = ImVec2(0.0f, 0.0f));
 IMGUI_NODE_EDITOR_API void BeginPin(PinId id, PinKind kind);
 IMGUI_NODE_EDITOR_API void PinRect(const ImVec2& a, const ImVec2& b);
 IMGUI_NODE_EDITOR_API void PinPivotRect(const ImVec2& a, const ImVec2& b);
@@ -319,7 +271,7 @@ IMGUI_NODE_EDITOR_API void PinPivotSize(const ImVec2& size);
 IMGUI_NODE_EDITOR_API void PinPivotScale(const ImVec2& scale);
 IMGUI_NODE_EDITOR_API void PinPivotAlignment(const ImVec2& alignment);
 IMGUI_NODE_EDITOR_API void EndPin();
-IMGUI_NODE_EDITOR_API void EndNode();
+IMGUI_NODE_EDITOR_API void EndNode(ImVec2* outMeasured = nullptr);
 
 // TODO: Add a way to manage node background channels
 IMGUI_NODE_EDITOR_API ImDrawList* GetNodeBackgroundDrawList(NodeId nodeId);
@@ -346,14 +298,14 @@ IMGUI_NODE_EDITOR_API bool AcceptDeletedItem(bool deleteDependencies = true);
 IMGUI_NODE_EDITOR_API void RejectDeletedItem();
 IMGUI_NODE_EDITOR_API void EndDelete();
 
-IMGUI_NODE_EDITOR_API void SetNodePosition(NodeId nodeId, const ImVec2& editorPosition);
-IMGUI_NODE_EDITOR_API ImVec2 GetNodePosition(NodeId nodeId);
-IMGUI_NODE_EDITOR_API ImVec2 GetNodeSize(NodeId nodeId);
-IMGUI_NODE_EDITOR_API void CenterNodeOnScreen(NodeId nodeId);
+IMGUI_NODE_EDITOR_API int  QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished = nullptr);
+
 IMGUI_NODE_EDITOR_API void SetNodeZPosition(NodeId nodeId, float z); // Sets node z position, nodes with higher value are drawn over nodes with lower value
 IMGUI_NODE_EDITOR_API float GetNodeZPosition(NodeId nodeId); // Returns node z position, defaults is 0.0f
 
-IMGUI_NODE_EDITOR_API void RestoreNodeState(NodeId nodeId);
+IMGUI_NODE_EDITOR_API void GetViewState(ImVec2* scroll, float* zoom);
+IMGUI_NODE_EDITOR_API void SetViewState(const ImVec2& scroll, float zoom);
+IMGUI_NODE_EDITOR_API void ResetTransientState();
 
 IMGUI_NODE_EDITOR_API void Suspend();
 IMGUI_NODE_EDITOR_API void Resume();
@@ -504,6 +456,13 @@ struct LinkId final: Details::SafePointerType<LinkId>
 struct PinId final: Details::SafePointerType<PinId>
 {
     using SafePointerType::SafePointerType;
+};
+
+struct DraggedNode
+{
+    NodeId Id;
+    ImVec2 StartPosition;
+    ImVec2 CurrentPosition;
 };
 
 

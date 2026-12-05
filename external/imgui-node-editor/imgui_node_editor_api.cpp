@@ -143,9 +143,9 @@ void ax::NodeEditor::End()
     s_Editor->End();
 }
 
-void ax::NodeEditor::BeginNode(NodeId id)
+void ax::NodeEditor::BeginNode(NodeId id, const ImVec2& position, const ImVec2& size)
 {
-    s_Editor->GetNodeBuilder().Begin(id);
+    s_Editor->GetNodeBuilder().Begin(id, position, size);
 }
 
 void ax::NodeEditor::BeginPin(PinId id, PinKind kind)
@@ -183,9 +183,9 @@ void ax::NodeEditor::EndPin()
     s_Editor->GetNodeBuilder().EndPin();
 }
 
-void ax::NodeEditor::EndNode()
+void ax::NodeEditor::EndNode(ImVec2* outMeasured)
 {
-    s_Editor->GetNodeBuilder().End();
+    s_Editor->GetNodeBuilder().End(outMeasured);
 }
 
 ImDrawList* ax::NodeEditor::GetNodeBackgroundDrawList(NodeId nodeId)
@@ -352,25 +352,9 @@ void ax::NodeEditor::EndDelete()
     context.End();
 }
 
-void ax::NodeEditor::SetNodePosition(NodeId nodeId, const ImVec2& position)
+int ax::NodeEditor::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished)
 {
-    s_Editor->SetNodePosition(nodeId, position);
-}
-
-ImVec2 ax::NodeEditor::GetNodePosition(NodeId nodeId)
-{
-    return s_Editor->GetNodePosition(nodeId);
-}
-
-ImVec2 ax::NodeEditor::GetNodeSize(NodeId nodeId)
-{
-    return s_Editor->GetNodeSize(nodeId);
-}
-
-void ax::NodeEditor::CenterNodeOnScreen(NodeId nodeId)
-{
-    if (auto node = s_Editor->FindNode(nodeId))
-        node->CenterOnScreenInNextFrame();
+    return s_Editor->QueryDraggedNodes(outNodes, maxCount, outFinished);
 }
 
 void ax::NodeEditor::SetNodeZPosition(NodeId nodeId, float z)
@@ -383,10 +367,19 @@ float ax::NodeEditor::GetNodeZPosition(NodeId nodeId)
     return s_Editor->GetNodeZPosition(nodeId);
 }
 
-void ax::NodeEditor::RestoreNodeState(NodeId nodeId)
+void ax::NodeEditor::GetViewState(ImVec2* scroll, float* zoom)
 {
-    if (auto node = s_Editor->FindNode(nodeId))
-        s_Editor->MarkNodeToRestoreState(node);
+    s_Editor->GetViewState(scroll, zoom);
+}
+
+void ax::NodeEditor::SetViewState(const ImVec2& scroll, float zoom)
+{
+    s_Editor->SetViewState(scroll, zoom);
+}
+
+void ax::NodeEditor::ResetTransientState()
+{
+    s_Editor->ResetTransientState();
 }
 
 void ax::NodeEditor::Suspend()
@@ -458,7 +451,7 @@ void ax::NodeEditor::ClearSelection()
 
 void ax::NodeEditor::SelectNode(NodeId nodeId, bool append)
 {
-    if (auto node = s_Editor->FindNode(nodeId))
+    if (auto node = s_Editor->GetNode(nodeId))
     {
         if (append)
             s_Editor->SelectObject(node);
@@ -668,14 +661,4 @@ int ax::NodeEditor::GetNodeCount()
 int ax::NodeEditor::GetOrderedNodeIds(NodeId* nodes, int size)
 {
     return s_Editor->GetNodeIds(nodes, size);
-}
-
-
-std::string ax::NodeEditor::SerializeSettingsToString()
-{
-    return s_Editor->SerializeSettingsToString();
-}
-
-void ax::NodeEditor::ApplySettingsFromString(const std::string &serializedSettings) {
-    s_Editor->ApplySettingsFromString(serializedSettings);
 }

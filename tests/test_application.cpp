@@ -296,9 +296,9 @@ protected:
 
     ImVec2 getNodeCenterScreenPos(FactoryNodeEditor& editor, uint64_t nodeId) const {
         ax::NodeEditor::SetCurrentEditor(editor.getContext());
-        const ax::NodeEditor::NodeId edId = IdUtils::toNodeId(nodeId);
-        ImVec2 pos = ax::NodeEditor::GetNodePosition(edId);
-        ImVec2 sz = ax::NodeEditor::GetNodeSize(edId);
+        const Node* node = editor.getGraph()->getNode(nodeId);
+        const ImVec2 pos = node ? ImVec2(node->position.x, node->position.y) : ImVec2(0.0f, 0.0f);
+        const ImVec2 sz = node ? ImVec2(node->size.x, node->size.y) : ImVec2(0.0f, 0.0f);
         return ax::NodeEditor::CanvasToScreen(ImVec2(pos.x + sz.x * 0.5f, pos.y + sz.y * 0.5f));
     }
 
@@ -489,7 +489,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_V4Parameters_WidgetsVisibilit
     ASSERT_TRUE(editor.isSidePanelOpen());
 
     executeEditorCommand(
-        editor, std::make_unique<AddNodeCommand>("Smelt", "smelt", static_cast<uint64_t>(-1), ImVec2(100, 100)));
+        editor, std::make_unique<AddNodeCommand>("Smelt", "smelt", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
     auto& graph = getEditorGraph(editor);
     ASSERT_EQ(graph.getNodes().size(), 1u);
     const uint64_t nodeId = graph.getNodes().front().id;
@@ -775,13 +775,13 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_V4MetricsAndTotalsPanel_Split
 
     // Node 1: zero-machine producer -> `efficiency` runtime ERROR ("100 / node.machines"), `peak_only` unset.
     executeEditorCommand(
-        editor, std::make_unique<AddNodeCommand>("ZeroSmelt", "smelt_plate", static_cast<uint64_t>(-1), ImVec2(50, 50)));
+        editor, std::make_unique<AddNodeCommand>("ZeroSmelt", "smelt_plate", static_cast<uint64_t>(-1), Vec2{50.0f, 50.0f}));
     // Node 2: active smelter at 1.0 machine -> +100 MW, 1/s throughput, 100% eff.
     executeEditorCommand(
-        editor, std::make_unique<AddNodeCommand>("ActiveSmelt", "smelt_plate", static_cast<uint64_t>(-1), ImVec2(300, 50)));
+        editor, std::make_unique<AddNodeCommand>("ActiveSmelt", "smelt_plate", static_cast<uint64_t>(-1), Vec2{300.0f, 50.0f}));
     // Node 3: active burner at 1.0 machine -> -40 MW (tests `split_sign`).
     executeEditorCommand(
-        editor, std::make_unique<AddNodeCommand>("ActiveBurn", "burn_coal", static_cast<uint64_t>(-1), ImVec2(550, 50)));
+        editor, std::make_unique<AddNodeCommand>("ActiveBurn", "burn_coal", static_cast<uint64_t>(-1), Vec2{550.0f, 50.0f}));
 
     auto& graph = getEditorGraph(editor);
     ASSERT_EQ(graph.getNodes().size(), 3u);
@@ -2376,7 +2376,7 @@ TEST_F(ApplicationLifecycleTest, Audit14_PinDragAndBackgroundMenu_StoreScreenPop
     ASSERT_NE(graph, nullptr);
 
     executeEditorCommand(editor, std::make_unique<AddNodeCommand>(
-        "Miner", "extract_ore", static_cast<uint64_t>(-1), ImVec2(2000.0f, 2000.0f)));
+        "Miner", "extract_ore", static_cast<uint64_t>(-1), Vec2{2000.0f, 2000.0f}));
     ASSERT_EQ(graph->getNodes().size(), 1u);
     const uint64_t minerId = graph->getNodes().front().id;
     const uint64_t outPortId = graph->getNodes().front().output_ports.front();
@@ -2448,9 +2448,8 @@ TEST_F(ApplicationLifecycleTest, Audit14_PinDragAndBackgroundMenu_StoreScreenPop
     for (const auto& n : graph->getNodes()) {
         if (n.id != minerId) createdId = n.id;
     }
-    ax::NodeEditor::SetCurrentEditor(editor.getContext());
-    const ImVec2 createdPos = ax::NodeEditor::GetNodePosition(IdUtils::toNodeId(createdId));
-    ax::NodeEditor::SetCurrentEditor(nullptr);
+    ASSERT_NE(graph->getNode(createdId), nullptr);
+    const Vec2 createdPos = graph->getNode(createdId)->position;
 
     // Single ScreenToCanvas places X directly at expectedCanvas.x (double transform diverges by >400 px).
     EXPECT_NEAR(createdPos.x, expectedCanvas.x, 5.0f);
@@ -2549,12 +2548,10 @@ TEST_F(ApplicationLifecycleTest, Audit15_LiveEdits_IncludedInIsDirtyAndCommitted
         io.AddKeyEvent(ImGuiKey_Enter, true);
         io.AddKeyEvent(ImGuiKey_Enter, false);
         renderEditorFrame(*editor);
-        ax::NodeEditor::SetCurrentEditor(editor->getContext());
         for (int i = 0; i < 999; ++i) {
             const uint64_t fillerId = graph->addNode("Smelt", "smelt");
-            ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(fillerId), ImVec2(8000.0f, 8000.0f));
+            graph->setNodePosition(fillerId, Vec2{8000.0f, 8000.0f});
         }
-        ax::NodeEditor::SetCurrentEditor(nullptr);
         markQuadtreeDirty(*editor);
         ASSERT_GE(graph->getNodes().size(), 1000u);
         ASSERT_TRUE(editor->save());
@@ -2713,16 +2710,16 @@ TEST_F(ApplicationLifecycleTest, Audit16_DrawNodes_KeepsActiveParamEditNodeWhenC
     ASSERT_NE(graph, nullptr);
 
     executeEditorCommand(editor, std::make_unique<AddNodeCommand>(
-        "Smelt", "smelt", static_cast<uint64_t>(-1), ImVec2(0.0f, 0.0f)));
+        "Smelt", "smelt", static_cast<uint64_t>(-1), Vec2{0.0f, 0.0f}));
     executeEditorCommand(editor, std::make_unique<AddNodeCommand>(
-        "Smelt", "smelt", static_cast<uint64_t>(-1), ImVec2(4000.0f, 0.0f)));
+        "Smelt", "smelt", static_cast<uint64_t>(-1), Vec2{4000.0f, 0.0f}));
     ASSERT_EQ(graph->getNodes().size(), 2u);
     const uint64_t node1Id = graph->getNodes()[0].id;
     const uint64_t node2Id = graph->getNodes()[1].id;
 
+    graph->setNodePosition(node1Id, Vec2{0.0f, 0.0f});
+    graph->setNodePosition(node2Id, Vec2{4000.0f, 0.0f});
     ax::NodeEditor::SetCurrentEditor(editor.getContext());
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(node1Id), ImVec2(0.0f, 0.0f));
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(node2Id), ImVec2(4000.0f, 0.0f));
     ax::NodeEditor::NavigateTo(ImRect(-150.0f, -150.0f, 450.0f, 250.0f), true, 0.0f);
     ax::NodeEditor::SetCurrentEditor(nullptr);
     markQuadtreeDirty(editor);
@@ -3360,7 +3357,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_ProjectGlobals_WidgetsVisibil
     ASSERT_TRUE(editor.isSidePanelOpen());
 
     executeEditorCommand(
-        editor, std::make_unique<AddNodeCommand>("Smelt Iron", "smelt_iron", static_cast<uint64_t>(-1), ImVec2(100, 100)));
+        editor, std::make_unique<AddNodeCommand>("Smelt Iron", "smelt_iron", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
     auto& graph = getEditorGraph(editor);
     ASSERT_EQ(graph.getNodes().size(), 1u);
     const uint64_t nodeId = graph.getNodes().front().id;
@@ -3734,7 +3731,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_OptionIcons_DispatchedForEnum
     ASSERT_TRUE(editor.isSidePanelOpen());
 
     executeEditorCommand(
-        editor, std::make_unique<AddNodeCommand>("Mine Iron", "mine_iron", static_cast<uint64_t>(-1), ImVec2(100, 100)));
+        editor, std::make_unique<AddNodeCommand>("Mine Iron", "mine_iron", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
     auto& graph = getEditorGraph(editor);
     ASSERT_EQ(graph.getNodes().size(), 1u);
     const uint64_t nodeId = graph.getNodes().front().id;
@@ -4466,8 +4463,6 @@ TEST_F(ApplicationLifecycleTest, Application_ShowsNoGameDataNoticeWhenEmptyAndCl
 
 TEST_F(ApplicationLifecycleTest, NodeEditor_SpaceAndCtrlDNotCapturedByEnd) {
     ed::Config cfg;
-    cfg.SettingsFile = nullptr;
-    cfg.AutoSaveEnabled = false;
     ed::EditorContext* ctx = ed::CreateEditor(&cfg);
     ASSERT_NE(ctx, nullptr);
     auto* detail = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(ctx);
@@ -4490,7 +4485,7 @@ TEST_F(ApplicationLifecycleTest, NodeEditor_SpaceAndCtrlDNotCapturedByEnd) {
         ImGui::SetNextWindowFocus();
         ImGui::Begin("TestCanvas");
         ed::Begin("Canvas", ImVec2(640, 480));
-        ed::BeginNode(ed::NodeId(1));
+        ed::BeginNode(ed::NodeId(1), ImVec2(0.0f, 0.0f));
         ImGui::TextUnformatted("Node");
         ed::EndNode();
         ed::End();
@@ -4522,8 +4517,6 @@ TEST_F(ApplicationLifecycleTest, NodeEditor_SpaceAndCtrlDNotCapturedByEnd) {
 TEST_F(ApplicationLifecycleTest, NodeEditor_ShowGridFalseSkipsGridLines) {
     auto countCanvasDrawVerts = [](bool showGrid) -> int {
         ed::Config cfg;
-        cfg.SettingsFile = nullptr;
-        cfg.AutoSaveEnabled = false;
         cfg.ShowGrid = showGrid;
         ed::EditorContext* ctx = ed::CreateEditor(&cfg);
         ed::SetCurrentEditor(ctx);
@@ -4557,6 +4550,292 @@ TEST_F(ApplicationLifecycleTest, NodeEditor_ShowGridFalseSkipsGridLines) {
     EXPECT_GT(vertsOff, 0);
     EXPECT_LE(vertsOff, 12);
     EXPECT_GT(vertsOn, vertsOff + 100);
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_ExplicitSizeBoundsAndEndNodeMeasured) {
+    ed::Config cfg;
+    ed::EditorContext* ctx = ed::CreateEditor(&cfg);
+    ed::SetCurrentEditor(ctx);
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(ctx);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(800, 600);
+    io.DeltaTime = 1.0f / 60.0f;
+
+    ImVec2 measuredExplicit(0.0f, 0.0f);
+    ImVec2 measuredAuto(0.0f, 0.0f);
+
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(800, 600));
+    ImGui::Begin("ExplicitSizeCanvas");
+    ed::Begin("Canvas", ImVec2(640, 480));
+
+    ed::BeginNode(ed::NodeId(10), ImVec2(120.0f, 80.0f), ImVec2(240.0f, 110.0f));
+    ImGui::TextUnformatted("Hi");
+    ed::EndNode(&measuredExplicit);
+
+    ed::BeginNode(ed::NodeId(11), ImVec2(400.0f, 80.0f));
+    ImGui::TextUnformatted("Auto-sized content");
+    ed::EndNode(&measuredAuto);
+
+    ed::End();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    // Explicit-sized node keeps exact requested bounds even though measured content is smaller
+    auto* explicitNode = detail->FindNode(ed::NodeId(10));
+    ASSERT_NE(explicitNode, nullptr);
+    EXPECT_FLOAT_EQ(explicitNode->m_Bounds.Min.x, 120.0f);
+    EXPECT_FLOAT_EQ(explicitNode->m_Bounds.Min.y, 80.0f);
+    EXPECT_FLOAT_EQ(explicitNode->m_Bounds.GetWidth(), 240.0f);
+    EXPECT_FLOAT_EQ(explicitNode->m_Bounds.GetHeight(), 110.0f);
+    EXPECT_GT(measuredExplicit.x, 0.0f);
+    EXPECT_LT(measuredExplicit.x, 240.0f);
+
+    // Auto-sized node (size == 0) tracks measured content size
+    auto* autoNode = detail->FindNode(ed::NodeId(11));
+    ASSERT_NE(autoNode, nullptr);
+    EXPECT_FLOAT_EQ(autoNode->m_Bounds.Min.x, 400.0f);
+    EXPECT_FLOAT_EQ(autoNode->m_Bounds.Min.y, 80.0f);
+    EXPECT_FLOAT_EQ(autoNode->m_Bounds.GetWidth(), measuredAuto.x);
+    EXPECT_FLOAT_EQ(autoNode->m_Bounds.GetHeight(), measuredAuto.y);
+
+    ed::SetCurrentEditor(nullptr);
+    ed::DestroyEditor(ctx);
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_CameraViewStateRoundTripViaProjectIO) {
+    GameData gd;
+    gd.game.id = "cam_game";
+    gd.game.name = "CamGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "iron_ore", "Iron Ore");
+    gamedata::upsertResource(gd, "iron_plate", "Iron Plate");
+    gamedata::upsertMachine(gd, "smelter", "Smelter", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "smelt", "Smelt", 1.0, {"smelter"},
+                           {{"iron_ore", 1.0}}, {{"iron_plate", 1.0}});
+    FactoryGraph origGraph(gd);
+    uint64_t nid = origGraph.addNode("Smelt", "smelt");
+    ASSERT_TRUE(origGraph.setNodePosition(nid, Vec2{333.0f, -222.0f}));
+
+    ed::Config cfg;
+    ed::EditorContext* saveCtx = ed::CreateEditor(&cfg);
+    ed::SetCurrentEditor(saveCtx);
+    ed::SetViewState(ImVec2(-450.0f, 180.0f), 0.75f);
+
+    ImVec2 checkScroll(0.0f, 0.0f);
+    float checkZoom = 0.0f;
+    ed::GetViewState(&checkScroll, &checkZoom);
+    EXPECT_FLOAT_EQ(checkScroll.x, -450.0f);
+    EXPECT_FLOAT_EQ(checkScroll.y, 180.0f);
+    EXPECT_FLOAT_EQ(checkZoom, 0.75f);
+
+    const fs::path projectPath = dirA / "camera_roundtrip.fpp";
+    ASSERT_TRUE(ProjectIO::saveProject(projectPath, origGraph, saveCtx));
+    ed::SetCurrentEditor(nullptr);
+    ed::DestroyEditor(saveCtx);
+
+    ed::EditorContext* loadCtx = ed::CreateEditor(&cfg);
+    ed::SetCurrentEditor(loadCtx);
+    FactoryGraph loadedGraph(gd);
+    ASSERT_TRUE(ProjectIO::loadProject(projectPath, loadedGraph));
+
+    ImVec2 loadedScroll(0.0f, 0.0f);
+    float loadedZoom = 0.0f;
+    ed::GetViewState(&loadedScroll, &loadedZoom);
+    EXPECT_FLOAT_EQ(loadedScroll.x, -450.0f);
+    EXPECT_FLOAT_EQ(loadedScroll.y, 180.0f);
+    EXPECT_FLOAT_EQ(loadedZoom, 0.75f);
+
+    ASSERT_NE(loadedGraph.getNode(nid), nullptr);
+    EXPECT_EQ(loadedGraph.getNode(nid)->position, (Vec2{333.0f, -222.0f}));
+
+    // Verify first Begin/End preserves the loaded view state without overwriting it
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(800, 600);
+    io.DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(800, 600));
+    ImGui::Begin("CamCanvas");
+    ed::Begin("Canvas", ImVec2(640, 480));
+    ed::End();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    ed::GetViewState(&loadedScroll, &loadedZoom);
+    EXPECT_FLOAT_EQ(loadedScroll.x, -450.0f);
+    EXPECT_FLOAT_EQ(loadedScroll.y, 180.0f);
+    EXPECT_FLOAT_EQ(loadedZoom, 0.75f);
+
+    ed::SetCurrentEditor(nullptr);
+    ed::DestroyEditor(loadCtx);
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_ResetTransientStateClearsSelectionHoverAndAnimations) {
+    ed::Config cfg;
+    ed::EditorContext* ctx = ed::CreateEditor(&cfg);
+    ed::SetCurrentEditor(ctx);
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(ctx);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(800, 600);
+    io.DeltaTime = 1.0f / 60.0f;
+
+    auto renderOne = [&]() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(800, 600));
+        ImGui::Begin("ResetCanvas");
+        ed::Begin("Canvas", ImVec2(640, 480));
+        ed::BeginNode(ed::NodeId(1), ImVec2(50.0f, 50.0f), ImVec2(120.0f, 60.0f));
+        ed::BeginPin(ed::PinId(101), ed::PinKind::Output);
+        ImGui::Dummy(ImVec2(10, 10));
+        ed::EndPin();
+        ed::EndNode();
+        ed::BeginNode(ed::NodeId(2), ImVec2(300.0f, 50.0f), ImVec2(120.0f, 60.0f));
+        ed::BeginPin(ed::PinId(102), ed::PinKind::Input);
+        ImGui::Dummy(ImVec2(10, 10));
+        ed::EndPin();
+        ed::EndNode();
+        ed::Link(ed::LinkId(201), ed::PinId(101), ed::PinId(102));
+        ed::End();
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    renderOne();
+    ed::SelectNode(ed::NodeId(1), false);
+    ed::Flow(ed::LinkId(201));
+    ed::NavigateTo(ImRect(0.0f, 0.0f, 500.0f, 300.0f), true, 1.0f);
+    ASSERT_EQ(ed::GetSelectedObjectCount(), 1);
+
+    ed::ResetTransientState();
+
+    EXPECT_EQ(ed::GetSelectedObjectCount(), 0);
+    EXPECT_FALSE(ed::IsNodeSelected(ed::NodeId(1)));
+    EXPECT_EQ(ed::GetHoveredNode(), ed::NodeId::Invalid);
+    EXPECT_EQ(ed::GetHoveredPin(), ed::PinId::Invalid);
+    EXPECT_EQ(ed::GetHoveredLink(), ed::LinkId::Invalid);
+    EXPECT_EQ(detail->GetCurrentAction(), nullptr);
+
+    ed::SetCurrentEditor(nullptr);
+    ed::DestroyEditor(ctx);
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_FindNodeO1AcrossCreationZOrderAndDeletion) {
+    ed::Config cfg;
+    ed::EditorContext* ctx = ed::CreateEditor(&cfg);
+    ed::SetCurrentEditor(ctx);
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(ctx);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(800, 600);
+    io.DeltaTime = 1.0f / 60.0f;
+
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(800, 600));
+    ImGui::Begin("FindNodeCanvas");
+    ed::Begin("Canvas", ImVec2(640, 480));
+    for (uintptr_t i = 1; i <= 50; ++i) {
+        ed::BeginNode(ed::NodeId(i), ImVec2(static_cast<float>(i * 10), 0.0f), ImVec2(80.0f, 40.0f));
+        ImGui::Dummy(ImVec2(10, 10));
+        ed::EndNode();
+    }
+    ed::SetNodeZPosition(ed::NodeId(5), 10.0f);
+    ed::SetNodeZPosition(ed::NodeId(25), -5.0f);
+    ed::End();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    for (uintptr_t i = 1; i <= 50; ++i) {
+        auto* n = detail->FindNode(ed::NodeId(i));
+        ASSERT_NE(n, nullptr);
+        EXPECT_EQ(n->m_ID, ed::NodeId(i));
+    }
+    EXPECT_EQ(detail->FindNode(ed::NodeId(999)), nullptr);
+
+    // Mark node 5 for deletion on new frame and verify it is removed from O(1) map too
+    detail->FindNode(ed::NodeId(5))->m_DeleteOnNewFrame = true;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(800, 600));
+    ImGui::Begin("FindNodeCanvas");
+    ed::Begin("Canvas", ImVec2(640, 480));
+    ed::End();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    EXPECT_EQ(detail->FindNode(ed::NodeId(5)), nullptr);
+    EXPECT_NE(detail->FindNode(ed::NodeId(25)), nullptr);
+
+    ed::SetCurrentEditor(nullptr);
+    ed::DestroyEditor(ctx);
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_QueryDraggedNodesLiveAndCommitUndo) {
+    GameData gd;
+    gd.game.id = "drag_game";
+    gd.game.name = "DragGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "iron_ore", "Iron Ore");
+    gamedata::upsertResource(gd, "iron_plate", "Iron Plate");
+    gamedata::upsertMachine(gd, "smelter", "Smelter", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "smelt", "Smelt", 1.0, {"smelter"},
+                           {{"iron_ore", 1.0}}, {{"iron_plate", 1.0}});
+    FactoryNodeEditor editor(gd, dirA / "drag_test.fpp", "DragTest");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    executeEditorCommand(editor, std::make_unique<AddNodeCommand>(
+        "Smelt", "smelt", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    const uint64_t nodeId = graph->getNodes()[0].id;
+    editor.setDirty(false);
+
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    const Vec2 startPos = graph->getNode(nodeId)->position;
+    const ImVec2 centerScreen = getNodeCenterScreenPos(editor, nodeId);
+    const size_t undoBefore = getEditorUndoStackSize(editor);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(centerScreen.x, centerScreen.y);
+    renderEditorFrame(editor);
+
+    // Press left mouse button and drag right by 80 px, down by 48 px
+    io.AddMouseButtonEvent(0, true);
+    renderEditorFrame(editor);
+    io.AddMousePosEvent(centerScreen.x + 80.0f, centerScreen.y + 48.0f);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    // Live position on Node::position must have moved before mouse release
+    const Vec2 livePos = graph->getNode(nodeId)->position;
+    EXPECT_GT(livePos.x, startPos.x + 30.0f);
+    EXPECT_GT(livePos.y, startPos.y + 15.0f);
+
+    // Release mouse button -> commits MoveNodeCommand
+    io.AddMouseButtonEvent(0, false);
+    renderEditorFrame(editor);
+
+    const Vec2 finalPos = graph->getNode(nodeId)->position;
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBefore + 1);
+    EXPECT_TRUE(editor.isDirty());
+    EXPECT_NE(finalPos, startPos);
+
+    // Undo restores exact startPos; redo restores exact finalPos
+    editor.undo();
+    EXPECT_EQ(graph->getNode(nodeId)->position, startPos);
+    editor.redo();
+    EXPECT_EQ(graph->getNode(nodeId)->position, finalPos);
 }
 
 

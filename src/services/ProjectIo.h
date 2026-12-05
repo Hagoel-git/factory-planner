@@ -14,7 +14,7 @@ class FactoryGraph;
 
 class ProjectIO {
 public:
-    static constexpr int kFormatVersion = 1;
+    static constexpr int kFormatVersion = 2;
 
     static bool saveProject(const std::filesystem::path &path, const FactoryGraph &factoryGraph,
                             ax::NodeEditor::EditorContext* context = nullptr);

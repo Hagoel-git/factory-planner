@@ -21,6 +21,7 @@
 #include "common/CopyBuffer.h"
 #include "common/FilesystemUtils.h"
 #include "common/NumberFormat.h"
+#include "core/graph/NodeLayout.h"
 #include "services/IconCache.h"
 #include "services/NotificationManager.h"
 #include "services/ProjectIo.h"
@@ -30,6 +31,17 @@ namespace ed = ax::NodeEditor;
 namespace {
 constexpr float kMaxCanvasCoord = 500000000.0f;
 constexpr float kMaxNodeDimension = 10000.0f;
+
+ImVec2 resolveNodeSizeForBounds(const Node& node, const FactoryGraph& graph) {
+    if (std::isfinite(node.size.x) && std::isfinite(node.size.y) &&
+        node.size.x > 0.0f && node.size.y > 0.0f &&
+        node.size.x <= kMaxNodeDimension && node.size.y <= kMaxNodeDimension) {
+        return ImVec2(node.size.x, node.size.y);
+    }
+    const NodeLayout layout = computeNodeLayout(
+        node, graph.getGameData(), NodeDensity::Default, graph.getNodeEval(node.id));
+    return ImVec2(std::max(1.0f, layout.size.x), std::max(1.0f, layout.size.y));
+}
 
 std::string sanitizeScalarFormat(std::string_view fmt, bool isInt, bool isS64) {
     if (fmt.empty()) {
@@ -304,13 +316,6 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
 
         ed::Config cfg = ed::Config();
         cfg.DisableInternalFitView = true;
-        cfg.AutoSaveEnabled = false;
-        cfg.SettingsFile = nullptr;
-        cfg.SaveSettings = nullptr;
-        cfg.LoadSettings = nullptr;
-        cfg.SaveNodeSettings = nullptr;
-        cfg.LoadNodeSettings = nullptr;
-        cfg.UserPointer = nullptr;
         cfg.ShowGrid = SettingsManager::instance().getSettings().showGrid;
         cfg.NavigateButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
         m_context = ed::CreateEditor(&cfg);
@@ -432,19 +437,13 @@ void FactoryNodeEditor::draw() {
     if (!m_quadtreeNeedsRebuild && m_nodeQuadtree) {
         auto bounds = m_nodeQuadtree->getBox();
         for (const auto &node : m_graph->getNodes()) {
-            ed::NodeId nodeId = IdUtils::toNodeId(node.id);
-            ImVec2 nodePos = ed::GetNodePosition(nodeId);
+            const ImVec2 nodePos(node.position.x, node.position.y);
             if (!std::isfinite(nodePos.x) || !std::isfinite(nodePos.y) ||
                 std::abs(nodePos.x) >= kMaxCanvasCoord || std::abs(nodePos.y) >= kMaxCanvasCoord) {
                 m_quadtreeNeedsRebuild = true;
                 break;
             }
-            ImVec2 nodeSize = ed::GetNodeSize(nodeId);
-            if (!std::isfinite(nodeSize.x) || !std::isfinite(nodeSize.y) ||
-                nodeSize.x <= 0.0f || nodeSize.y <= 0.0f ||
-                nodeSize.x > kMaxNodeDimension || nodeSize.y > kMaxNodeDimension) {
-                nodeSize = ImVec2(300.0f, 100.0f);
-            }
+            const ImVec2 nodeSize = resolveNodeSizeForBounds(node, *m_graph);
             quadtree::Box<float> nodeBox(quadtree::Vector2<float>(nodePos.x, nodePos.y),
                                          quadtree::Vector2<float>(nodeSize.x, nodeSize.y));
             if (!bounds.contains(nodeBox)) {
@@ -479,6 +478,55 @@ void FactoryNodeEditor::draw() {
     }
 
     ed::End(); // End node editor
+
+    // Apply live drag updates and commit finished drags reported by DragAction
+    {
+        bool dragFinished = false;
+        int draggedCount = ed::QueryDraggedNodes(nullptr, 0, &dragFinished);
+        if (draggedCount > 0) {
+            std::vector<ed::DraggedNode> dragged(static_cast<size_t>(draggedCount));
+            draggedCount = ed::QueryDraggedNodes(dragged.data(), draggedCount, &dragFinished);
+            dragged.resize(static_cast<size_t>(std::max(0, draggedCount)));
+
+            bool anyPosChanged = false;
+            for (const auto& dn : dragged) {
+                const uint64_t nid = IdUtils::fromNodeId(dn.Id);
+                if (Node* n = m_graph->getNode(nid)) {
+                    const Vec2 newPos{dn.CurrentPosition.x, dn.CurrentPosition.y};
+                    if (newPos.isFinite() && n->position != newPos) {
+                        n->position = newPos;
+                        anyPosChanged = true;
+                    }
+                }
+            }
+            if (anyPosChanged) {
+                m_quadtreeNeedsRebuild = true;
+            }
+
+            if (dragFinished) {
+                std::vector<std::unique_ptr<MoveNodeCommand>> moves;
+                moves.reserve(dragged.size());
+                for (const auto& dn : dragged) {
+                    const uint64_t nid = IdUtils::fromNodeId(dn.Id);
+                    if (!m_graph->getNode(nid)) continue;
+                    const Vec2 startPos{dn.StartPosition.x, dn.StartPosition.y};
+                    const Vec2 finalPos{dn.CurrentPosition.x, dn.CurrentPosition.y};
+                    if (startPos.isFinite() && finalPos.isFinite() && startPos != finalPos) {
+                        moves.push_back(std::make_unique<MoveNodeCommand>(nid, startPos, finalPos));
+                    }
+                }
+                if (moves.size() == 1) {
+                    executeCommand(std::move(moves[0]));
+                } else if (moves.size() > 1) {
+                    auto cmd = std::make_unique<CompositeCommand>("Move Nodes Command", CommandFlags{false, true});
+                    for (auto& m : moves) {
+                        cmd->addCommand(std::move(m));
+                    }
+                    executeCommand(std::move(cmd));
+                }
+            }
+        }
+    }
 
     ed::SetCurrentEditor(nullptr);
 
@@ -548,13 +596,13 @@ void FactoryNodeEditor::copy(CopyBuffer &copy_buffer) {
         auto node = m_graph->getNode(nodeIdInt);
         if (!node) continue; // Skip invalid nodes
 
-        copy_buffer.nodes[nodeIdInt] = *node; // Copy node
-        ImVec2 pos = ed::GetNodePosition(nodeId);
-        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
-            std::abs(pos.x) >= kMaxCanvasCoord || std::abs(pos.y) >= kMaxCanvasCoord) {
-            pos = ImVec2(0.0f, 0.0f);
+        Node copiedNode = *node;
+        if (!copiedNode.position.isFinite() ||
+            std::abs(copiedNode.position.x) >= kMaxCanvasCoord ||
+            std::abs(copiedNode.position.y) >= kMaxCanvasCoord) {
+            copiedNode.position = Vec2{0.0f, 0.0f};
         }
-        copy_buffer.nodePositions[nodeIdInt] = pos; // Store position
+        copy_buffer.nodes[nodeIdInt] = std::move(copiedNode); // Copy node (includes position)
 
         for (const auto &portId : node->input_ports) {
             auto port = m_graph->getPort(portId);
@@ -644,9 +692,9 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
                     filteredBuffer.nodes[id].machine_key = "";
                 }
             }
-            filteredBuffer.nodePositions[id] = copy_buffer.nodePositions.count(id)
-                                                   ? copy_buffer.nodePositions.at(id)
-                                                   : ImVec2(0.0f, 0.0f);
+            if (!filteredBuffer.nodes[id].position.isFinite()) {
+                filteredBuffer.nodes[id].position = Vec2{0.0f, 0.0f};
+            }
             validNodeIds.insert(id);
 
             for (const auto& [pid, port] : copy_buffer.ports) {
@@ -725,22 +773,12 @@ void FactoryNodeEditor::fitView(bool force) {
         bool isFirstNode = true;
 
         for (const auto& node : allNodes) {
-            ed::NodeId nodeId = IdUtils::toNodeId(node.id);
-            ImVec2 nodePos = ed::GetNodePosition(nodeId);
+            const ImVec2 nodePos(node.position.x, node.position.y);
             if (!std::isfinite(nodePos.x) || !std::isfinite(nodePos.y) ||
                 std::abs(nodePos.x) >= kMaxCanvasCoord || std::abs(nodePos.y) >= kMaxCanvasCoord) {
                 continue;
             }
-            ImVec2 nodeSize = ed::GetNodeSize(nodeId);
-
-            // A node that has never been drawn will have a size of (0,0).
-            // We'll use a default fallback size to ensure it's included in the bounds.
-            if (!std::isfinite(nodeSize.x) || !std::isfinite(nodeSize.y) ||
-                nodeSize.x <= 0.0f || nodeSize.y <= 0.0f ||
-                nodeSize.x > kMaxNodeDimension || nodeSize.y > kMaxNodeDimension) {
-                nodeSize = ImVec2(300.0f, 100.0f); // A reasonable default estimate.
-            }
-
+            const ImVec2 nodeSize = resolveNodeSizeForBounds(node, *m_graph);
             ImRect nodeBounds(nodePos, nodePos + nodeSize);
 
             if (isFirstNode) {
@@ -878,19 +916,13 @@ void FactoryNodeEditor::rebuildQuadtree() {
 
     // Add all nodes to quadtree with finite coordinate checks
     for (const auto &node : m_graph->getNodes()) {
-        ed::NodeId nodeId = IdUtils::toNodeId(node.id);
-        ImVec2 nodePos = ed::GetNodePosition(nodeId);
+        ImVec2 nodePos(node.position.x, node.position.y);
         if (!std::isfinite(nodePos.x) || !std::isfinite(nodePos.y) ||
             std::abs(nodePos.x) >= kMaxCanvasCoord || std::abs(nodePos.y) >= kMaxCanvasCoord) {
             nodePos = ImVec2(0.0f, 0.0f);
-            ed::SetNodePosition(nodeId, nodePos);
+            m_graph->setNodePosition(node.id, Vec2{0.0f, 0.0f});
         }
-        ImVec2 nodeSize = ed::GetNodeSize(nodeId);
-        if (!std::isfinite(nodeSize.x) || !std::isfinite(nodeSize.y) ||
-            nodeSize.x <= 0.0f || nodeSize.y <= 0.0f ||
-            nodeSize.x > kMaxNodeDimension || nodeSize.y > kMaxNodeDimension) {
-            nodeSize = ImVec2(300.0f, 100.0f); // Default size if not provided
-        }
+        const ImVec2 nodeSize = resolveNodeSizeForBounds(node, *m_graph);
         maxAbsCoord = std::max({maxAbsCoord,
                                 std::abs(nodePos.x),
                                 std::abs(nodePos.y),
@@ -1094,16 +1126,11 @@ void FactoryNodeEditor::drawNodes() {
     visibleNodeIds.reserve(visibleNodes.size());
     for (const auto &nd : visibleNodes) visibleNodeIds.insert(nd.nodeId);
 
-    // Keep dragged node and selected nodes visible so they don't disappear mid-drag
-    if (m_draggingNodes) {
-        if (m_draggedNodeId != ed::NodeId::Invalid) {
-            visibleNodeIds.insert(IdUtils::fromNodeId(m_draggedNodeId));
-        }
-        std::vector<ed::NodeId> selectedNodes(ed::GetSelectedObjectCount());
-        int selCount = ed::GetSelectedNodes(selectedNodes.data(), static_cast<int>(selectedNodes.size()));
-        for (int i = 0; i < selCount; ++i) {
-            if (selectedNodes[i] != ed::NodeId::Invalid) {
-                visibleNodeIds.insert(IdUtils::fromNodeId(selectedNodes[i]));
+    // Keep dragged nodes visible so they don't disappear mid-drag
+    if (detailContext && detailContext->GetDragAction().m_IsActive) {
+        for (auto* obj : detailContext->GetDragAction().m_Objects) {
+            if (auto* draggedNode = obj ? obj->AsNode() : nullptr) {
+                visibleNodeIds.insert(IdUtils::fromNodeId(draggedNode->m_ID));
             }
         }
     }
@@ -1191,25 +1218,20 @@ void FactoryNodeEditor::drawNodes() {
             continue;
         }
 
-        ed::NodeId edA = IdUtils::toNodeId(nodeAId);
-        ed::NodeId edB = IdUtils::toNodeId(nodeBId);
+        const Node* nodeA = m_graph->getNode(nodeAId);
+        const Node* nodeB = m_graph->getNode(nodeBId);
+        if (!nodeA || !nodeB) continue;
 
-        ImVec2 posA = ed::GetNodePosition(edA);
-        ImVec2 posB = ed::GetNodePosition(edB);
+        const ImVec2 posA(nodeA->position.x, nodeA->position.y);
+        const ImVec2 posB(nodeB->position.x, nodeB->position.y);
 
         if (!std::isfinite(posA.x) || !std::isfinite(posA.y) ||
             !std::isfinite(posB.x) || !std::isfinite(posB.y)) {
             continue;
         }
 
-        ImVec2 sizeA = ed::GetNodeSize(edA);
-        if (!std::isfinite(sizeA.x) || !std::isfinite(sizeA.y) || sizeA.x <= 0.0f || sizeA.y <= 0.0f) {
-            sizeA = ImVec2(300.0f, 100.0f);
-        }
-        ImVec2 sizeB = ed::GetNodeSize(edB);
-        if (!std::isfinite(sizeB.x) || !std::isfinite(sizeB.y) || sizeB.x <= 0.0f || sizeB.y <= 0.0f) {
-            sizeB = ImVec2(300.0f, 100.0f);
-        }
+        const ImVec2 sizeA = resolveNodeSizeForBounds(*nodeA, *m_graph);
+        const ImVec2 sizeB = resolveNodeSizeForBounds(*nodeB, *m_graph);
 
         ImVec2 centerA(posA.x + sizeA.x * 0.5f, posA.y + sizeA.y * 0.5f);
         ImVec2 centerB(posB.x + sizeB.x * 0.5f, posB.y + sizeB.y * 0.5f);
@@ -1248,7 +1270,7 @@ void FactoryNodeEditor::drawNodes() {
         if (pushedStatusBorder) {
             ed::PushStyleColor(ed::StyleColor_NodeBorder, evalStatusColor(evalStatus));
         }
-        ed::BeginNode(nodeId);
+        ed::BeginNode(nodeId, ImVec2(node->position.x, node->position.y));
         std::string nodeDeferredTip;
 
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0,0));
@@ -1529,7 +1551,19 @@ void FactoryNodeEditor::drawNodes() {
         ImGui::EndGroup();
 
         ImGui::PopStyleVar(2);
-        ed::EndNode();
+        ImVec2 measuredSize(0.0f, 0.0f);
+        ed::EndNode(&measuredSize);
+        if (std::isfinite(measuredSize.x) && std::isfinite(measuredSize.y) &&
+            measuredSize.x > 0.0f && measuredSize.y > 0.0f) {
+            if (Node* curNode = m_graph->getNode(nodeData)) {
+                const Vec2 newSize{measuredSize.x, measuredSize.y};
+                if (std::abs(curNode->size.x - newSize.x) > 0.5f ||
+                    std::abs(curNode->size.y - newSize.y) > 0.5f) {
+                    curNode->size = newSize;
+                    m_quadtreeNeedsRebuild = true;
+                }
+            }
+        }
         if (pushedStatusBorder) {
             ed::PopStyleColor();
         }
@@ -1689,50 +1723,6 @@ void FactoryNodeEditor::handleUserInteractions() {
         executeCommand(std::move(cmd));
     }
     ed::EndDelete();
-
-    bool isDragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left, 1);
-    if (isDragging && !m_wasDragging) {
-        // Drag just started - check if we're over a node BUT NOT over a pin
-        if (ed::GetHoveredNode() && !ed::GetHoveredPin()) {
-            m_draggedNodeId = ed::GetHoveredNode();
-            m_draggedNodeOriginalPos = ed::GetNodePosition(m_draggedNodeId);
-            m_draggingNodes = true;
-        }
-    } else if (!isDragging && m_wasDragging) {
-        // Drag just ended
-        if (m_draggingNodes) {
-            std::vector<ed::NodeId> selectedNodes;
-            selectedNodes.resize(ed::GetSelectedObjectCount());
-            int nodeCount = ed::GetSelectedNodes(selectedNodes.data(), static_cast<int>(selectedNodes.size()));
-            selectedNodes.resize(nodeCount);
-
-            m_draggedNodeNewPos = ed::GetNodePosition(m_draggedNodeId);
-
-            // check if dragged node is in the selection
-            if (std::find(selectedNodes.begin(), selectedNodes.end(), m_draggedNodeId) != selectedNodes.end()) {
-                auto cmd = std::make_unique<CompositeCommand>("Move Nodes Command", CommandFlags{false, true});
-                for (const auto &nodeId : selectedNodes) {
-                    ImVec2 originalPosition = ed::GetNodePosition(nodeId) - (m_draggedNodeNewPos - m_draggedNodeOriginalPos);
-                    ImVec2 newPos = ed::GetNodePosition(nodeId);
-                    if (m_draggedNodeOriginalPos != m_draggedNodeNewPos) {
-                        auto node = m_graph->getNode(IdUtils::fromNodeId(nodeId));
-                        if (node) {
-                            cmd->addCommand(std::make_unique<MoveNodeCommand>(node->id, originalPosition, newPos));
-                        }
-                    }
-                }
-                executeCommand(std::move(cmd));
-            } else {
-                // If the dragged node is not in the selection, just move it
-                auto node = m_graph->getNode(IdUtils::fromNodeId(m_draggedNodeId));
-                if (node) {
-                    executeCommand(std::make_unique<MoveNodeCommand>(node->id, m_draggedNodeOriginalPos, m_draggedNodeNewPos));
-                }
-            }
-            m_draggingNodes = false;
-        }
-    }
-    m_wasDragging = isDragging;
 }
 
 void FactoryNodeEditor::handleContextMenus() {
@@ -2286,7 +2276,7 @@ void FactoryNodeEditor::handlePopups() {
                                 }
                             }
                         }
-                        executeCommand(std::make_unique<AddNodeCommand>(recipe.name, recipe.id, fromPort, nodePos));
+                        executeCommand(std::make_unique<AddNodeCommand>(recipe.name, recipe.id, fromPort, Vec2{nodePos.x, nodePos.y}));
                         m_selectedPortId = static_cast<uint64_t>(-1);
                         ImGui::CloseCurrentPopup();
                     }

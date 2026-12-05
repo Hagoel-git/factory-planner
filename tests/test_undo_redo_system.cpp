@@ -301,7 +301,6 @@ protected:
         m_imguiContext = ImGui::CreateContext();
         ImGui::GetIO().IniFilename = nullptr;
         ax::NodeEditor::Config cfg;
-        cfg.SettingsFile = nullptr;
         m_editorContext = ax::NodeEditor::CreateEditor(&cfg);
         ax::NodeEditor::SetCurrentEditor(m_editorContext);
 
@@ -348,7 +347,7 @@ protected:
 };
 
 TEST_F(ConcreteCommandsTest, AddNodeCommand_Standalone_UndoRedo) {
-    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, ImVec2(100.0f, 200.0f));
+    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, Vec2{100.0f, 200.0f});
     EXPECT_EQ(cmd->getDescription(), "Add Node: Mine Iron Ore");
     EXPECT_TRUE(cmd->getFlags().needsSolve);
     EXPECT_TRUE(cmd->getFlags().needsRebuild);
@@ -362,18 +361,20 @@ TEST_F(ConcreteCommandsTest, AddNodeCommand_Standalone_UndoRedo) {
     EXPECT_EQ(node->name, "Mine Iron Ore");
     EXPECT_EQ(node->selected_recipe_key, "mine_ore");
     EXPECT_EQ(node->output_ports.size(), 1);
+    EXPECT_FLOAT_EQ(node->position.x, 100.0f);
+    EXPECT_FLOAT_EQ(node->position.y, 200.0f);
 
     // Undo: node and its ports should be removed
     manager->undo(*graph);
     EXPECT_TRUE(graph->getNodes().empty());
     EXPECT_TRUE(graph->getPorts().empty());
 
-    // Redo: node and its ports should be restored with identical ID
+    // Redo: node and its ports should be restored with identical ID and position
     manager->redo(*graph);
     ASSERT_EQ(graph->getNodes().size(), 1);
-    EXPECT_NE(graph->getNode(nodeId), nullptr);
+    ASSERT_NE(graph->getNode(nodeId), nullptr);
     EXPECT_EQ(graph->getNode(nodeId)->output_ports.size(), 1);
-    ImVec2 pos = ax::NodeEditor::GetNodePosition(IdUtils::toNodeId(nodeId));
+    const Vec2 pos = graph->getNode(nodeId)->position;
     EXPECT_FLOAT_EQ(pos.x, 100.0f);
     EXPECT_FLOAT_EQ(pos.y, 200.0f);
 }
@@ -386,7 +387,7 @@ TEST_F(ConcreteCommandsTest, AddNodeCommand_ConnectedToExistingPort_UndoRedo) {
     uint64_t minerOutPort = minerNode->output_ports[0];
 
     // Add smelter connected to miner's output port
-    auto cmd = std::make_unique<AddNodeCommand>("Smelt Iron Ingot", "smelt_ingot", minerOutPort, ImVec2(350.0f, 200.0f));
+    auto cmd = std::make_unique<AddNodeCommand>("Smelt Iron Ingot", "smelt_ingot", minerOutPort, Vec2{350.0f, 200.0f});
     manager->executeCommand(std::move(cmd), *graph);
 
     ASSERT_EQ(graph->getNodes().size(), 2);
@@ -419,7 +420,7 @@ TEST_F(ConcreteCommandsTest, RemoveNodeCommand_UndoRedo) {
     uint64_t inPort = graph->getNode(smelterId)->input_ports[0];
     uint64_t connId = graph->addConnection(outPort, inPort);
     ASSERT_NE(connId, (uint64_t)-1);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(minerId), ImVec2(150.0f, 250.0f));
+    graph->setNodePosition(minerId, Vec2{150.0f, 250.0f});
 
     ASSERT_EQ(graph->getNodes().size(), 2);
     ASSERT_EQ(graph->getConnections().size(), 1);
@@ -444,7 +445,7 @@ TEST_F(ConcreteCommandsTest, RemoveNodeCommand_UndoRedo) {
     ASSERT_EQ(graph->getConnections().size(), 1);
     EXPECT_EQ(graph->getConnections()[0].from_port, outPort);
     EXPECT_EQ(graph->getConnections()[0].to_port, inPort);
-    ImVec2 pos = ax::NodeEditor::GetNodePosition(IdUtils::toNodeId(minerId));
+    const Vec2 pos = graph->getNode(minerId)->position;
     EXPECT_FLOAT_EQ(pos.x, 150.0f);
     EXPECT_FLOAT_EQ(pos.y, 250.0f);
 
@@ -505,8 +506,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_InternalConnections_UndoRedo) {
     n1.name = "Miner Copy";
     n1.selected_recipe_key = "mine_ore";
     n1.output_ports = {1001};
+    n1.position = Vec2{50.0f, 60.0f};
     buffer.nodes[100] = n1;
-    buffer.nodePositions[100] = ImVec2(50.0f, 60.0f);
 
     Port p1;
     p1.id = 1001;
@@ -521,8 +522,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_InternalConnections_UndoRedo) {
     n2.selected_recipe_key = "smelt_ingot";
     n2.input_ports = {2001};
     n2.output_ports = {2002};
+    n2.position = Vec2{250.0f, 60.0f};
     buffer.nodes[200] = n2;
-    buffer.nodePositions[200] = ImVec2(250.0f, 60.0f);
 
     Port p2;
     p2.id = 2001;
@@ -704,8 +705,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_ExternalConnections_UndoRedo) {
     smelterCopy.selected_recipe_key = "smelt_ingot";
     smelterCopy.input_ports = {2001};
     smelterCopy.output_ports = {2002};
+    smelterCopy.position = Vec2{300.0f, 100.0f};
     buffer.nodes[200] = smelterCopy;
-    buffer.nodePositions[200] = ImVec2(300.0f, 100.0f);
 
     Port pIn;
     pIn.id = 2001;
@@ -761,8 +762,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_MultipleUndoRedoCycles) {
     n.name = "Miner Node";
     n.selected_recipe_key = "mine_ore";
     n.output_ports = {501};
+    n.position = Vec2{10.0f, 20.0f};
     buffer.nodes[50] = n;
-    buffer.nodePositions[50] = ImVec2(10.0f, 20.0f);
 
     Port p;
     p.id = 501;
@@ -786,7 +787,7 @@ TEST_F(ConcreteCommandsTest, PasteCommand_MultipleUndoRedoCycles) {
 }
 
 TEST_F(ConcreteCommandsTest, AddNodeCommand_MultipleUndoRedoCycles) {
-    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, ImVec2(100.0f, 200.0f));
+    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, Vec2{100.0f, 200.0f});
     manager->executeCommand(std::move(cmd), *graph);
     ASSERT_EQ(graph->getNodes().size(), 1);
     uint64_t nodeId = graph->getNodes()[0].id;
@@ -829,8 +830,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_PreservesMachineClockMultiplier_UndoRe
     n.machine_key = "constructor";
     n.params["clock"] = gamedata::ParamValue{175.0};
     n.params["output_mult"] = gamedata::ParamValue{250.0};
+    n.position = Vec2{100.0f, 150.0f};
     buffer.nodes[500] = n;
-    buffer.nodePositions[500] = ImVec2(100.0f, 150.0f);
 
     auto pasteCmd = std::make_unique<PasteCommand>(buffer, false);
     manager->executeCommand(std::move(pasteCmd), *graph);
@@ -865,8 +866,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_NodeWithMorePortsThanClipboard_Restore
     n.name = "Plates Node";
     n.selected_recipe_key = "make_plates"; // has 1 input port and 1 output port
     // Clipboard node has 0 input and 0 output ports (fewer than the recipe has)
+    n.position = Vec2{100.0f, 150.0f};
     buffer.nodes[700] = n;
-    buffer.nodePositions[700] = ImVec2(100.0f, 150.0f);
 
     auto pasteCmd = std::make_unique<PasteCommand>(buffer, false);
     manager->executeCommand(std::move(pasteCmd), *graph);
@@ -900,7 +901,6 @@ TEST_F(ConcreteCommandsTest, PasteCommand_MissingNodePosition_DoesNotThrow) {
     n.name = "Plates Node";
     n.selected_recipe_key = "make_plates";
     buffer.nodes[600] = n;
-    // Notice: buffer.nodePositions intentionally omits ID 600
 
     auto pasteCmd = std::make_unique<PasteCommand>(buffer, false);
     EXPECT_NO_THROW(manager->executeCommand(std::move(pasteCmd), *graph));
@@ -950,54 +950,88 @@ protected:
     }
 };
 
-TEST_F(HeadlessUndoRedoTest, AddNodeCommand_WithoutEditorContext_DoesNotCrash) {
-    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, ImVec2(100.0f, 200.0f));
+TEST_F(HeadlessUndoRedoTest, AddNodeCommand_WithoutEditorContext_SetsAndRestoresPosition) {
+    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, Vec2{100.0f, 200.0f});
     manager->executeCommand(std::move(cmd), *graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    const uint64_t nodeId = graph->getNodes()[0].id;
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{100.0f, 200.0f}));
 
     manager->undo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 0);
+    EXPECT_EQ(graph->getNodes().size(), 0u);
 
     manager->redo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    ASSERT_NE(graph->getNode(nodeId), nullptr);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{100.0f, 200.0f}));
 }
 
-TEST_F(HeadlessUndoRedoTest, RemoveNodeCommand_WithoutEditorContext_DoesNotCrash) {
+TEST_F(HeadlessUndoRedoTest, RemoveNodeCommand_WithoutEditorContext_PreservesPosition) {
     uint64_t nodeId = graph->addNode("Mine Iron Ore", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(nodeId, Vec2{320.0f, -140.0f}));
     auto cmd = std::make_unique<RemoveNodeCommand>(nodeId);
     manager->executeCommand(std::move(cmd), *graph);
-    EXPECT_EQ(graph->getNodes().size(), 0);
+    EXPECT_EQ(graph->getNodes().size(), 0u);
 
     manager->undo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    ASSERT_NE(graph->getNode(nodeId), nullptr);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{320.0f, -140.0f}));
 }
 
-TEST_F(HeadlessUndoRedoTest, MoveNodeCommand_WithoutEditorContext_DoesNotCrash) {
+TEST_F(HeadlessUndoRedoTest, MoveNodeCommand_WithoutEditorContext_UpdatesAndRestoresPosition) {
     uint64_t nodeId = graph->addNode("Mine Iron Ore", "mine_ore");
-    auto cmd = std::make_unique<MoveNodeCommand>(nodeId, ImVec2(0.0f, 0.0f), ImVec2(100.0f, 200.0f));
+    ASSERT_TRUE(graph->setNodePosition(nodeId, Vec2{10.0f, 20.0f}));
+
+    auto cmd = std::make_unique<MoveNodeCommand>(nodeId, Vec2{10.0f, 20.0f}, Vec2{110.0f, 220.0f});
     manager->executeCommand(std::move(cmd), *graph);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{110.0f, 220.0f}));
+
     manager->undo(*graph);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{10.0f, 20.0f}));
+
     manager->redo(*graph);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{110.0f, 220.0f}));
 }
 
-TEST_F(HeadlessUndoRedoTest, PasteCommand_WithoutEditorContext_DoesNotCrash) {
+TEST_F(HeadlessUndoRedoTest, PasteCommand_WithoutEditorContext_CentersAroundAnchorAndUndoes) {
     CopyBuffer buffer;
-    Node n;
-    n.id = 100;
-    n.name = "Mine Iron Ore";
-    n.selected_recipe_key = "mine_ore";
-    buffer.nodes[100] = n;
-    buffer.nodePositions[100] = ImVec2(50.0f, 50.0f);
+    Node n1;
+    n1.id = 100;
+    n1.name = "Mine Iron Ore 1";
+    n1.selected_recipe_key = "mine_ore";
+    n1.position = Vec2{0.0f, 0.0f};
+    buffer.nodes[100] = n1;
 
-    auto cmd = std::make_unique<PasteCommand>(buffer, false);
+    Node n2;
+    n2.id = 101;
+    n2.name = "Mine Iron Ore 2";
+    n2.selected_recipe_key = "mine_ore";
+    n2.position = Vec2{200.0f, 100.0f};
+    buffer.nodes[101] = n2;
+
+    // Original center = (100, 50); anchor = (500, 300) -> offset = (+400, +250)
+    // Expected pasted positions: (400, 250) and (600, 350)
+    auto cmd = std::make_unique<PasteCommand>(buffer, false, Vec2{500.0f, 300.0f});
     manager->executeCommand(std::move(cmd), *graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 2u);
+
+    auto findPosByName = [&](const std::string& name) -> Vec2 {
+        for (const auto& n : graph->getNodes()) {
+            if (n.name == name) return n.position;
+        }
+        return Vec2{-9999.0f, -9999.0f};
+    };
+    EXPECT_EQ(findPosByName("Mine Iron Ore 1"), (Vec2{400.0f, 250.0f}));
+    EXPECT_EQ(findPosByName("Mine Iron Ore 2"), (Vec2{600.0f, 350.0f}));
 
     manager->undo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 0);
+    EXPECT_EQ(graph->getNodes().size(), 0u);
 
     manager->redo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 2u);
+    EXPECT_EQ(findPosByName("Mine Iron Ore 1"), (Vec2{400.0f, 250.0f}));
+    EXPECT_EQ(findPosByName("Mine Iron Ore 2"), (Vec2{600.0f, 350.0f}));
 }
 
 TEST_F(ConcreteCommandsTest, SetPortConstraintModeCommand_UndoRedo) {
@@ -1026,8 +1060,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_PreservesPortConstraintAndMode_UndoRed
     graph->setPortConstraint(outPortId, 30.0, ConstraintMode::LIMIT);
 
     CopyBuffer buffer;
+    origNode->position = Vec2{10.0f, 20.0f};
     buffer.nodes[n1] = *origNode;
-    buffer.nodePositions[n1] = ImVec2(10.0f, 20.0f);
     buffer.ports[inPortId] = *graph->getPort(inPortId);
     buffer.ports[outPortId] = *graph->getPort(outPortId);
 

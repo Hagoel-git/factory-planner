@@ -2,6 +2,11 @@
 
 This document holds the user-facing changelog that is also used in release notes.
 
+## Unreleased
+
+### Changed
+- **Project format v2:** Bumped `.fpp` `format_version` from `1` to `2` to store node positions directly on graph nodes and camera scroll/zoom as clean JSON (replacing legacy `editor_settings`); older v1 `.fpp` files are now rejected with a version error.
+
 ## v0.12.1-alpha 2026-Nov-30
 
 ### Fixed

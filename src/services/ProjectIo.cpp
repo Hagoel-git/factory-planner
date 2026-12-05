@@ -1,4 +1,5 @@
 #include "ProjectIo.h"
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <absl/log/log.h>
@@ -7,7 +8,6 @@
 
 #include "NotificationManager.h"
 #include "common/FilesystemUtils.h"
-#include "common/IdUtils.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
@@ -93,36 +93,30 @@ bool validateProjectFormatVersion(const json& projectData, const std::filesystem
 } // namespace
 
 bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGraph &factoryGraph, ax::NodeEditor::EditorContext *context) {
+    ed::EditorContext* prevEditor = ed::GetCurrentEditor();
     try {
         json projectData;
         projectData["format_version"] = kFormatVersion;
 
-        // Serialize editor settings only if context is valid
+        // Serialize camera view state directly via nlohmann::json
+        ImVec2 scroll(0.0f, 0.0f);
+        float zoom = 1.0f;
         if (context != nullptr) {
             ed::SetCurrentEditor(context);
-            std::string editorSettings = ed::SerializeSettingsToString();
-            ed::SetCurrentEditor(nullptr);
-
-            // Parse editor settings as JSON (with error handling)
-            if (!editorSettings.empty()) {
-                try {
-                    projectData["editor_settings"] = json::parse(editorSettings);
-                } catch (const json::parse_error& e) {
-                    LOG(ERROR) << "Failed to parse editor settings: " << e.what();
-                    // Continue without editor settings rather than failing completely
-                    NotificationManager::instance().addNotification(
-                        "Warning Saving Project",
-                        "Failed to parse editor settings, saving project without them.",
-                        NotificationType::Warning);
-                    projectData["editor_settings"] = json::object();
-                }
-            } else {
-                projectData["editor_settings"] = json::object();
+            ed::GetViewState(&scroll, &zoom);
+            ed::SetCurrentEditor(prevEditor);
+            if (!std::isfinite(scroll.x) || !std::isfinite(scroll.y)) {
+                scroll = ImVec2(0.0f, 0.0f);
             }
-            VLOG(2) << "Editor settings serialized.";
-        } else {
-            projectData["editor_settings"] = json::object();
+            if (!std::isfinite(zoom) || zoom <= 0.0f) {
+                zoom = 1.0f;
+            }
+            VLOG(2) << "Camera view state serialized.";
         }
+        projectData["camera"] = {
+            {"scroll", json::array({scroll.x, scroll.y})},
+            {"zoom", zoom}
+        };
 
         // Serialize graph data
         projectData["graph_data"] = factoryGraph.serialize();
@@ -203,7 +197,7 @@ bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGrap
             "Error Saving Project",
             "An error occurred while saving the project: " + std::string(e.what()),
             NotificationType::Error);
-        ed::SetCurrentEditor(nullptr);
+        ed::SetCurrentEditor(prevEditor);
         return false;
     }
 }
@@ -346,78 +340,28 @@ bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &fac
         }
         VLOG(2) << "Graph data deserialized successfully.";
 
-        // Load editor settings
-        if (projectData.contains("editor_settings") && ed::GetCurrentEditor() != nullptr) {
-            try {
-                std::string editorSettings = projectData["editor_settings"].dump();
-                ed::ApplySettingsFromString(editorSettings);
-
-                // Apply node positions
-                const auto &editorJson = projectData["editor_settings"];
-                if (editorJson.contains("nodes") && editorJson["nodes"].is_object()) {
-                    const auto &nodesJson = editorJson["nodes"];
-
-                    for (auto it = nodesJson.begin(); it != nodesJson.end(); ++it) {
-                        try {
-                            const std::string& key = it.key();
-                            const auto &nodeVal = it.value();
-
-                            // Extract numeric portion after ':' if present
-                            size_t sep = key.find(':');
-                            std::string idStr = (sep == std::string::npos) ? key : key.substr(sep + 1);
-
-                            // Parse number safely
-                            char* endPtr;
-                            errno = 0;
-                            unsigned long long rawId = strtoull(idStr.c_str(), &endPtr, 10);
-
-                            // Check for parsing errors
-                            if (errno != 0 || *endPtr != '\0' || rawId == 0) {
-                                LOG(WARNING) << "Invalid node ID in editor settings: " << key;
-                                continue; // Skip invalid node ID
-                            }
-
-                            // Convert saved id -> engine id
-                            ed::NodeId savedEdNodeId(rawId);
-                            uint64_t engineNodeId = IdUtils::fromNodeId(savedEdNodeId);
-
-                            // Verify this node actually exists in our graph
-                            if (!factoryGraph.getNode(engineNodeId)) {
-                                LOG(WARNING) << "Node ID " << engineNodeId << " from editor settings does not exist in the graph.";
-                                continue; // Skip nodes that don't exist in the graph
-                            }
-
-                            // Read and apply location
-                            if (nodeVal.contains("location") && nodeVal["location"].is_object()) {
-                                const auto& location = nodeVal["location"];
-
-                                if (location.contains("x") && location.contains("y") &&
-                                    location["x"].is_number() && location["y"].is_number()) {
-
-                                    auto x = location.value("x", 0.0f);
-                                    auto y = location.value("y", 0.0f);
-
-                                    ed::NodeId editorNodeId = IdUtils::toNodeId(engineNodeId);
-                                    ed::SetNodePosition(editorNodeId, ImVec2(x, y));
-                                }
-                            }
-                        } catch (const std::exception& e) {
-                            // Continue processing other nodes even if one fails
-                            LOG(WARNING) << "Error processing node position: " << e.what();
-                            continue;
-                        }
-                    }
+        // Apply camera view state if present and an editor context is active
+        if (projectData.contains("camera") && projectData["camera"].is_object() && ed::GetCurrentEditor() != nullptr) {
+            const auto& camJson = projectData["camera"];
+            ImVec2 scroll(0.0f, 0.0f);
+            float zoom = 1.0f;
+            if (camJson.contains("scroll") && camJson["scroll"].is_array() && camJson["scroll"].size() >= 2 &&
+                camJson["scroll"][0].is_number() && camJson["scroll"][1].is_number()) {
+                const float sx = camJson["scroll"][0].get<float>();
+                const float sy = camJson["scroll"][1].get<float>();
+                if (std::isfinite(sx) && std::isfinite(sy)) {
+                    scroll = ImVec2(sx, sy);
                 }
-            } catch (const std::exception& e) {
-                LOG(ERROR) << "Failed to apply editor settings: " << e.what();
-                NotificationManager::instance().addNotification(
-                    "Warning Loading Project",
-                    "Failed to apply editor settings, loaded project without them.",
-                    NotificationType::Warning);
-                // Don't fail the entire load just because editor settings failed
             }
+            if (camJson.contains("zoom") && camJson["zoom"].is_number()) {
+                const float z = camJson["zoom"].get<float>();
+                if (std::isfinite(z) && z > 0.0f) {
+                    zoom = z;
+                }
+            }
+            ed::SetViewState(scroll, zoom);
+            VLOG(2) << "Camera view state applied successfully.";
         }
-        VLOG(2) << "Editor settings applied successfully.";
         return true;
 
     } catch (const std::exception& e) {

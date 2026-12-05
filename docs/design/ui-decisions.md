@@ -761,15 +761,15 @@ flowchart TD
 | Task | Branch | Recommended Model | Covered IDs | Depends On | Primary Acceptance Criteria |
 |---|---|---|---|---|---|
 | **6.1** | `refactor/ne-prune` | **Hydrogen (High)** | `REM-4`, `REM-5`, `REM-7`, `REM-8` *(grid)* | — | Groups/`SizeAction`/`HintBuilder`, `ShortcutAction`, `examples/`, `docs/`, nested deps removed; `stb_image.h` moved to `external/stb/`; grid loop skipped when off; `Space`/`Ctrl+D` unswallowed |
-| **6.2** | `feat/ne-owned-state` | **Opus** or **Neon (High)** | `REV-6`, `REM-6`, `D-UI-14` *(core)* | 6.1 | `Node::position` & `Node::size` + headless `computeNodeLayout()`, `imgui-node-editor` keeps zero node state, `.fpp` v2 (camera JSON), `crude_json` & `NodeSettings` deleted, headless undo/paste tests, $O(1)$ `FindNode()`, `ed::ResetTransientState()` |
-| **6.3** | `feat/gamedata-v4-ui-core` | **Orchestrator (Neon)** | `ADD-3` *(§1–§4)* | — (after 6.2) | Provisional `icon_param`/`icon_badge`/`badge_color`, `IconRef::fallback_id`, `gamedata_tool` `optional = true` variants, `resource_kinds.color`, `node_view`, `recipe_picker`, `ExprContext::RecipePickerFilter`, `V-UI-1..4` |
-| **6.4** | `feat/recipe-picker-ux` | **Orchestrator (Neon)** | `REV-4` | 6.1, 6.3 | Multi-token + field search (`< 5 ms` target on 50k), vertical machine rail, lazy-cached filters/sorts, visible-row `row_meta`, Per-Craft rich rows, keyboard flow, `Space` trigger, `ChangeRecipeCommand` wired |
-| **6.5** | `feat/math-inputs-machine-constraints` | **Orchestrator (Neon)** | `ADD-4`, `ADD-5`, `D-UI-2`, `D-UI-8`, `D-UI-9` | 6.2 | `JetBrainsMono` Regular/Italic + `FontRegistry`, `evalUserMathExpr`, **formula as single source of truth** in `.fpp` v2 & Undo, `MathInput`/`MathScalarWidget` (rate-unit safety, 1-command drag scrub), LP Machine Constraints + plain on/off Node Mute (`M`, mute==delete test) + `docs/solver.md` |
-| **6.6** | `feat/workbench-shell` | **Orchestrator (Neon)** | `REM-1`, `REM-2`, `REV-1`, `REV-2`, `REV-9`, `ADD-1`, `ADD-2` | 6.2, 6.4, 6.5 | `ThemePalette` Dark+/Light+, HiDPI content scale, dockable panels (Inspector single + bulk edit, Globals, Problems, Explorer, Totals shell), generation-cached panel state, Active-Project vs. Canvas-Only shortcuts, Status Bar (project `|` view split, vector glyphs), Breadcrumb slot, `Ctrl+/` shortcuts modal |
-| **6.7** | `feat/scoped-totals-panels` | **Orchestrator (Neon)** | `ADD-3` *(§5)*, `REV-3` | 6.3, 6.6 | Provisional `totals_sections`/`panels` (`###pack_panel:<game>:<id>`) + `ExprContext::PanelNodeFilter` + `V-UI-5`, generation-cached Scoped Totals (`Project`/`Subgraph` slot/`Selection`), Resource I/O Balance, `group_breakdown` (`count_rounding`, cached hover summaries) |
-| **6.8** | `feat/ne-waypoints-labels` | **Orchestrator (Neon)** | `ADD-7`, `ADD-8` | 6.2, 6.6 | `Connection::waypoints` in `.fpp` v2 (insert/drag/delete/undo/co-translate), `Bezier`/`Straight`/`Right-Angle` pure geometry & hit-testing, Connection Flow Labels on `c_LinkChannel_Labels` (`< 0.45` zoom LOD, `< 24 px` cutoff, fan-out + parallel-wire stagger) |
-| **6.9** | `feat/node-visuals` | **Orchestrator (Neon)** | `REM-3`, `REV-5`, `ADD-6`, `D-UI-14` *(final)* | 6.3, 6.7, 6.8 | Strip internal pin rates (wires already labeled in 6.8!), lock card geometry to `computeNodeLayout()` + `kOutsideLabelGutter`, floating outside rates (`+160 px` quadtree pad), `node_view` + Density, `icon_param` + badges, colorblind & opaque-safe sockets/accents, vector `T`/`L`/`P` glyphs, Compatible-Pin Dimming |
-| **6.10** | `feat/ne-flow-lod` | **Orchestrator (Neon)** | `REV-7`, `REV-8`, `REM-8` *(snap)* | 6.8, 6.9 | Configurable snapping (OFF default; `Alt` tap-toggle default, optional hold-invert in Settings), 4-part `showFlow` fix + link AABB culling + flow LOD, deterministic structural perf tests + 1k-node/2k-link benchmark |
+| **6.2** | `refactor/ne-prune` | **Opus** or **Neon (High)** | `REV-6`, `REM-6`, `D-UI-14` *(core)* | 6.1 | `Node::position` & `Node::size` + headless `computeNodeLayout()`, `imgui-node-editor` keeps zero node state, `.fpp` v2 (camera JSON), `crude_json` & `NodeSettings` deleted, headless undo/paste tests, $O(1)$ `FindNode()`, `ed::ResetTransientState()` |
+| **6.3** | `feat/recipe-picker-and-math` | **Orchestrator (Neon)** | `ADD-3` *(§1–§4)* | — (after 6.2) | Provisional `icon_param`/`icon_badge`/`badge_color`, `IconRef::fallback_id`, `gamedata_tool` `optional = true` variants, `resource_kinds.color`, `node_view`, `recipe_picker`, `ExprContext::RecipePickerFilter`, `V-UI-1..4` |
+| **6.4** | `feat/recipe-picker-and-math` | **Orchestrator (Neon)** | `REV-4` | 6.1, 6.3 | Multi-token + field search (`< 5 ms` target on 50k), vertical machine rail, lazy-cached filters/sorts, visible-row `row_meta`, Per-Craft rich rows, keyboard flow, `Space` trigger, `ChangeRecipeCommand` wired |
+| **6.5** | `feat/recipe-picker-and-math` | **Orchestrator (Neon)** | `ADD-4`, `ADD-5`, `D-UI-2`, `D-UI-8`, `D-UI-9` | 6.2 | `JetBrainsMono` Regular/Italic + `FontRegistry`, `evalUserMathExpr`, **formula as single source of truth** in `.fpp` v2 & Undo, `MathInput`/`MathScalarWidget` (rate-unit safety, 1-command drag scrub), LP Machine Constraints + plain on/off Node Mute (`M`, mute==delete test) + `docs/solver.md` |
+| **6.6** | `feat/workbench-ui` | **Orchestrator (Neon)** | `REM-1`, `REM-2`, `REV-1`, `REV-2`, `REV-9`, `ADD-1`, `ADD-2` | 6.2, 6.4, 6.5 | `ThemePalette` Dark+/Light+, HiDPI content scale, dockable panels (Inspector single + bulk edit, Globals, Problems, Explorer, Totals shell), generation-cached panel state, Active-Project vs. Canvas-Only shortcuts, Status Bar (project `|` view split, vector glyphs), Breadcrumb slot, `Ctrl+/` shortcuts modal |
+| **6.7** | `feat/workbench-ui` | **Orchestrator (Neon)** | `ADD-3` *(§5)*, `REV-3` | 6.3, 6.6 | Provisional `totals_sections`/`panels` (`###pack_panel:<game>:<id>`) + `ExprContext::PanelNodeFilter` + `V-UI-5`, generation-cached Scoped Totals (`Project`/`Subgraph` slot/`Selection`), Resource I/O Balance, `group_breakdown` (`count_rounding`, cached hover summaries) |
+| **6.8** | `feat/canvas-visuals-and-perf` | **Orchestrator (Neon)** | `ADD-7`, `ADD-8` | 6.2, 6.6 | `Connection::waypoints` in `.fpp` v2 (insert/drag/delete/undo/co-translate), `Bezier`/`Straight`/`Right-Angle` pure geometry & hit-testing, Connection Flow Labels on `c_LinkChannel_Labels` (`< 0.45` zoom LOD, `< 24 px` cutoff, fan-out + parallel-wire stagger) |
+| **6.9** | `feat/canvas-visuals-and-perf` | **Orchestrator (Neon)** | `REM-3`, `REV-5`, `ADD-6`, `D-UI-14` *(final)* | 6.3, 6.7, 6.8 | Strip internal pin rates (wires already labeled in 6.8!), lock card geometry to `computeNodeLayout()` + `kOutsideLabelGutter`, floating outside rates (`+160 px` quadtree pad), `node_view` + Density, `icon_param` + badges, colorblind & opaque-safe sockets/accents, vector `T`/`L`/`P` glyphs, Compatible-Pin Dimming |
+| **6.10** | `feat/canvas-visuals-and-perf` | **Orchestrator (Neon)** | `REV-7`, `REV-8`, `REM-8` *(snap)* | 6.8, 6.9 | Configurable snapping (OFF default; `Alt` tap-toggle default, optional hold-invert in Settings), 4-part `showFlow` fix + link AABB culling + flow LOD, deterministic structural perf tests + 1k-node/2k-link benchmark |
 | **Next** | `design/subgraphs` → `feat/subgraphs` | **Neon (XHigh)** design → **Orchestrator (Neon)** impl | `ADD-9` | 6.10 | Dedicated `docs/design/subgraphs.md`, solver-transparent `Subgraph` membership on flat `FactoryGraph` (`SUBGRAPH_ID_OFFSET`), derived proxy pins & boundary stubs, `ResetTransientState()` step-in + Breadcrumbs, `Ctrl+G` Group/Ungroup + solver-invariance test, Explorer tree, `Current Subgraph` Totals |
 
 ---
@@ -784,7 +784,7 @@ flowchart TD
   - Relocate `stb_image.h` (with license header intact) to `external/stb/stb_image.h`, update `src/common/TextureUtils.cpp:6`, delete `external/imgui-node-editor/{examples,docs,.github,misc,external}`, and clean `CMakeLists.txt` as needed; report net line-count reduction (`git diff --stat`).
 - **Tests:** Full clean build (zero new warnings) and 100% `ctest` pass; verify `Space` and `Ctrl+D` are no longer captured inside `ed::End()`.
 
-#### Task 6.2 — App-Owned Node State, Deterministic Layout Skeleton, `.fpp` v2 & `crude_json` Removal (`feat/ne-owned-state`)
+#### Task 6.2 — App-Owned Node State, Deterministic Layout Skeleton, `.fpp` v2 & `crude_json` Removal (`refactor/ne-prune`)
 - **Model:** Opus or Neon (High) · **Covers:** `REV-6`, `REM-6`, `D-UI-14` *(core)*
 - **Scope:**
   - Add GUI-free `Vec2 position, size` to `src/core/graph/Node.h` and introduce the headless `NodeLayout computeNodeLayout(const Node&, const GamePackage&, Density)` helper (`D-UI-14`, including `kOutsideLabelGutter`; finalized for the 3-column card in Task 6.9). Serialize `pos: [x, y]` in `FactoryGraph::serialize()` (**never** serialize `Node::size`).
@@ -794,7 +794,7 @@ flowchart TD
 - **Tests:** Headless tests in `tests/test_undo_redo_system.cpp` and `tests/test_golden.cpp` verifying `MoveNodeCommand`, `AddNodeCommand`, `PasteCommand`, `computeNodeLayout()`, and `.fpp` v2 position round-trip without any GLFW/ImGui context; verify v1 `.fpp` files fail with a clear version error; verify `ResetTransientState()`.
 - **Manual checks:** Drag single & multi-selected nodes, undo/redo moves, copy/paste across tabs, save/reopen verifying exact node positions & camera framing without spurious dirty flags.
 
-#### Task 6.3 — GameData v4 UI Core Extensions (`feat/gamedata-v4-ui-core`)
+#### Task 6.3 — GameData v4 UI Core Extensions (`feat/recipe-picker-and-math`)
 - **Model:** Orchestrator (Neon) · **Covers:** `ADD-3` *(§1–§4, provisional schema)*
 - **Scope:**
   - Extend `src/core/data/GameDataV4.h`, `GameDataLoader.cpp`, `NodeEvaluator.cpp`, and `src/core/expr/ExprEnv.h` with `icon_param`, `icon_badge`, `OptionDef::badge_color`/`badge_label`, `ResourceKindDef::color`, `Profile::node_view`, `GamePackage::recipe_picker`, and `ExprContext::RecipePickerFilter` (ensuring clean built-in defaults whenever a pack omits any UI block).
@@ -803,7 +803,7 @@ flowchart TD
   - Document new keys in `docs/gamedata-v4.md` (embedded via `gamedata_tool guide`).
 - **Tests:** Headless unit tests in `tests/test_gamedata_v4.cpp`, `tests/test_gamedata_tool.cpp`, `tests/test_gamedata_icons.cpp`, and `tests/test_lazy_icons.cpp` covering every new field, `V-UI-1..4`, `IconRef::fallback_id` precedence (primary variant → primary base → cross-pack), and `gamedata_tool` variant preservation; verify 50k load time stays unaffected.
 
-#### Task 6.4 — GTNH-Grade Flexible Recipe Picker (`feat/recipe-picker-ux`)
+#### Task 6.4 — GTNH-Grade Flexible Recipe Picker (`feat/recipe-picker-and-math`)
 - **Model:** Orchestrator (Neon) · **Covers:** `REV-4`
 - **Scope:**
   - Upgrade `src/core/data/RecipeSearchIndex.{h,cpp}`: multi-token AND search, explicit field prefixes (`in:`, `out:`, `m:`, `cat:`, `setup:`), precomputed machine/category posting lists, lazy-cached `recipe_picker` filters/sorts/custom tabs (with `recipe.attrs` fast-path), and visible-row-only `row_meta` evaluation inside `ImGuiListClipper`.
@@ -812,7 +812,7 @@ flowchart TD
 - **Tests:** Headless tests verifying multi-token & field-prefixed search, machine tab counts, lazy-cached filters/sorts, `ChangeRecipeCommand` integration, 0 `row_meta` evaluations at index-build time, and non-flaky benchmark logging on the synthetic 50k package (§7.3).
 - **Manual checks:** Verify 150-machine rail scrolling, 0-match hiding, keyboard-only placement, `Space` popup, pin-drag auto-filter, and in-place recipe swap preserving matching wires.
 
-#### Task 6.5 — Inline Math Expressions (Formula Source of Truth), Machine Constraints & Node Mute (`feat/math-inputs-machine-constraints`)
+#### Task 6.5 — Inline Math Expressions (Formula Source of Truth), Machine Constraints & Node Mute (`feat/recipe-picker-and-math`)
 - **Model:** Orchestrator (Neon) · **Covers:** `ADD-4`, `ADD-5`, `D-UI-2`, `D-UI-8`, `D-UI-9`
 - **Scope:**
   - Bundle `JetBrainsMono-Regular.ttf` + `JetBrainsMono-Italic.ttf` (with OFL license) under `data/assets/fonts/mono/` and add `FontRegistry` helpers (`uiFont`, `mathFont`, `mathItalicFont`).
@@ -823,7 +823,7 @@ flowchart TD
 - **Tests:** Headless tests for `evalUserMathExpr` (precedence, functions, SI units, decimal-comma hint, invalid-on-load preservation), formula-only `.fpp` v2 round-trip & undo/redo symmetry, `constraint_expr_unit` conversion, `FactorySolver` machine-count `AUTO`/`LIMIT`/`TARGET`/`PUSH` + $\sigma_K$ conditioning + Rule 3 excess shedding, and the **mute invariant test** (muting node `n` produces the exact same solved state as deleting `n`).
 - **Manual checks:** Type `144*16` in pin constraint / machine count / `Drag` clock speed → observe italic font + live preview → press `Enter` → switch `/min` → `/s` and re-edit to verify explicit `/60` safety; press `M` on selected nodes to verify on/off toggling without losing wires.
 
-#### Task 6.6 — Clean VS Code Workbench Shell, Theme, HiDPI, Inspector, Problems & Explorer (`feat/workbench-shell`)
+#### Task 6.6 — Clean VS Code Workbench Shell, Theme, HiDPI, Inspector, Problems & Explorer (`feat/workbench-ui`)
 - **Model:** Orchestrator (Neon) · **Covers:** `REM-1`, `REM-2`, `REV-1`, `REV-2`, `REV-9`, `ADD-1`, `ADD-2`
 - **Scope:**
   - Centralize VS Code Dark+/Light+ tokens in `ThemePalette` (`Theme.h`), wire HiDPI monitor content scaling (`glfwGetWindowContentScale` + callback, §7.2), switch default UI font to `NotoSans-Regular.ttf`, render numbers in `mathFont()`, and draw all UI/status symbols as `ImDrawList` vector glyphs (zero Unicode dingbats).
@@ -833,7 +833,7 @@ flowchart TD
 - **Tests:** Headless tests for bulk-edit `CompositeCommand` undo/redo and pure `collectProblems()` helper; update `tests/test_application.cpp` for dockable shell lifecycle and active-project shortcut dispatch while panels are focused.
 - **Manual checks:** Dock/undock panels, reset layout, test Dark & Light themes + HiDPI scale, edit a parameter in Inspector and immediately hit `Ctrl+Z` / `Ctrl+S`, verify multi-selection bulk parameter edit, press `Ctrl+/` for shortcuts, click Problems/Explorer rows to verify camera jump.
 
-#### Task 6.7 — Scoped Totals, Resource I/O Balance & GameData Custom Panels (`feat/scoped-totals-panels`)
+#### Task 6.7 — Scoped Totals, Resource I/O Balance & GameData Custom Panels (`feat/workbench-ui`)
 - **Model:** Orchestrator (Neon) · **Covers:** `ADD-3` *(§5, provisional schema)*, `REV-3`
 - **Scope:**
   - Extend `GameDataV4.h`, `GameDataLoader.cpp`, and `ExprEnv.h` with `totals_sections`, `panels[]`, `ExprContext::PanelNodeFilter` (cross-profile safe `param.*` returning unset/`null` when absent from a node's profile), and `V-UI-5`. Update `docs/gamedata-v4.md`.
@@ -846,7 +846,7 @@ flowchart TD
 - **Tests:** Headless tests for `PanelNodeFilter` cross-profile safety, `V-UI-5`, `computeScopedTotals()` Resource I/O Balance, `group_breakdown` (`sum_ceil` vs `ceil_sum`, multi-key `[machine.id, param.voltage_tier]`, group hover metric totals), cache-hit non-recomputation when `(solveGen, selectionGen)` is unchanged, and scope switching (`Project` vs `Selection`).
 - **Manual checks:** Verify `group_by: [machine, voltage_tier]` breakdown + hover tooltip + click-to-select, verify Selection Totals stays 60 fps when selecting 500 nodes, toggle standalone pack custom panel in `View`.
 
-#### Task 6.8 — Link Waypoints, Render Styles & Connection Flow Labels (`feat/ne-waypoints-labels`)
+#### Task 6.8 — Link Waypoints, Render Styles & Connection Flow Labels (`feat/canvas-visuals-and-perf`)
 - **Model:** Orchestrator (Neon) · **Covers:** `ADD-7`, `ADD-8`
 - **Scope:**
   - Add `std::vector<Vec2> waypoints` to `src/core/graph/Connection.h`, serialize in `.fpp` v2, copy/offset in `CopyBuffer`/`PasteCommand`, and add undoable `Add`/`Move`/`Remove`/`ClearWaypointCommand` + co-translation when dragging both endpoint nodes together.
@@ -856,7 +856,7 @@ flowchart TD
 - **Tests:** Headless unit tests for waypoint serialization, undo/redo commands, co-translation, and pure geometry helpers (multi-segment Bezier/Straight/RightAngle bounds, fan-out & parallel-wire stagger anchors, and point/rect hit-testing).
 - **Manual checks:** Insert, drag, undo/redo, and delete waypoints across all 3 link styles; verify flow labels stay legible on crossings, fan-out splitters, parallel wires, and tight `35–45 px` gaps, and disappear smoothly when zooming out.
 
-#### Task 6.9 — Node Card Redesign, Deterministic `computeNodeLayout`, Opaque-Safe Pins & Compatible-Pin Dimming (`feat/node-visuals`)
+#### Task 6.9 — Node Card Redesign, Deterministic `computeNodeLayout`, Opaque-Safe Pins & Compatible-Pin Dimming (`feat/canvas-visuals-and-perf`)
 - **Model:** Orchestrator (Neon) · **Covers:** `REM-3`, `REV-5`, `ADD-6`, `D-UI-14` *(final)*
 - **Scope:**
   - *(Note: Connection Flow Labels are already live from 6.8 and `Node::position` is already app-owned from 6.2 — zero blind `dev` window and zero layout rework!)*
@@ -867,7 +867,7 @@ flowchart TD
 - **Tests:** Headless unit tests for `node_view` evaluation, `computeNodeLayout()` exact sizes & `kOutsideLabelGutter` across density modes, `resolvePinVisualState()`, and compatible-pin predicate logic.
 - **Manual checks:** Verify GTNH opaque icons (all pin states clearly distinguishable by both shape and color) and 12–16 pin Distillation Tower / Assembly Line vertical stacking without overlap; switch `voltage_tier` to confirm instant icon/badge update; verify changing targets never resizes node width; drag an `Oxygen` wire and confirm all non-`Oxygen` pins dim immediately; zoom out `< 0.45` to verify outside & wire labels hide cleanly together.
 
-#### Task 6.10 — Configurable Snapping (`Alt` Toggle), Viewport Link Culling & `showFlow` LOD (`feat/ne-flow-lod`)
+#### Task 6.10 — Configurable Snapping (`Alt` Toggle), Viewport Link Culling & `showFlow` LOD (`feat/canvas-visuals-and-perf`)
 - **Model:** Orchestrator (Neon) · **Covers:** `REV-7`, `REV-8`, `REM-8` *(snapping)*
 - **Scope:**
   - Add `snapToGrid` (default `false`), `gridSnapSize` (default `16.0f`), and `snapModifierMode` (default `SnapModifierMode::TapToggle`, optional `HoldInvert`) to `AppSettings`, Settings UI, Status Bar, and `ed::Config`; replace hardcoded pin-pivot snapping in `DragAction` with clean top-left/waypoint grid snap driven by pure `shouldSnap` / clean-tap `Alt` detection (ignoring `Alt+Click` and `Alt+Drag` chords).

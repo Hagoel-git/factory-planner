@@ -11,13 +11,12 @@
 //------------------------------------------------------------------------------
 # include "imgui_node_editor_internal.h"
 # include <cstdio> // snprintf
+# include <cmath>
 # include <string>
-# include <fstream>
 # include <bitset>
 # include <climits>
 # include <algorithm>
 # include <sstream>
-# include <streambuf>
 # include <type_traits>
 
 // https://stackoverflow.com/a/8597498
@@ -880,6 +879,7 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
     , m_ShortcutsEnabled(true)
     , m_Style()
     , m_Nodes()
+    , m_NodeMap()
     , m_Pins()
     , m_Links()
     , m_SelectionId(1)
@@ -905,7 +905,6 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
     , m_BackgroundClickButtonIndex(-1)
     , m_BackgroundDoubleClickButtonIndex(-1)
     , m_IsInitialized(false)
-    , m_Settings()
     , m_DrawList(nullptr)
     , m_ExternalChannel(0)
 {
@@ -913,9 +912,7 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
 
 ed::EditorContext::~EditorContext()
 {
-    if (m_IsInitialized)
-        SaveSettings();
-
+    m_NodeMap.clear();
     for (auto link  : m_Links)  delete link.m_Object;
     for (auto pin   : m_Pins)   delete pin.m_Object;
     for (auto node  : m_Nodes)  delete node.m_Object;
@@ -928,6 +925,8 @@ void ed::EditorContext::Begin(const char* id, const ImVec2& size)
     m_EditorActiveId = ImGui::GetID(id);
     ImGui::PushID(id);
 
+    m_DragAction.ClearFrameDragState();
+
     auto availableContentSize = ImGui::GetContentRegionAvail();
     ImVec2 canvasSize = ImFloor(size);
     if (canvasSize.x <= 0.0f)
@@ -937,16 +936,32 @@ void ed::EditorContext::Begin(const char* id, const ImVec2& size)
 
     if (!m_IsInitialized)
     {
-        // Cycle canvas, so it has a chance to initialize its size before settings are loaded
+        // Cycle canvas so it initializes its widget rect before applying view state
         if (m_Canvas.Begin(id, canvasSize))
             m_Canvas.End();
 
-        LoadSettings();
+        m_Canvas.SetView(m_NavigateAction.GetView());
+        m_NavigateAction.m_VisibleRect = m_NavigateAction.GetViewRect();
         m_IsInitialized = true;
     }
 
     //ImGui::LogToClipboard();
     //Log("---- begin ----");
+
+    m_Nodes.erase(std::remove_if(m_Nodes.begin(), m_Nodes.end(), [this](auto objectWrapper)
+    {
+        if (objectWrapper->m_DeleteOnNewFrame)
+        {
+            m_NodeMap.erase(objectWrapper.m_ID.Get());
+            delete objectWrapper.m_Object;
+            return true;
+        }
+        else
+        {
+            objectWrapper->Reset();
+            return false;
+        }
+    }), m_Nodes.end());
 
     static auto resetAndCollect = [](auto& objects)
     {
@@ -965,7 +980,6 @@ void ed::EditorContext::Begin(const char* id, const ImVec2& size)
         }), objects.end());
     };
 
-    resetAndCollect(m_Nodes);
     resetAndCollect(m_Pins);
     resetAndCollect(m_Links);
 
@@ -1343,20 +1357,6 @@ void ed::EditorContext::End()
 
     ImGui::PopID();
 
-    if (!m_CurrentAction && m_IsFirstFrame && !m_Settings.m_Selection.empty())
-    {
-        ClearSelection();
-        for (auto id : m_Settings.m_Selection)
-            if (auto object = FindObject(id))
-                SelectObject(object);
-    }
-
-    if (HasSelectionChanged())
-        MakeDirty(SaveReasonFlags::Selection);
-
-    if (m_Settings.m_IsDirty && !m_CurrentAction)
-        SaveSettings();
-
     m_DrawList = nullptr;
     m_IsFirstFrame = false;
 }
@@ -1387,41 +1387,6 @@ bool ed::EditorContext::DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU3
     return true;
 }
 
-void ed::EditorContext::SetNodePosition(NodeId nodeId, const ImVec2& position)
-{
-    auto node = FindNode(nodeId);
-    if (!node)
-    {
-        node = CreateNode(nodeId);
-        node->m_IsLive = false;
-    }
-
-    if (node->m_Bounds.Min != position)
-    {
-        node->m_Bounds.Translate(position - node->m_Bounds.Min);
-        ImRect_Floor(node->m_Bounds);
-        MakeDirty(NodeEditor::SaveReasonFlags::Position, node);
-    }
-}
-
-ImVec2 ed::EditorContext::GetNodePosition(NodeId nodeId)
-{
-    auto node = FindNode(nodeId);
-    if (!node)
-        return ImVec2(FLT_MAX, FLT_MAX);
-
-    return node->m_Bounds.Min;
-}
-
-ImVec2 ed::EditorContext::GetNodeSize(NodeId nodeId)
-{
-    auto node = FindNode(nodeId);
-    if (!node)
-        return ImVec2(0, 0);
-
-    return node->m_Bounds.GetSize();
-}
-
 void ed::EditorContext::SetNodeZPosition(NodeId nodeId, float z)
 {
     auto node = FindNode(nodeId);
@@ -1443,50 +1408,62 @@ float ed::EditorContext::GetNodeZPosition(NodeId nodeId)
     return node->m_ZPosition;
 }
 
-void ed::EditorContext::MarkNodeToRestoreState(Node* node)
+void ed::EditorContext::GetViewState(ImVec2* scroll, float* zoom) const
 {
-    node->m_RestoreState = true;
+    if (scroll)
+        *scroll = m_NavigateAction.m_Scroll;
+    if (zoom)
+        *zoom = m_NavigateAction.m_Zoom;
 }
 
-void ed::EditorContext::UpdateNodeState(Node* node)
+void ed::EditorContext::SetViewState(const ImVec2& scroll, float zoom)
 {
-    bool tryLoadState = node->m_RestoreState;
-
-    node->m_RestoreState = false;
-
-    auto settings = m_Settings.FindNode(node->m_ID);
-    if (!settings)
-        return;
-
-    if (!tryLoadState && settings->m_WasUsed)
-        return;
-
-    if (!settings->m_WasUsed)
-    {
-        MakeDirty(SaveReasonFlags::AddNode, node);
-        settings->m_WasUsed = true;
-    }
-
-    // Load state from config (if possible)
-    if (tryLoadState)
-    {
-        NodeSettings newSettings = *settings;
-        if (NodeSettings::Parse(m_Config.LoadNode(node->m_ID), newSettings))
-            *settings = newSettings;
-    }
-
-    node->m_Bounds.Min      = settings->m_Location;
-    node->m_Bounds.Max      = node->m_Bounds.Min + settings->m_Size;
-    ImRect_Floor(node->m_Bounds);
+    m_NavigateAction.StopNavigation();
+    m_NavigateAction.m_Scroll = (std::isfinite(scroll.x) && std::isfinite(scroll.y)) ? scroll : ImVec2(0.0f, 0.0f);
+    m_NavigateAction.m_Zoom   = (std::isfinite(zoom) && zoom > 0.0f) ? zoom : 1.0f;
+    m_Canvas.SetView(m_NavigateAction.GetView());
+    m_NavigateAction.m_VisibleRect = m_NavigateAction.GetViewRect();
 }
 
-void ed::EditorContext::RemoveSettings(Object* object)
+void ed::EditorContext::ResetTransientState()
 {
-    if (auto node = object->AsNode())
+    ClearSelection();
+    m_LastSelectedObjects.clear();
+    ++m_SelectionId;
+
+    m_HoveredNode = NodeId::Invalid;
+    m_HoveredPin = PinId::Invalid;
+    m_HoveredLink = LinkId::Invalid;
+    m_DoubleClickedNode = NodeId::Invalid;
+    m_DoubleClickedPin = PinId::Invalid;
+    m_DoubleClickedLink = LinkId::Invalid;
+    m_BackgroundClickButtonIndex = -1;
+    m_BackgroundDoubleClickButtonIndex = -1;
+    m_LastActiveLink = nullptr;
+
+    m_CurrentAction = nullptr;
+    m_NavigateAction.StopNavigation();
+    m_NavigateAction.StopMoveOverEdge();
+    m_NavigateAction.m_IsActive = false;
+    m_DragAction.Reset();
+    m_SelectAction.Reset();
+    m_ContextMenuAction.Reset();
+    m_CreateItemAction.Reset();
+    m_DeleteItemsAction.Reset();
+
+    auto liveAnimations = m_LiveAnimations;
+    for (auto* anim : liveAnimations)
     {
-        m_Settings.RemoveNode(node->m_ID);
-        MakeDirty(SaveReasonFlags::RemoveNode, node);
+        if (anim)
+            anim->Stop();
     }
+    m_LiveAnimations.clear();
+    m_LastLiveAnimations.clear();
+}
+
+int ed::EditorContext::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished) const
+{
+    return m_DragAction.QueryDraggedNodes(outNodes, maxCount, outFinished);
 }
 
 void ed::EditorContext::ClearSelection()
@@ -1766,14 +1743,7 @@ ed::Node* ed::EditorContext::CreateNode(NodeId id)
     IM_ASSERT(nullptr == FindObject(id));
     auto node = new Node(this, id);
     m_Nodes.push_back({id, node});
-    //std::sort(Nodes.begin(), Nodes.end());
-
-    auto settings = m_Settings.FindNode(id);
-    if (!settings)
-        settings = m_Settings.AddNode(id);
-
-    UpdateNodeState(node);
-
+    m_NodeMap[id.Get()] = node;
     node->m_IsLive = false;
 
     return node;
@@ -1790,37 +1760,8 @@ ed::Link* ed::EditorContext::CreateLink(LinkId id)
 }
 
 template <typename C, typename Id>
-static inline auto FindItemInLinear(C& container, Id id)
-{
-# if defined(_DEBUG)
-    auto start = container.data();
-    auto end   = container.data() + container.size();
-    for (auto it = start; it < end; ++it)
-        if ((*it).m_ID == id)
-            return it->m_Object;
-# else
-    for (auto item : container)
-        if (item.m_ID == id)
-            return item.m_Object;
-# endif
-
-   return static_cast<decltype(container[0].m_Object)>(nullptr);
-}
-
-template <typename C, typename Id>
 static inline auto FindItemIn(C& container, Id id)
 {
-//# if defined(_DEBUG)
-//    auto start = container.data();
-//    auto end   = container.data() + container.size();
-//    for (auto it = start; it < end; ++it)
-//        if ((*it)->ID == id)
-//            return *it;
-//# else
-//    for (auto item : container)
-//        if (item->ID == id)
-//            return item;
-//# endif
     auto key = typename C::value_type{ id, nullptr };
     auto first = container.cbegin();
     auto last  = container.cend();
@@ -1833,7 +1774,8 @@ static inline auto FindItemIn(C& container, Id id)
 
 ed::Node* ed::EditorContext::FindNode(NodeId id)
 {
-    return FindItemInLinear(m_Nodes, id);
+    auto it = m_NodeMap.find(id.Get());
+    return (it != m_NodeMap.end()) ? it->second : nullptr;
 }
 
 ed::Pin* ed::EditorContext::FindPin(PinId id)
@@ -1883,104 +1825,6 @@ ed::Link* ed::EditorContext::GetLink(LinkId id)
         return link;
     else
         return CreateLink(id);
-}
-
-void ed::EditorContext::LoadSettings()
-{
-    ed::Settings::Parse(m_Config.Load(), m_Settings);
-
-    if (ImRect_IsEmpty(m_Settings.m_VisibleRect))
-    {
-        m_NavigateAction.m_Scroll = m_Settings.m_ViewScroll;
-        m_NavigateAction.m_Zoom   = m_Settings.m_ViewZoom;
-    }
-    else
-    {
-        m_NavigateAction.NavigateTo(m_Settings.m_VisibleRect, NavigateAction::ZoomMode::Exact, 0.0f);
-    }
-}
-
-void ed::EditorContext::SaveSettings()
-{
-    if (!m_Config.AutoSaveEnabled) return;
-
-    m_Config.BeginSave();
-
-    for (auto& node : m_Nodes)
-    {
-        auto settings = m_Settings.FindNode(node->m_ID);
-        settings->m_Location = node->m_Bounds.Min;
-        settings->m_Size     = node->m_Bounds.GetSize();
-
-        if (!node->m_RestoreState && settings->m_IsDirty && m_Config.SaveNodeSettings)
-        {
-            if (m_Config.SaveNode(node->m_ID, settings->Serialize().dump(), settings->m_DirtyReason))
-                settings->ClearDirty();
-        }
-    }
-
-    m_Settings.m_Selection.resize(0);
-    for (auto& object : m_SelectedObjects)
-        m_Settings.m_Selection.push_back(object->ID());
-
-    m_Settings.m_ViewScroll  = m_NavigateAction.m_Scroll;
-    m_Settings.m_ViewZoom    = m_NavigateAction.m_Zoom;
-    m_Settings.m_VisibleRect = m_NavigateAction.m_VisibleRect;
-
-    if (m_Config.Save(m_Settings.Serialize(), m_Settings.m_DirtyReason))
-        m_Settings.ClearDirty();
-
-    m_Config.EndSave();
-}
-
-std::string ed::EditorContext::SerializeSettingsToString()
-{
-    // Update in-memory settings from runtime state - mirrors the SaveSettings update part,
-    // but does not call m_Config.Save or SaveNode callbacks.
-    for (auto& node : m_Nodes)
-    {
-        auto settings = m_Settings.FindNode(node->m_ID);
-        settings->m_Location = node->m_Bounds.Min;
-        settings->m_Size     = node->m_Bounds.GetSize();
-    }
-
-    m_Settings.m_Selection.resize(0);
-    for (auto& object : m_SelectedObjects)
-        m_Settings.m_Selection.push_back(object->ID());
-
-    m_Settings.m_ViewScroll  = m_NavigateAction.m_Scroll;
-    m_Settings.m_ViewZoom    = m_NavigateAction.m_Zoom;
-    m_Settings.m_VisibleRect = m_NavigateAction.m_VisibleRect;
-
-    return m_Settings.Serialize();
-}
-
-
-void ed::EditorContext::ApplySettingsFromString(const std::string& serializedSettings)
-{
-    // Parse into m_Settings and apply navigation like LoadSettings does.
-    ed::Settings::Parse(serializedSettings, m_Settings);
-
-    if (ImRect_IsEmpty(m_Settings.m_VisibleRect))
-    {
-        m_NavigateAction.m_Scroll = m_Settings.m_ViewScroll;
-        m_NavigateAction.m_Zoom   = m_Settings.m_ViewZoom;
-    }
-    else
-    {
-        m_NavigateAction.NavigateTo(m_Settings.m_VisibleRect, NavigateAction::ZoomMode::Exact, 0.0f);
-    }
-    // Note: node positions and sizes are not updated here
-}
-
-void ed::EditorContext::MakeDirty(SaveReasonFlags reason)
-{
-    m_Settings.MakeDirty(reason);
-}
-
-void ed::EditorContext::MakeDirty(SaveReasonFlags reason, Node* node)
-{
-    m_Settings.MakeDirty(reason, node);
 }
 
 ed::Link* ed::EditorContext::FindLinkAt(const ImVec2& p)
@@ -2393,274 +2237,6 @@ void ed::EditorContext::ShowMetrics(const Control& control)
 
 //------------------------------------------------------------------------------
 //
-// Node Settings
-//
-//------------------------------------------------------------------------------
-void ed::NodeSettings::ClearDirty()
-{
-    m_IsDirty     = false;
-    m_DirtyReason = SaveReasonFlags::None;
-}
-
-void ed::NodeSettings::MakeDirty(SaveReasonFlags reason)
-{
-    m_IsDirty     = true;
-    m_DirtyReason = m_DirtyReason | reason;
-}
-
-ed::json::value ed::NodeSettings::Serialize()
-{
-    json::value result;
-    result["location"]["x"] = m_Location.x;
-    result["location"]["y"] = m_Location.y;
-
-    return result;
-}
-
-bool ed::NodeSettings::Parse(const std::string& string, NodeSettings& settings)
-{
-    auto settingsValue = json::value::parse(string);
-    if (settingsValue.is_discarded())
-        return false;
-
-    return Parse(settingsValue, settings);
-}
-
-bool ed::NodeSettings::Parse(const json::value& data, NodeSettings& result)
-{
-    if (!data.is_object())
-        return false;
-
-    auto tryParseVector = [](const json::value& v, ImVec2& result) -> bool
-    {
-        if (v.is_object())
-        {
-            auto xValue = v["x"];
-            auto yValue = v["y"];
-
-            if (xValue.is_number() && yValue.is_number())
-            {
-                result.x = static_cast<float>(xValue.get<double>());
-                result.y = static_cast<float>(yValue.get<double>());
-
-                return true;
-            }
-        }
-
-        return false;
-    };
-
-    if (!tryParseVector(data["location"], result.m_Location))
-        return false;
-
-    return true;
-}
-
-
-
-
-//------------------------------------------------------------------------------
-//
-// Settings
-//
-//------------------------------------------------------------------------------
-ed::NodeSettings* ed::Settings::AddNode(NodeId id)
-{
-    m_Nodes.push_back(NodeSettings(id));
-    return &m_Nodes.back();
-}
-
-ed::NodeSettings* ed::Settings::FindNode(NodeId id)
-{
-    for (auto& settings : m_Nodes)
-        if (settings.m_ID == id)
-            return &settings;
-
-    return nullptr;
-}
-
-void ed::Settings::RemoveNode(NodeId id)
-{
-    auto node = FindNode(id);
-    if (!node)
-        return;
-
-    *node = NodeSettings(id);
-}
-
-void ed::Settings::ClearDirty(Node* node)
-{
-    if (node)
-    {
-        auto settings = FindNode(node->m_ID);
-        IM_ASSERT(settings);
-        settings->ClearDirty();
-    }
-    else
-    {
-        m_IsDirty     = false;
-        m_DirtyReason = SaveReasonFlags::None;
-
-        for (auto& knownNode : m_Nodes)
-            knownNode.ClearDirty();
-    }
-}
-
-void ed::Settings::MakeDirty(SaveReasonFlags reason, Node* node)
-{
-    m_IsDirty     = true;
-    m_DirtyReason = m_DirtyReason | reason;
-
-    if (node)
-    {
-        auto settings = FindNode(node->m_ID);
-        IM_ASSERT(settings);
-
-        settings->MakeDirty(reason);
-    }
-}
-
-std::string ed::Settings::Serialize()
-{
-    json::value result;
-
-    auto serializeObjectId = [](ObjectId id)
-    {
-        auto value = std::to_string(reinterpret_cast<uintptr_t>(id.AsPointer()));
-        switch (id.Type())
-        {
-            default:
-            case NodeEditor::Detail::ObjectType::None: return value;
-            case NodeEditor::Detail::ObjectType::Node: return "node:" + value;
-            case NodeEditor::Detail::ObjectType::Link: return "link:" + value;
-            case NodeEditor::Detail::ObjectType::Pin:  return "pin:"  + value;
-        }
-    };
-
-    auto& nodes = result["nodes"];
-    for (auto& node : m_Nodes)
-    {
-        if (node.m_WasUsed)
-            nodes[serializeObjectId(node.m_ID)] = node.Serialize();
-    }
-
-    auto& selection = result["selection"];
-    for (auto& id : m_Selection)
-        selection.push_back(serializeObjectId(id));
-
-    auto& view = result["view"];
-    view["scroll"]["x"] = m_ViewScroll.x;
-    view["scroll"]["y"] = m_ViewScroll.y;
-    view["zoom"]   = m_ViewZoom;
-    view["visible_rect"]["min"]["x"] = m_VisibleRect.Min.x;
-    view["visible_rect"]["min"]["y"] = m_VisibleRect.Min.y;
-    view["visible_rect"]["max"]["x"] = m_VisibleRect.Max.x;
-    view["visible_rect"]["max"]["y"] = m_VisibleRect.Max.y;
-
-    return result.dump();
-}
-
-bool ed::Settings::Parse(const std::string& string, Settings& settings)
-{
-    Settings result = settings;
-
-    auto settingsValue = json::value::parse(string);
-    if (settingsValue.is_discarded())
-        return false;
-
-    if (!settingsValue.is_object())
-        return false;
-
-    auto tryParseVector = [](const json::value& v, ImVec2& result) -> bool
-    {
-        if (v.is_object() && v.contains("x") && v.contains("y"))
-        {
-            auto xValue = v["x"];
-            auto yValue = v["y"];
-
-            if (xValue.is_number() && yValue.is_number())
-            {
-                result.x = static_cast<float>(xValue.get<double>());
-                result.y = static_cast<float>(yValue.get<double>());
-
-                return true;
-            }
-        }
-
-        return false;
-    };
-
-    auto deserializeObjectId = [](const std::string& str)
-    {
-        auto separator = str.find_first_of(':');
-        auto idStart   = str.c_str() + ((separator != std::string::npos) ? separator + 1 : 0);
-        auto id        = reinterpret_cast<void*>(strtoull(idStart, nullptr, 10));
-        if (str.compare(0, separator, "node") == 0)
-            return ObjectId(NodeId(id));
-        else if (str.compare(0, separator, "link") == 0)
-            return ObjectId(LinkId(id));
-        else if (str.compare(0, separator, "pin") == 0)
-            return ObjectId(PinId(id));
-        else
-            // fallback to old format
-            return ObjectId(NodeId(id)); //return ObjectId();
-    };
-
-    //auto& settingsObject = settingsValue.get<json::object>();
-
-    auto& nodesValue = settingsValue["nodes"];
-    if (nodesValue.is_object())
-    {
-        for (auto& node : nodesValue.get<json::object>())
-        {
-            auto id = deserializeObjectId(node.first.c_str()).AsNodeId();
-
-            auto nodeSettings = result.FindNode(id);
-            if (!nodeSettings)
-                nodeSettings = result.AddNode(id);
-
-            NodeSettings::Parse(node.second, *nodeSettings);
-        }
-    }
-
-    auto& selectionValue = settingsValue["selection"];
-    if (selectionValue.is_array())
-    {
-        const auto selectionArray = selectionValue.get<json::array>();
-
-        result.m_Selection.reserve(selectionArray.size());
-        result.m_Selection.resize(0);
-        for (auto& selection : selectionArray)
-        {
-            if (selection.is_string())
-                result.m_Selection.push_back(deserializeObjectId(selection.get<json::string>()));
-        }
-    }
-
-    auto& viewValue = settingsValue["view"];
-    if (viewValue.is_object())
-    {
-        auto& viewScrollValue = viewValue["scroll"];
-        auto& viewZoomValue   = viewValue["zoom"];
-
-        if (!tryParseVector(viewScrollValue, result.m_ViewScroll))
-            result.m_ViewScroll = ImVec2(0, 0);
-
-        result.m_ViewZoom = viewZoomValue.is_number() ? static_cast<float>(viewZoomValue.get<double>()) : 1.0f;
-
-        if (!viewValue.contains("visible_rect") || !tryParseVector(viewValue["visible_rect"]["min"], result.m_VisibleRect.Min) || !tryParseVector(viewValue["visible_rect"]["max"], result.m_VisibleRect.Max))
-            result.m_VisibleRect = {};
-    }
-
-    settings = std::move(result);
-
-    return true;
-}
-
-
-
-//------------------------------------------------------------------------------
-//
 // Animation
 //
 //------------------------------------------------------------------------------
@@ -2781,14 +2357,11 @@ void ed::NavigateAnimation::OnUpdate(float progress)
 
 void ed::NavigateAnimation::OnStop()
 {
-    Editor->MakeDirty(SaveReasonFlags::Navigation);
 }
 
 void ed::NavigateAnimation::OnFinish()
 {
     Action.SetViewRect(m_Target);
-
-    Editor->MakeDirty(SaveReasonFlags::Navigation);
 }
 
 
@@ -3114,7 +2687,6 @@ ed::EditorAction::AcceptResult ed::NavigateAction::Accept(const Control& control
     if (m_VisibleRect.Min != visibleRect.Min || m_VisibleRect.Max != visibleRect.Max)
     {
         m_VisibleRect = visibleRect;
-        Editor->MakeDirty(SaveReasonFlags::Navigation);
     }
 
     // // #debug
@@ -3149,9 +2721,6 @@ bool ed::NavigateAction::Process(const Control& control)
     }
     else
     {
-        if (m_Scroll != m_ScrollStart)
-            Editor->MakeDirty(SaveReasonFlags::Navigation);
-
         m_IsActive = false;
     }
 
@@ -3198,8 +2767,6 @@ bool ed::NavigateAction::HandleZoom(const Control& control)
         m_Scroll      = savedScroll;
         m_Zoom        = savedZoom;
         m_VisibleRect = visibleRect;
-
-        Editor->MakeDirty(SaveReasonFlags::Navigation);
     }
 
     auto targetRect = m_Canvas.CalcViewRect(ImGuiEx::CanvasView(-targetScroll, newZoom));
@@ -3315,8 +2882,6 @@ void ed::NavigateAction::StopMoveOverEdge()
 {
     if (m_MovingOverEdge)
     {
-        Editor->MakeDirty(SaveReasonFlags::Navigation);
-
         m_MoveScreenOffset  = ImVec2(0, 0);
         m_MovingOverEdge    = false;
     }
@@ -3446,8 +3011,41 @@ ed::DragAction::DragAction(EditorContext* editor):
     EditorAction(editor),
     m_IsActive(false),
     m_Clear(false),
-    m_DraggedObject(nullptr)
+    m_DraggedObject(nullptr),
+    m_FrameDragFinished(false)
 {
+}
+
+void ed::DragAction::ClearFrameDragState()
+{
+    m_FrameDraggedNodes.clear();
+    m_FrameDragFinished = false;
+}
+
+void ed::DragAction::Reset()
+{
+    m_IsActive = false;
+    m_Clear = false;
+    m_DraggedObject = nullptr;
+    m_Objects.clear();
+    m_FrameDraggedNodes.clear();
+    m_FrameDragFinished = false;
+}
+
+int ed::DragAction::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished) const
+{
+    if (outFinished)
+        *outFinished = m_FrameDragFinished;
+
+    const int count = static_cast<int>(m_FrameDraggedNodes.size());
+    if (outNodes != nullptr)
+    {
+        const int toCopy = (maxCount < count) ? (maxCount > 0 ? maxCount : 0) : count;
+        for (int i = 0; i < toCopy; ++i)
+            outNodes[i] = m_FrameDraggedNodes[static_cast<size_t>(i)];
+        return toCopy;
+    }
+    return count;
 }
 
 ed::EditorAction::AcceptResult ed::DragAction::Accept(const Control& control)
@@ -3486,16 +3084,7 @@ bool ed::DragAction::Process(const Control& control)
     if (m_Clear)
     {
         m_Clear = false;
-
-        for (auto object : m_Objects)
-        {
-            if (object->EndDrag())
-                Editor->MakeDirty(SaveReasonFlags::Position | SaveReasonFlags::User, object->AsNode());
-        }
-
-        m_Objects.resize(0);
-
-        m_DraggedObject = nullptr;
+        return false;
     }
 
     if (!m_IsActive)
@@ -3546,13 +3135,33 @@ bool ed::DragAction::Process(const Control& control)
         if (!ImGui::GetIO().KeyAlt)
             dragOffset = alignedOffset;
 
+        m_FrameDraggedNodes.clear();
+        m_FrameDragFinished = false;
         for (auto object : m_Objects)
+        {
             object->UpdateDrag(dragOffset);
+            if (auto node = object->AsNode())
+            {
+                m_FrameDraggedNodes.push_back(DraggedNode{node->m_ID, node->m_DragStart, node->m_Bounds.Min});
+            }
+        }
     }
     else if (!control.ActiveObject)
     {
-        m_Clear = true;
+        m_FrameDraggedNodes.clear();
+        for (auto object : m_Objects)
+        {
+            object->EndDrag();
+            if (auto node = object->AsNode())
+            {
+                m_FrameDraggedNodes.push_back(DraggedNode{node->m_ID, node->m_DragStart, node->m_Bounds.Min});
+            }
+        }
+        m_FrameDragFinished = true;
 
+        m_Objects.resize(0);
+        m_DraggedObject = nullptr;
+        m_Clear = true;
         m_IsActive = false;
         return true;
     }
@@ -4470,8 +4079,6 @@ void ed::DeleteItemsAction::RemoveItem(bool deleteDependencies)
 
     Editor->DeselectObject(item);
 
-    Editor->RemoveSettings(item);
-
     item->m_DeleteOnNewFrame = true;
 
     if (deleteDependencies && m_CurrentItemType == Node)
@@ -4504,7 +4111,8 @@ ed::Object* ed::DeleteItemsAction::DropCurrentItem()
 ed::NodeBuilder::NodeBuilder(EditorContext* editor):
     Editor(editor),
     m_CurrentNode(nullptr),
-    m_CurrentPin(nullptr)
+    m_CurrentPin(nullptr),
+    m_HasExplicitSize(false)
 {
 }
 
@@ -4514,26 +4122,25 @@ ed::NodeBuilder::~NodeBuilder()
     m_PinSplitter.ClearFreeMemory();
 }
 
-void ed::NodeBuilder::Begin(NodeId nodeId)
+void ed::NodeBuilder::Begin(NodeId nodeId, const ImVec2& position, const ImVec2& size)
 {
     IM_ASSERT(nullptr == m_CurrentNode);
 
     m_CurrentNode = Editor->GetNode(nodeId);
 
-    Editor->UpdateNodeState(m_CurrentNode);
-
-    if (m_CurrentNode->m_CenterOnScreen)
+    const ImVec2 flooredPos = ImFloor(position);
+    if (size.x > 0.0f && size.y > 0.0f)
     {
-        auto bounds = Editor->GetViewRect();
-        auto offset = bounds.GetCenter() - m_CurrentNode->m_Bounds.GetCenter();
-
-        if (ImLengthSqr(offset) > 0)
-        {
-            m_CurrentNode->m_Bounds.Translate(ImFloor(offset));
-            Editor->MakeDirty(SaveReasonFlags::Position | SaveReasonFlags::User, m_CurrentNode);
-        }
-
-        m_CurrentNode->m_CenterOnScreen = false;
+        m_HasExplicitSize = true;
+        m_CurrentNode->m_Bounds.Min = flooredPos;
+        m_CurrentNode->m_Bounds.Max = flooredPos + ImFloor(size);
+    }
+    else
+    {
+        m_HasExplicitSize = false;
+        const ImVec2 prevSize = m_CurrentNode->m_Bounds.GetSize();
+        m_CurrentNode->m_Bounds.Min = flooredPos;
+        m_CurrentNode->m_Bounds.Max = flooredPos + prevSize;
     }
 
     // Position node on screen
@@ -4573,7 +4180,7 @@ void ed::NodeBuilder::Begin(NodeId nodeId)
     }
 }
 
-void ed::NodeBuilder::End()
+void ed::NodeBuilder::End(ImVec2* outMeasured)
 {
     IM_ASSERT(nullptr != m_CurrentNode);
 
@@ -4602,12 +4209,17 @@ void ed::NodeBuilder::End()
     m_NodeRect = ImGui_GetItemRect();
     ImRect_Floor(m_NodeRect);
 
-    if (m_CurrentNode->m_Bounds.GetSize() != m_NodeRect.GetSize())
+    if (outMeasured != nullptr)
     {
-        m_CurrentNode->m_Bounds.Max = m_CurrentNode->m_Bounds.Min + m_NodeRect.GetSize();
-        Editor->MakeDirty(SaveReasonFlags::Size, m_CurrentNode);
+        *outMeasured = m_NodeRect.GetSize();
     }
 
+    if (!m_HasExplicitSize)
+    {
+        m_CurrentNode->m_Bounds.Max = m_CurrentNode->m_Bounds.Min + m_NodeRect.GetSize();
+    }
+
+    m_HasExplicitSize = false;
     m_CurrentNode = nullptr;
 }
 
@@ -4915,87 +4527,46 @@ ed::Config::Config(const ax::NodeEditor::Config* config)
         *static_cast<ax::NodeEditor::Config*>(this) = *config;
 }
 
-std::string ed::Config::Load()
+void ed::SelectAction::Reset()
 {
-    std::string data;
-
-    if (LoadSettings)
-    {
-        const auto size = LoadSettings(nullptr, UserPointer);
-        if (size > 0)
-        {
-            data.resize(size);
-            LoadSettings(const_cast<char*>(data.data()), UserPointer);
-        }
-    }
-    else if (SettingsFile)
-    {
-        std::ifstream file(SettingsFile);
-        if (file)
-        {
-            file.seekg(0, std::ios_base::end);
-            auto size = static_cast<size_t>(file.tellg());
-            file.seekg(0, std::ios_base::beg);
-
-            data.reserve(size);
-            data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-        }
-    }
-
-    return data;
+    m_IsActive = false;
+    m_SelectLinkMode = false;
+    m_CommitSelection = false;
+    m_StartPoint = ImVec2(0, 0);
+    m_EndPoint = ImVec2(0, 0);
+    m_CandidateObjects.clear();
+    m_SelectedObjectsAtStart.clear();
+    m_Animation.Stop();
 }
 
-std::string ed::Config::LoadNode(NodeId nodeId)
+void ed::ContextMenuAction::Reset()
 {
-    std::string data;
-
-    if (LoadNodeSettings)
-    {
-        const auto size = LoadNodeSettings(nodeId, nullptr, UserPointer);
-        if (size > 0)
-        {
-            data.resize(size);
-            LoadNodeSettings(nodeId, const_cast<char*>(data.data()), UserPointer);
-        }
-    }
-
-    return data;
+    m_CandidateMenu = None;
+    m_CurrentMenu = None;
+    m_ContextId = ObjectId::Invalid;
 }
 
-void ed::Config::BeginSave()
+void ed::CreateItemAction::Reset()
 {
-    if (BeginSaveSession)
-        BeginSaveSession(UserPointer);
+    m_InActive = false;
+    m_NextStage = None;
+    m_CurrentStage = None;
+    m_ItemType = NoItem;
+    m_UserAction = Unknown;
+    m_LinkStart = nullptr;
+    m_LinkEnd = nullptr;
+    m_IsActive = false;
+    m_DraggedPin = nullptr;
+    m_LastChannel = -1;
 }
 
-bool ed::Config::Save(const std::string& data, SaveReasonFlags flags)
+void ed::DeleteItemsAction::Reset()
 {
-    if (SaveSettings)
-    {
-        return SaveSettings(data.c_str(), data.size(), flags, UserPointer);
-    }
-    else if (SettingsFile)
-    {
-        std::ofstream settingsFile(SettingsFile);
-        if (settingsFile)
-            settingsFile << data;
-
-        return !!settingsFile;
-    }
-
-    return false;
-}
-
-bool ed::Config::SaveNode(NodeId nodeId, const std::string& data, SaveReasonFlags flags)
-{
-    if (SaveNodeSettings)
-        return SaveNodeSettings(nodeId, data.c_str(), data.size(), flags, UserPointer);
-
-    return false;
-}
-
-void ed::Config::EndSave()
-{
-    if (EndSaveSession)
-        EndSaveSession(UserPointer);
+    m_IsActive = false;
+    m_InInteraction = false;
+    m_ManuallyDeletedObjects.clear();
+    m_CurrentItemType = Unknown;
+    m_UserAction = Undetermined;
+    m_CandidateObjects.clear();
+    m_CandidateItemIndex = -1;
 }

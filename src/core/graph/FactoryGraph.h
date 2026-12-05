@@ -86,6 +86,8 @@ public:
 
     Node* getNode(uint64_t id);
     const Node* getNode(uint64_t id) const;
+    bool setNodePosition(uint64_t node_id, const Vec2& pos);
+    Vec2 getNodePosition(uint64_t node_id) const;
     [[nodiscard]] const std::vector<Node>& getNodes() const;
 
     bool isValidConnection(uint64_t from_port, uint64_t to_port);

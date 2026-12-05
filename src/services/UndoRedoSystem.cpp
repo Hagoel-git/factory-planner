@@ -48,9 +48,7 @@ void UndoRedoManager::trimUndoStack() {
 void AddNodeCommand::execute(FactoryGraph& graph) {
     if (!executed) {
         uint64_t newNodeId = graph.addNode(nodeName, recipeKey);
-        if (ed::GetCurrentEditor() != nullptr) {
-            ed::SetNodePosition(IdUtils::toNodeId(newNodeId), position);
-        }
+        graph.setNodePosition(newNodeId, position);
 
         connectionData = Connection(-1, -1, -1, "");
         if (fromPort != static_cast<uint64_t>(-1)) {
@@ -100,9 +98,6 @@ void AddNodeCommand::execute(FactoryGraph& graph) {
         executed = true;
     } else {
         graph.restoreNode(nodeData, ports_data);
-        if (ed::GetCurrentEditor() != nullptr) {
-            ed::SetNodePosition(IdUtils::toNodeId(nodeData.id), position);
-        }
         if (connectionData.from_port != static_cast<uint64_t>(-1) &&
             connectionData.to_port != static_cast<uint64_t>(-1)) {
             graph.restoreConnection(connectionData);
@@ -121,9 +116,6 @@ void RemoveNodeCommand::execute(FactoryGraph& graph) {
         if (!node) return;
         nodeData = *node;
         nodeName = node->name;
-        if (ed::GetCurrentEditor() != nullptr) {
-            position = ed::GetNodePosition(IdUtils::toNodeId(id));
-        }
         ports_data.clear();
         connections_data.clear();
         std::unordered_set<uint64_t> recorded_connections;
@@ -160,9 +152,6 @@ void RemoveNodeCommand::execute(FactoryGraph& graph) {
 void RemoveNodeCommand::undo(FactoryGraph& graph) {
     if (!executed) return;
     graph.restoreNode(nodeData, ports_data);
-    if (ed::GetCurrentEditor() != nullptr) {
-        ed::SetNodePosition(IdUtils::toNodeId(nodeData.id), position);
-    }
 
     for (const auto& conn : connections_data) {
         graph.restoreConnection(conn);
@@ -249,15 +238,11 @@ void SetPortConstraintModeCommand::undo(FactoryGraph& graph) {
 }
 
 void MoveNodeCommand::execute(FactoryGraph& graph) {
-    if (ed::GetCurrentEditor() != nullptr) {
-        ed::SetNodePosition(IdUtils::toNodeId(nodeId), newPosition);
-    }
+    graph.setNodePosition(nodeId, newPosition);
 }
 
 void MoveNodeCommand::undo(FactoryGraph& graph) {
-    if (ed::GetCurrentEditor() != nullptr) {
-        ed::SetNodePosition(IdUtils::toNodeId(nodeId), oldPosition);
-    }
+    graph.setNodePosition(nodeId, oldPosition);
 }
 
 void PasteCommand::execute(FactoryGraph& graph) {
@@ -267,22 +252,32 @@ void PasteCommand::execute(FactoryGraph& graph) {
     if (!executed) {
         if (copy_buffer.isEmpty()) return;
 
-        ImVec2 mousePos = ImVec2(0, 0);
-        if (ed::GetCurrentEditor() != nullptr && ImGui::GetCurrentContext() != nullptr) {
-            mousePos = ed::ScreenToCanvas(ImGui::GetMousePos());
+        Vec2 anchor{0.0f, 0.0f};
+        if (pasteAnchor.has_value()) {
+            anchor = *pasteAnchor;
+        } else if (ed::GetCurrentEditor() != nullptr && ImGui::GetCurrentContext() != nullptr) {
+            const ImVec2 rawMouse = ImGui::GetMousePos();
+            if (ImGui::IsMousePosValid(&rawMouse)) {
+                const ImVec2 canvasPos = ed::ScreenToCanvas(rawMouse);
+                if (std::isfinite(canvasPos.x) && std::isfinite(canvasPos.y)) {
+                    anchor = Vec2{canvasPos.x, canvasPos.y};
+                }
+            }
         }
-        ImVec2 originalCenter = ImVec2(0, 0);
 
-        for (const auto& pair : copy_buffer.nodePositions) {
-            originalCenter.x += pair.second.x;
-            originalCenter.y += pair.second.y;
+        Vec2 originalCenter{0.0f, 0.0f};
+        for (const auto& pair : copy_buffer.nodes) {
+            const Vec2 pos = pair.second.position.isFinite() ? pair.second.position : Vec2{0.0f, 0.0f};
+            originalCenter.x += pos.x;
+            originalCenter.y += pos.y;
         }
 
-        ImVec2 offset = ImVec2(0, 0);
-        if (!copy_buffer.nodePositions.empty()) {
-            originalCenter.x /= copy_buffer.nodePositions.size();
-            originalCenter.y /= copy_buffer.nodePositions.size();
-            offset = ImVec2(mousePos.x - originalCenter.x, mousePos.y - originalCenter.y);
+        Vec2 offset{0.0f, 0.0f};
+        if (!copy_buffer.nodes.empty()) {
+            const float invCount = 1.0f / static_cast<float>(copy_buffer.nodes.size());
+            originalCenter.x *= invCount;
+            originalCenter.y *= invCount;
+            offset = Vec2{anchor.x - originalCenter.x, anchor.y - originalCenter.y};
         }
 
         std::unordered_map<uint64_t, uint64_t> nodeIdMap;
@@ -291,9 +286,8 @@ void PasteCommand::execute(FactoryGraph& graph) {
             uint64_t oldId = pair.first;
             const auto& node = pair.second;
             uint64_t newId = graph.addNode(node.name, node.selected_recipe_key);
-            auto posIt = copy_buffer.nodePositions.find(oldId);
-            ImVec2 oldPos = (posIt != copy_buffer.nodePositions.end()) ? posIt->second : ImVec2(0, 0);
-            ImVec2 newPos = ImVec2(oldPos.x + offset.x, oldPos.y + offset.y);
+            const Vec2 oldPos = node.position.isFinite() ? node.position : Vec2{0.0f, 0.0f};
+            const Vec2 newPos{oldPos.x + offset.x, oldPos.y + offset.y};
 
             auto newNodePtr = graph.getNode(newId);
             if (newNodePtr) {
@@ -303,13 +297,12 @@ void PasteCommand::execute(FactoryGraph& graph) {
                 for (const auto& [paramId, paramVal] : node.params) {
                     graph.setNodeParam(newId, paramId, paramVal);
                 }
+                graph.setNodePosition(newId, newPos);
 
                 newNodePtr = graph.getNode(newId);
                 pastedNodes.push_back(*newNodePtr);
-                pastedNodePositions[newId] = newPos;
 
                 if (ed::GetCurrentEditor() != nullptr) {
-                    ed::SetNodePosition(IdUtils::toNodeId(newId), newPos);
                     ed::SelectNode(IdUtils::toNodeId(newId), true);
                 }
                 nodeIdMap[oldId] = newId;
@@ -414,10 +407,7 @@ void PasteCommand::execute(FactoryGraph& graph) {
 
             graph.restoreNode(node, ports);
             if (ed::GetCurrentEditor() != nullptr) {
-                auto pos_it = pastedNodePositions.find(node.id);
-                if (pos_it != pastedNodePositions.end()) {
-                    ed::SetNodePosition(IdUtils::toNodeId(node.id), pos_it->second);
-                }
+                ed::SelectNode(IdUtils::toNodeId(node.id), true);
             }
         }
         for (const auto& conn : pastedConnections) {

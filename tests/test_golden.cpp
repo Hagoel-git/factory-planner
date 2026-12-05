@@ -1,21 +1,19 @@
-#define IMGUI_DEFINE_MATH_OPERATORS
 #include <gtest/gtest.h>
 #include <filesystem>
+#include <fstream>
 #include <cmath>
 #include <cstdlib>
 #include <vector>
-#include <imgui.h>
-#include <imgui_node_editor.h>
 
 #include "core/data/GameData.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/FactorySolver.h"
+#include "core/graph/NodeLayout.h"
 #include "services/ProjectIo.h"
 #include "services/SettingsManager.h"
 #include "common/FilesystemUtils.h"
-#include "common/IdUtils.h"
 
 namespace {
 
@@ -103,13 +101,7 @@ protected:
 // =============================================================================
 
 TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPositions) {
-    ImGuiContext* imguiCtx = ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = nullptr;
-    ax::NodeEditor::Config cfg;
-    cfg.SettingsFile = nullptr;
-    auto* origEdCtx = ax::NodeEditor::CreateEditor(&cfg);
-    ax::NodeEditor::SetCurrentEditor(origEdCtx);
-
+    // Runs 100% headlessly (no ImGui / NodeEditor / GLFW context).
     FactoryGraph origGraph(satisfactoryGameData);
 
     // Node 1: Miner 1 ("iron-ore", 0 inputs, 1 output "iron-ore")
@@ -118,16 +110,16 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n1 = origGraph.addNode(recOre->name, "iron-ore");
     setClock(origGraph, n1, 125.0);
     setOutputMult(origGraph, n1, 100.0);
-    ImVec2 pos1(100.0f, 150.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n1), pos1);
+    Vec2 pos1{100.0f, 150.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n1, pos1));
     setConstraintPerMin(origGraph, origGraph.getNode(n1)->output_ports[0], 120.0);
 
     // Node 2: Miner 2 ("iron-ore") - for fan-in into Smelter input port
     uint64_t n2 = origGraph.addNode(recOre->name, "iron-ore");
     setClock(origGraph, n2, 75.0);
     setOutputMult(origGraph, n2, 100.0);
-    ImVec2 pos2(100.0f, 350.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n2), pos2);
+    Vec2 pos2{100.0f, 350.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n2, pos2));
     setConstraintPerMin(origGraph, origGraph.getNode(n2)->output_ports[0], 60.0);
 
     // Node 3: Smelter ("iron-ingot", 1 in "iron-ore", 1 out "iron-ingot")
@@ -137,8 +129,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n3 = origGraph.addNode(recIngot->name, "iron-ingot");
     setClock(origGraph, n3, 100.0);
     setOutputMult(origGraph, n3, 150.0);
-    ImVec2 pos3(350.0f, 250.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n3), pos3);
+    Vec2 pos3{350.0f, 250.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n3, pos3));
     setConstraintPerMin(origGraph, origGraph.getNode(n3)->input_ports[0], 90.0);
 
     // Node 4: Plate Constructor ("iron-plate", 1 in "iron-ingot", 1 out "iron-plate")
@@ -147,8 +139,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n4 = origGraph.addNode(recPlate->name, "iron-plate");
     setClock(origGraph, n4, 110.0);
     setOutputMult(origGraph, n4, 100.0);
-    ImVec2 pos4(600.0f, 150.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n4), pos4);
+    Vec2 pos4{600.0f, 150.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n4, pos4));
 
     // Node 5: Rod Constructor ("iron-rod", 1 in "iron-ingot", 1 out "iron-rod")
     const auto* recRod = satisfactoryGameData.findRecipe("iron-rod");
@@ -156,8 +148,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n5 = origGraph.addNode(recRod->name, "iron-rod");
     setClock(origGraph, n5, 90.0);
     setOutputMult(origGraph, n5, 100.0);
-    ImVec2 pos5(600.0f, 350.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n5), pos5);
+    Vec2 pos5{600.0f, 350.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n5, pos5));
 
     // Node 6: Screw Constructor ("screw", 1 in "iron-rod", 1 out "screw")
     const auto* recScrew = satisfactoryGameData.findRecipe("screw");
@@ -165,8 +157,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n6 = origGraph.addNode(recScrew->name, "screw");
     setClock(origGraph, n6, 100.0);
     setOutputMult(origGraph, n6, 100.0);
-    ImVec2 pos6(850.0f, 350.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n6), pos6);
+    Vec2 pos6{850.0f, 350.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n6, pos6));
 
     // Node 7: Multi-port Assembler ("reinforced-iron-plate", 2 inputs, 1 output)
     const auto* recRfp = satisfactoryGameData.findRecipe("reinforced-iron-plate");
@@ -176,8 +168,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     ASSERT_EQ(origGraph.getNode(n7)->output_ports.size(), 1);
     setClock(origGraph, n7, 140.0);
     setOutputMult(origGraph, n7, 200.0);
-    ImVec2 pos7(1100.0f, 250.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n7), pos7);
+    Vec2 pos7{1100.0f, 250.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n7, pos7));
     setConstraintPerMin(origGraph, origGraph.getNode(n7)->output_ports[0], 25.0);
 
     // Node 8: Multi-port Refinery ("plastic", 1 input "crude-oil", 2 outputs: "plastic" and "heavy-oil-residue")
@@ -188,8 +180,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     ASSERT_EQ(origGraph.getNode(n8)->output_ports.size(), 2);
     setClock(origGraph, n8, 100.0);
     setOutputMult(origGraph, n8, 100.0);
-    ImVec2 pos8(350.0f, 500.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n8), pos8);
+    Vec2 pos8{350.0f, 500.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n8, pos8));
     setConstraintPerMin(origGraph, origGraph.getNode(n8)->output_ports[0], 40.0);
     setConstraintPerMin(origGraph, origGraph.getNode(n8)->output_ports[1], 20.0);
 
@@ -219,16 +211,23 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     ASSERT_NE(c7, (uint64_t)-1);
 
     std::filesystem::path tempPath = std::filesystem::temp_directory_path() / "golden_roundtrip_test.fpp";
-    bool saveOk = ProjectIO::saveProject(tempPath.string(), origGraph, origEdCtx);
+    bool saveOk = ProjectIO::saveProject(tempPath.string(), origGraph);
     ASSERT_TRUE(saveOk);
 
-    // Destroy original editor context
-    ax::NodeEditor::SetCurrentEditor(nullptr);
-    ax::NodeEditor::DestroyEditor(origEdCtx);
-
-    // Create fresh editor context for loading
-    auto* loadedEdCtx = ax::NodeEditor::CreateEditor(&cfg);
-    ax::NodeEditor::SetCurrentEditor(loadedEdCtx);
+    // Verify v2 JSON format: format_version == 2, pos serialized, size NEVER serialized
+    {
+        std::ifstream ifs(tempPath);
+        ASSERT_TRUE(ifs.is_open());
+        nlohmann::json savedJson;
+        ifs >> savedJson;
+        EXPECT_EQ(savedJson.at("format_version").get<int>(), 2);
+        EXPECT_TRUE(savedJson.contains("camera"));
+        EXPECT_FALSE(savedJson.contains("editor_settings"));
+        for (const auto& nj : savedJson.at("graph_data").at("nodes")) {
+            EXPECT_TRUE(nj.contains("pos"));
+            EXPECT_FALSE(nj.contains("size"));
+        }
+    }
 
     FactoryGraph loadedGraph(satisfactoryGameData);
     bool loadOk = ProjectIO::loadProject(tempPath.string(), loadedGraph);
@@ -254,8 +253,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
         EXPECT_EQ(lNode->input_ports, oNode.input_ports);
         EXPECT_EQ(lNode->output_ports, oNode.output_ports);
 
-        // Position verification in editor context
-        ImVec2 loadedPos = ax::NodeEditor::GetNodePosition(IdUtils::toNodeId(lNode->id));
+        // App-owned position verification (headless)
+        const Vec2 loadedPos = lNode->position;
         if (oNode.id == n1) {
             EXPECT_FLOAT_EQ(loadedPos.x, pos1.x);
             EXPECT_FLOAT_EQ(loadedPos.y, pos1.y);
@@ -281,6 +280,13 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
             EXPECT_FLOAT_EQ(loadedPos.x, pos8.x);
             EXPECT_FLOAT_EQ(loadedPos.y, pos8.y);
         }
+
+        // Size is deterministically recomputed from computeNodeLayout()
+        const NodeLayout expectedLayout = computeNodeLayout(
+            *lNode, loadedGraph.getGameData(), NodeDensity::Default, loadedGraph.getNodeEval(lNode->id));
+        EXPECT_EQ(lNode->size, expectedLayout.size);
+        EXPECT_GT(lNode->size.x, 0.0f);
+        EXPECT_GT(lNode->size.y, 0.0f);
     }
 
     // 2. Ports count and constraints
@@ -314,11 +320,48 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     }
 
     // Cleanup
-    ax::NodeEditor::SetCurrentEditor(nullptr);
-    ax::NodeEditor::DestroyEditor(loadedEdCtx);
-    ImGui::DestroyContext(imguiCtx);
     std::error_code ec;
     std::filesystem::remove(tempPath, ec);
+}
+
+TEST_F(GoldenTest, ComputeNodeLayout_DeterministicAcrossDensitiesAndPorts) {
+    FactoryGraph graph(satisfactoryGameData);
+    uint64_t n = graph.addNode("Reinforced Iron Plate", "reinforced-iron-plate");
+    const Node* node = graph.getNode(n);
+    ASSERT_NE(node, nullptr);
+    const auto* eval = graph.getNodeEval(n);
+
+    const NodeLayout minimal  = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Minimal, eval);
+    const NodeLayout standard = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Default, eval);
+    const NodeLayout detailed = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Detailed, eval);
+
+    // Repeat call is bit-for-bit deterministic
+    const NodeLayout standard2 = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Default, eval);
+    EXPECT_EQ(standard.size, standard2.size);
+    EXPECT_EQ(standard.headerRect, standard2.headerRect);
+    EXPECT_EQ(standard.inputPinRects, standard2.inputPinRects);
+    EXPECT_EQ(standard.outputPinRects, standard2.outputPinRects);
+
+    // Gutter & pin counts
+    EXPECT_FLOAT_EQ(standard.outsideLabelGutter, NodeLayoutMetrics::kOutsideLabelGutter);
+    EXPECT_GT(standard.outsideLabelGutter, 0.0f);
+    EXPECT_EQ(minimal.inputPinRects.size(), 2u);
+    EXPECT_EQ(minimal.outputPinRects.size(), 1u);
+    EXPECT_EQ(standard.inputPinRects.size(), 2u);
+    EXPECT_EQ(standard.outputPinRects.size(), 1u);
+    EXPECT_EQ(detailed.inputPinRects.size(), 2u);
+    EXPECT_EQ(detailed.outputPinRects.size(), 1u);
+
+    // Density progression: Minimal < Default <= Detailed in height/width
+    EXPECT_FALSE(minimal.showHeader);
+    EXPECT_TRUE(standard.showHeader);
+    EXPECT_TRUE(detailed.showHeader);
+    EXPECT_FALSE(standard.showResourceNames);
+    EXPECT_TRUE(detailed.showResourceNames);
+
+    EXPECT_LT(minimal.size.y, standard.size.y);
+    EXPECT_LT(standard.size.x, detailed.size.x);
+    EXPECT_LE(standard.size.y, detailed.size.y);
 }
 
 // =============================================================================

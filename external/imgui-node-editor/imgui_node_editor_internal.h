@@ -28,10 +28,9 @@
 # include "imgui_bezier_math.h"
 # include "imgui_canvas.h"
 
-# include "crude_json.h"
-
 # include <vector>
 # include <string>
+# include <unordered_map>
 
 
 //------------------------------------------------------------------------------
@@ -42,7 +41,6 @@ namespace Detail {
 
 //------------------------------------------------------------------------------
 namespace ed = ax::NodeEditor::Detail;
-namespace json = crude_json;
 
 
 //------------------------------------------------------------------------------
@@ -143,7 +141,6 @@ enum class ObjectType
 using ax::NodeEditor::PinKind;
 using ax::NodeEditor::StyleColor;
 using ax::NodeEditor::StyleVar;
-using ax::NodeEditor::SaveReasonFlags;
 
 using ax::NodeEditor::NodeId;
 using ax::NodeEditor::PinId;
@@ -370,9 +367,6 @@ struct Node final: Object
 
     bool     m_HighlightConnectedLinks;
 
-    bool     m_RestoreState;
-    bool     m_CenterOnScreen;
-
     Node(EditorContext* editor, NodeId id)
         : Object(editor)
         , m_ID(id)
@@ -386,8 +380,6 @@ struct Node final: Object
         , m_BorderWidth(0)
         , m_Rounding(0)
         , m_HighlightConnectedLinks(false)
-        , m_RestoreState(false)
-        , m_CenterOnScreen(false)
     {
     }
 
@@ -402,8 +394,6 @@ struct Node final: Object
 
     virtual void Draw(ImDrawList* drawList, DrawFlags flags = None) override final;
     void DrawBorder(ImDrawList* drawList, ImU32 color, float thickness = 1.0f, float offset = 0.0f);
-
-    void CenterOnScreenInNextFrame() { m_CenterOnScreen = true; }
 
     virtual ImRect GetBounds() const override final { return m_Bounds; }
 
@@ -450,69 +440,6 @@ struct Link final: Object
     virtual ImRect GetBounds() const override final;
 
     virtual Link* AsLink() override final { return this; }
-};
-
-struct NodeSettings
-{
-    NodeId m_ID;
-    ImVec2 m_Location;
-    ImVec2 m_Size;
-    bool   m_WasUsed;
-
-    bool            m_Saved;
-    bool            m_IsDirty;
-    SaveReasonFlags m_DirtyReason;
-
-    NodeSettings(NodeId id)
-        : m_ID(id)
-        , m_Location(0, 0)
-        , m_Size(0, 0)
-        , m_WasUsed(false)
-        , m_Saved(false)
-        , m_IsDirty(false)
-        , m_DirtyReason(SaveReasonFlags::None)
-    {
-    }
-
-    void ClearDirty();
-    void MakeDirty(SaveReasonFlags reason);
-
-    json::value Serialize();
-
-    static bool Parse(const std::string& string, NodeSettings& settings);
-    static bool Parse(const json::value& data, NodeSettings& result);
-};
-
-struct Settings
-{
-    bool                 m_IsDirty;
-    SaveReasonFlags      m_DirtyReason;
-
-    vector<NodeSettings> m_Nodes;
-    vector<ObjectId>     m_Selection;
-    ImVec2               m_ViewScroll;
-    float                m_ViewZoom;
-    ImRect               m_VisibleRect;
-
-    Settings()
-        : m_IsDirty(false)
-        , m_DirtyReason(SaveReasonFlags::None)
-        , m_ViewScroll(0, 0)
-        , m_ViewZoom(1.0f)
-        , m_VisibleRect()
-    {
-    }
-
-    NodeSettings* AddNode(NodeId id);
-    NodeSettings* FindNode(NodeId id);
-    void RemoveNode(NodeId id);
-
-    void ClearDirty(Node* node = nullptr);
-    void MakeDirty(SaveReasonFlags reason, Node* node = nullptr);
-
-    std::string Serialize();
-
-    static bool Parse(const std::string& string, Settings& settings);
 };
 
 struct Control
@@ -852,10 +779,12 @@ private:
 
 struct DragAction final: EditorAction
 {
-    bool            m_IsActive;
-    bool            m_Clear;
-    Object*         m_DraggedObject;
-    vector<Object*> m_Objects;
+    bool                m_IsActive;
+    bool                m_Clear;
+    Object*             m_DraggedObject;
+    vector<Object*>     m_Objects;
+    vector<DraggedNode> m_FrameDraggedNodes;
+    bool                m_FrameDragFinished;
 
     DragAction(EditorContext* editor);
 
@@ -871,6 +800,10 @@ struct DragAction final: EditorAction
     virtual void ShowMetrics() override final;
 
     virtual DragAction* AsDrag() override final { return this; }
+
+    void ClearFrameDragState();
+    void Reset();
+    int QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished = nullptr) const;
 };
 
 struct SelectAction final: EditorAction
@@ -900,6 +833,7 @@ struct SelectAction final: EditorAction
     virtual SelectAction* AsSelect() override final { return this; }
 
     void Draw(ImDrawList* drawList);
+    void Reset();
 };
 
 struct ContextMenuAction final: EditorAction
@@ -926,6 +860,7 @@ struct ContextMenuAction final: EditorAction
     bool ShowPinContextMenu(PinId* pinId);
     bool ShowLinkContextMenu(LinkId* linkId);
     bool ShowBackgroundContextMenu();
+    void Reset();
 };
 
 struct CreateItemAction final : EditorAction
@@ -1000,6 +935,7 @@ struct CreateItemAction final : EditorAction
 
     Result QueryLink(PinId* startId, PinId* endId);
     Result QueryNode(PinId* pinId);
+    void Reset();
 
 private:
     bool m_IsInGlobalSpace;
@@ -1037,6 +973,7 @@ struct DeleteItemsAction final: EditorAction
 
     bool AcceptItem(bool deleteDependencies);
     void RejectItem();
+    void Reset();
 
 private:
     enum IteratorType { Unknown, Link, Node };
@@ -1065,6 +1002,7 @@ struct NodeBuilder
     Pin*  m_CurrentPin;
 
     ImRect m_NodeRect;
+    bool   m_HasExplicitSize;
 
     ImRect m_PivotRect;
     ImVec2 m_PivotAlignment;
@@ -1079,8 +1017,8 @@ struct NodeBuilder
     NodeBuilder(EditorContext* editor);
     ~NodeBuilder();
 
-    void Begin(NodeId nodeId);
-    void End();
+    void Begin(NodeId nodeId, const ImVec2& position, const ImVec2& size = ImVec2(0.0f, 0.0f));
+    void End(ImVec2* outMeasured = nullptr);
 
     void BeginPin(PinId pinId, PinKind kind);
     void EndPin();
@@ -1131,14 +1069,6 @@ private:
 struct Config: ax::NodeEditor::Config
 {
     Config(const ax::NodeEditor::Config* config);
-
-    std::string Load();
-    std::string LoadNode(NodeId nodeId);
-
-    void BeginSave();
-    bool Save(const std::string& data, SaveReasonFlags flags);
-    bool SaveNode(NodeId nodeId, const std::string& data, SaveReasonFlags flags);
-    void EndSave();
 };
 
 enum class SuspendFlags : uint8_t
@@ -1175,6 +1105,8 @@ struct EditorContext
     ContextMenuAction& GetContextMenu() { return m_ContextMenuAction; }
     NavigateAction& GetNavigateAction() { return m_NavigateAction; }
     const NavigateAction& GetNavigateAction() const { return m_NavigateAction; }
+    DragAction& GetDragAction() { return m_DragAction; }
+    const DragAction& GetDragAction() const { return m_DragAction; }
 
     ImGuiEx::Canvas& GetCanvas() { return m_Canvas; }
     const ImGuiEx::Canvas& GetCanvas() const { return m_Canvas; }
@@ -1210,17 +1142,13 @@ struct EditorContext
     const ImRect& GetViewRect() const { return m_Canvas.ViewRect(); }
     const ImRect& GetRect() const { return m_Canvas.Rect(); }
 
-    void SetNodePosition(NodeId nodeId, const ImVec2& screenPosition);
-    ImVec2 GetNodePosition(NodeId nodeId);
-    ImVec2 GetNodeSize(NodeId nodeId);
-
     void SetNodeZPosition(NodeId nodeId, float z);
     float GetNodeZPosition(NodeId nodeId);
 
-    void MarkNodeToRestoreState(Node* node);
-    void UpdateNodeState(Node* node);
-
-    void RemoveSettings(Object* object);
+    void GetViewState(ImVec2* scroll, float* zoom) const;
+    void SetViewState(const ImVec2& scroll, float zoom);
+    void ResetTransientState();
+    int  QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished = nullptr) const;
 
     void ClearSelection();
     void SelectObject(Object* object);
@@ -1261,9 +1189,6 @@ struct EditorContext
     bool IsHovered() const;
     bool IsHoveredWithoutOverlapp() const;
     bool CanAcceptUserInput() const;
-
-    void MakeDirty(SaveReasonFlags reason);
-    void MakeDirty(SaveReasonFlags reason, Node* node);
 
     int CountLiveNodes() const;
     int CountLivePins() const;
@@ -1349,9 +1274,6 @@ struct EditorContext
     ImGuiMouseButton GetBackgroundClickButtonIndex()       const { return m_BackgroundClickButtonIndex; }
     ImGuiMouseButton GetBackgroundDoubleClickButtonIndex() const { return m_BackgroundDoubleClickButtonIndex; }
 
-    std::string SerializeSettingsToString();
-    void ApplySettingsFromString(const std::string &serializedSettings);
-
     float AlignPointToGrid(float p) const
     {
         if (!ImGui::GetIO().KeyAlt)
@@ -1369,9 +1291,6 @@ struct EditorContext
 
 
 private:
-    void LoadSettings();
-    void SaveSettings();
-
     Control BuildControl(bool allowOffscreen);
 
     void ShowMetrics(const Control& control);
@@ -1390,9 +1309,10 @@ private:
 
     Style               m_Style;
 
-    vector<ObjectWrapper<Node>> m_Nodes;
-    vector<ObjectWrapper<Pin>>  m_Pins;
-    vector<ObjectWrapper<Link>> m_Links;
+    vector<ObjectWrapper<Node>>             m_Nodes;
+    std::unordered_map<uintptr_t, Node*>    m_NodeMap;
+    vector<ObjectWrapper<Pin>>              m_Pins;
+    vector<ObjectWrapper<Link>>             m_Links;
 
     vector<Object*>     m_SelectedObjects;
 
@@ -1430,7 +1350,6 @@ private:
     int                 m_BackgroundDoubleClickButtonIndex;
 
     bool                m_IsInitialized;
-    Settings            m_Settings;
 
     ImDrawList*         m_DrawList;
     int                 m_ExternalChannel;

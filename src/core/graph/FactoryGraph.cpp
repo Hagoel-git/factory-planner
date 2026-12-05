@@ -1,5 +1,6 @@
 #include "FactoryGraph.h"
 #include "core/data/GameDataManager.h"
+#include "core/graph/NodeLayout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,6 +78,18 @@ Node* FactoryGraph::getNode(uint64_t id) {
 const Node* FactoryGraph::getNode(uint64_t id) const {
     auto it = m_nodeIdToIndex.find(id);
     return (it != m_nodeIdToIndex.end()) ? &m_nodes[it->second] : nullptr;
+}
+
+bool FactoryGraph::setNodePosition(uint64_t node_id, const Vec2& pos) {
+    Node* node = getNode(node_id);
+    if (!node) return false;
+    node->position = pos.isFinite() ? pos : Vec2{0.0f, 0.0f};
+    return true;
+}
+
+Vec2 FactoryGraph::getNodePosition(uint64_t node_id) const {
+    const Node* node = getNode(node_id);
+    return node ? node->position : Vec2{0.0f, 0.0f};
 }
 
 uint64_t FactoryGraph::addPort(const std::string& resource_key, uint64_t node_id,
@@ -363,6 +376,7 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
             }
         }
         m_nodeEvals[node_id] = std::move(unresolvedEval);
+        node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
         updateWireStates();
         return;
     }
@@ -419,6 +433,7 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
     updatePortList(node->output_ports);
 
     m_nodeEvals[node_id] = std::move(eval);
+    node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
     updateWireStates();
 }
 
@@ -975,6 +990,8 @@ nlohmann::json FactoryGraph::serialize() const {
         if (node.is_unresolved && node.unresolved_json.is_object() && !node.unresolved_json.empty()) {
             nlohmann::json node_json = node.unresolved_json;
             node_json["id"] = node.id;
+            node_json["pos"] = nlohmann::json::array({node.position.x, node.position.y});
+            node_json.erase("size");
             node_json["port_constraints"] = serializePortConstraints(node);
             nlohmann::json portModes = serializePortConstraintModes(node);
             if (!portModes.empty()) {
@@ -989,6 +1006,7 @@ nlohmann::json FactoryGraph::serialize() const {
         node_json["name"] = node.name;
         node_json["recipe"] = node.selected_recipe_key;
         node_json["machine"] = node.machine_key;
+        node_json["pos"] = nlohmann::json::array({node.position.x, node.position.y});
 
         nlohmann::json paramsJson = nlohmann::json::object();
         for (const auto& [k, v] : node.params) {
@@ -1269,6 +1287,18 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
         return pid;
     };
 
+    auto parseNodePosition = [](const nlohmann::json& nj) -> Vec2 {
+        if (nj.contains("pos") && nj["pos"].is_array() && nj["pos"].size() >= 2 &&
+            nj["pos"][0].is_number() && nj["pos"][1].is_number()) {
+            const float x = nj["pos"][0].get<float>();
+            const float y = nj["pos"][1].get<float>();
+            if (std::isfinite(x) && std::isfinite(y)) {
+                return Vec2{x, y};
+            }
+        }
+        return Vec2{0.0f, 0.0f};
+    };
+
     // Unresolved recipe or (in v4 format) explicitly stored machine not found in GamePackage
     bool machineUnresolvedInV4 = isV4Format && !rawMachineKey.empty() && machKey.empty();
     if (recipeKey.empty() || machineUnresolvedInV4) {
@@ -1284,6 +1314,7 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
 
         Node node;
         node.id = nodeId;
+        node.position = parseNodePosition(node_json);
         node.is_unresolved = true;
         node.unresolved_json = node_json;
         node.selected_recipe_key = rawRecipeKey;
@@ -1320,6 +1351,7 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
 
     Node node;
     node.id = nodeId;
+    node.position = parseNodePosition(node_json);
     node.selected_recipe_key = recipeKey;
     node.name = node_json.value("name", recipe->name);
 
