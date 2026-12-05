@@ -47,7 +47,7 @@ void UndoRedoManager::trimUndoStack() {
 
 void AddNodeCommand::execute(FactoryGraph& graph) {
     if (!executed) {
-        uint64_t newNodeId = graph.addNode(nodeName, recipeKey);
+        uint64_t newNodeId = graph.addNode(nodeName, recipeKey, machineKey);
         graph.setNodePosition(newNodeId, position);
 
         connectionData = Connection(-1, -1, -1, "");
@@ -475,7 +475,6 @@ void restoreNodeSnapshot(FactoryGraph& graph, uint64_t nodeId,
     node = graph.getNode(nodeId);
     if (!node) return;
 
-    node->name = beforeNode.name;
     node->machine_key = beforeNode.machine_key;
     node->selected_recipe_key = beforeNode.selected_recipe_key;
     node->params = beforeNode.params;

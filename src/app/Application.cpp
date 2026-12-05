@@ -708,10 +708,6 @@ void Application::drawMenuBar() {
                 pasteActiveEditor(true);
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Add Recipe...", "Space", false, hasOpenProjects)) {
-                VLOG(1) << "Menu: Add Recipe selected.";
-                openRecipePickerActiveEditor(/*fromKeyboard=*/false);
-            }
             if (ImGui::MenuItem("Select All", "Ctrl+A", false, hasOpenProjects)) {
                 VLOG(1) << "Menu: Select All selected.";
                 selectAllActiveEditor();
@@ -832,12 +828,6 @@ void Application::handleShortcuts() {
             if (ImGui::IsKeyPressed(ImGuiKey_Z)) {
                 VLOG(1) << "Z Key pressed. Showing flow in active editor.";
                 showFlowActiveEditor();
-            }
-            if (ImGui::IsKeyPressed(ImGuiKey_Space) && !io.KeyAlt && !io.KeyShift) {
-                if (!ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
-                    VLOG(1) << "Space key pressed. Opening Recipe Picker in active editor.";
-                    openRecipePickerActiveEditor(/*fromKeyboard=*/true);
-                }
             }
         }
     }
@@ -1798,20 +1788,6 @@ void Application::fitViewActiveEditor() {
         editor->fitView();
         ed::SetCurrentEditor(nullptr);
     }
-}
-
-void Application::openRecipePickerActiveEditor(bool fromKeyboard) {
-    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
-        return;
-    }
-    auto &editor = m_editors[m_activeEditor];
-    if (!editor) {
-        return;
-    }
-    if (fromKeyboard && !editor->isCanvasFocused()) {
-        return;
-    }
-    editor->openRecipePickerAtCursor(fromKeyboard);
 }
 
 

@@ -9,12 +9,12 @@
 #include <utility>
 #include <absl/log/log.h>
 
-uint64_t FactoryGraph::addNode(const std::string& name, std::string recipe_key) {
+uint64_t FactoryGraph::addNode(const std::string& name, std::string recipe_key, std::string machine_key) {
     uint64_t id = m_nextNodeId++;
     size_t index = m_nodes.size();
     m_nodes.emplace_back(name, id);
     addNodeToIndex(id, index);
-    setNodeRecipe(id, std::move(recipe_key));
+    setNodeRecipe(id, std::move(recipe_key), {}, std::move(machine_key));
     VLOG(3) << "Added node: " << name << " (ID: " << id << ")";
     return id;
 }
@@ -626,7 +626,8 @@ void FactoryGraph::migrateNodeParams(Node& node, const std::string& /*oldMachine
 }
 
 bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key,
-                                 const std::unordered_map<std::string, uint64_t>& preassigned_port_ids) {
+                                 const std::unordered_map<std::string, uint64_t>& preassigned_port_ids,
+                                 std::string preferred_machine_key) {
     Node* node = getNode(node_id);
     if (!node) {
         return false;
@@ -638,88 +639,19 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
 
     std::string oldRecipeKey = node->selected_recipe_key;
     std::string oldMachineKey = node->machine_key;
-    const bool hadOldRecipe = !oldRecipeKey.empty();
-    const bool wasUnresolved = node->is_unresolved;
-    const gamedata::Recipe* oldRecipe = hadOldRecipe ? m_gameData->findRecipe(oldRecipeKey) : nullptr;
-
-    struct CapturedPortInfo {
-        std::string resource_key;
-        size_t occ_index = 0;
-    };
-    struct CapturedConnection {
-        Connection conn;
-        bool from_on_node = false;
-        std::string from_res;
-        size_t from_occ = 0;
-        bool to_on_node = false;
-        std::string to_res;
-        size_t to_occ = 0;
-    };
-    std::vector<CapturedConnection> capturedConnections;
-
-    if (hadOldRecipe) {
-        std::unordered_map<uint64_t, CapturedPortInfo> oldInputInfo;
-        std::unordered_map<std::string, size_t> inOccCounts;
-        for (uint64_t pid : node->input_ports) {
-            if (const Port* p = getPort(pid); p && !p->is_unresolved && !p->resource_key.empty()) {
-                oldInputInfo[pid] = CapturedPortInfo{p->resource_key, inOccCounts[p->resource_key]++};
-            }
-        }
-        std::unordered_map<uint64_t, CapturedPortInfo> oldOutputInfo;
-        std::unordered_map<std::string, size_t> outOccCounts;
-        for (uint64_t pid : node->output_ports) {
-            if (const Port* p = getPort(pid); p && !p->is_unresolved && !p->resource_key.empty()) {
-                oldOutputInfo[pid] = CapturedPortInfo{p->resource_key, outOccCounts[p->resource_key]++};
-            }
-        }
-
-        std::unordered_set<uint64_t> seenConnIds;
-        auto collectConns = [&](const std::vector<uint64_t>& portIds) {
-            for (uint64_t pid : portIds) {
-                for (Connection* c : getConnectionsForPort(pid)) {
-                    if (!c || !seenConnIds.insert(c->id).second) continue;
-                    CapturedConnection cap;
-                    cap.conn = *c;
-                    const Port* fromP = getPort(c->from_port);
-                    const Port* toP = getPort(c->to_port);
-                    if (fromP && fromP->node_id == node_id) {
-                        cap.from_on_node = true;
-                        if (auto it = oldOutputInfo.find(c->from_port); it != oldOutputInfo.end()) {
-                            cap.from_res = it->second.resource_key;
-                            cap.from_occ = it->second.occ_index;
-                        }
-                    }
-                    if (toP && toP->node_id == node_id) {
-                        cap.to_on_node = true;
-                        if (auto it = oldInputInfo.find(c->to_port); it != oldInputInfo.end()) {
-                            cap.to_res = it->second.resource_key;
-                            cap.to_occ = it->second.occ_index;
-                        }
-                    }
-                    capturedConnections.push_back(std::move(cap));
-                }
-            }
-        };
-        collectConns(node->input_ports);
-        collectConns(node->output_ports);
-    }
 
     node->selected_recipe_key = recipe_key;
-    if (hadOldRecipe && (node->name.empty() || wasUnresolved || (oldRecipe && node->name == oldRecipe->name))) {
-        node->name = recipe->name;
-    }
     node->is_unresolved = false;
     node->unresolved_json = nlohmann::json::object();
 
     refreshResolvedGlobals();
 
     if (!recipe->compatible_machine_ids.empty()) {
-        const bool keepCurrentMachine =
-            !oldMachineKey.empty() &&
-            m_gameData->canMachineRunRecipe(oldMachineKey, recipe_key) &&
-            isMachineVisibleForRecipe(oldMachineKey, recipe_key);
-        if (keepCurrentMachine) {
-            node->machine_key = oldMachineKey;
+        const bool useExplicitMachine =
+            !preferred_machine_key.empty() &&
+            m_gameData->canMachineRunRecipe(preferred_machine_key, recipe_key);
+        if (useExplicitMachine) {
+            node->machine_key = std::move(preferred_machine_key);
         } else {
             std::vector<std::string> visibleMachines;
             visibleMachines.reserve(recipe->compatible_machine_ids.size());
@@ -798,74 +730,6 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
     }
 
     evaluateNode(node_id);
-
-    // Re-attach preserved connections whose resource and direction still match the new recipe's ports.
-    if (!capturedConnections.empty()) {
-        node = getNode(node_id);
-        if (node) {
-            auto buildPortBuckets = [&](const std::vector<uint64_t>& portIds) {
-                std::unordered_map<std::string, std::vector<uint64_t>> activeByRes;
-                std::unordered_map<std::string, std::vector<uint64_t>> inactiveByRes;
-                for (uint64_t pid : portIds) {
-                    const Port* p = getPort(pid);
-                    if (!p || p->is_unresolved || p->resource_key.empty()) continue;
-                    if (p->active) {
-                        activeByRes[p->resource_key].push_back(pid);
-                    } else {
-                        inactiveByRes[p->resource_key].push_back(pid);
-                    }
-                }
-                for (auto& [res, list] : inactiveByRes) {
-                    auto& dst = activeByRes[res];
-                    dst.insert(dst.end(), list.begin(), list.end());
-                }
-                return activeByRes;
-            };
-
-            const auto newInByRes = buildPortBuckets(node->input_ports);
-            const auto newOutByRes = buildPortBuckets(node->output_ports);
-
-            auto pickTargetPort = [](const std::unordered_map<std::string, std::vector<uint64_t>>& buckets,
-                                     const std::string& resKey,
-                                     size_t occIdx) -> std::optional<uint64_t> {
-                if (resKey.empty()) return std::nullopt;
-                auto it = buckets.find(resKey);
-                if (it == buckets.end() || it->second.empty()) return std::nullopt;
-                return (occIdx < it->second.size()) ? it->second[occIdx] : it->second.front();
-            };
-
-            for (const auto& cap : capturedConnections) {
-                uint64_t newFrom = cap.conn.from_port;
-                uint64_t newTo = cap.conn.to_port;
-                if (cap.from_on_node) {
-                    auto mapped = pickTargetPort(newOutByRes, cap.from_res, cap.from_occ);
-                    if (!mapped.has_value()) continue;
-                    newFrom = *mapped;
-                }
-                if (cap.to_on_node) {
-                    auto mapped = pickTargetPort(newInByRes, cap.to_res, cap.to_occ);
-                    if (!mapped.has_value()) continue;
-                    newTo = *mapped;
-                }
-                const Port* fromP = getPort(newFrom);
-                const Port* toP = getPort(newTo);
-                if (!fromP || !toP || fromP->resource_key.empty() ||
-                    fromP->resource_key != toP->resource_key) {
-                    continue;
-                }
-                if (getConnection(cap.conn.id) != nullptr || connectionExists(newFrom, newTo)) {
-                    continue;
-                }
-                Connection rewired = cap.conn;
-                rewired.from_port = newFrom;
-                rewired.to_port = newTo;
-                rewired.resource_key = fromP->resource_key;
-                restoreConnection(rewired);
-            }
-            updateWireStates();
-        }
-    }
-
     VLOG(3) << "Set recipe '" << recipe_key << "' for node ID: " << node_id;
     return true;
 }

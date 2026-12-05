@@ -21,11 +21,12 @@
 
 class FactoryGraph {
 public:
-    uint64_t addNode(const std::string& name, std::string recipe_key);
+    uint64_t addNode(const std::string& name, std::string recipe_key, std::string machine_key = {});
     void restoreNode(const Node& node, const std::vector<Port>& ports);
     bool removeNode(uint64_t node_id);
     bool setNodeRecipe(uint64_t node_id, const std::string& recipe_key,
-                       const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {});
+                       const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {},
+                       std::string preferred_machine_key = {});
     bool changeMachine(uint64_t node_id, const std::string& machine_key,
                        const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {});
 

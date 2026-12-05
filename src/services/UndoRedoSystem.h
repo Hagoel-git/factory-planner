@@ -63,6 +63,7 @@ class AddNodeCommand : public Command {
 private:
     std::string nodeName;
     std::string recipeKey;
+    std::string machineKey;
     uint64_t fromPort;
     Vec2 position;
 
@@ -71,9 +72,11 @@ private:
     Connection connectionData;
     bool executed;
 public:
-    AddNodeCommand(std::string name, std::string recipeKey, uint64_t fromPort, const Vec2& pos)
+    AddNodeCommand(std::string name, std::string recipeKey, uint64_t fromPort, const Vec2& pos,
+                   std::string machineKey = {})
         : nodeName(std::move(name)),
           recipeKey(std::move(recipeKey)),
+          machineKey(std::move(machineKey)),
           fromPort(fromPort),
           position(pos),
           nodeData(),

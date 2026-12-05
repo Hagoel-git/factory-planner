@@ -101,10 +101,6 @@ public:
     void setNavigationAnimationUntil(double until) { m_navigationAnimationUntil = until; }
 
     bool isFocused() const { return m_isFocused; }
-    bool isCanvasFocused() const { return m_isFocused && !m_sidePanelFocused; }
-
-    void openRecipePickerAtCursor(bool fromKeyboard = true);
-    void openChangeRecipePicker(uint64_t nodeId);
     bool isRecipePickerOpen() const { return m_recipePickerOpen; }
 
     bool isDirty() const { return m_isDirty || hasPendingParamEdit() || hasPendingPinConstraintEdit(); }
@@ -174,7 +170,6 @@ private:
     bool m_loadedSuccessfully = true;
     bool m_isDirty = false;
     bool m_isFocused = false;
-    bool m_sidePanelFocused = false;
     bool m_recipePickerOpen = false;
     bool m_autosaveSuspended = false;
 
@@ -188,22 +183,7 @@ private:
     double m_contextPinCurrentConstraint = 0.0;
     bool m_isContextMenuInitialized = false;
 
-    enum class RecipePickerMode {
-        CreateNode,
-        ChangeRecipe
-    };
-
-    enum class RecipePickerFocusZone {
-        Search,
-        Filters,
-        Rail
-    };
-
     struct RecipePickerUiState {
-        RecipePickerMode mode = RecipePickerMode::CreateNode;
-        uint64_t replaceNodeId = static_cast<uint64_t>(-1);
-        bool pendingOpen = false;
-        bool openedViaKeyboard = false;
         bool contextDismissed = false;
         bool railCollapsed = false;
         ImVec2 popupSize = ImVec2(920.0f, 560.0f);
@@ -222,10 +202,8 @@ private:
 
         int highlightRow = 0;
         bool scrollToHighlight = false;
-        RecipePickerFocusZone focusZone = RecipePickerFocusZone::Search;
+        bool scrollToActiveTab = false;
         bool focusSearchNextFrame = false;
-        bool focusFiltersNextFrame = false;
-        bool focusRailNextFrame = false;
         int lastVisibleRowCount = 10;
     };
 
@@ -317,6 +295,7 @@ private:
     void handleContextMenus();
     void handlePopups();
     void drawRecipePickerPopup();
+    std::string resolveSelectedPickerMachineId(const Recipe& recipe) const;
     void confirmRecipeSelection(const Recipe& recipe, bool hasActiveContext,
                                 const std::string& portResourceKey, bool portIsInput);
 };
