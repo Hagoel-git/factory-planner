@@ -35,15 +35,16 @@ Factory Planner discovers packages at `<game_data_dir>/<game>/<package>/game.jso
   icons/                        loose PNGs for local authoring (gitignored in packs repos)
     resources/<id>.png
     machines/<id>.png
+    machines/<id>_<opt>.png     optional dynamic machine icon variants (when icon_param is set)
     options/<set>/<key>.png
 ```
 
-- **Sharding (`"include"`):** Each entry in `"include"` is a relative file or directory path inside the package root (`V-INC-3` rejects paths escaping the package). Directories contribute every `*.json` recursively in deterministic byte-sorted relative path order (`game.json` is skipped; duplicate canonical paths are deduplicated). Shards may contain any manifest top-level key **except** `schema_version`, `game`, `units`, `include`, and `icon_root`. Maps merge by key (`/attributes` merges at `/attributes/<entity_kind>/<attr>`); duplicate keys or entity IDs across files or inside a single JSON object are errors (`V-ID-2`).
+- **Sharding (`"include"`):** Each entry in `"include"` is a relative file or directory path inside the package root (`V-INC-3` rejects paths escaping the package). Directories contribute every `*.json` recursively in deterministic byte-sorted relative path order (`game.json` is skipped; duplicate canonical paths are deduplicated). Shards may contain any manifest top-level key **except** `schema_version`, `game`, `units`, `include`, and `icon_root`. Maps merge by key (`/attributes` merges at `/attributes/<entity_kind>/<attr>`); `recipe_picker` merges `filters`, `row_meta`, and `sorts` across files (at most one `tabs` block); duplicate keys or entity IDs across files or inside a single JSON object are errors (`V-ID-2`).
 - **Icons & lookup order:** Icons must be **square PNGs of at most 64×64** (`V-ICON-1`, checked by `gamedata_tool`). Lookup order is:
   1. `<package_root>/icons.pak`
   2. `<icon_root>/icons.pak` (when `"icon_root"` points elsewhere inside `<game>/`, e.g. `"../icons"`)
   3. Loose PNGs under `<icon_root>/` (default `"icons"`).
-  Option icons (`options/<set>/<key>.png`) render in `enum` dropdowns, closed combo previews, node-body selectors, Project Globals combos, and `slots` rows. Missing/waived option icons omit placeholder boxes so text-only option sets render cleanly.
+  For dynamic machine icons (`icon_param`, §2.9), the runtime checks `machines/<machine>_<opt>` in the primary package first, then falls back to the primary package's base `machines/<machine>` before any cross-pack fallback. Option icons (`options/<set>/<key>.png`) render in `enum` dropdowns, closed combo previews, node-body selectors, Project Globals combos, `slots` rows, and `icon_badge` overlays. Missing/waived option icons omit placeholder boxes so text-only option sets render cleanly.
 - **"No icons" mode:** If neither `icons.pak` nor `<icon_root>/` exists, the package is in valid "no icons" mode: the tool emits a single info note (no `V-W-1` warnings) and passes `--werror`. The app uses fallback icons (or cross-pack icon fallback if enabled in Settings).
 - **Strict JSON:** No comments or trailing commas. Any object may carry a `"notes"` string (ignored by the loader). Unknown keys are errors (`V-STRUCT-1`).
 - **Identifiers:**
@@ -70,6 +71,7 @@ Factory Planner discovers packages at `<game_data_dir>/<game>/<package>/game.jso
 | `globals` | no | object | Per-project parameter definitions (§2.4). |
 | `metrics` | no | object | Post-solve metric registry (§2.5). |
 | `profiles` | no | object | Reusable formula sets attached to machines (§2.6). |
+| `recipe_picker` | no | object | Optional declarative recipe picker tabs, filters, row metadata, and custom sorts (§2.9). |
 | `resources`, `machines`, `recipes` | no | arrays | Entity lists (§2.7). |
 | `waive_warnings` | no | array | Scoped warning waivers; recommended in a separate `waivers.json` shard (§4.1). |
 | `include` | no | string[] | Shard files or directories (§1.2). |
@@ -90,7 +92,7 @@ Factory Planner discovers packages at `<game_data_dir>/<game>/<package>/game.jso
 - `recipe_time`: `"s"` or `"tick"`. The loader converts `recipe.time` to seconds (`recipe.time_raw` preserves the raw value).
 - `ticks_per_second`: number `> 0`. Required whenever `recipe_time` is `"tick"` or `"tick"` is offered as a rate unit. Available as `game.ticks_per_second`.
 - `default_rate`: `"tick"`, `"s"`, `"min"`, or `"h"`. Initial display unit for new projects. **Internally the solver and `.fpp` constraints are always per second**; changing rate unit only converts display/input.
-- `resource_kinds.<kind>`: recipes use the game's native amount; `display_scale` multiplies values for display (e.g. store `L`, show `kL` with `0.001`). Optional `rate_invariant` (bool, default `false`): when `true` (for instantaneous flow units already expressed per second, such as power or thermal heat in `MW`), switching the project rate unit (`/tick`, `/s`, `/min`, `/h`) never scales displayed/entered values and never appends a rate suffix (`/s`, `/min`) to `display_unit`. When `display_unit` is an exact, case-sensitive plain SI power/energy string (`"W"`, `"kW"`, `"MW"`, `"GW"`, `"TW"`, `"J"`, `"kJ"`, `"MJ"`, `"GJ"`, `"TJ"` — no parenthetical text), Factory Planner auto-scales pin/link readouts across SI prefixes and accepts SI suffixes (e.g. `500 kW`, `1.2 GW`) in constraint inputs for `rate_invariant` resources.
+- `resource_kinds.<kind>`: recipes use the game's native amount; `display_scale` multiplies values for display (e.g. store `L`, show `kL` with `0.001`). Optional `"color"` (`"#RRGGBB"`, validated by `V-UI-2`) tints pin sockets and wires for that resource kind (omitting it uses the neutral theme color). Optional `rate_invariant` (bool, default `false`): when `true` (for instantaneous flow units already expressed per second, such as power or thermal heat in `MW`), switching the project rate unit (`/tick`, `/s`, `/min`, `/h`) never scales displayed/entered values and never appends a rate suffix (`/s`, `/min`) to `display_unit`. When `display_unit` is an exact, case-sensitive plain SI power/energy string (`"W"`, `"kW"`, `"MW"`, `"GW"`, `"TW"`, `"J"`, `"kJ"`, `"MJ"`, `"GJ"`, `"TJ"` — no parenthetical text), Factory Planner auto-scales pin/link readouts across SI prefixes and accepts SI suffixes (e.g. `500 kW`, `1.2 GW`) in constraint inputs for `rate_invariant` resources.
 
 ### 2.3 Attributes, tables & option sets
 
@@ -118,7 +120,7 @@ Factory Planner discovers packages at `<game_data_dir>/<game>/<package>/game.jso
 
 - Attribute types: `"number"`, `"bool"`, `"string"`. Every declaration requires a `"default"` of matching type.
 - Tables must be non-empty and contain only finite numbers (`V-TBL-1`). Array tables are 0-based.
-- Option sets must have ≥ 1 option with unique keys (`V-PAR-3`). Each option supports `{ "key", "label", "tooltip", "attrs", "notes" }`: optional `"tooltip"` (string) renders player-facing hover text in dropdowns, slot pickers, filled slot chips, and closed `enum` combos (keep provenance strictly in `"notes"`). Option attributes must be declared in the set's `"attrs"` with defaults and cannot be named `key` or `id`.
+- Option sets must have ≥ 1 option with unique keys (`V-PAR-3`). Each option supports `{ "key", "label", "tooltip", "badge_color", "badge_label", "attrs", "notes" }`: optional `"tooltip"` (string) renders player-facing hover text in dropdowns, slot pickers, filled slot chips, and closed `enum` combos (keep provenance strictly in `"notes"`); optional `"badge_color"` (`"#RRGGBB"`, `V-UI-2`) and `"badge_label"` (short text defaulting to `"label"`) style `icon_badge` and `node_view` option pills. Option attributes must be declared in the set's `"attrs"` with defaults and cannot be named `key` or `id`.
 
 ### 2.4 Parameters & globals
 
@@ -187,7 +189,7 @@ Built-in `"default"` profile (implicitly inherited by every profile unless `exte
 }
 ```
 
-- **Inheritance (`extends`):** `params` appends child entries (deduplicated, keeping first position); `let`, `metrics`, and `extra_ports` merge by key/`id` (preserving parent order in `extra_ports`); `requires` appends; `craft_time`, `input_amount`, `output_amount`, `port_enabled`, `input_enabled`, `output_enabled`, `visible_if`, and `recipe_visible_if` replace.
+- **Inheritance (`extends`):** `params` appends child entries (deduplicated, keeping first position); `let`, `metrics`, and `extra_ports` merge by key/`id` (preserving parent order in `extra_ports`); `requires` appends; `craft_time`, `input_amount`, `output_amount`, `port_enabled`, `input_enabled`, `output_enabled`, `visible_if`, `recipe_visible_if`, `icon_param`, `icon_badge`, and `node_view` replace (passing `null` for `icon_param`, `icon_badge`, or `node_view` clears an inherited value).
 - **Picker visibility (`visible_if`, `recipe_visible_if`):** Optional bool literal or expression on profiles (`visible_if` for machines, `recipe_visible_if` for recipes), machines (`visible_if`), and recipes (`visible_if`). Evaluated against `game.*`, `global.*`, and own entity fields/attrs whenever Project Globals change (picker-only; placed nodes remain valid unless `requires` also blocks them). Keep picker-filter globals strictly picker-only — do not read them in node math (`craft_time`, port amounts, or metric `enabled`/values) so switching the filter on a multi-planet/multi-biome graph never alters already-placed nodes. A recipe is hidden when its own `visible_if` is false or all compatible machines are hidden (or reject it via `recipe_visible_if`). Not supported on `resources` (use `allowed_if` on `resource_choice`).
 - **Port enable precedence:** port-level `enabled` → `input_enabled` / `output_enabled` → `port_enabled` → `true`.
 - **Port amount precedence:** port-level `amount_expr` → `input_amount` / `output_amount`.
@@ -203,7 +205,7 @@ Built-in `"default"` profile (implicitly inherited by every profile unless `exte
 ### 2.7 Resources, machines & recipes
 
 - **Resource:** `{ "id", "name", "kind": "item", "tags": [], "attrs": {}, "notes" }`.
-- **Machine:** `{ "id", "name", "profile": "default", "categories": [], "speed": 1.0, "attrs": {}, "visible_if": true, "notes" }`. `speed > 0`.
+- **Machine:** `{ "id", "name", "profile": "default", "categories": [], "speed": 1.0, "attrs": {}, "visible_if": true, "icon_param"?, "icon_badge"?, "notes" }`. `speed > 0`. Optional `icon_param` and `icon_badge` override (or clear with `null`) the machine profile's dynamic icon settings (§2.9).
 - **Recipe:**
   ```json
   { "id": "iron-plate", "name": "Iron Plate", "category": "constructor", "time": 6,
@@ -232,6 +234,62 @@ For every node, `NodeEvaluator` runs before solving:
 7. Evaluate metric `enabled` flags and linear `per_machine` / `per_craft` coefficients.
 
 Because every pre-solve formula depends only on fixed parameters, globals, and attributes (never solved flows), `craft_time` and port amounts are constants inside the LP, keeping `FactorySolver` strictly linear.
+
+### 2.9 UI extensions (`icon_param`, `icon_badge`, `node_view`, `recipe_picker`)
+
+All UI extensions are optional declarative JSON; omitting any block falls back cleanly to built-in defaults.
+
+- **Dynamic machine icons & corner badges (`icon_param`, `icon_badge`):** Declared on a `profile` (inherited/replaced via `extends`) and optionally overridden on individual `machines` (`null` clears an inherited setting):
+  ```json
+  "icon_param": "voltage_tier",
+  "icon_badge": { "param": "voltage_tier", "position": "top_right" }
+  ```
+  - `icon_param` and `icon_badge.param` must name an `enum` parameter listed in the machine's `profile.params` (`V-UI-1`).
+  - `icon_badge.position` is one of `"top_left"`, `"top_right"`, `"bottom_left"`, `"bottom_right"` (default `"bottom_right"`). The badge displays `options/<set>/<key>.png` if present, or a compact pill using `option.badge_label` (fallback `option.label`) and `option.badge_color`.
+  - When `icon_param` resolves to option key `<opt>`, the app looks up `machines/<machine.id>_<opt>` in the primary package first, falling back locally to `machines/<machine.id>` before any cross-pack fallback. `gamedata_tool` statically enumerates `machines/<machine.id>_<opt>.png` for all options in the `option_set` as optional icons: `pack-icons` packs present variants, `prune-icons` preserves them, and `check-icons`/`validate` enforce `V-ICON-1` on present variants while skipping `V-W-1` missing warnings when base `machines/<machine.id>.png` exists.
+- **Declarative node body layout (`Profile::node_view`):** Optional object on a `profile` (`V-UI-3`):
+  ```json
+  "node_view": {
+    "header_badges": [
+      { "param": "voltage_tier" },
+      { "setup": true }
+    ],
+    "rows": [
+      { "kind": "param",  "id": "voltage_tier" },
+      { "kind": "metric", "id": "eut" },
+      { "kind": "text",   "label": "OC", "expr": "oc", "format": "%.0fx", "visible_if": "oc > 0" }
+    ]
+  }
+  ```
+  - `header_badges[]`: each object specifies exactly one of `{ "param": "<profile_param_id>" }`, `{ "setup": true }`, or `{ "expr": "...", "format"?: "...", "visible_if"?: ... }`.
+  - `rows[]`: `kind` is `"param"` (`id` in `profile.params`), `"metric"` (`id` in top-level `metrics`), `"setup"`, or `"text"` (`expr`, optional `label`, `format`). All entries accept optional `visible_if`.
+  - Expressions in `node_view` run in the **post-solve** context (`node.machines`, `node.crafts`, `let`, `param.*`, `craft_time`, etc.; no `port.*`); display `expr` must return `number`, `bool`, or `string` (`V-UI-3`).
+  - When `node_view` is omitted, node cards fall back to `parameter.ui.placement == "body"`, `metric.display` containing `"body"`, and `recipe.setup`.
+- **Recipe picker configuration (`recipe_picker`):** Optional top-level object in `game.json` or shards (`V-UI-4`):
+  ```json
+  "recipe_picker": {
+    "tabs": { "by": "machine" },
+    "filters": [
+      { "id": "max_tier", "label": "Max Tier", "type": "enum", "option_set": "gt_tiers",
+        "allow_none": true, "match": "recipe.eut <= option.v" },
+      { "id": "cleanroom", "label": "Cleanroom", "type": "tristate",
+        "match": "recipe.cleanroom" },
+      { "id": "heat", "label": "Heat", "type": "range", "unit": "K",
+        "match": "recipe.coil_heat" }
+    ],
+    "row_meta": [
+      { "label": "EU/t", "expr": "recipe.eut", "format": "%.0f EU/t", "visible_if": "recipe.eut > 0" }
+    ],
+    "sorts": [
+      { "id": "eut", "label": "EU/t", "expr": "recipe.eut" }
+    ]
+  }
+  ```
+  - `tabs`: `{ "by": "machine" }`, `{ "by": "category" }`, or `{ "custom": [ { "id", "label"?, "icon_machine"?, "match": "<bool-expr>" } ] }`. Default when omitted: `by: "machine"` whenever the pack has > 1 machine.
+  - `filters[]`: `type: "enum"` (`option_set`, optional `allow_none` default `true`, bool `match` with `option` in scope), `type: "tristate"` (bool `match`), or `type: "range"` (numeric `match`, optional `unit`).
+  - `row_meta[]`: compact row badges (`expr` returning `number`/`bool`/`string`, optional `label`, `format`, `visible_if`), evaluated lazily only for visible rows.
+  - `sorts[]`: custom numeric sort keys (`id`, optional `label`, numeric `expr`).
+  - All `recipe_picker` expressions run in the **recipe picker** context (`game.*`, `global.*`, `recipe.*`, plus `option` of type `option<S>` inside `enum` filters; `machine.*`, `param.*`, `port.*`, `node.*`, `let`, and `craft_time` are rejected by `V-UI-4`).
 
 ---
 
@@ -273,9 +331,10 @@ When an `allow_none` parameter/global is `null`: `param.x == 'k'` is `false` and
 | **globals static** | `globals.*` (`min`, `max`, `count`, `visible_if`, `allowed_if`) | `game.*`, other `global.*`, `option` (in `allowed_if`) |
 | **machine visibility** | `profile.visible_if`, `machine.visible_if` | `game.*`, `global.*`, `machine.*` (picker-only) |
 | **recipe visibility** | `profile.recipe_visible_if`, `recipe.visible_if` | `game.*`, `global.*`, `recipe.*` (picker-only) |
+| **recipe picker** | `recipe_picker` (`tabs.custom[].match`, `filters[].match`, `row_meta[].expr`/`visible_if`, `sorts[].expr`) | `game.*`, `global.*`, `recipe.*`, `option` (`option<S>`, inside `enum` filters only) |
 | **static** | `parameters.*` (`min`, `max`, `count`, `visible_if`, `allowed_if`) | `game.*`, `global.*`, `machine.*`, `recipe.*`, earlier `param.*` in profile, `option` (`allowed_if`), `port.*` excl. `port.resource` (port-bound `resource_choice` only) |
 | **pre-solve** | `let`, `requires`, `craft_time`, port/extra-port formulas, metric `enabled`/`per_machine`/`per_craft` | static + all profile `param.*` + `let` names + `craft_time` (after step 4) + `port.*` (recipe port formulas only; `port.resource` only in `enabled`/`amount_expr`) |
-| **post-solve** | metric `value` | pre-solve (without `port.*`) + `node.machines`, `node.crafts` |
+| **post-solve** | metric `value`, `node_view` (`expr`, `visible_if`) | pre-solve (without `port.*`) + `node.machines`, `node.crafts` |
 
 ### 3.4 Built-in fields
 
@@ -361,6 +420,10 @@ Cascade order: broken shards → resource kinds/attributes → resources → opt
 | `V-OVR-1` | E | Non-overridable key in `overrides` or unknown `let` override name | Only override allowed keys (§2.7); declare the `let` variable in the profile first. |
 | `V-OVR-2` | E | Recipe override or port expr fails to compile, changes `let` type, or adds cycle for some compatible machine profile | Ensure every compatible machine's profile supports the override, or narrow recipe `category`/`machines`. |
 | `V-MET-1` | E | Invalid `aggregate`/`display`, `split_sign: true` when `aggregate != "sum"`, or `positive_label`/`negative_label` when `split_sign` is `false` | Use valid enum strings, `"aggregate": "sum"` with `split_sign`, and `"split_sign": true` with custom sign labels. |
+| `V-UI-1` | E | `icon_param` / `icon_badge.param` references unknown, unlisted, or non-`enum` parameter, or invalid `icon_badge.position` | Reference an `enum` parameter listed in the machine's `profile.params`, and use `top_left`, `top_right`, `bottom_left`, or `bottom_right`. |
+| `V-UI-2` | E | Invalid `#RRGGBB` hex color on `option.badge_color` or `resource_kinds.<kind>.color` | Use a 6-digit hex color string starting with `#` (e.g. `"#3FB950"`). |
+| `V-UI-3` | E | Invalid `node_view` reference (unknown/unlisted param, unknown metric, bad entry kind/fields, or bad expression type) | Fix `param`/`metric` ids, specify valid `header_badges`/`rows` kinds, and return `number`/`bool`/`string` for display `expr` (`bool` for `visible_if`). |
+| `V-UI-4` | E | Invalid `recipe_picker` filter/tab/sort/meta reference, duplicate id, or non-recipe-context / wrong-type expression | Fix `tabs`/`filters`/`row_meta`/`sorts` fields, use valid `option_set`/`icon_machine` ids, and reference only `game.*`, `global.*`, `recipe.*` (plus `option` in `enum` filters). |
 | `V-ICON-1` | E | Icon not a valid PNG, not square, or > 64×64 (`gamedata_tool` only) | Convert/pad transparently and downscale to square PNG ≤ 64×64; re-run `check-icons --from`. |
 | `V-W-1` | W | Referenced icon missing (not emitted in "no icons" mode) | Add the missing `<kind>/<id>.png`, waive intentionally icon-less keys in `waivers.json` (§4.1), or omit icons entirely ("no icons" mode). |
 | `V-W-2` | W | Unused resource, machine, parameter, option set, table, or metric | Prune unreferenced entities in the converter so `--werror` passes cleanly (or waive in `waivers.json` if intentionally kept). |
@@ -815,9 +878,9 @@ With `--json`, stdout carries **one** JSON document and diagnostics go to stderr
 | `validate` | `gamedata_tool validate <pkg> [--json] [--werror] [--no-icons] [--ignore-errors] [--max-groups N] [--examples N] [--all] [--timing]`<br>Runs full load, expression compile, spec §9.2 rules, icon checks (T8 order), and root-cause grouping. `--json` emits `report_version: 1` with `counts`, `groups`, `cascades`, `notes`, `timing_ms` (`--all` appends flat `diagnostics[]`). |
 | `eval` | `gamedata_tool eval <pkg> --recipe ID [--machine ID \| --all-machines] [--param k=json ...] [--global k=json ...] [--sweep PARAM] [--machines N] [--rate tick\|s\|min\|h] [--json]`<br>or `gamedata_tool eval <pkg> --cases <file\|dir> [--json]`<br>Note: `--param`/`--global` values are JSON literals (`clock=150`, `tier='"hv"'`, `mods='["speed-3",null]'`, `prolif=null`). `--sweep` sweeps `enum` options or `int` ranges (max 32 inclusive values, i.e. `max - min + 1 <= 32`; not `resource_choice`). |
 | `stats` | `gamedata_tool stats <pkg> [--repeat N] [--timing] [--ignore-errors] [--json]`<br>Prints entity counts, JSON byte size, per-category/machine/profile/file breakdowns, icon coverage, and median load timing (parse/compile/total). |
-| `check-icons` | `gamedata_tool check-icons <pkg> [--from DIR] [--werror] [--json]`<br>Checks missing (`V-W-1`, honoring `waive_warnings`), unreferenced, malformed/oversize (`V-ICON-1`), case mismatches, and stale `icons.pak`. Exits 1 on `V-ICON-1` (and with `--werror`, on missing/unreferenced/case mismatch/stale pak — run without `--werror` before `pack-icons`, and with `--werror` after `pack-icons` when updating an existing pak). |
-| `prune-icons` | `gamedata_tool prune-icons <pkg> [--from DIR] [--apply] [--json]`<br>Lists unreferenced loose PNGs; deletes them only with `--apply`. Never touches `icons.pak`. |
-| `pack-icons` | `gamedata_tool pack-icons <pkg> [--from DIR] [-o FILE] [--verify] [--json]`<br>or `gamedata_tool pack-icons --list <file> [--json]`<br>Builds deterministic `<package_root>/icons.pak` containing only referenced icons (plus `name_slug` for cross-pack fallback). Fails on `V-ICON-1`. `--verify` reads back and compares every PNG byte-for-byte. |
+| `check-icons` | `gamedata_tool check-icons <pkg> [--from DIR] [--werror] [--json]`<br>Checks missing (`V-W-1`, honoring `waive_warnings` and skipping absent optional `icon_param` variants when the base machine icon exists), unreferenced, malformed/oversize (`V-ICON-1`, including present optional variants), case mismatches, and stale `icons.pak`. Exits 1 on `V-ICON-1` (and with `--werror`, on missing/unreferenced/case mismatch/stale pak — run without `--werror` before `pack-icons`, and with `--werror` after `pack-icons` when updating an existing pak). |
+| `prune-icons` | `gamedata_tool prune-icons <pkg> [--from DIR] [--apply] [--json]`<br>Lists unreferenced loose PNGs (preserving optional `icon_param` machine variants); deletes them only with `--apply`. Never touches `icons.pak`. |
+| `pack-icons` | `gamedata_tool pack-icons <pkg> [--from DIR] [-o FILE] [--verify] [--json]`<br>or `gamedata_tool pack-icons --list <file> [--json]`<br>Builds deterministic `<package_root>/icons.pak` containing only referenced icons (including any present optional `icon_param` machine variants, plus `name_slug` for cross-pack fallback). Fails on `V-ICON-1`. `--verify` reads back and compares every PNG byte-for-byte. |
 | `guide` | `gamedata_tool guide [prompt\|reference] [--json]`<br>Prints the embedded pack-authoring prompt (`prompt`) or this author reference (`reference`). |
 
 ### 9.2 Regression `--cases` JSON format

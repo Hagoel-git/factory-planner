@@ -511,8 +511,12 @@ std::optional<ResolvedIconBytes> IconSourceResolver::resolve(
     }
 
     const std::string iconKey = makeIconKey(ref.kind, ref.id);
+    const bool hasFallbackId = !ref.fallback_id.empty() && ref.fallback_id != ref.id;
+    const std::string fallbackKey = hasFallbackId ? makeIconKey(ref.kind, ref.fallback_id) : std::string{};
 
-    // 1. Primary package lookup (T8 order).
+    // 1. Primary package lookup (T8 order):
+    //    1a. Exact ref.id (e.g. machines/<machine>_<opt>)
+    //    1b. Local fallback_id (e.g. machines/<machine>) before any cross-pack fallback.
     uint64_t snapEpoch = 0;
     if (!ref.package_id.empty()) {
         PackageSnapshot primarySnap = getOrInitPackageSnapshot(ref.package_id, snapEpoch);
@@ -523,9 +527,19 @@ std::optional<ResolvedIconBytes> IconSourceResolver::resolve(
             out.source_package_id = ref.package_id;
             return out;
         }
+        if (hasFallbackId) {
+            if (auto bytes = readExactFromSnapshot(primarySnap, fallbackKey, streams, snapEpoch)) {
+                ResolvedIconBytes out;
+                out.bytes = std::move(*bytes);
+                out.from_fallback = false;
+                out.source_package_id = ref.package_id;
+                return out;
+            }
+        }
     }
 
-    // 2. Cross-pack fallback (§4.3), pack-first: for each candidate pack, try exact key then name_slug.
+    // 2. Cross-pack fallback (§4.3), pack-first:
+    //    for each candidate pack, try exact ref.id -> exact ref.fallback_id -> name_slug.
     std::vector<std::string> candidates;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -558,7 +572,18 @@ std::optional<ResolvedIconBytes> IconSourceResolver::resolve(
             return out;
         }
 
-        // 2b. Display-name slug match (same kind only, pak index only; skipped for options).
+        // 2b. Exact fallback_id match in candidate pack (T8 order).
+        if (hasFallbackId) {
+            if (auto bytes = readExactFromSnapshot(candSnap, fallbackKey, streams, candEpoch)) {
+                ResolvedIconBytes out;
+                out.bytes = std::move(*bytes);
+                out.from_fallback = true;
+                out.source_package_id = candPkgId;
+                return out;
+            }
+        }
+
+        // 2c. Display-name slug match (same kind only, pak index only; skipped for options).
         if (ref.kind != IconKind::Option && !nameSlug.empty()) {
             if (auto bytes = readByNameSlugFromPackage(candPkgId, ref.kind, nameSlug, streams, candEpoch)) {
                 ResolvedIconBytes out;

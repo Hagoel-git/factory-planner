@@ -523,6 +523,8 @@ public:
         runStage7();
         // Stage 8: recipes
         runStage8();
+        // Stage 8b: recipe_picker UI config (ADD-3 §4, V-UI-4)
+        runStage8bRecipePicker();
         // Stage 9: V-W-2 unused warnings & base EvalEnv assembly
         runStage9();
 
@@ -954,12 +956,12 @@ private:
         static const std::vector<std::string> kManifestKeys = {
             "attributes", "game", "globals", "icon_root", "include", "machines",
             "metrics", "notes", "option_sets", "parameters", "profiles",
-            "recipes", "resource_kinds", "resources", "schema_version", "tables",
-            "units", "waive_warnings"
+            "recipe_picker", "recipes", "resource_kinds", "resources", "schema_version",
+            "tables", "units", "waive_warnings"
         };
         static const std::vector<std::string> kShardKeys = {
             "attributes", "globals", "machines", "metrics", "notes",
-            "option_sets", "parameters", "profiles", "recipes",
+            "option_sets", "parameters", "profiles", "recipe_picker", "recipes",
             "resource_kinds", "resources", "tables", "waive_warnings"
         };
         static const std::unordered_set<std::string> kManifestOnlyKeys = {
@@ -1105,6 +1107,16 @@ private:
         appendArraySection("machines", m_rawMachines);
         appendArraySection("recipes", m_rawRecipes);
         appendArraySection("waive_warnings", m_rawWaivers);
+
+        if (root.contains("recipe_picker")) {
+            const json& rp = root["recipe_picker"];
+            if (!rp.is_object()) {
+                addError("V-STRUCT-2", file, "/recipe_picker",
+                         "expected object for 'recipe_picker', got " + jsonTypeName(rp));
+            } else {
+                m_rawRecipePickers.push_back(RawEntry{file, "/recipe_picker", rp});
+            }
+        }
 
         return true;
     }
@@ -1541,7 +1553,7 @@ private:
         }
 
         static const std::vector<std::string> kResourceKindKeys = {
-            "display_scale", "display_unit", "label", "notes", "rate_invariant"
+            "color", "display_scale", "display_unit", "label", "notes", "rate_invariant"
         };
 
         for (const std::string& kind_id : m_resourceKindOrder) {
@@ -1608,6 +1620,24 @@ private:
                         ok = false;
                     } else {
                         def.rate_invariant = raw.value["rate_invariant"].get<bool>();
+                    }
+                }
+                if (raw.value.contains("color")) {
+                    if (!raw.value["color"].is_string()) {
+                        addError("V-STRUCT-2", raw.file, raw.json_pointer + "/color",
+                                 "expected string for 'color', got " +
+                                     jsonTypeName(raw.value["color"]));
+                        ok = false;
+                    } else {
+                        std::string col = raw.value["color"].get<std::string>();
+                        if (!isValidHexColor(col)) {
+                            addError("V-UI-2", raw.file, raw.json_pointer + "/color",
+                                     "invalid hex color '" + col + "' (expected '#RRGGBB')",
+                                     0, 0, col);
+                            ok = false;
+                        } else {
+                            def.color = std::move(col);
+                        }
                     }
                 }
                 if (ok) {
@@ -2114,7 +2144,9 @@ private:
 
     void runStage3() {
         static const std::vector<std::string> kOptionSetKeys = {"attrs", "notes", "options"};
-        static const std::vector<std::string> kOptionKeys = {"attrs", "key", "label", "notes", "tooltip"};
+        static const std::vector<std::string> kOptionKeys = {
+            "attrs", "badge_color", "badge_label", "key", "label", "notes", "tooltip"
+        };
 
         // 1. Option sets
         for (const std::string& set_id : m_optionSetOrder) {
@@ -2230,6 +2262,32 @@ private:
                             ok = false;
                         } else {
                             opt.tooltip = oj["tooltip"].get<std::string>();
+                        }
+                    }
+                    if (oj.contains("badge_color")) {
+                        if (!oj["badge_color"].is_string()) {
+                            addError("V-STRUCT-2", raw.file, opt_ptr + "/badge_color",
+                                     "expected string for 'badge_color', got " + jsonTypeName(oj["badge_color"]));
+                            ok = false;
+                        } else {
+                            std::string bcol = oj["badge_color"].get<std::string>();
+                            if (!isValidHexColor(bcol)) {
+                                addError("V-UI-2", raw.file, opt_ptr + "/badge_color",
+                                         "invalid hex color '" + bcol + "' (expected '#RRGGBB')",
+                                         0, 0, bcol);
+                                ok = false;
+                            } else {
+                                opt.badge_color = std::move(bcol);
+                            }
+                        }
+                    }
+                    if (oj.contains("badge_label")) {
+                        if (!oj["badge_label"].is_string()) {
+                            addError("V-STRUCT-2", raw.file, opt_ptr + "/badge_label",
+                                     "expected string for 'badge_label', got " + jsonTypeName(oj["badge_label"]));
+                            ok = false;
+                        } else {
+                            opt.badge_label = oj["badge_label"].get<std::string>();
                         }
                     }
 
@@ -3678,9 +3736,10 @@ private:
         }
 
         static const std::vector<std::string> kProfileKeys = {
-            "craft_time", "extends", "extra_ports", "input_amount", "input_enabled",
-            "let", "metrics", "notes", "output_amount", "output_enabled", "params",
-            "port_enabled", "recipe_visible_if", "requires", "visible_if"
+            "craft_time", "extends", "extra_ports", "icon_badge", "icon_param",
+            "input_amount", "input_enabled", "let", "metrics", "node_view", "notes",
+            "output_amount", "output_enabled", "params", "port_enabled",
+            "recipe_visible_if", "requires", "visible_if"
         };
 
         // 1. Validate profile IDs, object structure, and extends graph (V-PROF-1, V-PROF-2)
@@ -3840,6 +3899,660 @@ private:
                 m_pkg.profiles.push_back(std::move(it->second));
             }
         }
+    }
+
+    static bool isDisplayableScalarType(const expr::ExprType& t) {
+        return t.kind == expr::ValueKind::Number ||
+               t.kind == expr::ValueKind::Bool ||
+               t.kind == expr::ValueKind::String;
+    }
+
+    bool validateIconEnumParamRef(
+        const std::string& param_id,
+        const std::vector<std::string>& prof_params,
+        const std::string& prof_id,
+        const std::string& file,
+        const std::string& ptr,
+        std::string& out_cascade_root) {
+        if (m_failedParameters.count(param_id)) {
+            setCause(out_cascade_root, "parameter:" + param_id);
+            return false;
+        }
+        const ParameterDef* pdef = m_pkg.findParameter(param_id);
+        if (pdef == nullptr) {
+            std::vector<std::string> cands = prof_params;
+            if (cands.empty()) {
+                for (const auto& p : m_pkg.parameters) cands.push_back(p.id);
+            }
+            std::string msg = "unknown parameter '" + param_id + "'";
+            if (auto sug = expr::findBestSuggestion(param_id, cands, &m_suggestionBudget)) {
+                msg += " (did you mean '" + *sug + "'?)";
+            }
+            addError("V-UI-1", file, ptr, std::move(msg), 0, 0, param_id);
+            return false;
+        }
+        if (std::find(prof_params.begin(), prof_params.end(), param_id) == prof_params.end()) {
+            std::string msg = "parameter '" + param_id + "' is not listed in profile '" + prof_id + "' params";
+            if (auto sug = expr::findBestSuggestion(param_id, prof_params, &m_suggestionBudget)) {
+                msg += " (did you mean '" + *sug + "'?)";
+            }
+            addError("V-UI-1", file, ptr, std::move(msg), 0, 0, param_id);
+            return false;
+        }
+        if (pdef->type != ParameterType::Enum) {
+            addError("V-UI-1", file, ptr,
+                     "parameter '" + param_id + "' must be of type 'enum' for icon_param/icon_badge, got '" +
+                         parameterTypeToString(pdef->type) + "'",
+                     0, 0, param_id);
+            return false;
+        }
+        return true;
+    }
+
+    bool parseAndValidateIconParamAndBadge(
+        const json& obj,
+        const std::vector<std::string>* prof_params,
+        const std::string& prof_id,
+        const std::string& file,
+        const std::string& base_ptr,
+        std::optional<std::string>& in_out_icon_param,
+        bool* out_icon_param_overridden,
+        std::optional<IconBadgeDef>& in_out_icon_badge,
+        bool* out_icon_badge_overridden,
+        std::string& out_cascade_root) {
+        bool ok = true;
+
+        if (obj.contains("icon_param")) {
+            if (out_icon_param_overridden != nullptr) {
+                *out_icon_param_overridden = true;
+            }
+            const json& ip = obj["icon_param"];
+            const std::string ptr = base_ptr + "/icon_param";
+            if (ip.is_null()) {
+                in_out_icon_param = std::nullopt;
+            } else if (!ip.is_string()) {
+                addError("V-STRUCT-2", file, ptr,
+                         "expected string or null for 'icon_param', got " + jsonTypeName(ip));
+                ok = false;
+            } else {
+                std::string pid = ip.get<std::string>();
+                if (prof_params != nullptr) {
+                    if (validateIconEnumParamRef(pid, *prof_params, prof_id, file, ptr, out_cascade_root)) {
+                        in_out_icon_param = std::move(pid);
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        if (obj.contains("icon_badge")) {
+            if (out_icon_badge_overridden != nullptr) {
+                *out_icon_badge_overridden = true;
+            }
+            const json& ib = obj["icon_badge"];
+            const std::string ptr = base_ptr + "/icon_badge";
+            if (ib.is_null()) {
+                in_out_icon_badge = std::nullopt;
+            } else if (!ib.is_object()) {
+                addError("V-STRUCT-2", file, ptr,
+                         "expected object or null for 'icon_badge', got " + jsonTypeName(ib));
+                ok = false;
+            } else {
+                static const std::vector<std::string> kIconBadgeKeys = {
+                    "notes", "param", "position"
+                };
+                if (!checkAllowedKeys(ib, file, ptr, kIconBadgeKeys)) {
+                    ok = false;
+                }
+                IconBadgeDef badge;
+                if (!ib.contains("param")) {
+                    addError("V-UI-1", file, ptr + "/param", "icon_badge requires 'param'");
+                    ok = false;
+                } else if (!ib["param"].is_string()) {
+                    addError("V-STRUCT-2", file, ptr + "/param",
+                             "expected string for 'icon_badge.param', got " + jsonTypeName(ib["param"]));
+                    ok = false;
+                } else {
+                    std::string pid = ib["param"].get<std::string>();
+                    if (prof_params != nullptr) {
+                        if (validateIconEnumParamRef(pid, *prof_params, prof_id, file, ptr + "/param", out_cascade_root)) {
+                            badge.param = std::move(pid);
+                        } else {
+                            ok = false;
+                        }
+                    }
+                }
+
+                if (ib.contains("position")) {
+                    if (!ib["position"].is_string()) {
+                        addError("V-STRUCT-2", file, ptr + "/position",
+                                 "expected string for 'icon_badge.position', got " + jsonTypeName(ib["position"]));
+                        ok = false;
+                    } else {
+                        std::string pos_str = ib["position"].get<std::string>();
+                        auto pos_opt = iconBadgePositionFromString(pos_str);
+                        if (!pos_opt.has_value()) {
+                            addError("V-UI-1", file, ptr + "/position",
+                                     "invalid icon_badge position '" + pos_str +
+                                         "' (expected 'top_left', 'top_right', 'bottom_left', or 'bottom_right')",
+                                     0, 0, pos_str);
+                            ok = false;
+                        } else {
+                            badge.position = *pos_opt;
+                        }
+                    }
+                }
+                if (ib.contains("notes") && ib["notes"].is_string()) {
+                    badge.notes = ib["notes"].get<std::string>();
+                }
+                if (ok) {
+                    in_out_icon_badge = std::move(badge);
+                }
+            }
+        }
+
+        return ok;
+    }
+
+    bool compileNodeViewDisplayExpr(
+        const std::string& src,
+        const expr::CompileEnv& prof_env,
+        const std::string& file,
+        const std::string& ptr,
+        expr::CompiledExpr& out_compiled,
+        std::string& out_cascade_root) {
+        expr::CompileEnv env = prof_env;
+        env.context = expr::ExprContext::PostSolveMetricValue;
+        expr::CompileResult res = expr::compile(src, env, expr::ExpectedType::Any);
+        if (!res.ok) {
+            if (auto cause = findSecondaryCompileCause(res.error)) {
+                setCause(out_cascade_root, *cause);
+                return false;
+            }
+            std::string rule = (res.error.rule_id == "V-EXPR-4") ? "V-UI-3" : res.error.rule_id;
+            addCompileError(res.error, file, ptr, rule);
+            return false;
+        }
+        if (auto cause = findFailedEntityCause(res.expr)) {
+            setCause(out_cascade_root, *cause);
+            return false;
+        }
+        if (!isDisplayableScalarType(res.expr.type)) {
+            addError("V-UI-3", file, ptr,
+                     "node_view expression must evaluate to number, bool, or string, got " +
+                         res.expr.type.toString());
+            return false;
+        }
+        for (const std::string& rp : res.expr.referenced_params) {
+            const ParameterDef* pdef = m_pkg.findParameter(rp);
+            if (pdef != nullptr && pdef->uses_port_in_static) {
+                addError("V-PROF-4", file, ptr,
+                         "port-bound parameter '" + rp + "' cannot be used in node_view",
+                         0, 0, rp);
+                return false;
+            }
+        }
+        recordExprUsage(res.expr);
+        out_compiled = std::move(res.expr);
+        return true;
+    }
+
+    bool compileNodeViewVisibleIf(
+        const json& parent_obj,
+        const expr::CompileEnv& prof_env,
+        const std::string& file,
+        const std::string& ptr,
+        BoolOrExpr& out_be,
+        std::string& out_cascade_root) {
+        out_be = BoolOrExpr{};
+        if (!parent_obj.contains("visible_if")) {
+            return true;
+        }
+        const json& vj = parent_obj["visible_if"];
+        if (vj.is_boolean()) {
+            out_be.is_present = true;
+            out_be.is_literal = true;
+            out_be.literal_value = vj.get<bool>();
+            out_be.expr_src = out_be.literal_value ? "true" : "false";
+            return true;
+        }
+        if (!vj.is_string()) {
+            addError("V-STRUCT-2", file, ptr,
+                     "expected bool or expression string for 'visible_if', got " + jsonTypeName(vj));
+            return false;
+        }
+        out_be.is_present = true;
+        out_be.is_literal = false;
+        out_be.expr_src = vj.get<std::string>();
+
+        expr::CompileEnv env = prof_env;
+        env.context = expr::ExprContext::PostSolveMetricValue;
+        expr::CompileResult res = expr::compile(out_be.expr_src, env, expr::ExpectedType::Bool);
+        if (!res.ok) {
+            if (auto cause = findSecondaryCompileCause(res.error)) {
+                setCause(out_cascade_root, *cause);
+                return false;
+            }
+            std::string rule = (res.error.rule_id == "V-EXPR-4") ? "V-UI-3" : res.error.rule_id;
+            addCompileError(res.error, file, ptr, rule);
+            return false;
+        }
+        if (auto cause = findFailedEntityCause(res.expr)) {
+            setCause(out_cascade_root, *cause);
+            return false;
+        }
+        for (const std::string& rp : res.expr.referenced_params) {
+            const ParameterDef* pdef = m_pkg.findParameter(rp);
+            if (pdef != nullptr && pdef->uses_port_in_static) {
+                addError("V-PROF-4", file, ptr,
+                         "port-bound parameter '" + rp + "' cannot be used in node_view",
+                         0, 0, rp);
+                return false;
+            }
+        }
+        recordExprUsage(res.expr);
+        out_be.compiled_expr = std::move(res.expr);
+        return true;
+    }
+
+    bool parseAndCompileNodeView(
+        Profile& prof,
+        const json& nv_j,
+        const expr::CompileEnv& prof_env,
+        const std::string& file,
+        const std::string& nv_ptr,
+        std::string& out_cascade_root) {
+        if (nv_j.is_null()) {
+            prof.node_view = NodeViewDef{};
+            return true;
+        }
+        if (!nv_j.is_object()) {
+            addError("V-STRUCT-2", file, nv_ptr,
+                     "expected object or null for 'node_view', got " + jsonTypeName(nv_j));
+            return false;
+        }
+
+        static const std::vector<std::string> kNodeViewKeys = {
+            "header_badges", "notes", "rows"
+        };
+        bool ok = checkAllowedKeys(nv_j, file, nv_ptr, kNodeViewKeys);
+
+        NodeViewDef next;
+        next.is_present = true;
+        if (nv_j.contains("notes") && nv_j["notes"].is_string()) {
+            next.notes = nv_j["notes"].get<std::string>();
+        }
+
+        auto checkProfileParamRef = [&](const std::string& pid, const std::string& ptr) -> bool {
+            if (m_failedParameters.count(pid)) {
+                setCause(out_cascade_root, "parameter:" + pid);
+                return false;
+            }
+            if (m_pkg.findParameter(pid) == nullptr ||
+                std::find(prof.params.begin(), prof.params.end(), pid) == prof.params.end()) {
+                std::string msg = "unknown or unlisted parameter '" + pid + "' in profile '" +
+                                  prof.id + "' node_view";
+                if (auto sug = expr::findBestSuggestion(pid, prof.params, &m_suggestionBudget)) {
+                    msg += " (did you mean '" + *sug + "'?)";
+                }
+                addError("V-UI-3", file, ptr, std::move(msg), 0, 0, pid);
+                return false;
+            }
+            return true;
+        };
+
+        if (nv_j.contains("header_badges")) {
+            const json& arr = nv_j["header_badges"];
+            const std::string arr_ptr = nv_ptr + "/header_badges";
+            if (!arr.is_array()) {
+                addError("V-STRUCT-2", file, arr_ptr,
+                         "expected array for 'header_badges', got " + jsonTypeName(arr));
+                ok = false;
+            } else {
+                static const std::vector<std::string> kBadgeKeys = {
+                    "expr", "format", "notes", "param", "setup", "visible_if"
+                };
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    const json& bj = arr[i];
+                    const std::string bptr = arr_ptr + "/" + std::to_string(i);
+                    if (!bj.is_object()) {
+                        addError("V-STRUCT-2", file, bptr,
+                                 "expected object for header_badge, got " + jsonTypeName(bj));
+                        ok = false;
+                        continue;
+                    }
+                    bool badge_ok = checkAllowedKeys(bj, file, bptr, kBadgeKeys);
+                    const int disc_count =
+                        (bj.contains("param") ? 1 : 0) +
+                        (bj.contains("setup") ? 1 : 0) +
+                        (bj.contains("expr") ? 1 : 0);
+                    if (disc_count != 1) {
+                        addError("V-UI-3", file, bptr,
+                                 "header_badge must specify exactly one of 'param', 'setup', or 'expr'");
+                        ok = false;
+                        continue;
+                    }
+
+                    NodeViewHeaderBadge badge;
+                    if (bj.contains("notes") && bj["notes"].is_string()) {
+                        badge.notes = bj["notes"].get<std::string>();
+                    }
+
+                    if (bj.contains("param")) {
+                        badge.kind = NodeViewBadgeKind::Param;
+                        if (bj.contains("format")) {
+                            addError("V-UI-3", file, bptr + "/format",
+                                     "'format' is only valid on 'expr' header_badges");
+                            badge_ok = false;
+                        }
+                        if (!bj["param"].is_string()) {
+                            addError("V-STRUCT-2", file, bptr + "/param",
+                                     "expected string for 'param', got " + jsonTypeName(bj["param"]));
+                            badge_ok = false;
+                        } else {
+                            badge.param_id = bj["param"].get<std::string>();
+                            if (!checkProfileParamRef(badge.param_id, bptr + "/param")) {
+                                badge_ok = false;
+                                if (!out_cascade_root.empty()) return false;
+                            }
+                        }
+                    } else if (bj.contains("setup")) {
+                        badge.kind = NodeViewBadgeKind::Setup;
+                        if (bj.contains("format")) {
+                            addError("V-UI-3", file, bptr + "/format",
+                                     "'format' is only valid on 'expr' header_badges");
+                            badge_ok = false;
+                        }
+                        if (!bj["setup"].is_boolean()) {
+                            addError("V-STRUCT-2", file, bptr + "/setup",
+                                     "expected bool for 'setup', got " + jsonTypeName(bj["setup"]));
+                            badge_ok = false;
+                        } else if (!bj["setup"].get<bool>()) {
+                            addError("V-UI-3", file, bptr + "/setup",
+                                     "'setup' header_badge must be true");
+                            badge_ok = false;
+                        }
+                    } else {
+                        badge.kind = NodeViewBadgeKind::Expr;
+                        if (!bj["expr"].is_string()) {
+                            addError("V-STRUCT-2", file, bptr + "/expr",
+                                     "expected expression string for 'expr', got " + jsonTypeName(bj["expr"]));
+                            badge_ok = false;
+                        } else {
+                            badge.expr_src = bj["expr"].get<std::string>();
+                            if (!compileNodeViewDisplayExpr(
+                                    badge.expr_src, prof_env, file, bptr + "/expr",
+                                    badge.compiled_expr, out_cascade_root)) {
+                                badge_ok = false;
+                                if (!out_cascade_root.empty()) return false;
+                            }
+                        }
+                        if (bj.contains("format")) {
+                            if (!bj["format"].is_string()) {
+                                addError("V-STRUCT-2", file, bptr + "/format",
+                                         "expected string for 'format', got " + jsonTypeName(bj["format"]));
+                                badge_ok = false;
+                            } else {
+                                badge.format = bj["format"].get<std::string>();
+                            }
+                        }
+                    }
+
+                    if (!compileNodeViewVisibleIf(
+                            bj, prof_env, file, bptr + "/visible_if",
+                            badge.visible_if, out_cascade_root)) {
+                        badge_ok = false;
+                        if (!out_cascade_root.empty()) return false;
+                    }
+
+                    if (badge_ok) {
+                        next.header_badges.push_back(std::move(badge));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        if (nv_j.contains("rows")) {
+            const json& arr = nv_j["rows"];
+            const std::string arr_ptr = nv_ptr + "/rows";
+            if (!arr.is_array()) {
+                addError("V-STRUCT-2", file, arr_ptr,
+                         "expected array for 'rows', got " + jsonTypeName(arr));
+                ok = false;
+            } else {
+                static const std::vector<std::string> kRowKeys = {
+                    "expr", "format", "id", "kind", "label", "notes", "visible_if"
+                };
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    const json& rj = arr[i];
+                    const std::string rptr = arr_ptr + "/" + std::to_string(i);
+                    if (!rj.is_object()) {
+                        addError("V-STRUCT-2", file, rptr,
+                                 "expected object for node_view row, got " + jsonTypeName(rj));
+                        ok = false;
+                        continue;
+                    }
+                    bool row_ok = checkAllowedKeys(rj, file, rptr, kRowKeys);
+                    if (!rj.contains("kind")) {
+                        addError("V-UI-3", file, rptr + "/kind", "node_view row requires 'kind'");
+                        ok = false;
+                        continue;
+                    }
+                    if (!rj["kind"].is_string()) {
+                        addError("V-STRUCT-2", file, rptr + "/kind",
+                                 "expected string for 'kind', got " + jsonTypeName(rj["kind"]));
+                        ok = false;
+                        continue;
+                    }
+
+                    const std::string kind_str = rj["kind"].get<std::string>();
+                    NodeViewRow row;
+                    if (rj.contains("notes") && rj["notes"].is_string()) {
+                        row.notes = rj["notes"].get<std::string>();
+                    }
+                    if (rj.contains("label")) {
+                        if (!rj["label"].is_string()) {
+                            addError("V-STRUCT-2", file, rptr + "/label",
+                                     "expected string for 'label', got " + jsonTypeName(rj["label"]));
+                            row_ok = false;
+                        } else {
+                            row.label = rj["label"].get<std::string>();
+                        }
+                    }
+
+                    bool skip_failed_metric = false;
+                    if (kind_str == "param") {
+                        row.kind = NodeViewRowKind::Param;
+                        if (rj.contains("expr")) {
+                            addError("V-UI-3", file, rptr + "/expr", "'expr' is only valid on 'text' rows");
+                            row_ok = false;
+                        }
+                        if (rj.contains("format")) {
+                            addError("V-UI-3", file, rptr + "/format", "'format' is only valid on 'text' rows");
+                            row_ok = false;
+                        }
+                        if (!rj.contains("id")) {
+                            addError("V-UI-3", file, rptr + "/id", "node_view 'param' row requires 'id'");
+                            row_ok = false;
+                        } else if (!rj["id"].is_string()) {
+                            addError("V-STRUCT-2", file, rptr + "/id",
+                                     "expected string for 'id', got " + jsonTypeName(rj["id"]));
+                            row_ok = false;
+                        } else {
+                            row.id = rj["id"].get<std::string>();
+                            if (!checkProfileParamRef(row.id, rptr + "/id")) {
+                                row_ok = false;
+                                if (!out_cascade_root.empty()) return false;
+                            }
+                        }
+                    } else if (kind_str == "metric") {
+                        row.kind = NodeViewRowKind::Metric;
+                        if (rj.contains("expr")) {
+                            addError("V-UI-3", file, rptr + "/expr", "'expr' is only valid on 'text' rows");
+                            row_ok = false;
+                        }
+                        if (rj.contains("format")) {
+                            addError("V-UI-3", file, rptr + "/format", "'format' is only valid on 'text' rows");
+                            row_ok = false;
+                        }
+                        if (!rj.contains("id")) {
+                            addError("V-UI-3", file, rptr + "/id", "node_view 'metric' row requires 'id'");
+                            row_ok = false;
+                        } else if (!rj["id"].is_string()) {
+                            addError("V-STRUCT-2", file, rptr + "/id",
+                                     "expected string for 'id', got " + jsonTypeName(rj["id"]));
+                            row_ok = false;
+                        } else {
+                            row.id = rj["id"].get<std::string>();
+                            if (m_failedMetrics.count(row.id)) {
+                                skip_failed_metric = true;
+                            } else if (m_pkg.findMetric(row.id) == nullptr) {
+                                std::vector<std::string> mcands;
+                                for (const auto& m : m_pkg.metrics) mcands.push_back(m.id);
+                                std::string msg = "unknown metric '" + row.id + "' in profile '" +
+                                                  prof.id + "' node_view";
+                                if (auto sug = expr::findBestSuggestion(row.id, mcands, &m_suggestionBudget)) {
+                                    msg += " (did you mean '" + *sug + "'?)";
+                                }
+                                addError("V-UI-3", file, rptr + "/id", std::move(msg), 0, 0, row.id);
+                                row_ok = false;
+                            }
+                        }
+                    } else if (kind_str == "setup") {
+                        row.kind = NodeViewRowKind::Setup;
+                        if (rj.contains("id")) {
+                            addError("V-UI-3", file, rptr + "/id", "'id' is not valid on 'setup' rows");
+                            row_ok = false;
+                        }
+                        if (rj.contains("expr")) {
+                            addError("V-UI-3", file, rptr + "/expr", "'expr' is only valid on 'text' rows");
+                            row_ok = false;
+                        }
+                        if (rj.contains("format")) {
+                            addError("V-UI-3", file, rptr + "/format", "'format' is only valid on 'text' rows");
+                            row_ok = false;
+                        }
+                    } else if (kind_str == "text") {
+                        row.kind = NodeViewRowKind::Text;
+                        if (rj.contains("id")) {
+                            addError("V-UI-3", file, rptr + "/id", "'id' is not valid on 'text' rows");
+                            row_ok = false;
+                        }
+                        if (!rj.contains("expr")) {
+                            addError("V-UI-3", file, rptr + "/expr", "node_view 'text' row requires 'expr'");
+                            row_ok = false;
+                        } else if (!rj["expr"].is_string()) {
+                            addError("V-STRUCT-2", file, rptr + "/expr",
+                                     "expected expression string for 'expr', got " + jsonTypeName(rj["expr"]));
+                            row_ok = false;
+                        } else {
+                            row.expr_src = rj["expr"].get<std::string>();
+                            if (!compileNodeViewDisplayExpr(
+                                    row.expr_src, prof_env, file, rptr + "/expr",
+                                    row.compiled_expr, out_cascade_root)) {
+                                row_ok = false;
+                                if (!out_cascade_root.empty()) return false;
+                            }
+                        }
+                        if (rj.contains("format")) {
+                            if (!rj["format"].is_string()) {
+                                addError("V-STRUCT-2", file, rptr + "/format",
+                                         "expected string for 'format', got " + jsonTypeName(rj["format"]));
+                                row_ok = false;
+                            } else {
+                                row.format = rj["format"].get<std::string>();
+                            }
+                        }
+                    } else {
+                        addError("V-UI-3", file, rptr + "/kind",
+                                 "invalid node_view row kind '" + kind_str +
+                                     "' (expected 'param', 'metric', 'setup', or 'text')",
+                                 0, 0, kind_str);
+                        ok = false;
+                        continue;
+                    }
+
+                    if (!compileNodeViewVisibleIf(
+                            rj, prof_env, file, rptr + "/visible_if",
+                            row.visible_if, out_cascade_root)) {
+                        row_ok = false;
+                        if (!out_cascade_root.empty()) return false;
+                    }
+
+                    if (skip_failed_metric) {
+                        continue;
+                    }
+                    if (row_ok) {
+                        next.rows.push_back(std::move(row));
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        if (ok) {
+            prof.node_view = std::move(next);
+        }
+        return ok;
+    }
+
+    bool recompileInheritedNodeView(
+        Profile& prof,
+        const expr::CompileEnv& prof_env,
+        const std::string& file,
+        const std::string& nv_ptr,
+        std::string& out_cascade_root) {
+        if (!prof.node_view.is_present) {
+            return true;
+        }
+        bool ok = true;
+        for (size_t i = 0; i < prof.node_view.header_badges.size(); ++i) {
+            auto& b = prof.node_view.header_badges[i];
+            const std::string bptr = nv_ptr + "/header_badges/" + std::to_string(i);
+            if (b.kind == NodeViewBadgeKind::Expr) {
+                if (!compileNodeViewDisplayExpr(
+                        b.expr_src, prof_env, file, bptr + "/expr",
+                        b.compiled_expr, out_cascade_root)) {
+                    ok = false;
+                    if (!out_cascade_root.empty()) return false;
+                }
+            }
+            if (b.visible_if.is_present && !b.visible_if.is_literal) {
+                json fake = {{"visible_if", b.visible_if.expr_src}};
+                if (!compileNodeViewVisibleIf(
+                        fake, prof_env, file, bptr + "/visible_if",
+                        b.visible_if, out_cascade_root)) {
+                    ok = false;
+                    if (!out_cascade_root.empty()) return false;
+                }
+            }
+        }
+        for (size_t i = 0; i < prof.node_view.rows.size(); ++i) {
+            auto& r = prof.node_view.rows[i];
+            const std::string rptr = nv_ptr + "/rows/" + std::to_string(i);
+            if (r.kind == NodeViewRowKind::Text) {
+                if (!compileNodeViewDisplayExpr(
+                        r.expr_src, prof_env, file, rptr + "/expr",
+                        r.compiled_expr, out_cascade_root)) {
+                    ok = false;
+                    if (!out_cascade_root.empty()) return false;
+                }
+            }
+            if (r.visible_if.is_present && !r.visible_if.is_literal) {
+                json fake = {{"visible_if", r.visible_if.expr_src}};
+                if (!compileNodeViewVisibleIf(
+                        fake, prof_env, file, rptr + "/visible_if",
+                        r.visible_if, out_cascade_root)) {
+                    ok = false;
+                    if (!out_cascade_root.empty()) return false;
+                }
+            }
+        }
+        return ok;
     }
 
     bool parseAndCompileVisibilityField(
@@ -4688,6 +5401,30 @@ private:
             }
         }
 
+        // 7. UI extensions on Profile: icon_param, icon_badge (V-UI-1) & node_view (V-UI-3)
+        if (!parseAndValidateIconParamAndBadge(
+                pj, &prof.params, prof.id, raw.file, raw.json_pointer,
+                prof.icon_param, nullptr, prof.icon_badge, nullptr, out_cascade_root)) {
+            if (!out_cascade_root.empty()) return false;
+            ok = false;
+        }
+
+        if (pj.contains("node_view")) {
+            if (!parseAndCompileNodeView(
+                    prof, pj["node_view"], prof_env, raw.file, raw.json_pointer + "/node_view",
+                    out_cascade_root)) {
+                if (!out_cascade_root.empty()) return false;
+                ok = false;
+            }
+        } else if (!prof.extends.empty() && prof.node_view.is_present) {
+            if (!recompileInheritedNodeView(
+                    prof, prof_env, raw.file, raw.json_pointer + "/node_view",
+                    out_cascade_root)) {
+                if (!out_cascade_root.empty()) return false;
+                ok = false;
+            }
+        }
+
         return ok && out_cascade_root.empty();
     }
 
@@ -4697,7 +5434,8 @@ private:
 
     void runStage7() {
         static const std::vector<std::string> kMachineKeys = {
-            "attrs", "categories", "id", "name", "notes", "profile", "speed", "visible_if"
+            "attrs", "categories", "icon_badge", "icon_param", "id", "name",
+            "notes", "profile", "speed", "visible_if"
         };
         expr::CompileEnv base_env = buildBaseCompileEnv();
         std::unordered_map<std::string, std::pair<std::string, std::string>> first_seen_mach;
@@ -4846,6 +5584,21 @@ private:
             if (!parseAndCompileVisibilityField(
                     mj, "visible_if", expr::ExprContext::MachineVisibility,
                     base_env, item.file, item.json_pointer, mach.visible_if, cascade_root)) {
+                ok = false;
+            }
+
+            const Profile* resolved_prof = m_pkg.findProfile(mach.profile);
+            if (!parseAndValidateIconParamAndBadge(
+                    mj,
+                    resolved_prof != nullptr ? &resolved_prof->params : nullptr,
+                    mach.profile,
+                    item.file,
+                    item.json_pointer,
+                    mach.icon_param,
+                    &mach.icon_param_overridden,
+                    mach.icon_badge,
+                    &mach.icon_badge_overridden,
+                    cascade_root)) {
                 ok = false;
             }
 
@@ -6364,6 +7117,688 @@ private:
     }
 
     // ========================================================================
+    // Stage 8b: Recipe Picker UI Configuration (ADD-3 §4, V-UI-4)
+    // ========================================================================
+
+    void runStage8bRecipePicker() {
+        if (m_rawRecipePickers.empty()) {
+            return;
+        }
+
+        m_pkg.recipe_picker.is_present = true;
+
+        static const std::vector<std::string> kPickerKeys = {
+            "filters", "notes", "row_meta", "sorts", "tabs"
+        };
+        static const std::vector<std::string> kTabsKeys = {
+            "by", "custom", "notes"
+        };
+        static const std::vector<std::string> kCustomTabKeys = {
+            "icon_machine", "id", "label", "match", "notes"
+        };
+        static const std::vector<std::string> kFilterKeys = {
+            "allow_none", "id", "label", "match", "notes", "option_set", "type", "unit"
+        };
+        static const std::vector<std::string> kRowMetaKeys = {
+            "expr", "format", "label", "notes", "visible_if"
+        };
+        static const std::vector<std::string> kSortKeys = {
+            "expr", "id", "label", "notes"
+        };
+
+        expr::CompileEnv base_env = buildBaseCompileEnv();
+        base_env.context = expr::ExprContext::RecipePickerFilter;
+        base_env.check_profile_params = false;
+        base_env.profile_params.clear();
+        base_env.let_types.clear();
+        base_env.allow_option = false;
+        base_env.allow_port_in_static = false;
+        base_env.port_has_base_resource = false;
+
+        auto compilePickerExpr = [&](const std::string& src,
+                                     expr::ExpectedType expected_t,
+                                     const std::string& file,
+                                     const std::string& ptr,
+                                     const std::optional<std::string>& option_set_id,
+                                     bool require_scalar_display,
+                                     expr::CompiledExpr& out_compiled) -> bool {
+            expr::CompileEnv env = base_env;
+            if (option_set_id.has_value()) {
+                env.allow_option = true;
+                env.option_type = expr::ExprType::option(*option_set_id);
+            }
+            expr::CompileResult res = expr::compile(src, env, expected_t);
+            if (!res.ok) {
+                if (findSecondaryCompileCause(res.error).has_value()) {
+                    return false;
+                }
+                std::string rule =
+                    (res.error.rule_id == "V-EXPR-3" || res.error.rule_id == "V-EXPR-4")
+                        ? "V-UI-4"
+                        : res.error.rule_id;
+                addCompileError(res.error, file, ptr, rule);
+                return false;
+            }
+            if (findFailedEntityCause(res.expr).has_value()) {
+                return false;
+            }
+            if (require_scalar_display && !isDisplayableScalarType(res.expr.type)) {
+                addError("V-UI-4", file, ptr,
+                         "recipe_picker.row_meta expr must evaluate to number, bool, or string, got " +
+                             res.expr.type.toString());
+                return false;
+            }
+            recordExprUsage(res.expr);
+            out_compiled = std::move(res.expr);
+            return true;
+        };
+
+        bool seen_tabs = false;
+        std::string first_tabs_loc;
+        std::unordered_set<std::string> seen_custom_tab_ids;
+        std::unordered_set<std::string> seen_filter_ids;
+        std::unordered_set<std::string> seen_sort_ids;
+
+        for (const RawEntry& raw : m_rawRecipePickers) {
+            EntityScope entity_scope(m_currentEntity, "recipe_picker");
+            const json& rpj = raw.value;
+            checkAllowedKeys(rpj, raw.file, raw.json_pointer, kPickerKeys);
+            if (rpj.contains("notes") && rpj["notes"].is_string() && m_pkg.recipe_picker.notes.empty()) {
+                m_pkg.recipe_picker.notes = rpj["notes"].get<std::string>();
+            }
+
+            // 1. tabs
+            if (rpj.contains("tabs")) {
+                const std::string tptr = raw.json_pointer + "/tabs";
+                const json& tj = rpj["tabs"];
+                if (seen_tabs) {
+                    addError("V-ID-2", raw.file, tptr,
+                             "duplicate 'recipe_picker.tabs' (first defined at " + first_tabs_loc + ")");
+                    markDropped("recipe_picker", "tabs");
+                } else {
+                    seen_tabs = true;
+                    first_tabs_loc = raw.file + ": " + tptr;
+                    if (!tj.is_object()) {
+                        addError("V-STRUCT-2", raw.file, tptr,
+                                 "expected object for 'recipe_picker.tabs', got " + jsonTypeName(tj));
+                        markDropped("recipe_picker", "tabs");
+                    } else {
+                        bool tabs_ok = checkAllowedKeys(tj, raw.file, tptr, kTabsKeys);
+                        const bool has_by = tj.contains("by");
+                        const bool has_custom = tj.contains("custom");
+                        if (has_by == has_custom) {
+                            addError("V-UI-4", raw.file, tptr,
+                                     "recipe_picker.tabs must specify exactly one of 'by' or 'custom'");
+                            tabs_ok = false;
+                        }
+                        RecipePickerTabsDef tabs_def;
+                        tabs_def.is_explicit = true;
+                        if (tj.contains("notes") && tj["notes"].is_string()) {
+                            tabs_def.notes = tj["notes"].get<std::string>();
+                        }
+
+                        if (has_by && !has_custom) {
+                            if (!tj["by"].is_string()) {
+                                addError("V-STRUCT-2", raw.file, tptr + "/by",
+                                         "expected string for 'by', got " + jsonTypeName(tj["by"]));
+                                tabs_ok = false;
+                            } else {
+                                std::string by_str = tj["by"].get<std::string>();
+                                if (by_str == "machine") {
+                                    tabs_def.mode = RecipePickerTabMode::ByMachine;
+                                } else if (by_str == "category") {
+                                    tabs_def.mode = RecipePickerTabMode::ByCategory;
+                                } else {
+                                    addError("V-UI-4", raw.file, tptr + "/by",
+                                             "invalid recipe_picker.tabs.by '" + by_str +
+                                                 "' (expected 'machine' or 'category')",
+                                             0, 0, by_str);
+                                    tabs_ok = false;
+                                }
+                            }
+                        } else if (has_custom && !has_by) {
+                            tabs_def.mode = RecipePickerTabMode::Custom;
+                            const json& carr = tj["custom"];
+                            if (!carr.is_array()) {
+                                addError("V-STRUCT-2", raw.file, tptr + "/custom",
+                                         "expected array for 'custom', got " + jsonTypeName(carr));
+                                tabs_ok = false;
+                            } else if (carr.empty()) {
+                                addError("V-UI-4", raw.file, tptr + "/custom",
+                                         "recipe_picker.tabs.custom must contain at least one tab");
+                                tabs_ok = false;
+                            } else {
+                                for (size_t i = 0; i < carr.size(); ++i) {
+                                    const json& cj = carr[i];
+                                    const std::string cptr = tptr + "/custom/" + std::to_string(i);
+                                    if (!cj.is_object()) {
+                                        addError("V-STRUCT-2", raw.file, cptr,
+                                                 "expected object for custom tab, got " + jsonTypeName(cj));
+                                        tabs_ok = false;
+                                        continue;
+                                    }
+                                    bool tab_ok = checkAllowedKeys(cj, raw.file, cptr, kCustomTabKeys);
+                                    RecipePickerCustomTab ctab;
+                                    if (cj.contains("notes") && cj["notes"].is_string()) {
+                                        ctab.notes = cj["notes"].get<std::string>();
+                                    }
+                                    if (!cj.contains("id")) {
+                                        addError("V-UI-4", raw.file, cptr + "/id", "custom tab requires 'id'");
+                                        tab_ok = false;
+                                    } else if (!cj["id"].is_string()) {
+                                        addError("V-STRUCT-2", raw.file, cptr + "/id",
+                                                 "expected string for 'id', got " + jsonTypeName(cj["id"]));
+                                        tab_ok = false;
+                                    } else {
+                                        ctab.id = cj["id"].get<std::string>();
+                                        if (!expr::isValidSlugId(ctab.id)) {
+                                            addError("V-ID-1", raw.file, cptr + "/id",
+                                                     "invalid custom tab id '" + ctab.id +
+                                                         "' (must match [a-z0-9_-]+)",
+                                                     0, 0, ctab.id);
+                                            tab_ok = false;
+                                        } else if (!seen_custom_tab_ids.insert(ctab.id).second) {
+                                            addError("V-UI-4", raw.file, cptr + "/id",
+                                                     "duplicate custom tab id '" + ctab.id + "'",
+                                                     0, 0, ctab.id);
+                                            tab_ok = false;
+                                        }
+                                    }
+                                    ctab.label = ctab.id;
+                                    if (cj.contains("label")) {
+                                        if (!cj["label"].is_string()) {
+                                            addError("V-STRUCT-2", raw.file, cptr + "/label",
+                                                     "expected string for 'label', got " + jsonTypeName(cj["label"]));
+                                            tab_ok = false;
+                                        } else {
+                                            ctab.label = cj["label"].get<std::string>();
+                                        }
+                                    }
+                                    if (cj.contains("icon_machine")) {
+                                        if (!cj["icon_machine"].is_string()) {
+                                            addError("V-STRUCT-2", raw.file, cptr + "/icon_machine",
+                                                     "expected string for 'icon_machine', got " +
+                                                         jsonTypeName(cj["icon_machine"]));
+                                            tab_ok = false;
+                                        } else {
+                                            std::string mid = cj["icon_machine"].get<std::string>();
+                                            if (m_failedMachines.count(mid)) {
+                                                tab_ok = false;
+                                            } else if (m_pkg.findMachine(mid) == nullptr) {
+                                                std::vector<std::string> mcands;
+                                                for (const auto& m : m_pkg.machines) mcands.push_back(m.id);
+                                                std::string msg = "unknown machine '" + mid +
+                                                                  "' in recipe_picker.tabs.custom";
+                                                if (auto sug = expr::findBestSuggestion(mid, mcands, &m_suggestionBudget)) {
+                                                    msg += " (did you mean '" + *sug + "'?)";
+                                                }
+                                                addError("V-UI-4", raw.file, cptr + "/icon_machine",
+                                                         std::move(msg), 0, 0, mid);
+                                                tab_ok = false;
+                                            } else {
+                                                ctab.icon_machine = std::move(mid);
+                                            }
+                                        }
+                                    }
+                                    if (!cj.contains("match")) {
+                                        addError("V-UI-4", raw.file, cptr + "/match", "custom tab requires 'match'");
+                                        tab_ok = false;
+                                    } else if (cj["match"].is_boolean()) {
+                                        ctab.match_expr_src = cj["match"].get<bool>() ? "true" : "false";
+                                        if (!compilePickerExpr(
+                                                ctab.match_expr_src, expr::ExpectedType::Bool,
+                                                raw.file, cptr + "/match", std::nullopt, false,
+                                                ctab.compiled_match)) {
+                                            tab_ok = false;
+                                        }
+                                    } else if (!cj["match"].is_string()) {
+                                        addError("V-STRUCT-2", raw.file, cptr + "/match",
+                                                 "expected bool or expression string for 'match', got " +
+                                                     jsonTypeName(cj["match"]));
+                                        tab_ok = false;
+                                    } else {
+                                        ctab.match_expr_src = cj["match"].get<std::string>();
+                                        if (!compilePickerExpr(
+                                                ctab.match_expr_src, expr::ExpectedType::Bool,
+                                                raw.file, cptr + "/match", std::nullopt, false,
+                                                ctab.compiled_match)) {
+                                            tab_ok = false;
+                                        }
+                                    }
+
+                                    if (tab_ok) {
+                                        tabs_def.custom_tabs.push_back(std::move(ctab));
+                                    } else {
+                                        markDropped("recipe_picker", ctab.id.empty() ? ("tab:" + std::to_string(i)) : ("tab:" + ctab.id));
+                                    }
+                                }
+                            }
+                        }
+
+                        if (tabs_ok) {
+                            m_pkg.recipe_picker.tabs = std::move(tabs_def);
+                        } else {
+                            markDropped("recipe_picker", "tabs");
+                        }
+                    }
+                }
+            }
+
+            // 2. filters
+            if (rpj.contains("filters")) {
+                const std::string fptr = raw.json_pointer + "/filters";
+                const json& farr = rpj["filters"];
+                if (!farr.is_array()) {
+                    addError("V-STRUCT-2", raw.file, fptr,
+                             "expected array for 'recipe_picker.filters', got " + jsonTypeName(farr));
+                } else {
+                    for (size_t i = 0; i < farr.size(); ++i) {
+                        const json& fj = farr[i];
+                        const std::string eptr = fptr + "/" + std::to_string(i);
+                        if (!fj.is_object()) {
+                            addError("V-STRUCT-2", raw.file, eptr,
+                                     "expected object for filter, got " + jsonTypeName(fj));
+                            continue;
+                        }
+                        bool fok = checkAllowedKeys(fj, raw.file, eptr, kFilterKeys);
+                        RecipePickerFilterDef fdef;
+                        if (fj.contains("notes") && fj["notes"].is_string()) {
+                            fdef.notes = fj["notes"].get<std::string>();
+                        }
+
+                        if (!fj.contains("id")) {
+                            addError("V-UI-4", raw.file, eptr + "/id", "recipe_picker filter requires 'id'");
+                            fok = false;
+                        } else if (!fj["id"].is_string()) {
+                            addError("V-STRUCT-2", raw.file, eptr + "/id",
+                                     "expected string for 'id', got " + jsonTypeName(fj["id"]));
+                            fok = false;
+                        } else {
+                            fdef.id = fj["id"].get<std::string>();
+                            if (!expr::isValidSlugId(fdef.id)) {
+                                addError("V-ID-1", raw.file, eptr + "/id",
+                                         "invalid filter id '" + fdef.id + "' (must match [a-z0-9_-]+)",
+                                         0, 0, fdef.id);
+                                fok = false;
+                            } else if (!seen_filter_ids.insert(fdef.id).second) {
+                                addError("V-UI-4", raw.file, eptr + "/id",
+                                         "duplicate recipe_picker filter id '" + fdef.id + "'",
+                                         0, 0, fdef.id);
+                                fok = false;
+                            }
+                        }
+
+                        fdef.label = fdef.id;
+                        if (fj.contains("label")) {
+                            if (!fj["label"].is_string()) {
+                                addError("V-STRUCT-2", raw.file, eptr + "/label",
+                                         "expected string for 'label', got " + jsonTypeName(fj["label"]));
+                                fok = false;
+                            } else {
+                                fdef.label = fj["label"].get<std::string>();
+                            }
+                        }
+
+                        bool valid_type = false;
+                        if (!fj.contains("type")) {
+                            addError("V-UI-4", raw.file, eptr + "/type", "recipe_picker filter requires 'type'");
+                            fok = false;
+                        } else if (!fj["type"].is_string()) {
+                            addError("V-STRUCT-2", raw.file, eptr + "/type",
+                                     "expected string for 'type', got " + jsonTypeName(fj["type"]));
+                            fok = false;
+                        } else {
+                            std::string tstr = fj["type"].get<std::string>();
+                            if (tstr == "enum") {
+                                fdef.type = RecipePickerFilterType::Enum;
+                                valid_type = true;
+                            } else if (tstr == "tristate") {
+                                fdef.type = RecipePickerFilterType::Tristate;
+                                valid_type = true;
+                            } else if (tstr == "range") {
+                                fdef.type = RecipePickerFilterType::Range;
+                                valid_type = true;
+                            } else {
+                                addError("V-UI-4", raw.file, eptr + "/type",
+                                         "invalid filter type '" + tstr +
+                                             "' (expected 'enum', 'tristate', or 'range')",
+                                         0, 0, tstr);
+                                fok = false;
+                            }
+                        }
+
+                        if (valid_type) {
+                            if (fdef.type == RecipePickerFilterType::Enum) {
+                                if (fj.contains("unit")) {
+                                    addError("V-UI-4", raw.file, eptr + "/unit",
+                                             "'unit' is only valid on 'range' filters");
+                                    fok = false;
+                                }
+                                if (fj.contains("allow_none")) {
+                                    if (!fj["allow_none"].is_boolean()) {
+                                        addError("V-STRUCT-2", raw.file, eptr + "/allow_none",
+                                                 "expected bool for 'allow_none', got " +
+                                                     jsonTypeName(fj["allow_none"]));
+                                        fok = false;
+                                    } else {
+                                        fdef.allow_none = fj["allow_none"].get<bool>();
+                                    }
+                                }
+                                bool has_valid_oset = false;
+                                if (!fj.contains("option_set")) {
+                                    addError("V-UI-4", raw.file, eptr + "/option_set",
+                                             "enum filter requires 'option_set'");
+                                    fok = false;
+                                } else if (!fj["option_set"].is_string()) {
+                                    addError("V-STRUCT-2", raw.file, eptr + "/option_set",
+                                             "expected string for 'option_set', got " +
+                                                 jsonTypeName(fj["option_set"]));
+                                    fok = false;
+                                } else {
+                                    fdef.option_set = fj["option_set"].get<std::string>();
+                                    if (m_failedOptionSets.count(fdef.option_set)) {
+                                        fok = false;
+                                    } else if (m_pkg.findOptionSet(fdef.option_set) == nullptr) {
+                                        std::vector<std::string> ocands;
+                                        for (const auto& os : m_pkg.option_sets) ocands.push_back(os.id);
+                                        std::string msg = "unknown option_set '" + fdef.option_set +
+                                                          "' in recipe_picker filter";
+                                        if (auto sug = expr::findBestSuggestion(fdef.option_set, ocands, &m_suggestionBudget)) {
+                                            msg += " (did you mean '" + *sug + "'?)";
+                                        }
+                                        addError("V-UI-4", raw.file, eptr + "/option_set",
+                                                 std::move(msg), 0, 0, fdef.option_set);
+                                        fok = false;
+                                    } else {
+                                        has_valid_oset = true;
+                                        m_usedOptionSets.insert(fdef.option_set);
+                                    }
+                                }
+                                if (!fj.contains("match")) {
+                                    addError("V-UI-4", raw.file, eptr + "/match",
+                                             "recipe_picker filter requires 'match'");
+                                    fok = false;
+                                } else if (!fj["match"].is_string()) {
+                                    addError("V-STRUCT-2", raw.file, eptr + "/match",
+                                             "expected expression string for 'match', got " +
+                                                 jsonTypeName(fj["match"]));
+                                    fok = false;
+                                } else if (has_valid_oset) {
+                                    fdef.match_expr_src = fj["match"].get<std::string>();
+                                    if (!compilePickerExpr(
+                                            fdef.match_expr_src, expr::ExpectedType::Bool,
+                                            raw.file, eptr + "/match", fdef.option_set, false,
+                                            fdef.compiled_match)) {
+                                        fok = false;
+                                    }
+                                }
+                            } else if (fdef.type == RecipePickerFilterType::Tristate) {
+                                if (fj.contains("option_set")) {
+                                    addError("V-UI-4", raw.file, eptr + "/option_set",
+                                             "'option_set' is only valid on 'enum' filters");
+                                    fok = false;
+                                }
+                                if (fj.contains("allow_none")) {
+                                    addError("V-UI-4", raw.file, eptr + "/allow_none",
+                                             "'allow_none' is only valid on 'enum' filters");
+                                    fok = false;
+                                }
+                                if (fj.contains("unit")) {
+                                    addError("V-UI-4", raw.file, eptr + "/unit",
+                                             "'unit' is only valid on 'range' filters");
+                                    fok = false;
+                                }
+                                if (!fj.contains("match")) {
+                                    addError("V-UI-4", raw.file, eptr + "/match",
+                                             "recipe_picker filter requires 'match'");
+                                    fok = false;
+                                } else if (fj["match"].is_boolean()) {
+                                    fdef.match_expr_src = fj["match"].get<bool>() ? "true" : "false";
+                                    if (!compilePickerExpr(
+                                            fdef.match_expr_src, expr::ExpectedType::Bool,
+                                            raw.file, eptr + "/match", std::nullopt, false,
+                                            fdef.compiled_match)) {
+                                        fok = false;
+                                    }
+                                } else if (!fj["match"].is_string()) {
+                                    addError("V-STRUCT-2", raw.file, eptr + "/match",
+                                             "expected bool or expression string for 'match', got " +
+                                                 jsonTypeName(fj["match"]));
+                                    fok = false;
+                                } else {
+                                    fdef.match_expr_src = fj["match"].get<std::string>();
+                                    if (!compilePickerExpr(
+                                            fdef.match_expr_src, expr::ExpectedType::Bool,
+                                            raw.file, eptr + "/match", std::nullopt, false,
+                                            fdef.compiled_match)) {
+                                        fok = false;
+                                    }
+                                }
+                            } else { // Range
+                                if (fj.contains("option_set")) {
+                                    addError("V-UI-4", raw.file, eptr + "/option_set",
+                                             "'option_set' is only valid on 'enum' filters");
+                                    fok = false;
+                                }
+                                if (fj.contains("allow_none")) {
+                                    addError("V-UI-4", raw.file, eptr + "/allow_none",
+                                             "'allow_none' is only valid on 'enum' filters");
+                                    fok = false;
+                                }
+                                if (fj.contains("unit")) {
+                                    if (!fj["unit"].is_string()) {
+                                        addError("V-STRUCT-2", raw.file, eptr + "/unit",
+                                                 "expected string for 'unit', got " + jsonTypeName(fj["unit"]));
+                                        fok = false;
+                                    } else {
+                                        fdef.unit = fj["unit"].get<std::string>();
+                                    }
+                                }
+                                if (!fj.contains("match")) {
+                                    addError("V-UI-4", raw.file, eptr + "/match",
+                                             "recipe_picker range filter requires numeric 'match' expression");
+                                    fok = false;
+                                } else if (!fj["match"].is_string()) {
+                                    addError("V-STRUCT-2", raw.file, eptr + "/match",
+                                             "expected expression string for 'match', got " +
+                                                 jsonTypeName(fj["match"]));
+                                    fok = false;
+                                } else {
+                                    fdef.match_expr_src = fj["match"].get<std::string>();
+                                    if (!compilePickerExpr(
+                                            fdef.match_expr_src, expr::ExpectedType::Number,
+                                            raw.file, eptr + "/match", std::nullopt, false,
+                                            fdef.compiled_match)) {
+                                        fok = false;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (fok) {
+                            m_pkg.recipe_picker.filters.push_back(std::move(fdef));
+                        } else {
+                            markDropped("recipe_picker",
+                                        fdef.id.empty() ? ("filter:" + std::to_string(i)) : ("filter:" + fdef.id));
+                        }
+                    }
+                }
+            }
+
+            // 3. row_meta
+            if (rpj.contains("row_meta")) {
+                const std::string mptr = raw.json_pointer + "/row_meta";
+                const json& marr = rpj["row_meta"];
+                if (!marr.is_array()) {
+                    addError("V-STRUCT-2", raw.file, mptr,
+                             "expected array for 'recipe_picker.row_meta', got " + jsonTypeName(marr));
+                } else {
+                    for (size_t i = 0; i < marr.size(); ++i) {
+                        const json& mj = marr[i];
+                        const std::string eptr = mptr + "/" + std::to_string(i);
+                        if (!mj.is_object()) {
+                            addError("V-STRUCT-2", raw.file, eptr,
+                                     "expected object for row_meta entry, got " + jsonTypeName(mj));
+                            continue;
+                        }
+                        bool mok = checkAllowedKeys(mj, raw.file, eptr, kRowMetaKeys);
+                        RecipePickerRowMetaDef mdef;
+                        if (mj.contains("notes") && mj["notes"].is_string()) {
+                            mdef.notes = mj["notes"].get<std::string>();
+                        }
+                        if (mj.contains("label")) {
+                            if (!mj["label"].is_string()) {
+                                addError("V-STRUCT-2", raw.file, eptr + "/label",
+                                         "expected string for 'label', got " + jsonTypeName(mj["label"]));
+                                mok = false;
+                            } else {
+                                mdef.label = mj["label"].get<std::string>();
+                            }
+                        }
+                        if (mj.contains("format")) {
+                            if (!mj["format"].is_string()) {
+                                addError("V-STRUCT-2", raw.file, eptr + "/format",
+                                         "expected string for 'format', got " + jsonTypeName(mj["format"]));
+                                mok = false;
+                            } else {
+                                mdef.format = mj["format"].get<std::string>();
+                            }
+                        }
+                        if (!mj.contains("expr")) {
+                            addError("V-UI-4", raw.file, eptr + "/expr",
+                                     "recipe_picker row_meta entry requires 'expr'");
+                            mok = false;
+                        } else if (!mj["expr"].is_string()) {
+                            addError("V-STRUCT-2", raw.file, eptr + "/expr",
+                                     "expected expression string for 'expr', got " + jsonTypeName(mj["expr"]));
+                            mok = false;
+                        } else {
+                            mdef.expr_src = mj["expr"].get<std::string>();
+                            if (!compilePickerExpr(
+                                    mdef.expr_src, expr::ExpectedType::Any,
+                                    raw.file, eptr + "/expr", std::nullopt, true,
+                                    mdef.compiled_expr)) {
+                                mok = false;
+                            }
+                        }
+                        if (mj.contains("visible_if")) {
+                            const json& vj = mj["visible_if"];
+                            if (vj.is_boolean()) {
+                                mdef.visible_if.is_present = true;
+                                mdef.visible_if.is_literal = true;
+                                mdef.visible_if.literal_value = vj.get<bool>();
+                                mdef.visible_if.expr_src = mdef.visible_if.literal_value ? "true" : "false";
+                            } else if (!vj.is_string()) {
+                                addError("V-STRUCT-2", raw.file, eptr + "/visible_if",
+                                         "expected bool or expression string for 'visible_if', got " +
+                                             jsonTypeName(vj));
+                                mok = false;
+                            } else {
+                                mdef.visible_if.is_present = true;
+                                mdef.visible_if.is_literal = false;
+                                mdef.visible_if.expr_src = vj.get<std::string>();
+                                if (!compilePickerExpr(
+                                        mdef.visible_if.expr_src, expr::ExpectedType::Bool,
+                                        raw.file, eptr + "/visible_if", std::nullopt, false,
+                                        mdef.visible_if.compiled_expr)) {
+                                    mok = false;
+                                }
+                            }
+                        }
+
+                        if (mok) {
+                            m_pkg.recipe_picker.row_meta.push_back(std::move(mdef));
+                        } else {
+                            markDropped("recipe_picker", "row_meta:" + std::to_string(i));
+                        }
+                    }
+                }
+            }
+
+            // 4. sorts
+            if (rpj.contains("sorts")) {
+                const std::string sptr = raw.json_pointer + "/sorts";
+                const json& sarr = rpj["sorts"];
+                if (!sarr.is_array()) {
+                    addError("V-STRUCT-2", raw.file, sptr,
+                             "expected array for 'recipe_picker.sorts', got " + jsonTypeName(sarr));
+                } else {
+                    for (size_t i = 0; i < sarr.size(); ++i) {
+                        const json& sj = sarr[i];
+                        const std::string eptr = sptr + "/" + std::to_string(i);
+                        if (!sj.is_object()) {
+                            addError("V-STRUCT-2", raw.file, eptr,
+                                     "expected object for sort entry, got " + jsonTypeName(sj));
+                            continue;
+                        }
+                        bool sok = checkAllowedKeys(sj, raw.file, eptr, kSortKeys);
+                        RecipePickerSortDef sdef;
+                        if (sj.contains("notes") && sj["notes"].is_string()) {
+                            sdef.notes = sj["notes"].get<std::string>();
+                        }
+                        if (!sj.contains("id")) {
+                            addError("V-UI-4", raw.file, eptr + "/id",
+                                     "recipe_picker sort entry requires 'id'");
+                            sok = false;
+                        } else if (!sj["id"].is_string()) {
+                            addError("V-STRUCT-2", raw.file, eptr + "/id",
+                                     "expected string for 'id', got " + jsonTypeName(sj["id"]));
+                            sok = false;
+                        } else {
+                            sdef.id = sj["id"].get<std::string>();
+                            if (!expr::isValidSlugId(sdef.id)) {
+                                addError("V-ID-1", raw.file, eptr + "/id",
+                                         "invalid sort id '" + sdef.id + "' (must match [a-z0-9_-]+)",
+                                         0, 0, sdef.id);
+                                sok = false;
+                            } else if (!seen_sort_ids.insert(sdef.id).second) {
+                                addError("V-UI-4", raw.file, eptr + "/id",
+                                         "duplicate recipe_picker sort id '" + sdef.id + "'",
+                                         0, 0, sdef.id);
+                                sok = false;
+                            }
+                        }
+                        sdef.label = sdef.id;
+                        if (sj.contains("label")) {
+                            if (!sj["label"].is_string()) {
+                                addError("V-STRUCT-2", raw.file, eptr + "/label",
+                                         "expected string for 'label', got " + jsonTypeName(sj["label"]));
+                                sok = false;
+                            } else {
+                                sdef.label = sj["label"].get<std::string>();
+                            }
+                        }
+                        if (!sj.contains("expr")) {
+                            addError("V-UI-4", raw.file, eptr + "/expr",
+                                     "recipe_picker sort entry requires numeric 'expr'");
+                            sok = false;
+                        } else if (!sj["expr"].is_string()) {
+                            addError("V-STRUCT-2", raw.file, eptr + "/expr",
+                                     "expected expression string for 'expr', got " + jsonTypeName(sj["expr"]));
+                            sok = false;
+                        } else {
+                            sdef.expr_src = sj["expr"].get<std::string>();
+                            if (!compilePickerExpr(
+                                    sdef.expr_src, expr::ExpectedType::Number,
+                                    raw.file, eptr + "/expr", std::nullopt, false,
+                                    sdef.compiled_expr)) {
+                                sok = false;
+                            }
+                        }
+
+                        if (sok) {
+                            m_pkg.recipe_picker.sorts.push_back(std::move(sdef));
+                        } else {
+                            markDropped("recipe_picker",
+                                        sdef.id.empty() ? ("sort:" + std::to_string(i)) : ("sort:" + sdef.id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
     // Stage 9: Unused Entity Warnings (V-W-2) & Base EvalEnv (§2.9 item 5)
     // ========================================================================
 
@@ -6563,6 +7998,7 @@ private:
     std::vector<RawArrayItem> m_rawMachines;
     std::vector<RawArrayItem> m_rawRecipes;
     std::vector<RawArrayItem> m_rawWaivers;
+    std::vector<RawEntry> m_rawRecipePickers;
 
     // Failed entity sets for secondary error suppression (§9.1)
     std::unordered_set<std::string> m_failedResourceKinds;

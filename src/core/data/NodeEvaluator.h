@@ -89,6 +89,105 @@ std::vector<MetricTotal> aggregateMetricTotals(
     const GamePackage& pkg,
     std::span<const NodeMetricsResult> nodeResults);
 
+// ============================================================================
+// UI Core Extension Evaluation Helpers (ADD-3 §1, §3, §4)
+// ============================================================================
+
+struct ResolvedNodeIcon {
+    std::string icon_id;          // "<machine>_<opt>" when icon_param resolves, else "<machine>"
+    std::string fallback_icon_id; // Base "<machine>" when icon_id != machine.id, else ""
+    bool has_badge = false;
+    IconBadgePosition badge_position = IconBadgePosition::BottomRight;
+    std::string badge_option_set; // option_set id for options/<set>/<key>.png lookup
+    std::string badge_option_key; // selected option key
+    std::string badge_label;      // opt.badge_label (fallback: opt.label)
+    std::string badge_color;      // opt.badge_color ("#RRGGBB" or empty)
+};
+
+// Resolves dynamic machine icon variant and optional corner badge from effective
+// icon_param / icon_badge and pre-solve NodeEval parameter values (ADD-3 §1).
+ResolvedNodeIcon resolveNodeIcon(
+    const GamePackage& pkg,
+    std::string_view machineId,
+    const NodeEval& nodeEval);
+
+struct EvaluatedNodeViewBadge {
+    NodeViewBadgeKind kind = NodeViewBadgeKind::Param;
+    std::string param_id;
+    std::string option_set;
+    std::string option_key;
+    std::string text;
+    std::string color;
+    bool visible = true;
+};
+
+struct EvaluatedNodeViewRow {
+    NodeViewRowKind kind = NodeViewRowKind::Param;
+    std::string id; // param_id or metric_id
+    std::string label;
+    std::string text; // formatted expression result for Kind::Text
+    bool visible = true;
+};
+
+struct EvaluatedNodeView {
+    bool using_fallback = false;
+    std::vector<EvaluatedNodeViewBadge> header_badges;
+    std::vector<EvaluatedNodeViewRow> rows;
+};
+
+// Evaluates a profile's declarative `node_view` (or automatic built-in fallback when
+// `profile.node_view` is omitted: ui.placement==Body params, display==Body metrics, setup).
+EvaluatedNodeView evaluateNodeView(
+    const GamePackage& pkg,
+    std::string_view machineId,
+    std::string_view recipeId,
+    const NodeEval& nodeEval,
+    const NodeMetricsResult* metricsResult = nullptr,
+    double solvedMachines = 0.0,
+    double solvedCraftsPerSec = 0.0,
+    const ResolvedGlobals& globals = {});
+
+// Evaluates a custom recipe_picker tab predicate for one recipe (fails open as false on error).
+bool evaluateRecipePickerTabMatch(
+    const GamePackage& pkg,
+    const RecipePickerCustomTab& tab,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals = {});
+
+// Evaluates a recipe_picker enum filter predicate for one (recipe, optionKey) pair.
+bool evaluateRecipePickerEnumFilter(
+    const GamePackage& pkg,
+    const RecipePickerFilterDef& filter,
+    const Recipe& recipe,
+    std::string_view optionKey,
+    const ResolvedGlobals& globals = {});
+
+// Evaluates a recipe_picker tristate filter boolean predicate for one recipe.
+bool evaluateRecipePickerTristateFilter(
+    const GamePackage& pkg,
+    const RecipePickerFilterDef& filter,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals = {});
+
+// Evaluates a numeric recipe_picker expression (range filter or sort expression) for one recipe.
+std::optional<double> evaluateRecipePickerNumberExpr(
+    const GamePackage& pkg,
+    const expr::CompiledExpr& compiled,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals = {});
+
+struct EvaluatedRecipeRowMeta {
+    std::string label;
+    std::string text;
+    bool visible = false;
+};
+
+// Evaluates `recipe_picker.row_meta` badges for a single visible recipe row.
+std::vector<EvaluatedRecipeRowMeta> evaluateRecipePickerRowMeta(
+    const GamePackage& pkg,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals = {});
+
 } // namespace gamedata
 
 #endif // NODEEVALUATOR_H

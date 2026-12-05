@@ -3067,5 +3067,597 @@ TEST(GameDataV4Test, RejectsInvalidRateInvariantSignLabelsAndOptionTooltips) {
     EXPECT_FALSE(hasDiag("V-MET-1", "/metrics/bad_split_type_with_label/positive_label"));
 }
 
+// ============================================================================
+// GameData v4 UI Core Extensions (Task 6.3 / ADD-3 §1–§4, V-UI-1..4)
+// ============================================================================
+
+TEST(GameDataV4Test, UiCoreExtensionsHappyPathInheritanceEvaluationAndDefaults) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ui-ext-happy", "name": "UI Ext Happy" },
+      "units": { "recipe_time": "tick", "ticks_per_second": 20, "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",  "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L", "display_scale": 1, "color": "#3794FF" }
+      },
+      "attributes": {
+        "machine": { "tiered": { "type": "bool", "default": true } },
+        "recipe": {
+          "eut": { "type": "number", "default": 30 },
+          "coil_heat": { "type": "number", "default": 0 },
+          "cleanroom": { "type": "bool", "default": false }
+        }
+      },
+      "option_sets": {
+        "gt_tiers": {
+          "attrs": { "t": { "type": "number", "default": 0 }, "v": { "type": "number", "default": 0 } },
+          "options": [
+            { "key": "lv", "label": "Low Voltage", "badge_label": "LV", "badge_color": "#CCCCCC", "attrs": { "t": 1, "v": 32 } },
+            { "key": "mv", "label": "Medium Voltage", "badge_label": "MV", "badge_color": "#FF6400", "attrs": { "t": 2, "v": 128 } },
+            { "key": "hv", "label": "HV", "badge_color": "#FFFF1E", "attrs": { "t": 3, "v": 512 } }
+          ]
+        },
+        "alt_modes": {
+          "options": [
+            { "key": "fast", "label": "Fast" },
+            { "key": "eco",  "label": "Eco" }
+          ]
+        },
+        "picker_only_tiers": {
+          "attrs": { "v": { "type": "number", "default": 0 } },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "v": 32 } },
+            { "key": "hv", "label": "HV", "attrs": { "v": 512 } }
+          ]
+        }
+      },
+      "parameters": {
+        "voltage_tier": {
+          "label": "Tier",
+          "type": "enum",
+          "option_set": "gt_tiers",
+          "default": "lv",
+          "visible_if": "machine.tiered",
+          "ui": { "placement": "panel" }
+        },
+        "mode": {
+          "label": "Mode",
+          "type": "enum",
+          "option_set": "alt_modes",
+          "default": "fast",
+          "ui": { "placement": "body" }
+        }
+      },
+      "metrics": {
+        "eut": { "label": "Energy", "unit": "EU/t", "display": ["body", "totals"], "aggregate": "sum" }
+      },
+      "profiles": {
+        "gt_base": {
+          "params": ["voltage_tier", "mode"],
+          "let": {
+            "t": "param.voltage_tier.t",
+            "v": "param.voltage_tier.v",
+            "oc": "max(0, t - 1)"
+          },
+          "craft_time": "recipe.time / (2 ^ oc)",
+          "metrics": {
+            "eut": { "per_machine": "recipe.eut * 4 ^ oc" }
+          },
+          "icon_param": "voltage_tier",
+          "icon_badge": { "param": "voltage_tier", "position": "top_right" },
+          "node_view": {
+            "header_badges": [
+              { "param": "voltage_tier" },
+              { "setup": true },
+              { "expr": "oc", "format": "OC %.0fx", "visible_if": "oc > 0" }
+            ],
+            "rows": [
+              { "kind": "param", "id": "voltage_tier" },
+              { "kind": "metric", "id": "eut" },
+              { "kind": "text", "label": "Total", "expr": "node.machines * 2", "format": "%.1f", "visible_if": "node.machines > 0" },
+              { "kind": "setup" }
+            ]
+          }
+        },
+        "gt_child_inherit": {
+          "extends": "gt_base"
+        },
+        "gt_child_clear": {
+          "extends": "gt_base",
+          "icon_param": null,
+          "icon_badge": null,
+          "node_view": null
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore", "kind": "item" },
+        { "id": "dust", "name": "Iron Dust", "kind": "item" },
+        { "id": "water", "name": "Water", "kind": "fluid" },
+        { "id": "circuit-1", "name": "Circuit #1", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "macerator", "name": "Macerator", "profile": "gt_base", "categories": ["mac"] },
+        { "id": "macerator_override", "name": "Custom Macerator", "profile": "gt_child_inherit",
+          "categories": ["mac"], "icon_param": "mode", "icon_badge": { "param": "mode", "position": "bottom_left" } },
+        { "id": "macerator_static", "name": "Static Macerator", "profile": "gt_base",
+          "categories": ["mac"], "icon_param": null, "icon_badge": null },
+        { "id": "macerator_notier", "name": "No-Tier Macerator", "profile": "gt_base",
+          "categories": ["mac"], "attrs": { "tiered": false } },
+        { "id": "macerator_fallback", "name": "Fallback Macerator", "profile": "gt_child_clear",
+          "categories": ["mac"] }
+      ],
+      "recipes": [
+        {
+          "id": "crush-ore",
+          "name": "Crush Ore",
+          "category": "mac",
+          "time": 200,
+          "attrs": { "eut": 120, "coil_heat": 1800, "cleanroom": true },
+          "in": [["ore", 1], ["water", 100]],
+          "out": [["dust", 2]],
+          "setup": [["circuit-1", 1]]
+        },
+        {
+          "id": "basic-crush",
+          "name": "Basic Crush",
+          "category": "mac",
+          "time": 100,
+          "attrs": { "eut": 16, "coil_heat": 0, "cleanroom": false },
+          "in": [["ore", 1]],
+          "out": [["dust", 1]]
+        }
+      ],
+      "recipe_picker": {
+        "tabs": {
+          "custom": [
+            { "id": "hv-plus", "label": "HV+", "icon_machine": "macerator", "match": "recipe.eut >= 100" }
+          ]
+        },
+        "filters": [
+          { "id": "max-tier", "label": "Max Tier", "type": "enum", "option_set": "picker_only_tiers",
+            "allow_none": true, "match": "recipe.eut <= option.v" },
+          { "id": "cleanroom", "label": "Cleanroom", "type": "tristate", "match": "recipe.cleanroom" }
+        ]
+      },
+      "include": ["ui_shard.json"]
+    })JSON";
+
+    const std::string uiShard = R"JSON({
+      "recipe_picker": {
+        "filters": [
+          { "id": "heat", "label": "Heat", "type": "range", "unit": "K", "match": "recipe.coil_heat" }
+        ],
+        "row_meta": [
+          { "label": "EU/t", "expr": "recipe.eut", "format": "%.0f EU/t", "visible_if": "recipe.eut > 0" },
+          { "label": "Heat", "expr": "recipe.coil_heat", "format": "%.0fK", "visible_if": "recipe.coil_heat > 0" }
+        ],
+        "sorts": [
+          { "id": "eut", "label": "EU/t", "expr": "recipe.eut" }
+        ]
+      }
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {{"ui_shard.json", uiShard}}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    // picker_only_tiers is used by recipe_picker enum filter -> must NOT emit V-W-2!
+    EXPECT_TRUE(report.warnings.empty()) << (report.warnings.empty() ? "" : report.warnings.front().formatted);
+
+    // 1. ResourceKind color & OptionDef badge_color / badge_label
+    EXPECT_EQ(pkg.resourceKindColor("water"), "#3794FF");
+    EXPECT_EQ(pkg.resourceKindColor("ore"), "");
+    const OptionSet* tiers = pkg.findOptionSet("gt_tiers");
+    ASSERT_NE(tiers, nullptr);
+    EXPECT_EQ(tiers->findOption("lv")->badge_color, "#CCCCCC");
+    EXPECT_EQ(tiers->findOption("lv")->effectiveBadgeLabel(), "LV");
+    EXPECT_EQ(tiers->findOption("hv")->effectiveBadgeLabel(), "HV"); // falls back to label
+
+    // 2. Profile inheritance & machine overrides for icon_param / icon_badge
+    const Machine* mac = pkg.findMachine("macerator");
+    const Machine* macOvr = pkg.findMachine("macerator_override");
+    const Machine* macStatic = pkg.findMachine("macerator_static");
+    const Machine* macFallback = pkg.findMachine("macerator_fallback");
+    ASSERT_NE(mac, nullptr);
+    ASSERT_NE(macOvr, nullptr);
+    ASSERT_NE(macStatic, nullptr);
+    ASSERT_NE(macFallback, nullptr);
+
+    EXPECT_EQ(pkg.effectiveMachineIconParam(*mac), std::optional<std::string>("voltage_tier"));
+    ASSERT_TRUE(pkg.effectiveMachineIconBadge(*mac).has_value());
+    EXPECT_EQ(pkg.effectiveMachineIconBadge(*mac)->position, IconBadgePosition::TopRight);
+
+    EXPECT_EQ(pkg.effectiveMachineIconParam(*macOvr), std::optional<std::string>("mode"));
+    ASSERT_TRUE(pkg.effectiveMachineIconBadge(*macOvr).has_value());
+    EXPECT_EQ(pkg.effectiveMachineIconBadge(*macOvr)->param, "mode");
+    EXPECT_EQ(pkg.effectiveMachineIconBadge(*macOvr)->position, IconBadgePosition::BottomLeft);
+
+    EXPECT_FALSE(pkg.effectiveMachineIconParam(*macStatic).has_value());
+    EXPECT_FALSE(pkg.effectiveMachineIconBadge(*macStatic).has_value());
+    EXPECT_FALSE(pkg.effectiveMachineIconParam(*macFallback).has_value());
+    EXPECT_FALSE(pkg.findProfile("gt_child_clear")->node_view.is_present);
+    EXPECT_TRUE(pkg.findProfile("gt_child_inherit")->node_view.is_present);
+
+    // 3. resolveNodeIcon() runtime behavior
+    NodeEval evalHv = evaluateNode(pkg, "macerator", "crush-ore", {{"voltage_tier", ParamValue("hv")}});
+    ASSERT_EQ(evalHv.status, EvalStatus::OK);
+    ResolvedNodeIcon iconHv = resolveNodeIcon(pkg, "macerator", evalHv);
+    EXPECT_EQ(iconHv.icon_id, "macerator_hv");
+    EXPECT_EQ(iconHv.fallback_icon_id, "macerator");
+    EXPECT_TRUE(iconHv.has_badge);
+    EXPECT_EQ(iconHv.badge_option_set, "gt_tiers");
+    EXPECT_EQ(iconHv.badge_option_key, "hv");
+    EXPECT_EQ(iconHv.badge_label, "HV");
+    EXPECT_EQ(iconHv.badge_color, "#FFFF1E");
+    EXPECT_EQ(iconHv.badge_position, IconBadgePosition::TopRight);
+
+    // Hidden icon_param (machine.tiered == false) falls back to base machine id without badge
+    NodeEval evalNoTier = evaluateNode(pkg, "macerator_notier", "crush-ore", {});
+    ResolvedNodeIcon iconNoTier = resolveNodeIcon(pkg, "macerator_notier", evalNoTier);
+    EXPECT_EQ(iconNoTier.icon_id, "macerator_notier");
+    EXPECT_TRUE(iconNoTier.fallback_icon_id.empty());
+    EXPECT_FALSE(iconNoTier.has_badge);
+
+    // Machine-cleared icon_param stays base id
+    NodeEval evalStatic = evaluateNode(pkg, "macerator_static", "crush-ore", {{"voltage_tier", ParamValue("hv")}});
+    ResolvedNodeIcon iconStatic = resolveNodeIcon(pkg, "macerator_static", evalStatic);
+    EXPECT_EQ(iconStatic.icon_id, "macerator_static");
+    EXPECT_TRUE(iconStatic.fallback_icon_id.empty());
+    EXPECT_FALSE(iconStatic.has_badge);
+
+    // 4. evaluateNodeView(): explicit node_view vs fallback when omitted/cleared
+    NodeMetricsResult metricsHv = evaluateNodeMetrics(pkg, "macerator", "crush-ore", evalHv, 2.5, 0.5);
+    EvaluatedNodeView nvHv = evaluateNodeView(pkg, "macerator", "crush-ore", evalHv, &metricsHv, 2.5, 0.5);
+    EXPECT_FALSE(nvHv.using_fallback);
+    ASSERT_EQ(nvHv.header_badges.size(), 3u);
+    EXPECT_EQ(nvHv.header_badges[0].kind, NodeViewBadgeKind::Param);
+    EXPECT_EQ(nvHv.header_badges[0].text, "HV");
+    EXPECT_EQ(nvHv.header_badges[0].color, "#FFFF1E");
+    EXPECT_EQ(nvHv.header_badges[1].kind, NodeViewBadgeKind::Setup);
+    EXPECT_EQ(nvHv.header_badges[2].kind, NodeViewBadgeKind::Expr);
+    EXPECT_EQ(nvHv.header_badges[2].text, "OC 2x"); // oc = 3 - 1 = 2
+    ASSERT_EQ(nvHv.rows.size(), 4u);
+    EXPECT_EQ(nvHv.rows[0].kind, NodeViewRowKind::Param);
+    EXPECT_EQ(nvHv.rows[0].id, "voltage_tier");
+    EXPECT_EQ(nvHv.rows[1].kind, NodeViewRowKind::Metric);
+    EXPECT_EQ(nvHv.rows[1].id, "eut");
+    EXPECT_EQ(nvHv.rows[2].kind, NodeViewRowKind::Text);
+    EXPECT_EQ(nvHv.rows[2].text, "5.0"); // node.machines * 2
+    EXPECT_EQ(nvHv.rows[3].kind, NodeViewRowKind::Setup);
+
+    // LV has oc == 0 -> OC header badge hidden; solvedMachines == 0 -> Total text row hidden
+    NodeEval evalLv = evaluateNode(pkg, "macerator", "crush-ore", {{"voltage_tier", ParamValue("lv")}});
+    EvaluatedNodeView nvLv = evaluateNodeView(pkg, "macerator", "crush-ore", evalLv, nullptr, 0.0, 0.0);
+    ASSERT_EQ(nvLv.header_badges.size(), 2u);
+    ASSERT_EQ(nvLv.rows.size(), 3u);
+
+    // Fallback when node_view is omitted/cleared: body params ("mode"), body metrics ("eut"), setup
+    NodeEval evalFb = evaluateNode(pkg, "macerator_fallback", "crush-ore", {});
+    EvaluatedNodeView nvFb = evaluateNodeView(pkg, "macerator_fallback", "crush-ore", evalFb);
+    EXPECT_TRUE(nvFb.using_fallback);
+    EXPECT_TRUE(nvFb.header_badges.empty());
+    ASSERT_EQ(nvFb.rows.size(), 3u);
+    EXPECT_EQ(nvFb.rows[0].kind, NodeViewRowKind::Param);
+    EXPECT_EQ(nvFb.rows[0].id, "mode");
+    EXPECT_EQ(nvFb.rows[1].kind, NodeViewRowKind::Metric);
+    EXPECT_EQ(nvFb.rows[1].id, "eut");
+    EXPECT_EQ(nvFb.rows[2].kind, NodeViewRowKind::Setup);
+
+    // 5. Merged recipe_picker config & evaluation helpers
+    ASSERT_TRUE(pkg.recipe_picker.is_present);
+    EXPECT_TRUE(pkg.recipe_picker.tabs.is_explicit);
+    EXPECT_EQ(pkg.recipe_picker.tabs.mode, RecipePickerTabMode::Custom);
+    ASSERT_EQ(pkg.recipe_picker.tabs.custom_tabs.size(), 1u);
+    ASSERT_EQ(pkg.recipe_picker.filters.size(), 3u);
+    ASSERT_EQ(pkg.recipe_picker.row_meta.size(), 2u);
+    ASSERT_EQ(pkg.recipe_picker.sorts.size(), 1u);
+
+    const Recipe* crush = pkg.findRecipe("crush-ore");
+    const Recipe* basic = pkg.findRecipe("basic-crush");
+    ASSERT_NE(crush, nullptr);
+    ASSERT_NE(basic, nullptr);
+
+    EXPECT_TRUE(evaluateRecipePickerTabMatch(pkg, pkg.recipe_picker.tabs.custom_tabs[0], *crush));
+    EXPECT_FALSE(evaluateRecipePickerTabMatch(pkg, pkg.recipe_picker.tabs.custom_tabs[0], *basic));
+
+    // Enum filter: recipe.eut <= option.v
+    EXPECT_FALSE(evaluateRecipePickerEnumFilter(pkg, pkg.recipe_picker.filters[0], *crush, "lv"));
+    EXPECT_TRUE(evaluateRecipePickerEnumFilter(pkg, pkg.recipe_picker.filters[0], *crush, "hv"));
+    EXPECT_TRUE(evaluateRecipePickerEnumFilter(pkg, pkg.recipe_picker.filters[0], *basic, "lv"));
+
+    // Tristate filter: recipe.cleanroom
+    EXPECT_TRUE(evaluateRecipePickerTristateFilter(pkg, pkg.recipe_picker.filters[1], *crush));
+    EXPECT_FALSE(evaluateRecipePickerTristateFilter(pkg, pkg.recipe_picker.filters[1], *basic));
+
+    // Range filter & sort: numeric expressions
+    EXPECT_EQ(evaluateRecipePickerNumberExpr(pkg, pkg.recipe_picker.filters[2].compiled_match, *crush), 1800.0);
+    EXPECT_EQ(evaluateRecipePickerNumberExpr(pkg, pkg.recipe_picker.sorts[0].compiled_expr, *crush), 120.0);
+
+    // Visible-row row_meta evaluation
+    auto metaCrush = evaluateRecipePickerRowMeta(pkg, *crush);
+    ASSERT_EQ(metaCrush.size(), 2u);
+    EXPECT_EQ(metaCrush[0].text, "120 EU/t");
+    EXPECT_EQ(metaCrush[1].text, "1800K");
+
+    auto metaBasic = evaluateRecipePickerRowMeta(pkg, *basic);
+    ASSERT_EQ(metaBasic.size(), 1u); // coil_heat == 0 hidden by visible_if
+    EXPECT_EQ(metaBasic[0].text, "16 EU/t");
+}
+
+TEST(GameDataV4Test, OmittedUiBlocksUseCleanBuiltInDefaults) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ui-defaults", "name": "UI Defaults" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [{ "id": "a", "name": "A" }],
+      "machines": [
+        { "id": "m1", "name": "M1", "categories": ["c"] },
+        { "id": "m2", "name": "M2", "categories": ["c"] }
+      ],
+      "recipes": [
+        { "id": "r1", "name": "R1", "category": "c", "time": 1, "out": [["a", 1]] }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    EXPECT_FALSE(pkg.recipe_picker.is_present);
+    EXPECT_FALSE(pkg.recipe_picker.tabs.is_explicit);
+    EXPECT_EQ(pkg.recipe_picker.tabs.mode, RecipePickerTabMode::ByMachine);
+    EXPECT_TRUE(pkg.hasRecipePickerTabs());
+    EXPECT_TRUE(pkg.recipe_picker.filters.empty());
+    EXPECT_TRUE(pkg.recipe_picker.row_meta.empty());
+    EXPECT_TRUE(pkg.recipe_picker.sorts.empty());
+    EXPECT_FALSE(pkg.findProfile("default")->node_view.is_present);
+    EXPECT_FALSE(pkg.effectiveMachineIconParam(*pkg.findMachine("m1")).has_value());
+    EXPECT_FALSE(pkg.effectiveMachineIconBadge(*pkg.findMachine("m1")).has_value());
+}
+
+TEST(GameDataV4Test, RejectsVUi1InvalidIconParamAndBadge) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "vui1-bad", "name": "VUI1 Bad" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": { "options": [{ "key": "lv", "label": "LV" }] }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "option_set": "tiers", "default": "lv" },
+        "other_tier": { "type": "enum", "option_set": "tiers", "default": "lv" },
+        "clock": { "type": "number", "default": 100 }
+      },
+      "profiles": {
+        "p_unknown": {
+          "params": ["tier"],
+          "icon_param": "does_not_exist"
+        },
+        "p_unlisted": {
+          "params": ["tier"],
+          "icon_param": "other_tier"
+        },
+        "p_non_enum": {
+          "params": ["clock"],
+          "icon_param": "clock"
+        },
+        "p_bad_badge": {
+          "params": ["tier", "clock"],
+          "icon_badge": { "param": "clock", "position": "center" }
+        },
+        "p_missing_badge_param": {
+          "params": ["tier"],
+          "icon_badge": { "position": "top_left" }
+        },
+        "p_good": {
+          "params": ["tier", "clock"]
+        }
+      },
+      "machines": [
+        { "id": "m_bad_unlisted", "profile": "p_good", "icon_param": "other_tier" },
+        { "id": "m_bad_non_enum", "profile": "p_good", "icon_badge": { "param": "clock", "position": "diagonal" } }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    EXPECT_FALSE(loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    auto hasDiag = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : report.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+
+    EXPECT_TRUE(hasDiag("V-UI-1", "/profiles/p_unknown/icon_param"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/profiles/p_unlisted/icon_param"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/profiles/p_non_enum/icon_param"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/profiles/p_bad_badge/icon_badge/param"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/profiles/p_bad_badge/icon_badge/position"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/profiles/p_missing_badge_param/icon_badge/param"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/machines/0/icon_param"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/machines/1/icon_badge/param"));
+    EXPECT_TRUE(hasDiag("V-UI-1", "/machines/1/icon_badge/position"));
+}
+
+TEST(GameDataV4Test, RejectsVUi2InvalidHexColors) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "vui2-bad", "name": "VUI2 Bad" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "short_hex": { "label": "Short", "color": "#FFF" },
+        "no_hash":   { "label": "NoHash", "color": "3794FF" },
+        "bad_digit": { "label": "BadDigit", "color": "#12345G" },
+        "with_alpha": { "label": "Alpha", "color": "#11223344" }
+      },
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "a", "label": "A", "badge_color": "" },
+            { "key": "b", "label": "B", "badge_color": "red" },
+            { "key": "c", "label": "C", "badge_color": "#00ff88" }
+          ]
+        }
+      }
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    EXPECT_FALSE(loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    auto hasDiag = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : report.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+
+    EXPECT_TRUE(hasDiag("V-UI-2", "/resource_kinds/short_hex/color"));
+    EXPECT_TRUE(hasDiag("V-UI-2", "/resource_kinds/no_hash/color"));
+    EXPECT_TRUE(hasDiag("V-UI-2", "/resource_kinds/bad_digit/color"));
+    EXPECT_TRUE(hasDiag("V-UI-2", "/resource_kinds/with_alpha/color"));
+    EXPECT_TRUE(hasDiag("V-UI-2", "/option_sets/tiers/options/0/badge_color"));
+    EXPECT_TRUE(hasDiag("V-UI-2", "/option_sets/tiers/options/1/badge_color"));
+    EXPECT_FALSE(hasDiag("V-UI-2", "/option_sets/tiers/options/2/badge_color"));
+}
+
+TEST(GameDataV4Test, RejectsVUi3InvalidNodeView) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "vui3-bad", "name": "VUI3 Bad" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": { "options": [{ "key": "lv", "label": "LV" }] }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "option_set": "tiers", "default": "lv" },
+        "unlisted": { "type": "number", "default": 1 },
+        "mods": { "type": "slots", "option_set": "tiers", "count": 2 }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW" }
+      },
+      "profiles": {
+        "bad_nv": {
+          "params": ["tier", "mods"],
+          "node_view": {
+            "header_badges": [
+              { "param": "unlisted" },
+              { "param": "tier", "setup": true },
+              { "expr": "param.tier" },
+              { "expr": "1", "visible_if": "1 + 2" }
+            ],
+            "rows": [
+              { "kind": "param", "id": "missing_param" },
+              { "kind": "metric", "id": "missing_metric" },
+              { "kind": "text", "expr": "param.mods" },
+              { "kind": "bogus_kind" },
+              { "kind": "text", "expr": "1", "visible_if": "'not_bool'" }
+            ]
+          }
+        }
+      }
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    EXPECT_FALSE(loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    auto hasDiag = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : report.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/header_badges/0/param"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/header_badges/1"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/header_badges/2/expr"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/header_badges/3/visible_if"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/rows/0/id"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/rows/1/id"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/rows/2/expr"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/rows/3/kind"));
+    EXPECT_TRUE(hasDiag("V-UI-3", "/profiles/bad_nv/node_view/rows/4/visible_if"));
+}
+
+TEST(GameDataV4Test, RejectsVUi4InvalidRecipePickerAndNonRecipeContextExprs) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "vui4-bad", "name": "VUI4 Bad" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "recipe": {
+          "eut": { "type": "number", "default": 0 },
+          "cleanroom": { "type": "bool", "default": false }
+        }
+      },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "v": { "type": "number", "default": 0 } },
+          "options": [{ "key": "lv", "label": "LV", "attrs": { "v": 32 } }]
+        }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "option_set": "tiers", "default": "lv" }
+      },
+      "resources": [{ "id": "a", "name": "A" }],
+      "machines": [{ "id": "m1", "name": "M1", "categories": ["c"] }],
+      "recipes": [{ "id": "r1", "name": "R1", "category": "c", "time": 1, "out": [["a", 1]] }],
+      "recipe_picker": {
+        "tabs": {
+          "custom": [
+            { "id": "tab1", "icon_machine": "no_such_machine", "match": "machine.speed > 1" },
+            { "id": "tab1", "match": "recipe.eut" }
+          ]
+        },
+        "filters": [
+          { "id": "f1", "type": "enum", "option_set": "missing_set", "match": "true" },
+          { "id": "f1", "type": "tristate", "match": "param.tier == 'lv'" },
+          { "id": "f_opt_bad", "type": "tristate", "match": "option == 'lv'" },
+          { "id": "f_range_bad", "type": "range", "match": "recipe.cleanroom" },
+          { "id": "f_kind_bad", "type": "bogus", "match": "true" }
+        ],
+        "row_meta": [
+          { "label": "BadCtx", "expr": "node.machines" },
+          { "label": "BadVis", "expr": "recipe.eut", "visible_if": "recipe.eut" }
+        ],
+        "sorts": [
+          { "id": "s1", "expr": "recipe.cleanroom" },
+          { "id": "s1", "expr": "port.amount" }
+        ]
+      }
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    EXPECT_FALSE(loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    auto hasDiag = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : report.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/tabs/custom/0/icon_machine"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/tabs/custom/0/match"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/tabs/custom/1/id"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/tabs/custom/1/match"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/filters/0/option_set"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/filters/1/id"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/filters/1/match"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/filters/2/match"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/filters/3/match"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/filters/4/type"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/row_meta/0/expr"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/row_meta/1/visible_if"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/sorts/0/expr"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/sorts/1/id"));
+    EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/sorts/1/expr"));
+}
+
 } // namespace
 } // namespace gamedata

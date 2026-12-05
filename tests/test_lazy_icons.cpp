@@ -1028,6 +1028,173 @@ TEST(IconSourceResolverTest, SettingsChangeInvalidatesCachedFallbackAndMissingIn
     EXPECT_GE(loader.get({curId, IconKind::Resource, "plate", "Plate"}), 700u);
 }
 
+TEST(IconSourceResolverTest, FallbackIdPrecedencePrimaryVariantThenPrimaryBaseThenCrossPack) {
+    TempDirGuard tmp("fallback_id_precedence");
+
+    const auto primaryRoot = tmp.path() / "gtnh_primary";
+    const auto fallbackRoot = tmp.path() / "gtnh_fallback";
+    const auto slugFallbackRoot = tmp.path() / "other_slug_pack";
+
+    const auto pngPrimaryVariantPak = makeTaggedPng1x1(10, 1, 1);
+    const auto pngPrimaryVariantLoose = makeTaggedPng1x1(10, 2, 2);
+    const auto pngPrimaryBasePak = makeTaggedPng1x1(20, 1, 1);
+    const auto pngFallbackVariant = makeTaggedPng1x1(30, 1, 1);
+    const auto pngFallbackBase = makeTaggedPng1x1(40, 1, 1);
+    const auto pngFallbackSlug = makeTaggedPng1x1(50, 1, 1);
+
+    // Primary pack:
+    // - pak has "machines/macerator" (base) and "machines/macerator_lv" (variant)
+    // - loose has "machines/macerator_mv.png" (variant without pak entry; must win over pak base!)
+    // - neither pak nor loose has "machines/macerator_hv" (must fall back to primary base!)
+    // - neither pak nor loose has "machines/compressor" or "machines/compressor_*" (must fall back cross-pack!)
+    {
+        std::string err;
+        ASSERT_TRUE(gamedata::IconPakWriter::write(
+            primaryRoot / "icons.pak",
+            {
+                gamedata::IconPakInput{"machines/macerator", "macerator", {}, pngPrimaryBasePak, 1, 1},
+                gamedata::IconPakInput{"machines/macerator_lv", "", {}, pngPrimaryVariantPak, 1, 1},
+            },
+            &err)) << err;
+    }
+    ASSERT_TRUE(writeBinaryFile(primaryRoot / "icons" / "machines" / "macerator_mv.png", pngPrimaryVariantLoose));
+
+    // Cross-pack #1 ("other1"):
+    // - has "machines/macerator_hv" (must LOSE to primary's base "machines/macerator"!)
+    // - has "machines/compressor_hv" and "machines/compressor" (for exact variant vs exact fallback_id)
+    {
+        std::string err;
+        ASSERT_TRUE(gamedata::IconPakWriter::write(
+            fallbackRoot / "icons.pak",
+            {
+                gamedata::IconPakInput{"machines/macerator_hv", "", {}, pngFallbackVariant, 1, 1},
+                gamedata::IconPakInput{"machines/compressor_hv", "", {}, pngFallbackVariant, 1, 1},
+                gamedata::IconPakInput{"machines/compressor", "compressor", {}, pngFallbackBase, 1, 1},
+            },
+            &err)) << err;
+    }
+
+    // Cross-pack #2 ("other2"):
+    // - has "machines/electric-bender" with name_slug "bender" (for slug fallback)
+    {
+        std::string err;
+        ASSERT_TRUE(gamedata::IconPakWriter::write(
+            slugFallbackRoot / "icons.pak",
+            {
+                gamedata::IconPakInput{"machines/electric-bender", "bender", {}, pngFallbackSlug, 1, 1},
+            },
+            &err)) << err;
+    }
+
+    IconSourceResolver resolver;
+    const std::string primaryId = resolver.registerPackage({"", "gtnh", primaryRoot, primaryRoot / "icons"});
+    resolver.setScannedPackages(std::vector<IconPackageDescriptor>{
+        {primaryId, "gtnh", primaryRoot, primaryRoot / "icons"},
+        {"", "other1", fallbackRoot, fallbackRoot / "icons"},
+        {"", "other2", slugFallbackRoot, slugFallbackRoot / "icons"},
+    });
+    resolver.setFallbackSettings(IconFallbackSettings{true, {"other1", "other2"}});
+
+    WorkerPakStreams streams;
+
+    // 1a. Primary pak exact variant wins
+    {
+        IconRef ref{primaryId, IconKind::Machine, "macerator_lv", "Macerator", "macerator"};
+        auto res = resolver.resolve(ref, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, pngPrimaryVariantPak);
+        EXPECT_FALSE(res->from_fallback);
+        EXPECT_EQ(res->source_package_id, primaryId);
+    }
+
+    // 1b. Primary loose exact variant wins over primary pak base (full T8 order for ref.id before fallback_id)
+    {
+        IconRef ref{primaryId, IconKind::Machine, "macerator_mv", "Macerator", "macerator"};
+        auto res = resolver.resolve(ref, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, pngPrimaryVariantLoose);
+        EXPECT_FALSE(res->from_fallback);
+        EXPECT_EQ(res->source_package_id, primaryId);
+    }
+
+    // 2. Primary local base (fallback_id) wins over cross-pack exact variant AND has from_fallback == false!
+    {
+        IconRef ref{primaryId, IconKind::Machine, "macerator_hv", "Macerator", "macerator"};
+        auto res = resolver.resolve(ref, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, pngPrimaryBasePak);
+        EXPECT_FALSE(res->from_fallback);
+        EXPECT_EQ(res->source_package_id, primaryId);
+    }
+
+    // 3a. Missing both variant and base in primary -> cross-pack exact ref.id wins over cross-pack fallback_id
+    {
+        IconRef ref{primaryId, IconKind::Machine, "compressor_hv", "Compressor", "compressor"};
+        auto res = resolver.resolve(ref, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, pngFallbackVariant);
+        EXPECT_TRUE(res->from_fallback);
+    }
+
+    // 3b. Missing variant everywhere -> cross-pack exact fallback_id wins
+    {
+        IconRef ref{primaryId, IconKind::Machine, "compressor_iv", "Compressor", "compressor"};
+        auto res = resolver.resolve(ref, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, pngFallbackBase);
+        EXPECT_TRUE(res->from_fallback);
+    }
+
+    // 3c. Missing both exact ids everywhere -> cross-pack name_slug wins
+    {
+        IconRef ref{primaryId, IconKind::Machine, "gt_bender_hv", "Bender", "gt_bender"};
+        auto res = resolver.resolve(ref, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, pngFallbackSlug);
+        EXPECT_TRUE(res->from_fallback);
+    }
+
+    // 4. IconLoader retains local fallback_id resolution across invalidateFallbackAndMissing()
+    TextureHandle nextHandle = 900;
+    std::vector<TextureHandle> freed;
+    IconLoaderConfig cfg;
+    cfg.loading_placeholder = 1;
+    cfg.missing_placeholder = 2;
+    cfg.auto_start_workers = false;
+    cfg.decode_fn = [&](const IconRef& ref, uint64_t, size_t) {
+        auto bytes = resolver.resolve(ref, streams);
+        if (!bytes.has_value()) return DecodedIcon{};
+        return makeDecodedPixel(bytes->bytes[0], bytes->from_fallback);
+    };
+    cfg.upload_fn = [&](const uint8_t*, int, int) { return nextHandle++; };
+    cfg.free_fn = [&](TextureHandle h) { freed.push_back(h); };
+
+    IconLoader loader(std::move(cfg));
+    loader.beginFrame(1);
+
+    IconRef localBaseRef{primaryId, IconKind::Machine, "macerator_hv", "Macerator", "macerator"};
+    IconRef crossPackRef{primaryId, IconKind::Machine, "compressor_iv", "Compressor", "compressor"};
+    EXPECT_EQ(loader.get(localBaseRef), 1u);
+    EXPECT_EQ(loader.get(crossPackRef), 1u);
+    EXPECT_TRUE(loader.stepWorkerOnce());
+    EXPECT_TRUE(loader.stepWorkerOnce());
+
+    loader.beginFrame(2);
+    const TextureHandle hLocal = loader.get(localBaseRef);
+    const TextureHandle hCross = loader.get(crossPackRef);
+    EXPECT_GE(hLocal, 900u);
+    EXPECT_GE(hCross, 900u);
+
+    loader.beginFrame(5);
+    loader.invalidateFallbackAndMissing();
+
+    // Local base fallback is NOT evicted; cross-pack fallback IS invalidated.
+    EXPECT_EQ(loader.get(localBaseRef), hLocal);
+    EXPECT_EQ(loader.get(crossPackRef), 1u);
+    EXPECT_NE(std::find(freed.begin(), freed.end(), hCross), freed.end());
+    EXPECT_EQ(std::find(freed.begin(), freed.end(), hLocal), freed.end());
+}
+
 TEST(IconFallbackSettingsTest, MergeRemovesDeletedPacksAndPreservesInstalledOrder) {
     GameDataPackage pSat;
     pSat.uuid = "satisfactory";

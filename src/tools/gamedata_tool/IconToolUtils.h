@@ -19,10 +19,12 @@ struct ReferencedIcon {
     enum class Kind { Resource, Machine, Option };
 
     Kind kind = Kind::Resource;
-    std::string key;          // "resources/<id>" | "machines/<id>" | "options/<set>/<key>"
-    std::string name_slug;    // slugify(display_name) for resources/machines; empty for options
+    std::string key;          // "resources/<id>" | "machines/<id>" | "machines/<id>_<opt>" | "options/<set>/<key>"
+    std::string name_slug;    // slugify(display_name) for resources/machines; empty for options & optional variants
     std::string rel_png;      // "<key>.png"
     std::string json_pointer; // "/resources/<i>" | "/machines/<i>" | "/option_sets/<set>/options/<i>"
+    bool optional = false;    // True for icon_param machine variants (machines/<id>_<opt>)
+    std::string fallback_key; // Base key for optional variants (e.g. "machines/<id>")
 };
 
 std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& pkg);

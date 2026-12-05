@@ -158,6 +158,23 @@ ImTextureID IconCache::getMachineIcon(std::string_view packageId, const Machine&
     return get(ref);
 }
 
+ImTextureID IconCache::getMachineIcon(
+    std::string_view packageId,
+    const Machine& mach,
+    std::string_view variantIconId) {
+    IconRef ref;
+    ref.package_id = std::string(packageId);
+    ref.kind = IconKind::Machine;
+    if (!variantIconId.empty() && variantIconId != mach.id) {
+        ref.id = std::string(variantIconId);
+        ref.fallback_id = mach.id;
+    } else {
+        ref.id = mach.id;
+    }
+    ref.name = mach.name;
+    return get(ref);
+}
+
 ImTextureID IconCache::getOptionIcon(
     std::string_view packageId,
     std::string_view optionSetId,

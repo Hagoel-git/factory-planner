@@ -30,6 +30,10 @@ public:
 
     ImTextureID getResourceIcon(std::string_view packageId, const Resource& res);
     ImTextureID getMachineIcon(std::string_view packageId, const Machine& mach);
+    ImTextureID getMachineIcon(
+        std::string_view packageId,
+        const Machine& mach,
+        std::string_view variantIconId);
     ImTextureID getOptionIcon(
         std::string_view packageId,
         std::string_view optionSetId,

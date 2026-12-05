@@ -226,18 +226,20 @@ int stageRankForDiagnostic(const LoadDiagnostic& d) {
     if (startsWith(ptr, "/machines")) {
         return 7;
     }
-    if (startsWith(ptr, "/recipes")) {
+    if (startsWith(ptr, "/recipes") || startsWith(ptr, "/recipe_picker")) {
         return 8;
     }
 
     // Rule-id fallback when pointer is empty or non-standard.
     if (startsWith(d.rule_id, "V-ATTR-")) return 1;
+    if (d.rule_id == "V-UI-2") return 3;
     if (startsWith(d.rule_id, "V-TBL-")) return 3;
     if (startsWith(d.rule_id, "V-PAR-")) return 4;
     if (startsWith(d.rule_id, "V-MET-")) return 5;
-    if (startsWith(d.rule_id, "V-PROF-")) return 6;
+    if (startsWith(d.rule_id, "V-PROF-") || d.rule_id == "V-UI-1" || d.rule_id == "V-UI-3") return 6;
     if (d.rule_id == "V-REF-4") return 7;
     if (d.rule_id == "V-REF-2" || d.rule_id == "V-REF-3" ||
+        d.rule_id == "V-UI-4" ||
         startsWith(d.rule_id, "V-OVR-") ||
         d.rule_id == "V-NUM-2" || d.rule_id == "V-NUM-3" || d.rule_id == "V-NUM-4") {
         return 8;

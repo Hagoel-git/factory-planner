@@ -263,6 +263,9 @@ TextureHandle IconLoader::get(const IconRef& ref, bool* outIsReady) {
             if (!ref.name.empty() && listIt->ref.name.empty()) {
                 listIt->ref.name = ref.name;
             }
+            if (!ref.fallback_id.empty() && listIt->ref.fallback_id.empty()) {
+                listIt->ref.fallback_id = ref.fallback_id;
+            }
             // Promote to top of LIFO stack (back of list).
             m_requestStack.splice(m_requestStack.end(), m_requestStack, listIt);
         } else {

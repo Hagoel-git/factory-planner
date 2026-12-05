@@ -27,6 +27,11 @@ enum class ExprContext {
     // allows game.*, global.*, and recipe.* only.
     RecipeVisibility,
 
+    // recipe_picker tabs.custom[].match, filters[].match, row_meta[].expr/visible_if,
+    // and sorts[].expr: allows game.*, global.*, recipe.*, and option (if allow_option
+    // is true, e.g. enum filters where option has type Option<S>).
+    RecipePickerFilter,
+
     // min, max, count, visible_if, allowed_if on a node parameter (§3.1, §5.4):
     // allows game.*, global.*, machine.*, recipe.*, earlier param.* in profile.params,
     // option (if allow_option is true), and port.* excluding port.resource (if allow_port_in_static is true).

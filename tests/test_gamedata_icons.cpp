@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include "common/FilesystemUtils.h"
+#include "core/data/GameDataLoader.h"
 #include "core/data/IconPak.h"
 #include "core/data/PngInfo.h"
 #include "tools/gamedata_tool/Commands.h"
+#include "tools/gamedata_tool/IconToolUtils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1127,6 +1129,194 @@ TEST(GameDataToolIconsTest, WarningWaiverShardHandlesMissingOptionalAndInvalidIc
         EXPECT_EQ(jcm["counts"]["missing"], 1);
         EXPECT_EQ(jcm["missing"][0], "options/tiers/lv");
         EXPECT_EQ(jcm["counts"]["waived"], 6);
+    }
+}
+
+TEST(GameDataToolIconsTest, IconParamOptionalVariantsPackPruneCheckAndValidate) {
+    TempDirGuard tmp("icon_param_variants");
+    const std::filesystem::path pkgDir = tmp.path() / "pkg";
+
+    nlohmann::json manifest = {
+        {"schema_version", 4},
+        {"game", {{"id", "icon-param-test"}, {"name", "Icon Param Test"}}},
+        {"units", {{"recipe_time", "s"}, {"default_rate", "s"}}},
+        {"option_sets", {
+            {"tiers", {
+                {"options", {
+                    {{"key", "ulv"}, {"label", "ULV"}},
+                    {{"key", "lv"}, {"label", "LV"}},
+                    {{"key", "mv"}, {"label", "MV"}},
+                    {{"key", "hv"}, {"label", "HV"}}
+                }}
+            }}
+        }},
+        {"parameters", {
+            {"tier", {{"type", "enum"}, {"option_set", "tiers"}, {"default", "lv"}}}
+        }},
+        {"profiles", {
+            {"gt", {
+                {"params", {"tier"}},
+                {"icon_param", "tier"},
+                {"icon_badge", {{"param", "tier"}, {"position", "top_right"}}}
+            }}
+        }},
+        {"resources", {
+            {{"id", "ore"}, {"name", "Ore"}},
+            {{"id", "dust"}, {"name", "Dust"}}
+        }},
+        {"machines", {
+            {{"id", "macerator"}, {"name", "Macerator"}, {"profile", "gt"}, {"categories", {"mac"}}},
+            // Explicit null override disables icon_param on this machine
+            {{"id", "static_mac"}, {"name", "Static Macerator"}, {"profile", "gt"}, {"categories", {"mac"}}, {"icon_param", nullptr}},
+            // Separate machine literally named "macerator_ulv" tests variant key deduplication
+            {{"id", "macerator_ulv"}, {"name", "ULV Macerator"}, {"profile", "default"}, {"categories", {"mac"}}}
+        }},
+        {"recipes", {
+            {{"id", "crush"}, {"name", "Crush"}, {"category", "mac"}, {"time", 1},
+             {"in", nlohmann::json::array({nlohmann::json::array({"ore", 1})})},
+             {"out", nlohmann::json::array({nlohmann::json::array({"dust", 1})})}}
+        }}
+    };
+    ASSERT_TRUE(atomicWriteFile(pkgDir / "game.json", manifest.dump(2)));
+
+    // 1. Verify static enumeration in collectReferencedIcons()
+    {
+        gamedata::GamePackage pkg;
+        gamedata::LoadReport rep;
+        ASSERT_TRUE(gamedata::loadGamePackage(pkgDir, pkg, rep))
+            << (rep.errors.empty() ? "" : rep.errors.front().formatted);
+        const auto refs = collectReferencedIcons(pkg);
+
+        size_t optionalCount = 0;
+        std::vector<std::string> optionalKeys;
+        for (const auto& r : refs) {
+            if (r.optional) {
+                ++optionalCount;
+                optionalKeys.push_back(r.key);
+                EXPECT_EQ(r.fallback_key, "machines/macerator");
+                EXPECT_TRUE(r.name_slug.empty());
+            }
+        }
+        // ulv collided with literal machine "macerator_ulv" (required), so 3 optional variants remain: lv, mv, hv.
+        // static_mac cleared icon_param to null, so it produces 0 variants.
+        EXPECT_EQ(optionalCount, 3u);
+        EXPECT_EQ(optionalKeys, (std::vector<std::string>{
+            "machines/macerator_lv", "machines/macerator_mv", "machines/macerator_hv"
+        }));
+    }
+
+    const auto png16 = makeTestPng(16, 16, 10, 20, 30);
+    const auto png32 = makeTestPng(32, 32, 40, 50, 60);
+    const auto pngBad = makeTestPng(128, 96);
+    const std::filesystem::path iconsDir = pkgDir / "icons";
+
+    // Write all required base icons + 1 present optional variant (macerator_hv.png) + 1 unreferenced junk PNG.
+    writeFileBytes(iconsDir / "resources" / "ore.png", png16);
+    writeFileBytes(iconsDir / "resources" / "dust.png", png16);
+    writeFileBytes(iconsDir / "machines" / "macerator.png", png16);
+    writeFileBytes(iconsDir / "machines" / "static_mac.png", png16);
+    writeFileBytes(iconsDir / "machines" / "macerator_ulv.png", png16);
+    writeFileBytes(iconsDir / "options" / "tiers" / "ulv.png", png16);
+    writeFileBytes(iconsDir / "options" / "tiers" / "lv.png", png16);
+    writeFileBytes(iconsDir / "options" / "tiers" / "mv.png", png16);
+    writeFileBytes(iconsDir / "options" / "tiers" / "hv.png", png16);
+    writeFileBytes(iconsDir / "machines" / "macerator_hv.png", png32);
+    writeFileBytes(iconsDir / "machines" / "macerator_bogus.png", png16);
+
+    // 2. prune-icons --apply preserves macerator_hv.png and deletes ONLY macerator_bogus.png
+    {
+        auto pruneRes = runCli({"prune-icons", pathToUtf8(pkgDir), "--apply", "--json"});
+        ASSERT_EQ(pruneRes.code, kExitOk) << pruneRes.err;
+        nlohmann::json jp = nlohmann::json::parse(pruneRes.out);
+        ASSERT_EQ(jp["deleted"].size(), 1u);
+        EXPECT_EQ(jp["deleted"][0], "machines/macerator_bogus.png");
+        EXPECT_TRUE(std::filesystem::exists(iconsDir / "machines" / "macerator_hv.png"));
+        EXPECT_FALSE(std::filesystem::exists(iconsDir / "machines" / "macerator_bogus.png"));
+    }
+
+    // 3. validate --werror & check-icons --werror pass cleanly (absent lv/mv variants skipped because base exists!)
+    {
+        auto valRes = runCli({"validate", pathToUtf8(pkgDir), "--werror", "--json"});
+        ASSERT_EQ(valRes.code, kExitOk) << valRes.out << valRes.err;
+        nlohmann::json jv = nlohmann::json::parse(valRes.out);
+        EXPECT_EQ(jv["counts"]["errors"], 0);
+        EXPECT_EQ(jv["counts"]["warnings"], 0);
+
+        auto chkRes = runCli({"check-icons", pathToUtf8(pkgDir), "--werror", "--json"});
+        ASSERT_EQ(chkRes.code, kExitOk) << chkRes.out << chkRes.err;
+        nlohmann::json jc = nlohmann::json::parse(chkRes.out);
+        EXPECT_EQ(jc["counts"]["referenced"], 9);
+        EXPECT_EQ(jc["counts"]["present"], 9);
+        EXPECT_EQ(jc["counts"]["optional_referenced"], 3);
+        EXPECT_EQ(jc["counts"]["optional_present"], 1);
+        EXPECT_EQ(jc["counts"]["missing"], 0);
+        EXPECT_EQ(jc["counts"]["unreferenced"], 0);
+    }
+
+    // 4. pack-icons packs present variant macerator_hv into icons.pak; stats does NOT overcount machines
+    {
+        auto packRes = runCli({"pack-icons", pathToUtf8(pkgDir), "--verify", "--json"});
+        ASSERT_EQ(packRes.code, kExitOk) << packRes.out << packRes.err;
+        nlohmann::json jp = nlohmann::json::parse(packRes.out);
+        EXPECT_EQ(jp["count"], 10); // 9 required + 1 present optional variant
+
+        auto listRes = runCli({"pack-icons", "--list", pathToUtf8(pkgDir / "icons.pak"), "--json"});
+        ASSERT_EQ(listRes.code, kExitOk) << listRes.err;
+        nlohmann::json jl = nlohmann::json::parse(listRes.out);
+        bool foundVariant = false;
+        for (const auto& entry : jl["entries"]) {
+            if (entry["key"] == "machines/macerator_hv") {
+                foundVariant = true;
+                EXPECT_EQ(entry["name_slug"], "");
+                EXPECT_EQ(entry["width"], 32);
+            }
+        }
+        EXPECT_TRUE(foundVariant);
+
+        auto statsRes = runCli({"stats", pathToUtf8(pkgDir), "--json"});
+        ASSERT_EQ(statsRes.code, kExitOk) << statsRes.err;
+        nlohmann::json js = nlohmann::json::parse(statsRes.out);
+        EXPECT_EQ(js["icons"]["machines"]["present"], 3);
+        EXPECT_EQ(js["icons"]["machines"]["total"], 3);
+    }
+
+    // 5. Present INVALID variant PNG (macerator_mv.png) fails V-ICON-1 in validate, check-icons, and pack-icons
+    std::error_code ec;
+    std::filesystem::remove(pkgDir / "icons.pak", ec);
+    writeFileBytes(iconsDir / "machines" / "macerator_mv.png", pngBad);
+    {
+        auto valBad = runCli({"validate", pathToUtf8(pkgDir), "--json"});
+        EXPECT_EQ(valBad.code, kExitError);
+        nlohmann::json jv = nlohmann::json::parse(valBad.out);
+        EXPECT_EQ(jv["counts"]["errors"], 1);
+        EXPECT_EQ(jv["groups"][0]["rule"], "V-ICON-1");
+        EXPECT_EQ(jv["groups"][0]["subject"], "machines/macerator_mv");
+
+        auto chkBad = runCli({"check-icons", pathToUtf8(pkgDir), "--json"});
+        EXPECT_EQ(chkBad.code, kExitError);
+        nlohmann::json jc = nlohmann::json::parse(chkBad.out);
+        EXPECT_EQ(jc["counts"]["invalid"], 1);
+        EXPECT_EQ(jc["invalid"][0]["key"], "machines/macerator_mv");
+
+        auto packBad = runCli({"pack-icons", pathToUtf8(pkgDir), "--json"});
+        EXPECT_EQ(packBad.code, kExitError);
+    }
+
+    // 6. When base machines/macerator.png is REMOVED, missing optional variants are no longer skipped
+    std::filesystem::remove(iconsDir / "machines" / "macerator_mv.png", ec);
+    std::filesystem::remove(iconsDir / "machines" / "macerator.png", ec);
+    {
+        auto chkNoBase = runCli({"check-icons", pathToUtf8(pkgDir), "--werror", "--json"});
+        EXPECT_EQ(chkNoBase.code, kExitError);
+        nlohmann::json jc = nlohmann::json::parse(chkNoBase.out);
+        // Missing: base machines/macerator + absent variants machines/macerator_lv & machines/macerator_mv
+        // (machines/macerator_hv is present so not missing)
+        EXPECT_EQ(jc["counts"]["missing"], 3);
+
+        auto valNoBase = runCli({"validate", pathToUtf8(pkgDir), "--werror", "--json"});
+        EXPECT_EQ(valNoBase.code, kExitError);
+        nlohmann::json jv = nlohmann::json::parse(valNoBase.out);
+        EXPECT_EQ(jv["counts"]["warnings"], 3);
     }
 }
 

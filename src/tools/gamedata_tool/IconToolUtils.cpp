@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <system_error>
+#include <unordered_set>
 
 namespace gamedata_tool {
 
@@ -124,6 +125,9 @@ std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& 
     }
     refs.reserve(pkg.resources.size() + pkg.machines.size() + optionCount);
 
+    std::unordered_set<std::string> seenKeys;
+    seenKeys.reserve(pkg.resources.size() + pkg.machines.size() + optionCount);
+
     for (size_t i = 0; i < pkg.resources.size(); ++i) {
         const auto& r = pkg.resources[i];
         ReferencedIcon ref;
@@ -132,6 +136,7 @@ std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& 
         ref.name_slug = slugify(r.name);
         ref.rel_png = ref.key + ".png";
         ref.json_pointer = "/resources/" + std::to_string(i);
+        seenKeys.insert(ref.key);
         refs.push_back(std::move(ref));
     }
 
@@ -143,6 +148,7 @@ std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& 
         ref.name_slug = slugify(m.name);
         ref.rel_png = ref.key + ".png";
         ref.json_pointer = "/machines/" + std::to_string(i);
+        seenKeys.insert(ref.key);
         refs.push_back(std::move(ref));
     }
 
@@ -155,6 +161,42 @@ std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& 
             ref.name_slug.clear(); // Empty for options per §3
             ref.rel_png = ref.key + ".png";
             ref.json_pointer = "/option_sets/" + oset.id + "/options/" + std::to_string(i);
+            seenKeys.insert(ref.key);
+            refs.push_back(std::move(ref));
+        }
+    }
+
+    // Statically enumerate optional icon_param variants after all required base icons
+    // (ADD-3 §1: no runtime allowed_if evaluation; deduplicated against base keys).
+    for (size_t i = 0; i < pkg.machines.size(); ++i) {
+        const auto& m = pkg.machines[i];
+        const auto iconParamId = pkg.effectiveMachineIconParam(m);
+        if (!iconParamId.has_value()) {
+            continue;
+        }
+        const gamedata::ParameterDef* pdef = pkg.findParameter(*iconParamId);
+        if (pdef == nullptr || pdef->type != gamedata::ParameterType::Enum) {
+            continue;
+        }
+        const gamedata::OptionSet* oset = pkg.findOptionSet(pdef->option_set);
+        if (oset == nullptr) {
+            continue;
+        }
+        const std::string baseKey = "machines/" + m.id;
+        const std::string machPtr = "/machines/" + std::to_string(i);
+        for (const auto& opt : oset->options) {
+            std::string variantKey = baseKey + "_" + opt.key;
+            if (!seenKeys.insert(variantKey).second) {
+                continue;
+            }
+            ReferencedIcon ref;
+            ref.kind = ReferencedIcon::Kind::Machine;
+            ref.key = std::move(variantKey);
+            ref.name_slug.clear(); // Keep base machine name_slug unambiguous for cross-pack fallback
+            ref.rel_png = ref.key + ".png";
+            ref.json_pointer = machPtr;
+            ref.optional = true;
+            ref.fallback_key = baseKey;
             refs.push_back(std::move(ref));
         }
     }
@@ -293,12 +335,15 @@ void checkPackageIconsForValidate(const gamedata::GamePackage& pkg, gamedata::Lo
         pkg.package_root, sources.loose_dir, "icons");
 
     const std::vector<ReferencedIcon> refs = collectReferencedIcons(pkg);
+    std::unordered_set<std::string> presentKeys;
+    presentKeys.reserve(refs.size());
     std::error_code ec;
 
     for (const auto& ref : refs) {
         // Lookup order T8: <package_root>/icons.pak -> <icon_root>/icons.pak -> loose <icon_root>/<key>.png
         if (sources.root_pak.has_value()) {
             if (const gamedata::IconPakEntry* entry = sources.root_pak->find(ref.key)) {
+                presentKeys.insert(ref.key);
                 if (!gamedata::isValidIconDimensions(entry->width, entry->height)) {
                     report.errors.push_back(makeIconError(
                         sources.root_pak_display,
@@ -312,6 +357,7 @@ void checkPackageIconsForValidate(const gamedata::GamePackage& pkg, gamedata::Lo
 
         if (sources.icon_pak.has_value()) {
             if (const gamedata::IconPakEntry* entry = sources.icon_pak->find(ref.key)) {
+                presentKeys.insert(ref.key);
                 if (!gamedata::isValidIconDimensions(entry->width, entry->height)) {
                     report.errors.push_back(makeIconError(
                         sources.icon_pak_display,
@@ -330,6 +376,7 @@ void checkPackageIconsForValidate(const gamedata::GamePackage& pkg, gamedata::Lo
         if (sources.has_loose_dir) {
             const std::filesystem::path fullPath = sources.loose_dir / ref.rel_png;
             if (std::filesystem::is_regular_file(fullPath, ec)) {
+                presentKeys.insert(ref.key);
                 const gamedata::PngParseResult png = gamedata::readPngInfoFromFile(fullPath);
                 if (!png.ok) {
                     report.errors.push_back(makeIconError(
@@ -346,6 +393,11 @@ void checkPackageIconsForValidate(const gamedata::GamePackage& pkg, gamedata::Lo
                 }
                 continue;
             }
+        }
+
+        // Skip V-W-1 for optional variants when base machine icon exists (ADD-3 §1).
+        if (ref.optional && !ref.fallback_key.empty() && presentKeys.count(ref.fallback_key) > 0) {
+            continue;
         }
 
         if (pkg.isWarningWaived("V-W-1", ref.key)) {
@@ -382,6 +434,9 @@ PackageIconCoverage computePackageIconCoverage(const gamedata::GamePackage& pkg)
     const std::vector<ReferencedIcon> refs = collectReferencedIcons(pkg);
     std::error_code ec;
     for (const auto& ref : refs) {
+        if (ref.optional) {
+            continue;
+        }
         bool present = false;
         if (sources.root_pak.has_value() && sources.root_pak->contains(ref.key)) {
             present = true;

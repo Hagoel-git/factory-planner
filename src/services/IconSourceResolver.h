@@ -24,10 +24,11 @@ enum class IconKind {
 };
 
 struct IconRef {
-    std::string package_id; // canonical package root (or logical ID in tests)
+    std::string package_id;  // canonical package root (or logical ID in tests)
     IconKind kind = IconKind::Resource;
-    std::string id;         // resource id, machine id, or "<option_set>/<option_key>"
-    std::string name;       // display name for fallback slugify matching (empty for options)
+    std::string id;          // resource id, machine id (or "<machine>_<opt>"), or "<option_set>/<option_key>"
+    std::string name;        // display name for fallback slugify matching (empty for options)
+    std::string fallback_id; // optional same-kind fallback id (e.g. base "<machine>" for "<machine>_<opt>")
 };
 
 struct IconPackageDescriptor {

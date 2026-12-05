@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace gamedata_tool {
@@ -57,6 +58,17 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
     std::vector<gamedata::LoadDiagnostic> pakOpenErrors;
     openIconSources(pkg, sources, pakOpenErrors);
 
+    const std::vector<ReferencedIcon> refs = collectReferencedIcons(pkg);
+    size_t requiredTotal = 0;
+    size_t optionalTotal = 0;
+    for (const auto& ref : refs) {
+        if (ref.optional) {
+            ++optionalTotal;
+        } else {
+            ++requiredTotal;
+        }
+    }
+
     if (!explicitFrom && sources.noIconsMode()) {
         const std::string note = makeNoIconsNote(pkg);
         if (args.json_output) {
@@ -67,8 +79,10 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
             doc["from"] = pathToUtf8(fromDir);
             doc["ok"] = true;
             doc["counts"] = {
-                {"referenced", collectReferencedIcons(pkg).size()},
+                {"referenced", requiredTotal},
                 {"present", 0},
+                {"optional_referenced", optionalTotal},
+                {"optional_present", 0},
                 {"missing", 0},
                 {"waived", 0},
                 {"invalid", 0},
@@ -90,8 +104,6 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
         return kExitOk;
     }
 
-    const std::vector<ReferencedIcon> refs = collectReferencedIcons(pkg);
-
     const bool scanLoose = explicitFrom || sources.has_loose_dir;
     ScannedIconDir scanned;
     if (scanLoose) {
@@ -99,6 +111,8 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
     }
 
     std::vector<bool> matchedLoose(scanned.files.size(), false);
+    std::unordered_set<std::string> presentKeys;
+    presentKeys.reserve(refs.size());
     std::vector<std::string> missing;
     std::vector<std::string> waived;
     std::vector<InvalidIcon> invalid;
@@ -106,6 +120,7 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
     std::vector<std::string> unreferenced;
     std::vector<std::string> pakErrors;
     size_t presentCount = 0;
+    size_t optionalPresentCount = 0;
 
     for (const auto& d : pakOpenErrors) {
         pakErrors.push_back(d.message);
@@ -115,6 +130,14 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
     const std::string loosePrefix = explicitFrom
         ? pathToUtf8(fromDir)
         : "icons";
+
+    auto recordValidPresent = [&](const ReferencedIcon& ref) {
+        if (ref.optional) {
+            ++optionalPresentCount;
+        } else {
+            ++presentCount;
+        }
+    };
 
     auto checkLooseFile = [&](size_t idx, const ReferencedIcon& ref, bool countPresent) {
         matchedLoose[idx] = true;
@@ -134,7 +157,18 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
                 formatVIcon1Message(dispFile, png.info.width, png.info.height, "")
             });
         } else if (countPresent) {
-            ++presentCount;
+            recordValidPresent(ref);
+        }
+    };
+
+    auto recordMissingIfRequired = [&](const ReferencedIcon& ref) {
+        if (ref.optional && !ref.fallback_key.empty() && presentKeys.count(ref.fallback_key) > 0) {
+            return;
+        }
+        if (pkg.isWarningWaived("V-W-1", ref.key)) {
+            waived.push_back(ref.key);
+        } else {
+            missing.push_back(ref.key);
         }
     };
 
@@ -142,6 +176,7 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
         if (explicitFrom) {
             auto exactIt = scanned.by_exact_rel.find(ref.rel_png);
             if (exactIt != scanned.by_exact_rel.end()) {
+                presentKeys.insert(ref.key);
                 checkLooseFile(exactIt->second, ref, true);
                 continue;
             }
@@ -154,11 +189,7 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
                 checkLooseFile(idx, ref, false);
                 continue;
             }
-            if (pkg.isWarningWaived("V-W-1", ref.key)) {
-                waived.push_back(ref.key);
-            } else {
-                missing.push_back(ref.key);
-            }
+            recordMissingIfRequired(ref);
             continue;
         }
 
@@ -167,6 +198,7 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
         if (sources.root_pak.has_value()) {
             if (const gamedata::IconPakEntry* entry = sources.root_pak->find(ref.key)) {
                 resolved = true;
+                presentKeys.insert(ref.key);
                 if (!gamedata::isValidIconDimensions(entry->width, entry->height)) {
                     invalid.push_back(InvalidIcon{
                         sources.root_pak_display,
@@ -174,13 +206,14 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
                         formatVIcon1Message(ref.key, entry->width, entry->height, "")
                     });
                 } else {
-                    ++presentCount;
+                    recordValidPresent(ref);
                 }
             }
         }
         if (!resolved && sources.icon_pak.has_value()) {
             if (const gamedata::IconPakEntry* entry = sources.icon_pak->find(ref.key)) {
                 resolved = true;
+                presentKeys.insert(ref.key);
                 if (!gamedata::isValidIconDimensions(entry->width, entry->height)) {
                     invalid.push_back(InvalidIcon{
                         sources.icon_pak_display,
@@ -188,7 +221,7 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
                         formatVIcon1Message(ref.key, entry->width, entry->height, "")
                     });
                 } else {
-                    ++presentCount;
+                    recordValidPresent(ref);
                 }
             }
         }
@@ -197,6 +230,7 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
             auto exactIt = scanned.by_exact_rel.find(ref.rel_png);
             if (exactIt != scanned.by_exact_rel.end()) {
                 if (!resolved) {
+                    presentKeys.insert(ref.key);
                     checkLooseFile(exactIt->second, ref, true);
                     resolved = true;
                 } else {
@@ -216,11 +250,7 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
         }
 
         if (!resolved) {
-            if (pkg.isWarningWaived("V-W-1", ref.key)) {
-                waived.push_back(ref.key);
-            } else {
-                missing.push_back(ref.key);
-            }
+            recordMissingIfRequired(ref);
         }
     }
 
@@ -292,8 +322,10 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
         doc["from"] = pathToUtf8(fromDir);
         doc["ok"] = (exitCode == kExitOk);
         doc["counts"] = {
-            {"referenced", refs.size()},
+            {"referenced", requiredTotal},
             {"present", presentCount},
+            {"optional_referenced", optionalTotal},
+            {"optional_present", optionalPresentCount},
             {"missing", missing.size()},
             {"waived", waived.size()},
             {"invalid", invalid.size()},
@@ -368,8 +400,11 @@ int runCheckIcons(const Args& args, std::ostream& out, std::ostream& err) {
         out << "I " << note << "\n";
     }
 
-    out << "Icons (" << mode << "): " << presentCount << "/" << refs.size() << " present, "
-        << missing.size() << " missing"
+    out << "Icons (" << mode << "): " << presentCount << "/" << requiredTotal << " present";
+    if (optionalTotal > 0) {
+        out << " (+" << optionalPresentCount << "/" << optionalTotal << " optional)";
+    }
+    out << ", " << missing.size() << " missing"
         << (waived.empty() ? "" : (", " + std::to_string(waived.size()) + " waived")) << ", "
         << invalid.size() << " invalid, "
         << unreferenced.size() << " unreferenced, "

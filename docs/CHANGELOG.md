@@ -4,6 +4,9 @@ This document holds the user-facing changelog that is also used in release notes
 
 ## Unreleased
 
+### Added
+- **GameData v4 UI schema extensions & `gamedata_tool` support:** Added declarative `icon_param`, `icon_badge`, option `badge_color`/`badge_label`, `resource_kinds.<kind>.color`, `Profile::node_view`, and `recipe_picker` (tabs, filters, row metadata, and custom sorts) with `V-UI-1..4` validation rules, local base-icon fallback before cross-pack fallback, and static optional variant handling in `gamedata_tool` (`validate`, `check-icons`, `prune-icons`, `pack-icons`, and embedded `guide reference`).
+
 ### Changed
 - **Project format v2:** Bumped `.fpp` `format_version` from `1` to `2` to store node positions directly on graph nodes and camera scroll/zoom as clean JSON (replacing legacy `editor_settings`); older v1 `.fpp` files are now rejected with a version error.
 

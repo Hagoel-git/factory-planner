@@ -997,3 +997,49 @@ TEST(ExprEvalTest, EvalEnvWithBaseDelegatesPackTablesWithoutCopying) {
     EXPECT_DOUBLE_EQ(evalNum("lookup(\"gt_voltage\", 2)", cenv, env), 128.0);
     EXPECT_DOUBLE_EQ(evalNum("lookup(\"coil_heat\", \"cupronickel\")", cenv, env), 1801.0);
 }
+
+TEST(ExprTypeAndContextTest, RecipePickerFilterContextAllowsRecipeGlobalsAndEnumOption) {
+    CompileEnv env = makeStandardCompileEnv();
+    env.let_types["c"] = ExprType::number();
+    env.context = ExprContext::RecipePickerFilter;
+    env.check_profile_params = false;
+    env.profile_params.clear();
+
+    // Allowed without option: game.*, global.*, recipe.*, tables
+    EXPECT_TRUE(compile("recipe.eut <= 512 && game.ticks_per_second == 20", env, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("recipe.time + global.mining_prod_level + lookup(\"gt_voltage\", 1)", env, ExpectedType::Number).ok);
+
+    // Forbidden in RecipePickerFilter: machine.*, param.*, port.*, node.*, craft_time, let, option (when !allow_option)
+    for (const char* forbidden : {"machine.speed", "param.clock", "port.amount", "node.machines", "craft_time", "c"}) {
+        CompileResult bad = compile(forbidden, env, ExpectedType::Any);
+        EXPECT_FALSE(bad.ok) << "expected failure for: " << forbidden;
+        EXPECT_EQ(bad.error.rule_id, "V-EXPR-3") << "for: " << forbidden;
+    }
+    CompileResult noOpt = compile("option.v >= recipe.eut", env, ExpectedType::Bool);
+    EXPECT_FALSE(noOpt.ok);
+    EXPECT_EQ(noOpt.error.rule_id, "V-EXPR-3");
+
+    // Enum filter: allow_option = true binds option as Option<S>
+    env.allow_option = true;
+    env.option_type = ExprType::option("gt_tiers");
+    CompileResult enumPred = compile("recipe.eut <= option.v && option != 'ulv'", env, ExpectedType::Bool);
+    ASSERT_TRUE(enumPred.ok) << enumPred.error.message;
+
+    // Invalid option key literal is caught at compile time (V-EXPR-2)
+    CompileResult badOptKey = compile("option == 'nonexistent_tier'", env, ExpectedType::Bool);
+    EXPECT_FALSE(badOptKey.ok);
+    EXPECT_EQ(badOptKey.error.rule_id, "V-EXPR-2");
+
+    // Runtime evaluation with bound option_value
+    EvalEnv eenv = makeStandardEvalEnv();
+    eenv.recipe.attrs["eut"] = EvalValue::number(120.0);
+    eenv.option_value = EvalValue::option("gt_tiers", "hv");
+    EvalResult rHv = evaluate(enumPred.expr, eenv);
+    ASSERT_TRUE(rHv.ok) << rHv.error;
+    EXPECT_TRUE(rHv.value.asBool());
+
+    eenv.option_value = EvalValue::option("gt_tiers", "lv");
+    EvalResult rLv = evaluate(enumPred.expr, eenv);
+    ASSERT_TRUE(rLv.ok) << rLv.error;
+    EXPECT_FALSE(rLv.value.asBool());
+}

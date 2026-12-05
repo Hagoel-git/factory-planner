@@ -120,12 +120,31 @@ struct GameMetadata {
     std::string notes;
 };
 
+// Validates a 6-digit hex color string of the exact form "#RRGGBB" (V-UI-2).
+inline bool isValidHexColor(std::string_view s) {
+    if (s.size() != 7 || s[0] != '#') {
+        return false;
+    }
+    for (size_t i = 1; i < 7; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        const bool isHex =
+            (c >= '0' && c <= '9') ||
+            (c >= 'a' && c <= 'f') ||
+            (c >= 'A' && c <= 'F');
+        if (!isHex) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct ResourceKindDef {
     std::string id;
     std::string label;
     std::string display_unit;
     double display_scale = 1.0;
     bool rate_invariant = false;
+    std::string color; // Optional validated "#RRGGBB" hex color (empty = theme default)
     std::string notes;
 };
 
@@ -376,8 +395,14 @@ struct OptionDef {
     std::string key;
     std::string label;
     std::string tooltip;
+    std::string badge_color; // Optional validated "#RRGGBB" hex color (empty = unset)
+    std::string badge_label; // Optional short badge text (empty => UI falls back to label)
     std::unordered_map<std::string, expr::EvalValue> attrs;
     std::string notes;
+
+    const std::string& effectiveBadgeLabel() const {
+        return badge_label.empty() ? label : badge_label;
+    }
 };
 
 struct OptionSet {
@@ -469,6 +494,82 @@ struct ProfileMetricEntry {
     std::string notes;
 };
 
+enum class IconBadgePosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight
+};
+
+inline std::optional<IconBadgePosition> iconBadgePositionFromString(std::string_view s) {
+    if (s == "top_left") return IconBadgePosition::TopLeft;
+    if (s == "top_right") return IconBadgePosition::TopRight;
+    if (s == "bottom_left") return IconBadgePosition::BottomLeft;
+    if (s == "bottom_right") return IconBadgePosition::BottomRight;
+    return std::nullopt;
+}
+
+inline std::string iconBadgePositionToString(IconBadgePosition pos) {
+    switch (pos) {
+        case IconBadgePosition::TopLeft:
+            return "top_left";
+        case IconBadgePosition::TopRight:
+            return "top_right";
+        case IconBadgePosition::BottomLeft:
+            return "bottom_left";
+        case IconBadgePosition::BottomRight:
+            return "bottom_right";
+    }
+    return "bottom_right";
+}
+
+struct IconBadgeDef {
+    std::string param;
+    IconBadgePosition position = IconBadgePosition::BottomRight;
+    std::string notes;
+};
+
+enum class NodeViewBadgeKind {
+    Param,
+    Setup,
+    Expr
+};
+
+struct NodeViewHeaderBadge {
+    NodeViewBadgeKind kind = NodeViewBadgeKind::Param;
+    std::string param_id; // For Kind::Param
+    std::string expr_src; // For Kind::Expr
+    expr::CompiledExpr compiled_expr;
+    std::string format;   // Optional printf-style format for numeric Kind::Expr
+    BoolOrExpr visible_if;
+    std::string notes;
+};
+
+enum class NodeViewRowKind {
+    Param,
+    Metric,
+    Setup,
+    Text
+};
+
+struct NodeViewRow {
+    NodeViewRowKind kind = NodeViewRowKind::Param;
+    std::string id;       // Param id (Kind::Param) or Metric id (Kind::Metric)
+    std::string label;    // Display label (used by Kind::Text, optional override on others)
+    std::string expr_src; // For Kind::Text
+    expr::CompiledExpr compiled_expr;
+    std::string format;   // Optional printf-style format for numeric Kind::Text
+    BoolOrExpr visible_if;
+    std::string notes;
+};
+
+struct NodeViewDef {
+    bool is_present = false; // False => UI falls back to ui.placement==Body, display==Body, setup
+    std::vector<NodeViewHeaderBadge> header_badges;
+    std::vector<NodeViewRow> rows;
+    std::string notes;
+};
+
 struct Profile {
     std::string id;
     std::string extends;
@@ -502,6 +603,11 @@ struct Profile {
     std::vector<std::string> metric_order;
     std::unordered_map<std::string, ProfileMetricEntry> metrics;
 
+    // UI extensions (ADD-3, inherited/replaced via extends)
+    std::optional<std::string> icon_param;
+    std::optional<IconBadgeDef> icon_badge;
+    NodeViewDef node_view;
+
     std::string notes;
 };
 
@@ -527,6 +633,14 @@ struct Machine {
     double speed = 1.0;
     std::unordered_map<std::string, expr::EvalValue> attrs;
     BoolOrExpr visible_if; // Picker visibility (game.*, global.*, machine.*)
+
+    // Optional per-machine overrides of Profile::icon_param / Profile::icon_badge.
+    // When *_overridden is true and the optional is empty, explicitly disables the inherited setting.
+    bool icon_param_overridden = false;
+    std::optional<std::string> icon_param;
+    bool icon_badge_overridden = false;
+    std::optional<IconBadgeDef> icon_badge;
+
     std::string notes;
 };
 
@@ -628,6 +742,76 @@ struct Recipe {
     // Compiled overrides and port formulas per unique compatible profile
     std::unordered_map<std::string, CompiledRecipeProfile> compiled_by_profile;
 
+    std::string notes;
+};
+
+// ============================================================================
+// 4b. UI Schema: Recipe Picker Configuration (ADD-3 §4)
+// ============================================================================
+
+enum class RecipePickerTabMode {
+    ByMachine,
+    ByCategory,
+    Custom
+};
+
+struct RecipePickerCustomTab {
+    std::string id;
+    std::string label;
+    std::optional<std::string> icon_machine;
+    std::string match_expr_src;
+    expr::CompiledExpr compiled_match;
+    std::string notes;
+};
+
+struct RecipePickerTabsDef {
+    bool is_explicit = false;
+    RecipePickerTabMode mode = RecipePickerTabMode::ByMachine;
+    std::vector<RecipePickerCustomTab> custom_tabs;
+    std::string notes;
+};
+
+enum class RecipePickerFilterType {
+    Enum,
+    Tristate,
+    Range
+};
+
+struct RecipePickerFilterDef {
+    std::string id;
+    std::string label;
+    RecipePickerFilterType type = RecipePickerFilterType::Tristate;
+    std::string option_set;      // For Type::Enum
+    bool allow_none = true;      // For Type::Enum (default true)
+    std::string unit;            // Optional display unit for Type::Range
+    std::string match_expr_src;  // Bool expr (Enum, Tristate) or Number expr (Range)
+    expr::CompiledExpr compiled_match;
+    std::string notes;
+};
+
+struct RecipePickerRowMetaDef {
+    std::string label;
+    std::string expr_src;
+    expr::CompiledExpr compiled_expr;
+    std::string format;
+    BoolOrExpr visible_if;
+    std::string notes;
+};
+
+struct RecipePickerSortDef {
+    std::string id;
+    std::string label;
+    std::string expr_src;
+    expr::CompiledExpr compiled_expr;
+    std::string notes;
+};
+
+struct RecipePickerDef {
+    bool is_present = false;
+    RecipePickerTabsDef tabs;
+    std::vector<RecipePickerFilterDef> filters;
+    std::vector<RecipePickerRowMetaDef> row_meta;
+    std::vector<RecipePickerSortDef> sorts;
     std::string notes;
 };
 
@@ -880,6 +1064,9 @@ struct GamePackage {
     // Optional warning waivers loaded from manifest / waiver shards (§9.3)
     std::vector<WarningWaiver> warning_waivers;
 
+    // Optional declarative recipe picker configuration (ADD-3 §4)
+    RecipePickerDef recipe_picker;
+
     // True when any loaded profile, machine, or recipe defines visible_if / recipe_visible_if.
     bool has_entity_visibility = false;
 
@@ -1039,6 +1226,35 @@ struct GamePackage {
     bool isResourceRateInvariant(std::string_view resource_id) const {
         const ResourceKindDef* kind = findResourceKindForResource(resource_id);
         return (kind != nullptr) && kind->rate_invariant;
+    }
+
+    std::string resourceKindColor(std::string_view resource_id) const {
+        const ResourceKindDef* kind = findResourceKindForResource(resource_id);
+        return (kind != nullptr) ? kind->color : std::string{};
+    }
+
+    std::optional<std::string> effectiveMachineIconParam(const Machine& mach) const {
+        if (mach.icon_param_overridden) {
+            return mach.icon_param;
+        }
+        const Profile* prof = findProfile(mach.profile);
+        return (prof != nullptr) ? prof->icon_param : std::nullopt;
+    }
+
+    std::optional<IconBadgeDef> effectiveMachineIconBadge(const Machine& mach) const {
+        if (mach.icon_badge_overridden) {
+            return mach.icon_badge;
+        }
+        const Profile* prof = findProfile(mach.profile);
+        return (prof != nullptr) ? prof->icon_badge : std::nullopt;
+    }
+
+    bool hasRecipePickerTabs() const {
+        if (recipe_picker.tabs.is_explicit) {
+            return recipe_picker.tabs.mode != RecipePickerTabMode::Custom ||
+                   !recipe_picker.tabs.custom_tabs.empty();
+        }
+        return machines.size() > 1;
     }
 };
 

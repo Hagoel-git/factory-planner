@@ -4,7 +4,9 @@
 #include "core/expr/ExprEvaluator.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <sstream>
 #include <unordered_set>
 
@@ -2050,6 +2052,627 @@ bool isMachineVisibleForRecipe(
     env.globals = globals.eval_values;
     populateRecipeEnv(*rec, env);
     return evalVisibilityBoolExpr(prof->recipe_visible_if, globals, env);
+}
+
+// ============================================================================
+// UI Core Extension Evaluation Helpers (ADD-3 §1, §3, §4)
+// ============================================================================
+
+namespace {
+
+bool isParamVisibleInEval(const NodeEval& nodeEval, const std::string& paramId) {
+    auto it = nodeEval.param_visible.find(paramId);
+    return (it == nodeEval.param_visible.end()) ? true : it->second;
+}
+
+// Safely formats a double with an author-provided printf format string containing
+// at most one float/int conversion specifier and optional literal prefix/suffix/%% escapes.
+std::string formatScalarNumberSafe(double value, std::string_view fmt) {
+    value = expr::normalizeZero(value);
+    if (!std::isfinite(value)) {
+        return {};
+    }
+    if (fmt.empty()) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.3g", value);
+        return std::string(buf);
+    }
+
+    size_t specCount = 0;
+    size_t specEnd = std::string_view::npos;
+    char specChar = '\0';
+    bool valid = true;
+
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        if (fmt[i] != '%') {
+            continue;
+        }
+        if (i + 1 < fmt.size() && fmt[i + 1] == '%') {
+            ++i;
+            continue;
+        }
+        ++specCount;
+        if (specCount > 1) {
+            valid = false;
+            break;
+        }
+        size_t j = i + 1;
+        // Optional flags
+        while (j < fmt.size() &&
+               (fmt[j] == '-' || fmt[j] == '+' || fmt[j] == ' ' || fmt[j] == '#' || fmt[j] == '0')) {
+            ++j;
+        }
+        // Optional width
+        while (j < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[j]))) {
+            ++j;
+        }
+        // Optional precision
+        if (j < fmt.size() && fmt[j] == '.') {
+            ++j;
+            while (j < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[j]))) {
+                ++j;
+            }
+        }
+        if (j >= fmt.size()) {
+            valid = false;
+            break;
+        }
+        char conv = fmt[j];
+        if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+            conv == 'g' || conv == 'G' || conv == 'd' || conv == 'i') {
+            specChar = conv;
+            specEnd = j + 1;
+            i = j;
+        } else {
+            valid = false;
+            break;
+        }
+    }
+
+    char buf[256];
+    if (!valid || specCount == 0) {
+        std::snprintf(buf, sizeof(buf), "%.3g", value);
+        return std::string(buf);
+    }
+
+    if (specChar == 'd' || specChar == 'i') {
+        std::string safeFmt;
+        safeFmt.reserve(fmt.size() + 2);
+        safeFmt.append(fmt.substr(0, specEnd - 1));
+        safeFmt.append("ll");
+        safeFmt.push_back(specChar);
+        safeFmt.append(fmt.substr(specEnd));
+        const long long rounded = std::llround(value);
+        std::snprintf(buf, sizeof(buf), safeFmt.c_str(), rounded);
+        return std::string(buf);
+    }
+
+    std::string fmtStr(fmt);
+    std::snprintf(buf, sizeof(buf), fmtStr.c_str(), value);
+    return std::string(buf);
+}
+
+std::string formatDisplayEvalValue(const expr::EvalValue& val, std::string_view fmt) {
+    if (val.isString()) {
+        return val.asString();
+    }
+    if (val.isBool()) {
+        return val.asBool() ? "true" : "false";
+    }
+    if (val.isNumber()) {
+        return formatScalarNumberSafe(val.asNumber(), fmt);
+    }
+    return {};
+}
+
+const ResolvedGlobals& resolveEffectiveGlobals(
+    const GamePackage& pkg,
+    const ResolvedGlobals& globals,
+    ResolvedGlobals& fallbackStorage) {
+    const bool callerOmittedGlobals =
+        globals.eval_values.empty() &&
+        globals.status_by_global.empty() &&
+        globals.visible.empty() &&
+        globals.param_ui.empty() &&
+        globals.resolved_values.empty() &&
+        globals.messages_by_global.empty();
+    if (callerOmittedGlobals && !pkg.globals.empty()) {
+        fallbackStorage = resolveProjectGlobals(pkg, {});
+        return fallbackStorage;
+    }
+    return globals;
+}
+
+bool evalBoolGuardFailClosed(
+    const BoolOrExpr& be,
+    const ResolvedGlobals& globals,
+    const expr::EvalEnv& env) {
+    if (!be.is_present) {
+        return true;
+    }
+    if (be.is_literal) {
+        return be.literal_value;
+    }
+    if (!be.compiled_expr.isValid()) {
+        return false;
+    }
+    for (const std::string& gid : be.compiled_expr.referenced_globals) {
+        auto stIt = globals.status_by_global.find(gid);
+        if (stIt != globals.status_by_global.end() &&
+            (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+            return false;
+        }
+    }
+    expr::EvalResult res = expr::evaluate(be.compiled_expr, env);
+    return res.ok && res.value.isBool() && res.value.asBool();
+}
+
+} // namespace
+
+ResolvedNodeIcon resolveNodeIcon(
+    const GamePackage& pkg,
+    std::string_view machineId,
+    const NodeEval& nodeEval) {
+    ResolvedNodeIcon out;
+    const Machine* machine = pkg.findMachine(machineId);
+    if (machine == nullptr) {
+        out.icon_id = std::string(machineId);
+        return out;
+    }
+
+    out.icon_id = machine->id;
+
+    if (auto iconParam = pkg.effectiveMachineIconParam(*machine)) {
+        if (isParamVisibleInEval(nodeEval, *iconParam)) {
+            auto pit = nodeEval.resolved_params.find(*iconParam);
+            if (pit != nodeEval.resolved_params.end() &&
+                pit->second.isString() &&
+                !pit->second.asString().empty()) {
+                out.icon_id = machine->id + "_" + pit->second.asString();
+                out.fallback_icon_id = machine->id;
+            }
+        }
+    }
+
+    if (auto badgeDef = pkg.effectiveMachineIconBadge(*machine)) {
+        if (isParamVisibleInEval(nodeEval, badgeDef->param)) {
+            auto pit = nodeEval.resolved_params.find(badgeDef->param);
+            const ParameterDef* pdef = pkg.findParameter(badgeDef->param);
+            if (pit != nodeEval.resolved_params.end() &&
+                pit->second.isString() &&
+                !pit->second.asString().empty() &&
+                pdef != nullptr &&
+                pdef->type == ParameterType::Enum) {
+                const OptionSet* oset = pkg.findOptionSet(pdef->option_set);
+                const OptionDef* opt = (oset != nullptr) ? oset->findOption(pit->second.asString()) : nullptr;
+                if (opt != nullptr) {
+                    out.has_badge = true;
+                    out.badge_position = badgeDef->position;
+                    out.badge_option_set = oset->id;
+                    out.badge_option_key = opt->key;
+                    out.badge_label = opt->effectiveBadgeLabel();
+                    out.badge_color = opt->badge_color;
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+EvaluatedNodeView evaluateNodeView(
+    const GamePackage& pkg,
+    std::string_view machineId,
+    std::string_view recipeId,
+    const NodeEval& nodeEval,
+    const NodeMetricsResult* metricsResult,
+    double solvedMachines,
+    double solvedCraftsPerSec,
+    const ResolvedGlobals& globals) {
+    EvaluatedNodeView out;
+    const Machine* machine = pkg.findMachine(machineId);
+    const Recipe* recipe = pkg.findRecipe(recipeId);
+    const Profile* profile = (machine != nullptr) ? pkg.findProfile(machine->profile) : nullptr;
+    if (profile == nullptr) {
+        return out;
+    }
+
+    // Built-in backward-compatible fallback when profile omits node_view (ADD-3 §3).
+    if (!profile->node_view.is_present) {
+        out.using_fallback = true;
+        for (const std::string& pid : profile->params) {
+            const ParameterDef* pdef = pkg.findParameter(pid);
+            if (pdef != nullptr &&
+                pdef->ui.placement == UiPlacement::Body &&
+                isParamVisibleInEval(nodeEval, pid)) {
+                EvaluatedNodeViewRow row;
+                row.kind = NodeViewRowKind::Param;
+                row.id = pid;
+                row.label = pdef->label;
+                row.visible = true;
+                out.rows.push_back(std::move(row));
+            }
+        }
+
+        for (const auto& mc : nodeEval.metric_coeffs) {
+            if (!mc.enabled) {
+                continue;
+            }
+            const MetricDef* mdef = pkg.findMetric(mc.metric_id);
+            if (mdef == nullptr) {
+                continue;
+            }
+            const bool inBody = std::find(
+                mdef->display.begin(), mdef->display.end(),
+                MetricDisplayLocation::Body) != mdef->display.end();
+            if (!inBody) {
+                continue;
+            }
+            if (metricsResult != nullptr) {
+                const EvaluatedNodeMetric* nm = metricsResult->findMetric(mc.metric_id);
+                if (nm == nullptr || !nm->enabled) {
+                    continue;
+                }
+            }
+            EvaluatedNodeViewRow row;
+            row.kind = NodeViewRowKind::Metric;
+            row.id = mc.metric_id;
+            row.label = mdef->label;
+            row.visible = true;
+            out.rows.push_back(std::move(row));
+        }
+
+        if (recipe != nullptr && !recipe->setup.empty()) {
+            EvaluatedNodeViewRow row;
+            row.kind = NodeViewRowKind::Setup;
+            row.visible = true;
+            out.rows.push_back(std::move(row));
+        }
+        return out;
+    }
+
+    out.using_fallback = false;
+    const bool evalOkForExprs =
+        (nodeEval.status == EvalStatus::OK || nodeEval.status == EvalStatus::WARNING);
+
+    bool envReady = false;
+    expr::EvalEnv env;
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals* activeGlobals = &globals;
+
+    auto ensureEnv = [&]() {
+        if (envReady) {
+            return;
+        }
+        envReady = true;
+        activeGlobals = &resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+        env.base = &pkg.base_eval_env;
+        if (machine != nullptr) {
+            populateMachineEnv(*machine, env);
+        }
+        if (recipe != nullptr) {
+            populateRecipeEnv(*recipe, env);
+        }
+        env.globals = activeGlobals->eval_values;
+        env.params = nodeEval.resolved_param_eval_values;
+        env.lets = nodeEval.resolved_lets;
+        env.craft_time = nodeEval.craft_time_s;
+        env.node.machines = expr::normalizeZero(solvedMachines);
+        env.node.crafts = expr::normalizeZero(solvedCraftsPerSec);
+    };
+
+    auto evalVis = [&](const BoolOrExpr& vis) -> bool {
+        if (!vis.is_present) return true;
+        if (vis.is_literal) return vis.literal_value;
+        if (!evalOkForExprs) return false;
+        ensureEnv();
+        return evalBoolGuardFailClosed(vis, *activeGlobals, env);
+    };
+
+    for (const auto& bdef : profile->node_view.header_badges) {
+        if (!evalVis(bdef.visible_if)) {
+            continue;
+        }
+        EvaluatedNodeViewBadge badge;
+        badge.kind = bdef.kind;
+        badge.visible = true;
+
+        if (bdef.kind == NodeViewBadgeKind::Param) {
+            badge.param_id = bdef.param_id;
+            if (!isParamVisibleInEval(nodeEval, bdef.param_id)) {
+                continue;
+            }
+            auto pit = nodeEval.resolved_params.find(bdef.param_id);
+            const ParameterDef* pdef = pkg.findParameter(bdef.param_id);
+            if (pit == nodeEval.resolved_params.end() || pit->second.isNull() || pdef == nullptr) {
+                continue;
+            }
+            if (pdef->type == ParameterType::Enum && pit->second.isString()) {
+                const OptionSet* oset = pkg.findOptionSet(pdef->option_set);
+                const OptionDef* opt = (oset != nullptr) ? oset->findOption(pit->second.asString()) : nullptr;
+                if (opt != nullptr) {
+                    badge.option_set = oset->id;
+                    badge.option_key = opt->key;
+                    badge.text = opt->effectiveBadgeLabel();
+                    badge.color = opt->badge_color;
+                } else {
+                    badge.text = pit->second.asString();
+                }
+            } else if (pdef->type == ParameterType::ResourceChoice && pit->second.isString()) {
+                const Resource* res = pkg.findResource(pit->second.asString());
+                badge.text = (res != nullptr) ? res->name : pit->second.asString();
+            } else if (pit->second.isNumber()) {
+                badge.text = formatScalarNumberSafe(
+                    pit->second.asNumber(),
+                    pdef->ui.format.empty()
+                        ? (pdef->type == ParameterType::Int ? std::string_view("%.0f") : std::string_view("%.4g"))
+                        : std::string_view(pdef->ui.format));
+                if (pdef->ui.format.empty() && !pdef->unit.empty()) {
+                    badge.text += pdef->unit;
+                }
+            } else if (pit->second.isBool()) {
+                badge.text = pit->second.asBool() ? "true" : "false";
+            } else if (pit->second.isSlots()) {
+                size_t filled = 0;
+                for (const auto& s : pit->second.asSlots()) {
+                    if (s.has_value()) ++filled;
+                }
+                badge.text = std::to_string(filled) + "/" + std::to_string(pit->second.asSlots().size());
+            }
+            out.header_badges.push_back(std::move(badge));
+        } else if (bdef.kind == NodeViewBadgeKind::Setup) {
+            if (recipe == nullptr || recipe->setup.empty()) {
+                continue;
+            }
+            out.header_badges.push_back(std::move(badge));
+        } else { // Kind::Expr
+            if (!evalOkForExprs || !bdef.compiled_expr.isValid()) {
+                continue;
+            }
+            ensureEnv();
+            bool globalFailed = false;
+            for (const std::string& gid : bdef.compiled_expr.referenced_globals) {
+                auto stIt = activeGlobals->status_by_global.find(gid);
+                if (stIt != activeGlobals->status_by_global.end() &&
+                    (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+                    globalFailed = true;
+                    break;
+                }
+            }
+            if (globalFailed) {
+                continue;
+            }
+            expr::EvalResult eres = expr::evaluate(bdef.compiled_expr, env);
+            if (!eres.ok) {
+                continue;
+            }
+            badge.text = formatDisplayEvalValue(eres.value, bdef.format);
+            if (!badge.text.empty()) {
+                out.header_badges.push_back(std::move(badge));
+            }
+        }
+    }
+
+    for (const auto& rdef : profile->node_view.rows) {
+        if (!evalVis(rdef.visible_if)) {
+            continue;
+        }
+        EvaluatedNodeViewRow row;
+        row.kind = rdef.kind;
+        row.id = rdef.id;
+        row.label = rdef.label;
+        row.visible = true;
+
+        if (rdef.kind == NodeViewRowKind::Param) {
+            if (!isParamVisibleInEval(nodeEval, rdef.id)) {
+                continue;
+            }
+            if (row.label.empty()) {
+                if (const ParameterDef* pdef = pkg.findParameter(rdef.id)) {
+                    row.label = pdef->label;
+                }
+            }
+            out.rows.push_back(std::move(row));
+        } else if (rdef.kind == NodeViewRowKind::Metric) {
+            const EvaluatedMetricCoeff* mc = nodeEval.findMetric(rdef.id);
+            if (mc == nullptr || !mc->enabled) {
+                continue;
+            }
+            if (metricsResult != nullptr) {
+                const EvaluatedNodeMetric* nm = metricsResult->findMetric(rdef.id);
+                if (nm == nullptr || !nm->enabled) {
+                    continue;
+                }
+            }
+            if (row.label.empty()) {
+                if (const MetricDef* mdef = pkg.findMetric(rdef.id)) {
+                    row.label = mdef->label;
+                }
+            }
+            out.rows.push_back(std::move(row));
+        } else if (rdef.kind == NodeViewRowKind::Setup) {
+            if (recipe == nullptr || recipe->setup.empty()) {
+                continue;
+            }
+            out.rows.push_back(std::move(row));
+        } else { // Kind::Text
+            if (!evalOkForExprs || !rdef.compiled_expr.isValid()) {
+                continue;
+            }
+            ensureEnv();
+            bool globalFailed = false;
+            for (const std::string& gid : rdef.compiled_expr.referenced_globals) {
+                auto stIt = activeGlobals->status_by_global.find(gid);
+                if (stIt != activeGlobals->status_by_global.end() &&
+                    (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+                    globalFailed = true;
+                    break;
+                }
+            }
+            if (globalFailed) {
+                continue;
+            }
+            expr::EvalResult eres = expr::evaluate(rdef.compiled_expr, env);
+            if (!eres.ok) {
+                continue;
+            }
+            row.text = formatDisplayEvalValue(eres.value, rdef.format);
+            out.rows.push_back(std::move(row));
+        }
+    }
+
+    return out;
+}
+
+bool evaluateRecipePickerTabMatch(
+    const GamePackage& pkg,
+    const RecipePickerCustomTab& tab,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals) {
+    if (!tab.compiled_match.isValid()) {
+        return false;
+    }
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+    for (const std::string& gid : tab.compiled_match.referenced_globals) {
+        auto stIt = activeGlobals.status_by_global.find(gid);
+        if (stIt != activeGlobals.status_by_global.end() &&
+            (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+            return false;
+        }
+    }
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.globals = activeGlobals.eval_values;
+    populateRecipeEnv(recipe, env);
+    expr::EvalResult res = expr::evaluate(tab.compiled_match, env);
+    return res.ok && res.value.isBool() && res.value.asBool();
+}
+
+bool evaluateRecipePickerEnumFilter(
+    const GamePackage& pkg,
+    const RecipePickerFilterDef& filter,
+    const Recipe& recipe,
+    std::string_view optionKey,
+    const ResolvedGlobals& globals) {
+    if (filter.type != RecipePickerFilterType::Enum || !filter.compiled_match.isValid()) {
+        return true;
+    }
+    if (optionKey.empty()) {
+        return true;
+    }
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+    for (const std::string& gid : filter.compiled_match.referenced_globals) {
+        auto stIt = activeGlobals.status_by_global.find(gid);
+        if (stIt != activeGlobals.status_by_global.end() &&
+            (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+            return true;
+        }
+    }
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.globals = activeGlobals.eval_values;
+    populateRecipeEnv(recipe, env);
+    env.option_value = expr::EvalValue::option(filter.option_set, std::string(optionKey));
+    expr::EvalResult res = expr::evaluate(filter.compiled_match, env);
+    return res.ok && res.value.isBool() && res.value.asBool();
+}
+
+bool evaluateRecipePickerTristateFilter(
+    const GamePackage& pkg,
+    const RecipePickerFilterDef& filter,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals) {
+    if (filter.type != RecipePickerFilterType::Tristate || !filter.compiled_match.isValid()) {
+        return false;
+    }
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+    for (const std::string& gid : filter.compiled_match.referenced_globals) {
+        auto stIt = activeGlobals.status_by_global.find(gid);
+        if (stIt != activeGlobals.status_by_global.end() &&
+            (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+            return false;
+        }
+    }
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.globals = activeGlobals.eval_values;
+    populateRecipeEnv(recipe, env);
+    expr::EvalResult res = expr::evaluate(filter.compiled_match, env);
+    return res.ok && res.value.isBool() && res.value.asBool();
+}
+
+std::optional<double> evaluateRecipePickerNumberExpr(
+    const GamePackage& pkg,
+    const expr::CompiledExpr& compiled,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals) {
+    if (!compiled.isValid()) {
+        return std::nullopt;
+    }
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+    for (const std::string& gid : compiled.referenced_globals) {
+        auto stIt = activeGlobals.status_by_global.find(gid);
+        if (stIt != activeGlobals.status_by_global.end() &&
+            (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+            return std::nullopt;
+        }
+    }
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.globals = activeGlobals.eval_values;
+    populateRecipeEnv(recipe, env);
+    expr::EvalResult res = expr::evaluate(compiled, env);
+    if (!res.ok || !res.value.isNumber() || !std::isfinite(res.value.asNumber())) {
+        return std::nullopt;
+    }
+    return expr::normalizeZero(res.value.asNumber());
+}
+
+std::vector<EvaluatedRecipeRowMeta> evaluateRecipePickerRowMeta(
+    const GamePackage& pkg,
+    const Recipe& recipe,
+    const ResolvedGlobals& globals) {
+    std::vector<EvaluatedRecipeRowMeta> out;
+    if (!pkg.recipe_picker.is_present || pkg.recipe_picker.row_meta.empty()) {
+        return out;
+    }
+
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.globals = activeGlobals.eval_values;
+    populateRecipeEnv(recipe, env);
+
+    out.reserve(pkg.recipe_picker.row_meta.size());
+    for (const auto& mdef : pkg.recipe_picker.row_meta) {
+        if (!evalBoolGuardFailClosed(mdef.visible_if, activeGlobals, env)) {
+            continue;
+        }
+        if (!mdef.compiled_expr.isValid()) {
+            continue;
+        }
+        bool globalFailed = false;
+        for (const std::string& gid : mdef.compiled_expr.referenced_globals) {
+            auto stIt = activeGlobals.status_by_global.find(gid);
+            if (stIt != activeGlobals.status_by_global.end() &&
+                (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+                globalFailed = true;
+                break;
+            }
+        }
+        if (globalFailed) {
+            continue;
+        }
+        expr::EvalResult eres = expr::evaluate(mdef.compiled_expr, env);
+        if (!eres.ok) {
+            continue;
+        }
+        std::string text = formatDisplayEvalValue(eres.value, mdef.format);
+        if (!text.empty()) {
+            out.push_back(EvaluatedRecipeRowMeta{mdef.label, std::move(text), true});
+        }
+    }
+    return out;
 }
 
 } // namespace gamedata

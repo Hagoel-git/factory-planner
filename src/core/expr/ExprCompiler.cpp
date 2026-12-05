@@ -861,6 +861,7 @@ private:
         return m_env.context == ExprContext::GlobalStatic ||
                m_env.context == ExprContext::MachineVisibility ||
                m_env.context == ExprContext::RecipeVisibility ||
+               m_env.context == ExprContext::RecipePickerFilter ||
                m_env.context == ExprContext::ParamStatic;
     }
 
@@ -929,11 +930,11 @@ private:
             return ExprType::number();
         }
 
-        // 'option' candidate in allowed_if
+        // 'option' candidate in allowed_if or enum recipe_picker filters
         if (name == "option") {
             if (!m_env.allow_option) {
                 fail("V-EXPR-3", node.line, node.column,
-                     "'option' is only available in 'allowed_if' expressions");
+                     "'option' is only available in 'allowed_if' and enum 'recipe_picker' filter expressions");
                 return ExprType::number();
             }
             node.access_kind = ResolvedAccessKind::OptionCandidate;
@@ -1040,13 +1041,18 @@ private:
         // 3. machine.<field>
         if (root == "machine") {
             if (m_env.context == ExprContext::GlobalStatic ||
-                m_env.context == ExprContext::RecipeVisibility) {
+                m_env.context == ExprContext::RecipeVisibility ||
+                m_env.context == ExprContext::RecipePickerFilter) {
+                std::string ctx_name;
+                if (m_env.context == ExprContext::GlobalStatic) {
+                    ctx_name = "global static";
+                } else if (m_env.context == ExprContext::RecipeVisibility) {
+                    ctx_name = "recipe visibility";
+                } else {
+                    ctx_name = "recipe picker";
+                }
                 fail("V-EXPR-3", node.line, node.column,
-                     "'machine." + field + "' is not available in " +
-                         (m_env.context == ExprContext::GlobalStatic
-                              ? std::string("global static")
-                              : std::string("recipe visibility")) +
-                         " expressions");
+                     "'machine." + field + "' is not available in " + ctx_name + " expressions");
                 return ExprType::number();
             }
             if (field == "id") {
@@ -1153,13 +1159,18 @@ private:
         if (root == "param") {
             if (m_env.context == ExprContext::GlobalStatic ||
                 m_env.context == ExprContext::MachineVisibility ||
-                m_env.context == ExprContext::RecipeVisibility) {
+                m_env.context == ExprContext::RecipeVisibility ||
+                m_env.context == ExprContext::RecipePickerFilter) {
+                std::string ctx_name;
+                if (m_env.context == ExprContext::GlobalStatic) {
+                    ctx_name = "global static";
+                } else if (m_env.context == ExprContext::RecipePickerFilter) {
+                    ctx_name = "recipe picker";
+                } else {
+                    ctx_name = "entity visibility";
+                }
                 fail("V-EXPR-3", node.line, node.column,
-                     "'param." + field + "' is not available in " +
-                         (m_env.context == ExprContext::GlobalStatic
-                              ? std::string("global static")
-                              : std::string("entity visibility")) +
-                         " expressions");
+                     "'param." + field + "' is not available in " + ctx_name + " expressions");
                 return ExprType::number();
             }
 
