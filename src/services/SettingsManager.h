@@ -8,6 +8,43 @@
 #include "common/FilesystemUtils.h"
 #include "core/data/GameDataScanner.h"
 #include "core/graph/NodeLayout.h"
+#include "core/graph/WireGeometry.h"
+
+inline const char* linkStyleToString(LinkStyle style) {
+    switch (style) {
+        case LinkStyle::Straight:   return "straight";
+        case LinkStyle::RightAngle: return "right_angle";
+        case LinkStyle::Bezier:
+        default:                    return "bezier";
+    }
+}
+
+inline const char* linkStyleDisplayLabel(LinkStyle style) {
+    switch (style) {
+        case LinkStyle::Straight:   return "Straight";
+        case LinkStyle::RightAngle: return "Right-Angle";
+        case LinkStyle::Bezier:
+        default:                    return "Bezier";
+    }
+}
+
+inline const char* linkStyleShortLabel(LinkStyle style) {
+    switch (style) {
+        case LinkStyle::Straight:   return "Straight";
+        case LinkStyle::RightAngle: return "Ortho";
+        case LinkStyle::Bezier:
+        default:                    return "Bezier";
+    }
+}
+
+inline LinkStyle linkStyleFromString(std::string_view s) {
+    if (s == "straight" || s == "Straight") return LinkStyle::Straight;
+    if (s == "right_angle" || s == "right-angle" || s == "Right-Angle" ||
+        s == "ortho" || s == "Ortho" || s == "RightAngle") {
+        return LinkStyle::RightAngle;
+    }
+    return LinkStyle::Bezier;
+}
 
 inline const char* nodeDensityToString(NodeDensity density) {
     switch (density) {
@@ -66,6 +103,7 @@ struct AppSettings {
     float fontSize = 18;
     bool showGrid = false;
     NodeDensity nodeDensity = NodeDensity::Default;
+    LinkStyle linkStyle = LinkStyle::Bezier;
     bool showResourceNames = false;
     bool showDebugInfo = false;
     bool autoSaveEnabled = true;

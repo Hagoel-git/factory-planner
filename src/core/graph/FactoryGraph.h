@@ -144,6 +144,12 @@ public:
     std::vector<Connection*> getConnectionsForPort(uint64_t id);
     [[nodiscard]] const std::vector<Connection>& getConnections() const;
 
+    bool setConnectionWaypoints(uint64_t conn_id, std::vector<Vec2> waypoints);
+    bool insertConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos);
+    bool moveConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos);
+    bool removeConnectionWaypoint(uint64_t conn_id, size_t index);
+    bool clearConnectionWaypoints(uint64_t conn_id);
+
     uint64_t addPort(const std::string& resource_key, uint64_t node_id,
                      const std::string& slot_key = "",
                      std::optional<uint64_t> preassigned_id = std::nullopt);

@@ -335,6 +335,51 @@ std::vector<Connection*> FactoryGraph::getConnectionsForPort(uint64_t id) {
     return result;
 }
 
+bool FactoryGraph::setConnectionWaypoints(uint64_t conn_id, std::vector<Vec2> waypoints) {
+    Connection* conn = getConnection(conn_id);
+    if (!conn) return false;
+    std::vector<Vec2> sanitized;
+    sanitized.reserve(waypoints.size());
+    for (const Vec2& wp : waypoints) {
+        if (wp.isFinite()) {
+            sanitized.push_back(wp);
+        }
+    }
+    conn->waypoints = std::move(sanitized);
+    return true;
+}
+
+bool FactoryGraph::insertConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos) {
+    if (!pos.isFinite()) return false;
+    Connection* conn = getConnection(conn_id);
+    if (!conn) return false;
+    const size_t clamped = std::min(index, conn->waypoints.size());
+    conn->waypoints.insert(conn->waypoints.begin() + static_cast<std::ptrdiff_t>(clamped), pos);
+    return true;
+}
+
+bool FactoryGraph::moveConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos) {
+    if (!pos.isFinite()) return false;
+    Connection* conn = getConnection(conn_id);
+    if (!conn || index >= conn->waypoints.size()) return false;
+    conn->waypoints[index] = pos;
+    return true;
+}
+
+bool FactoryGraph::removeConnectionWaypoint(uint64_t conn_id, size_t index) {
+    Connection* conn = getConnection(conn_id);
+    if (!conn || index >= conn->waypoints.size()) return false;
+    conn->waypoints.erase(conn->waypoints.begin() + static_cast<std::ptrdiff_t>(index));
+    return true;
+}
+
+bool FactoryGraph::clearConnectionWaypoints(uint64_t conn_id) {
+    Connection* conn = getConnection(conn_id);
+    if (!conn) return false;
+    conn->waypoints.clear();
+    return true;
+}
+
 void FactoryGraph::clear() {
     m_nodes.clear();
     m_ports.clear();
@@ -1661,6 +1706,17 @@ nlohmann::json FactoryGraph::serialize() const {
         conn_json["id"] = connection.id;
         conn_json["from_port"] = connection.from_port;
         conn_json["to_port"] = connection.to_port;
+        if (!connection.waypoints.empty()) {
+            nlohmann::json wps = nlohmann::json::array();
+            for (const Vec2& wp : connection.waypoints) {
+                if (wp.isFinite()) {
+                    wps.push_back(nlohmann::json::array({wp.x, wp.y}));
+                }
+            }
+            if (!wps.empty()) {
+                conn_json["waypoints"] = std::move(wps);
+            }
+        }
         j["connections"].push_back(std::move(conn_json));
     }
 
@@ -2328,6 +2384,20 @@ void FactoryGraph::deserializeConnection(const nlohmann::json& conn_json) {
     conn.resource_key = !fromPort->resource_key.empty()
                             ? fromPort->resource_key
                             : conn_json.value("resource_key", "");
+
+    if (conn_json.contains("waypoints") && conn_json["waypoints"].is_array()) {
+        for (const auto& wpJson : conn_json["waypoints"]) {
+            if (wpJson.is_array() && wpJson.size() >= 2 &&
+                wpJson[0].is_number() && wpJson[1].is_number()) {
+                Vec2 wp{wpJson[0].get<float>(), wpJson[1].get<float>()};
+                if (wp.isFinite()) {
+                    conn.waypoints.push_back(wp);
+                }
+            } else {
+                LOG(WARNING) << "Skipping malformed waypoint entry on connection " << conn.id;
+            }
+        }
+    }
 
     if (conn.id >= m_nextConnectionId) m_nextConnectionId = conn.id + 1;
 

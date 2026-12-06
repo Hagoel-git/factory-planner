@@ -99,6 +99,7 @@ private:
     int m_currentNavButtonIndex = -1;
     float m_currentFontSize = 18.0f;
     NodeDensity m_currentNodeDensity = NodeDensity::Default;
+    LinkStyle m_currentLinkStyle = LinkStyle::Bezier;
     float m_dpiScale = 1.0f;
     uint64_t m_frameIndex = 0;
     IconFallbackSettings m_currentIconFallback;

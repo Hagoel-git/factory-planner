@@ -60,6 +60,15 @@ ThemePalette makeDarkPalette() {
     p.selectionRectBorder = rgbaHex(0x3794FF, 0.72f);
     p.flowColor           = rgbaHex(0xF59E0B, 0.92f);
     p.flowMarkerColor     = rgbaHex(0xFBBF24, 1.00f);
+    p.linkLabelBg             = rgbaHex(0x1E1E22, 0.88f);
+    p.linkLabelBorder         = rgbaHex(0x3E4047, 0.95f);
+    p.linkLabelText           = rgbaHex(0xE2E2E6, 1.00f);
+    p.linkLabelHoverBg        = rgbaHex(0x252A34, 0.96f);
+    p.linkLabelHoverBorder    = p.linkHoverBorder;
+    p.waypointHandle          = rgbaHex(0xD4D4D8, 1.00f);
+    p.waypointHandleBorder    = p.linkHoverBorder;
+    p.waypointHandleHover     = rgbaHex(0x60A5FA, 1.00f);
+    p.waypointHandleSelected  = rgbaHex(0xF59E0B, 1.00f);
 
     p.statusOk            = rgbaHex(0x3FB950, 1.00f);
     p.statusInfo          = rgbaHex(0x3794FF, 1.00f);
@@ -117,6 +126,15 @@ ThemePalette makeLightPalette() {
     p.selectionRectBorder = rgbaHex(0x0066B8, 0.65f);
     p.flowColor           = rgbaHex(0xD97706, 0.90f);
     p.flowMarkerColor     = rgbaHex(0xEA580C, 1.00f);
+    p.linkLabelBg             = rgbaHex(0xFFFFFF, 0.92f);
+    p.linkLabelBorder         = rgbaHex(0xC8CCD4, 0.95f);
+    p.linkLabelText           = rgbaHex(0x1F1F1F, 1.00f);
+    p.linkLabelHoverBg        = rgbaHex(0xEBF4FF, 0.98f);
+    p.linkLabelHoverBorder    = p.linkHoverBorder;
+    p.waypointHandle          = rgbaHex(0xFFFFFF, 1.00f);
+    p.waypointHandleBorder    = p.linkHoverBorder;
+    p.waypointHandleHover     = rgbaHex(0x007ACC, 1.00f);
+    p.waypointHandleSelected  = rgbaHex(0xD97706, 1.00f);
 
     p.statusOk            = rgbaHex(0x107C10, 1.00f);
     p.statusInfo          = rgbaHex(0x0066B8, 1.00f);
@@ -280,8 +298,17 @@ void applyNodeEditorTheme(const ThemePalette& p) {
     edStyle.Colors[ed::StyleColor_NodeSelRectBorder] = p.selectionRectBorder;
     edStyle.Colors[ed::StyleColor_LinkSelRect]       = p.selectionRectFill;
     edStyle.Colors[ed::StyleColor_LinkSelRectBorder] = p.selectionRectBorder;
-    edStyle.Colors[ed::StyleColor_Flow]              = p.flowColor;
-    edStyle.Colors[ed::StyleColor_FlowMarker]        = p.flowMarkerColor;
+    edStyle.Colors[ed::StyleColor_Flow]                     = p.flowColor;
+    edStyle.Colors[ed::StyleColor_FlowMarker]               = p.flowMarkerColor;
+    edStyle.Colors[ed::StyleColor_LinkLabelBg]              = p.linkLabelBg;
+    edStyle.Colors[ed::StyleColor_LinkLabelBorder]          = p.linkLabelBorder;
+    edStyle.Colors[ed::StyleColor_LinkLabelText]            = p.linkLabelText;
+    edStyle.Colors[ed::StyleColor_LinkLabelHoverBg]         = p.linkLabelHoverBg;
+    edStyle.Colors[ed::StyleColor_LinkLabelHoverBorder]     = p.linkLabelHoverBorder;
+    edStyle.Colors[ed::StyleColor_WaypointHandle]           = p.waypointHandle;
+    edStyle.Colors[ed::StyleColor_WaypointHandleBorder]     = p.waypointHandleBorder;
+    edStyle.Colors[ed::StyleColor_WaypointHandleHover]      = p.waypointHandleHover;
+    edStyle.Colors[ed::StyleColor_WaypointHandleSelected]   = p.waypointHandleSelected;
 }
 
 } // namespace theme

@@ -279,6 +279,18 @@ private:
     bool m_showFitViewConfirmation = false;
 
     ed::LinkId m_contextLinkId;
+    ImVec2 m_contextLinkCanvasPos = ImVec2(0.0f, 0.0f);
+    int m_contextLinkInsertIndex = -1;
+    ed::LinkId m_contextWaypointLinkId;
+    int m_contextWaypointIndex = -1;
+    std::optional<std::pair<uint64_t, int>> m_pendingSelectWaypoint;
+
+    std::unordered_map<uint64_t, std::vector<Vec2>> m_dragInitialWaypoints;
+    bool m_nodeDragTrackingActive = false;
+
+    mutable uint64_t m_staggerCacheTopologyGen = 0;
+    mutable bool m_staggerDirty = true;
+    mutable std::unordered_map<uint64_t, size_t> m_cachedConnectionStagger;
 
     ImVec2 m_storedPopupPosition = ImVec2(0.0f, 0.0f);
     ImVec2 m_windowPos;
@@ -467,6 +479,9 @@ private:
     std::string formatPinRateText(const Port& port) const;
     std::string buildPinTooltipText(const Port& port, const Resource& res, bool hasExcess) const;
     std::string formatLinkRateText(const Connection& connection) const;
+    std::string formatLinkPillText(const Connection& connection) const;
+    std::string buildLinkTooltipText(const Connection& connection, bool hoveringWaypoint) const;
+    void ensureConnectionStaggerFresh() const;
 
     void drawNodes();
     void drawConnections();

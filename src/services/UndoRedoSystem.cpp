@@ -295,6 +295,106 @@ void MoveNodeCommand::undo(FactoryGraph& graph) {
     graph.setNodePosition(nodeId, oldPosition);
 }
 
+void AddWaypointCommand::execute(FactoryGraph& graph) {
+    graph.insertConnectionWaypoint(connId, insertIndex, position);
+}
+
+void AddWaypointCommand::undo(FactoryGraph& graph) {
+    graph.removeConnectionWaypoint(connId, insertIndex);
+}
+
+void MoveWaypointCommand::execute(FactoryGraph& graph) {
+    graph.moveConnectionWaypoint(connId, index, newPosition);
+}
+
+void MoveWaypointCommand::undo(FactoryGraph& graph) {
+    graph.moveConnectionWaypoint(connId, index, oldPosition);
+}
+
+void RemoveWaypointCommand::execute(FactoryGraph& graph) {
+    graph.removeConnectionWaypoint(connId, index);
+}
+
+void RemoveWaypointCommand::undo(FactoryGraph& graph) {
+    graph.insertConnectionWaypoint(connId, index, oldPosition);
+}
+
+void ClearWaypointsCommand::execute(FactoryGraph& graph) {
+    graph.clearConnectionWaypoints(connId);
+}
+
+void ClearWaypointsCommand::undo(FactoryGraph& graph) {
+    graph.setConnectionWaypoints(connId, oldWaypoints);
+}
+
+std::unique_ptr<Command> buildMoveNodesWithWaypointsCommand(
+    const FactoryGraph& graph,
+    const std::vector<NodeMoveSpec>& moves,
+    const std::unordered_map<uint64_t, std::vector<Vec2>>* initialWaypointsOverride) {
+    std::unordered_map<uint64_t, Vec2> nodeDeltas;
+    std::vector<std::unique_ptr<MoveNodeCommand>> nodeCmds;
+    nodeCmds.reserve(moves.size());
+    nodeDeltas.reserve(moves.size());
+
+    for (const auto& m : moves) {
+        if (!graph.getNode(m.nodeId)) continue;
+        if (!m.oldPosition.isFinite() || !m.newPosition.isFinite()) continue;
+        if (m.oldPosition == m.newPosition) continue;
+        nodeDeltas[m.nodeId] = m.newPosition - m.oldPosition;
+        nodeCmds.push_back(std::make_unique<MoveNodeCommand>(m.nodeId, m.oldPosition, m.newPosition));
+    }
+
+    if (nodeCmds.empty()) {
+        return nullptr;
+    }
+
+    std::vector<std::unique_ptr<MoveWaypointCommand>> wpCmds;
+    for (const auto& conn : graph.getConnections()) {
+        const Port* fromPort = graph.getPort(conn.from_port);
+        const Port* toPort = graph.getPort(conn.to_port);
+        if (!fromPort || !toPort) continue;
+
+        auto fromIt = nodeDeltas.find(fromPort->node_id);
+        auto toIt = nodeDeltas.find(toPort->node_id);
+        if (fromIt == nodeDeltas.end() || toIt == nodeDeltas.end()) {
+            continue;
+        }
+
+        const std::vector<Vec2>* baseWaypoints = &conn.waypoints;
+        if (initialWaypointsOverride) {
+            auto ovIt = initialWaypointsOverride->find(conn.id);
+            if (ovIt != initialWaypointsOverride->end()) {
+                baseWaypoints = &ovIt->second;
+            }
+        }
+        if (baseWaypoints->empty()) continue;
+
+        const Vec2 delta = (fromIt->second + toIt->second) * 0.5f;
+        if (!delta.isFinite() || (delta.x == 0.0f && delta.y == 0.0f)) continue;
+
+        for (size_t i = 0; i < baseWaypoints->size(); ++i) {
+            const Vec2 oldWp = (*baseWaypoints)[i];
+            const Vec2 newWp = oldWp + delta;
+            if (oldWp.isFinite() && newWp.isFinite() && oldWp != newWp) {
+                wpCmds.push_back(std::make_unique<MoveWaypointCommand>(conn.id, i, oldWp, newWp));
+            }
+        }
+    }
+
+    if (nodeCmds.size() == 1 && wpCmds.empty()) {
+        return std::move(nodeCmds[0]);
+    }
+
+    auto composite = std::make_unique<CompositeCommand>("Move Nodes Command", CommandFlags{false, true});
+    for (auto& nc : nodeCmds) {
+        composite->addCommand(std::move(nc));
+    }
+    for (auto& wc : wpCmds) {
+        composite->addCommand(std::move(wc));
+    }
+    return composite;
+}
+
 void PasteCommand::execute(FactoryGraph& graph) {
     if (ed::GetCurrentEditor() != nullptr) {
         ed::ClearSelection();
@@ -436,6 +536,18 @@ void PasteCommand::execute(FactoryGraph& graph) {
                 uint64_t newToPort = oldToNewPortMap[toPort];
                 uint64_t newConnId = graph.addConnection(newFromPort, newToPort);
                 if (newConnId != static_cast<uint64_t>(-1)) {
+                    if (!conn.waypoints.empty()) {
+                        std::vector<Vec2> translated;
+                        translated.reserve(conn.waypoints.size());
+                        for (const Vec2& wp : conn.waypoints) {
+                            if (wp.isFinite()) {
+                                translated.push_back(Vec2{wp.x + offset.x, wp.y + offset.y});
+                            }
+                        }
+                        if (!translated.empty()) {
+                            graph.setConnectionWaypoints(newConnId, std::move(translated));
+                        }
+                    }
                     if (auto conn_ptr = graph.getConnection(newConnId)) {
                         pastedConnections.push_back(*conn_ptr);
                     }

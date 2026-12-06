@@ -91,7 +91,7 @@ namespace ed = ax::NodeEditor::Detail;
 
 //------------------------------------------------------------------------------
 static const int c_BackgroundChannelCount = 1;
-static const int c_LinkChannelCount       = 4;
+static const int c_LinkChannelCount       = 6;
 static const int c_UserLayersCount        = 3;
 
 static const int c_UserLayerChannelStart  = 0;
@@ -107,7 +107,9 @@ static const int c_UserChannel_Grid            = c_UserLayerChannelStart + 2;
 static const int c_LinkChannel_Selection  = c_LinkStartChannel + 0;
 static const int c_LinkChannel_Links      = c_LinkStartChannel + 1;
 static const int c_LinkChannel_Flow       = c_LinkStartChannel + 2;
-static const int c_LinkChannel_NewLink    = c_LinkStartChannel + 3;
+static const int c_LinkChannel_Labels     = c_LinkStartChannel + 3;
+static const int c_LinkChannel_Waypoints  = c_LinkStartChannel + 4;
+static const int c_LinkChannel_NewLink    = c_LinkStartChannel + 5;
 
 static const int c_ChannelsPerNode           = 5;
 static const int c_NodeBaseChannel           = 0;
@@ -117,6 +119,8 @@ static const int c_NodePinChannel            = 3;
 static const int c_NodeContentChannel        = 4;
 
 static const float c_LinkSelectThickness        = 5.0f;  // canvas pixels
+static const float c_WaypointHandleRadius       = 4.5f;  // canvas pixels
+static const float c_WaypointHitRadius          = 8.0f;  // canvas pixels
 static const float c_NavigationZoomMargin       = 0.1f;  // percentage of visible bounds
 static const float c_MouseZoomDuration          = 0.15f; // seconds
 static const float c_SelectionFadeOutDuration   = 0.15f; // seconds
@@ -328,211 +332,6 @@ static void ImDrawList_SwapSplitter(ImDrawList* drawList, ImDrawListSplitter& sp
 //        drawList->ChannelsSetCurrent(lastCurrentChannel);
 //}
 
-static void ImDrawList_PathBezierOffset(ImDrawList* drawList, float offset, const ImVec2& p0, const ImVec2& p1, const ImVec2& p2, const ImVec2& p3)
-{
-    using namespace ed;
-
-    auto acceptPoint = [drawList, offset](const ImCubicBezierSubdivideSample& r)
-    {
-        drawList->PathLineTo(r.Point + ImNormalized(ImVec2(-r.Tangent.y, r.Tangent.x)) * offset);
-    };
-
-    ImCubicBezierSubdivide(acceptPoint, p0, p1, p2, p3);
-}
-
-/*
-static void ImDrawList_PolyFillScanFlood(ImDrawList *draw, std::vector<ImVec2>* poly, ImColor color, int gap = 1, float strokeWidth = 1.0f)
-{
-    std::vector<ImVec2> scanHits;
-    ImVec2 min, max; // polygon min/max points
-    auto io = ImGui::GetIO();
-    float y;
-    bool isMinMaxDone = false;
-    unsigned int polysize = poly->size();
-
-    // find the orthagonal bounding box
-    // probably can put this as a predefined
-    if (!isMinMaxDone)
-    {
-        min.x = min.y = FLT_MAX;
-        max.x = max.y = FLT_MIN;
-        for (auto p : *poly)
-        {
-            if (p.x < min.x) min.x = p.x;
-            if (p.y < min.y) min.y = p.y;
-            if (p.x > max.x) max.x = p.x;
-            if (p.y > max.y) max.y = p.y;
-        }
-        isMinMaxDone = true;
-    }
-
-    // Bounds check
-    if ((max.x < 0) || (min.x > io.DisplaySize.x) || (max.y < 0) || (min.y > io.DisplaySize.y)) return;
-
-    // Vertically clip
-    if (min.y < 0) min.y = 0;
-    if (max.y > io.DisplaySize.y) max.y = io.DisplaySize.y;
-
-    // so we know we start on the outside of the object we step out by 1.
-    min.x -= 1;
-    max.x += 1;
-
-    // Initialise our starting conditions
-    y = min.y;
-
-    // Go through each scan line iteratively, jumping by 'gap' pixels each time
-    while (y < max.y)
-    {
-        scanHits.clear();
-
-        {
-            int jump = 1;
-            ImVec2 fp = poly->at(0);
-
-            for (size_t i = 0; i < polysize - 1; i++)
-            {
-                ImVec2 pa = poly->at(i);
-                ImVec2 pb = poly->at(i + 1);
-
-                // jump double/dud points
-                if (pa.x == pb.x && pa.y == pb.y) continue;
-
-                // if we encounter our hull/poly start point, then we've now created the
-                // closed
-                // hull, jump the next segment and reset the first-point
-                if ((!jump) && (fp.x == pb.x) && (fp.y == pb.y))
-                {
-                    if (i < polysize - 2)
-                    {
-                        fp = poly->at(i + 2);
-                        jump = 1;
-                        i++;
-                    }
-                }
-                else
-                {
-                    jump = 0;
-                }
-
-                // test to see if this segment makes the scan-cut.
-                if ((pa.y > pb.y && y < pa.y && y > pb.y) || (pa.y < pb.y && y > pa.y && y < pb.y))
-                {
-                    ImVec2 intersect;
-
-                    intersect.y = y;
-                    if (pa.x == pb.x)
-                    {
-                        intersect.x = pa.x;
-                    }
-                    else
-                    {
-                        intersect.x = (pb.x - pa.x) / (pb.y - pa.y) * (y - pa.y) + pa.x;
-                    }
-                    scanHits.push_back(intersect);
-                }
-            }
-
-            // Sort the scan hits by X, so we have a proper left->right ordering
-            sort(scanHits.begin(), scanHits.end(), [](ImVec2 const &a, ImVec2 const &b) { return a.x < b.x; });
-
-            // generate the line segments.
-            {
-                int i = 0;
-                int l = scanHits.size() - 1; // we need pairs of points, this prevents segfault.
-                for (i = 0; i < l; i += 2)
-                {
-                    draw->AddLine(scanHits[i], scanHits[i + 1], color, strokeWidth);
-                }
-            }
-        }
-        y += gap;
-    } // for each scan line
-    scanHits.clear();
-}
-*/
-
-static void ImDrawList_AddBezierWithArrows(ImDrawList* drawList, const ImCubicBezierPoints& curve, float thickness,
-    float startArrowSize, float startArrowWidth, float endArrowSize, float endArrowWidth,
-    bool fill, ImU32 color, float strokeThickness, const ImVec2* startDirHint = nullptr, const ImVec2* endDirHint = nullptr)
-{
-    using namespace ax;
-
-    if ((color >> 24) == 0)
-        return;
-
-    const auto half_thickness = thickness * 0.5f;
-
-    if (fill)
-    {
-        drawList->AddBezierCubic(curve.P0, curve.P1, curve.P2, curve.P3, color, thickness);
-
-        if (startArrowSize > 0.0f)
-        {
-            const auto start_dir  = ImNormalized(startDirHint ? *startDirHint : ImCubicBezierTangent(curve.P0, curve.P1, curve.P2, curve.P3, 0.0f));
-            const auto start_n    = ImVec2(-start_dir.y, start_dir.x);
-            const auto half_width = startArrowWidth * 0.5f;
-            const auto tip        = curve.P0 - start_dir * startArrowSize;
-
-            drawList->PathLineTo(curve.P0 - start_n * ImMax(half_width, half_thickness));
-            drawList->PathLineTo(curve.P0 + start_n * ImMax(half_width, half_thickness));
-            drawList->PathLineTo(tip);
-            drawList->PathFillConvex(color);
-        }
-
-        if (endArrowSize > 0.0f)
-        {
-            const auto    end_dir = ImNormalized(endDirHint ? -*endDirHint : ImCubicBezierTangent(curve.P0, curve.P1, curve.P2, curve.P3, 1.0f));
-            const auto    end_n   = ImVec2(  -end_dir.y,   end_dir.x);
-            const auto half_width = endArrowWidth * 0.5f;
-            const auto tip        = curve.P3 + end_dir * endArrowSize;
-
-            drawList->PathLineTo(curve.P3 + end_n * ImMax(half_width, half_thickness));
-            drawList->PathLineTo(curve.P3 - end_n * ImMax(half_width, half_thickness));
-            drawList->PathLineTo(tip);
-            drawList->PathFillConvex(color);
-        }
-    }
-    else
-    {
-        if (startArrowSize > 0.0f)
-        {
-            const auto start_dir  = ImNormalized(ImCubicBezierTangent(curve.P0, curve.P1, curve.P2, curve.P3, 0.0f));
-            const auto start_n    = ImVec2(-start_dir.y, start_dir.x);
-            const auto half_width = startArrowWidth * 0.5f;
-            const auto tip        = curve.P0 - start_dir * startArrowSize;
-
-            if (half_width > half_thickness)
-                drawList->PathLineTo(curve.P0 - start_n * half_width);
-            drawList->PathLineTo(tip);
-            if (half_width > half_thickness)
-                drawList->PathLineTo(curve.P0 + start_n * half_width);
-        }
-
-        ImDrawList_PathBezierOffset(drawList, half_thickness, curve.P0, curve.P1, curve.P2, curve.P3);
-
-        if (endArrowSize > 0.0f)
-        {
-            const auto    end_dir = ImNormalized(ImCubicBezierTangent(curve.P0, curve.P1, curve.P2, curve.P3, 1.0f));
-            const auto    end_n   = ImVec2(  -end_dir.y,   end_dir.x);
-            const auto half_width = endArrowWidth * 0.5f;
-            const auto tip        = curve.P3 + end_dir * endArrowSize;
-
-            if (half_width > half_thickness)
-                drawList->PathLineTo(curve.P3 + end_n * half_width);
-            drawList->PathLineTo(tip);
-            if (half_width > half_thickness)
-                drawList->PathLineTo(curve.P3 - end_n * half_width);
-        }
-
-        ImDrawList_PathBezierOffset(drawList, half_thickness, curve.P3, curve.P2, curve.P1, curve.P0);
-
-        drawList->PathStroke(color, true, strokeThickness);
-    }
-}
-
-
-
-
 //------------------------------------------------------------------------------
 //
 // Pin
@@ -716,27 +515,269 @@ void ed::Link::Draw(ImDrawList* drawList, ImU32 color, float extraThickness) con
     if (!m_IsLive)
         return;
 
-    const auto curve = GetCurve();
+    if ((color >> 24) == 0)
+        return;
 
-    ImDrawList_AddBezierWithArrows(drawList, curve, m_Thickness + extraThickness,
-        m_StartPin && m_StartPin->m_ArrowSize  > 0.0f ? m_StartPin->m_ArrowSize  + extraThickness : 0.0f,
-        m_StartPin && m_StartPin->m_ArrowWidth > 0.0f ? m_StartPin->m_ArrowWidth + extraThickness : 0.0f,
-          m_EndPin &&   m_EndPin->m_ArrowSize  > 0.0f ?   m_EndPin->m_ArrowSize  + extraThickness : 0.0f,
-          m_EndPin &&   m_EndPin->m_ArrowWidth > 0.0f ?   m_EndPin->m_ArrowWidth + extraThickness : 0.0f,
-        true, color, 1.0f,
-        m_StartPin && m_StartPin->m_SnapLinkToDir ? &m_StartPin->m_Dir : nullptr,
-        m_EndPin   &&   m_EndPin->m_SnapLinkToDir ?   &m_EndPin->m_Dir : nullptr);
+    const float strokeThickness = m_Thickness + extraThickness;
+    const float halfThickness   = strokeThickness * 0.5f;
+
+    if (m_Path.style == ::LinkStyle::Bezier && !m_Path.bezierSegments.empty())
+    {
+        drawList->PathClear();
+        const auto& first = m_Path.bezierSegments.front();
+        drawList->PathLineTo(ImVec2(first.p0.x, first.p0.y));
+        for (const auto& seg : m_Path.bezierSegments)
+            drawList->PathBezierCubicCurveTo(
+                ImVec2(seg.p1.x, seg.p1.y),
+                ImVec2(seg.p2.x, seg.p2.y),
+                ImVec2(seg.p3.x, seg.p3.y));
+        drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
+    }
+    else if (m_Path.polyline.size() >= 2)
+    {
+        drawList->PathClear();
+        for (const auto& pt : m_Path.polyline)
+            drawList->PathLineTo(ImVec2(pt.x, pt.y));
+        drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
+    }
+    else
+    {
+        return;
+    }
+
+    const float startArrowSize  = (m_StartPin && m_StartPin->m_ArrowSize  > 0.0f) ? (m_StartPin->m_ArrowSize  + extraThickness) : 0.0f;
+    const float startArrowWidth = (m_StartPin && m_StartPin->m_ArrowWidth > 0.0f) ? (m_StartPin->m_ArrowWidth + extraThickness) : 0.0f;
+    const float endArrowSize    = (m_EndPin   && m_EndPin->m_ArrowSize    > 0.0f) ? (m_EndPin->m_ArrowSize    + extraThickness) : 0.0f;
+    const float endArrowWidth   = (m_EndPin   && m_EndPin->m_ArrowWidth   > 0.0f) ? (m_EndPin->m_ArrowWidth   + extraThickness) : 0.0f;
+
+    if (startArrowSize > 0.0f && m_Path.polyline.size() >= 2)
+    {
+        ImVec2 startDir;
+        if (m_StartPin && m_StartPin->m_SnapLinkToDir)
+            startDir = ImNormalized(m_StartPin->m_Dir);
+        else
+            startDir = ImNormalized(ImVec2(m_Path.polyline[1].x - m_Path.polyline[0].x,
+                                           m_Path.polyline[1].y - m_Path.polyline[0].y));
+        const ImVec2 startN(-startDir.y, startDir.x);
+        const float halfWidth = startArrowWidth * 0.5f;
+        const ImVec2 p0(m_Path.polyline.front().x, m_Path.polyline.front().y);
+        const ImVec2 tip = p0 - startDir * startArrowSize;
+        drawList->PathLineTo(p0 - startN * ImMax(halfWidth, halfThickness));
+        drawList->PathLineTo(p0 + startN * ImMax(halfWidth, halfThickness));
+        drawList->PathLineTo(tip);
+        drawList->PathFillConvex(color);
+    }
+
+    if (endArrowSize > 0.0f && m_Path.polyline.size() >= 2)
+    {
+        const size_t n = m_Path.polyline.size();
+        ImVec2 endDir;
+        if (m_EndPin && m_EndPin->m_SnapLinkToDir)
+            endDir = ImNormalized(-m_EndPin->m_Dir);
+        else
+            endDir = ImNormalized(ImVec2(m_Path.polyline[n - 1].x - m_Path.polyline[n - 2].x,
+                                         m_Path.polyline[n - 1].y - m_Path.polyline[n - 2].y));
+        const ImVec2 endN(-endDir.y, endDir.x);
+        const float halfWidth = endArrowWidth * 0.5f;
+        const ImVec2 pEnd(m_Path.polyline.back().x, m_Path.polyline.back().y);
+        const ImVec2 tip = pEnd + endDir * endArrowSize;
+        drawList->PathLineTo(pEnd + endN * ImMax(halfWidth, halfThickness));
+        drawList->PathLineTo(pEnd - endN * ImMax(halfWidth, halfThickness));
+        drawList->PathLineTo(tip);
+        drawList->PathFillConvex(color);
+    }
+}
+
+void ed::Link::DrawWaypoints(ImDrawList* drawList, const WaypointRef& hoveredWp, const WaypointRef& selectedWp) const
+{
+    if (!m_IsLive || m_Waypoints.empty())
+        return;
+
+    drawList->ChannelsSetCurrent(c_LinkChannel_Waypoints);
+
+    const ImU32 fillNormal   = Editor->GetColor(StyleColor_WaypointHandle);
+    const ImU32 borderNormal = Editor->GetColor(StyleColor_WaypointHandleBorder);
+    const ImU32 fillHover    = Editor->GetColor(StyleColor_WaypointHandleHover);
+    const ImU32 fillSelected = Editor->GetColor(StyleColor_WaypointHandleSelected);
+
+    for (size_t i = 0; i < m_Waypoints.size(); ++i)
+    {
+        const int idx = static_cast<int>(i);
+        const bool isHovered  = (hoveredWp.Link == m_ID && hoveredWp.Index == idx);
+        const bool isSelected = (selectedWp.Link == m_ID && selectedWp.Index == idx);
+
+        const ImVec2 center(m_Waypoints[i].x, m_Waypoints[i].y);
+        const float radius = (isHovered || isSelected) ? (c_WaypointHandleRadius + 1.0f) : c_WaypointHandleRadius;
+
+        const ImU32 fillCol   = isSelected ? fillSelected : (isHovered ? fillHover : fillNormal);
+        const ImU32 borderCol = isSelected ? fillSelected : borderNormal;
+
+        if (isSelected)
+            drawList->AddCircle(center, radius + 2.5f, fillSelected, 16, 1.5f);
+
+        drawList->AddCircleFilled(center, radius, fillCol, 16);
+        drawList->AddCircle(center, radius, borderCol, 16, 1.5f);
+    }
+}
+
+void ed::Link::DrawLabel(ImDrawList* drawList, bool hovered, bool selected) const
+{
+    if (!m_IsLive || !m_LabelVisible || m_LabelText.empty())
+        return;
+
+    drawList->ChannelsSetCurrent(c_LinkChannel_Labels);
+
+    const auto& style = Editor->GetStyle();
+    ImFont* font = style.LinkLabelFont ? style.LinkLabelFont : ImGui::GetFont();
+    const float fontSize = (style.LinkLabelFontSize > 0.0f) ? style.LinkLabelFontSize : ImGui::GetFontSize();
+
+    const float alpha = ImClamp(m_LabelAlpha, 0.1f, 1.0f);
+    const ImU32 bgCol = hovered
+        ? Editor->GetColor(StyleColor_LinkLabelHoverBg, alpha)
+        : Editor->GetColor(StyleColor_LinkLabelBg, alpha);
+    ImU32 borderCol = hovered
+        ? Editor->GetColor(StyleColor_LinkLabelHoverBorder, alpha)
+        : (selected ? Editor->GetColor(StyleColor_SelLinkBorder, alpha)
+                    : Editor->GetColor(StyleColor_LinkLabelBorder, alpha));
+    if (m_HasLabelBorderOverride && !hovered)
+        borderCol = m_LabelBorderOverride;
+    const ImU32 textCol = Editor->GetColor(StyleColor_LinkLabelText, alpha);
+
+    const float rounding = 3.0f;
+    drawList->AddRectFilled(m_LabelRect.Min, m_LabelRect.Max, bgCol, rounding);
+    drawList->AddRect(m_LabelRect.Min, m_LabelRect.Max, borderCol, rounding, ImDrawFlags_None, 1.0f);
+
+    const ImVec2 textSize = font
+        ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, m_LabelText.c_str())
+        : ImGui::CalcTextSize(m_LabelText.c_str());
+    const ImVec2 textPos(
+        m_LabelRect.Min.x + (m_LabelRect.GetWidth()  - textSize.x) * 0.5f,
+        m_LabelRect.Min.y + (m_LabelRect.GetHeight() - textSize.y) * 0.5f);
+
+    if (font)
+        drawList->AddText(font, fontSize, textPos, textCol, m_LabelText.c_str());
+    else
+        drawList->AddText(textPos, textCol, m_LabelText.c_str());
 }
 
 void ed::Link::UpdateEndpoints()
 {
-    const auto line = m_StartPin->GetClosestLine(m_EndPin);
-    m_Start = line.A;
-    m_End   = line.B;
+    if (m_Waypoints.empty())
+    {
+        const auto line = m_StartPin->GetClosestLine(m_EndPin);
+        m_Start = line.A;
+        m_End   = line.B;
+    }
+    else
+    {
+        m_Start = m_StartPin->GetClosestPoint(ImVec2(m_Waypoints.front().x, m_Waypoints.front().y));
+        m_End   = m_EndPin->GetClosestPoint(ImVec2(m_Waypoints.back().x, m_Waypoints.back().y));
+    }
+}
+
+void ed::Link::UpdateGeometry(bool forceRecompute)
+{
+    if (!m_StartPin || !m_EndPin)
+        return;
+
+    const ::LinkStyle style = Editor ? Editor->GetConfig().LinkStyle : ::LinkStyle::Bezier;
+    const float strength    = m_StartPin->m_Strength;
+    const ImVec2 startDir   = m_StartPin->m_Dir;
+    const ImVec2 endDir     = m_EndPin->m_Dir;
+
+    if (!forceRecompute && m_HasCachedPath &&
+        m_Start == m_CachedStart &&
+        m_End == m_CachedEnd &&
+        startDir == m_CachedStartDir &&
+        endDir == m_CachedEndDir &&
+        style == m_CachedStyle &&
+        strength == m_CachedStrength)
+    {
+        return;
+    }
+
+    m_Path = wire_geom::computeWirePath(
+        Vec2{m_Start.x, m_Start.y},
+        Vec2{m_End.x, m_End.y},
+        Vec2{startDir.x, startDir.y},
+        Vec2{endDir.x, endDir.y},
+        m_Waypoints,
+        style,
+        strength);
+
+    m_CachedStart    = m_Start;
+    m_CachedEnd      = m_End;
+    m_CachedStartDir = startDir;
+    m_CachedEndDir   = endDir;
+    m_CachedStyle    = style;
+    m_CachedStrength = strength;
+    m_HasCachedPath  = true;
+    ++m_GeometryVersion;
+}
+
+void ed::Link::UpdateLabelGeometry()
+{
+    if (!m_IsLive || m_LabelText.empty() || !Editor)
+    {
+        m_LabelVisible = false;
+        m_LabelRect = ImRect();
+        return;
+    }
+
+    const auto& style = Editor->GetStyle();
+    const float viewScale = Editor->GetCanvas().ViewScale();
+    m_LabelAnchor = wire_geom::computeFlowLabelAnchor(
+        m_Path,
+        m_Waypoints,
+        static_cast<size_t>(ImMax(0, m_LabelStaggerIndex)),
+        viewScale,
+        style.LinkLabelMinZoom,
+        style.LinkLabelMinScreenLength);
+
+    if (!m_LabelAnchor.visible)
+    {
+        m_LabelVisible = false;
+        m_LabelRect = ImRect();
+        return;
+    }
+
+    ImFont* font = style.LinkLabelFont ? style.LinkLabelFont : ImGui::GetFont();
+    const float fontSize = (style.LinkLabelFontSize > 0.0f) ? style.LinkLabelFontSize : ImGui::GetFontSize();
+    const ImVec2 textSize = font
+        ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, m_LabelText.c_str())
+        : ImGui::CalcTextSize(m_LabelText.c_str());
+
+    const float padX = 4.5f;
+    const float padY = 1.0f;
+    const ImVec2 center(m_LabelAnchor.position.x, m_LabelAnchor.position.y);
+    const ImVec2 halfSize(textSize.x * 0.5f + padX, textSize.y * 0.5f + padY);
+    m_LabelRect = ImRect(center - halfSize, center + halfSize);
+    m_LabelVisible = true;
+}
+
+int ed::Link::FindInsertIndex(const ImVec2& point) const
+{
+    if (m_Path.polyline.size() < 2)
+        return 0;
+
+    const auto hit = wire_geom::hitTestWirePathPoint(m_Path, Vec2{point.x, point.y}, FLT_MAX);
+    const size_t clamped = (hit.waypointSpan <= m_Waypoints.size()) ? hit.waypointSpan : m_Waypoints.size();
+    return static_cast<int>(clamped);
 }
 
 ImCubicBezierPoints ed::Link::GetCurve() const
 {
+    if (m_Path.style == ::LinkStyle::Bezier && !m_Path.bezierSegments.empty())
+    {
+        const auto& seg = m_Path.bezierSegments.front();
+        return ImCubicBezierPoints{
+            ImVec2(seg.p0.x, seg.p0.y),
+            ImVec2(seg.p1.x, seg.p1.y),
+            ImVec2(seg.p2.x, seg.p2.y),
+            ImVec2(seg.p3.x, seg.p3.y)
+        };
+    }
+
     auto easeLinkStrength = [](const ImVec2& a, const ImVec2& b, float strength)
     {
         const auto distanceX    = b.x - a.x;
@@ -769,17 +810,12 @@ bool ed::Link::TestHit(const ImVec2& point, float extraThickness) const
     if (!m_IsLive)
         return false;
 
-    auto bounds = GetBounds();
-    if (extraThickness > 0.0f)
-        bounds.Expand(extraThickness);
+    if (m_LabelVisible && m_LabelRect.Contains(point))
+        return true;
 
-    if (!bounds.Contains(point))
-        return false;
-
-    const auto bezier = GetCurve();
-    const auto result = ImProjectOnCubicBezier(point, bezier.P0, bezier.P1, bezier.P2, bezier.P3, 50);
-
-    return result.Distance <= m_Thickness + extraThickness;
+    const auto hit = wire_geom::hitTestWirePathPoint(
+        m_Path, Vec2{point.x, point.y}, m_Thickness + extraThickness);
+    return hit.hit;
 }
 
 bool ed::Link::TestHit(const ImRect& rect, bool allowIntersect) const
@@ -787,39 +823,20 @@ bool ed::Link::TestHit(const ImRect& rect, bool allowIntersect) const
     if (!m_IsLive)
         return false;
 
-    const auto bounds = GetBounds();
-
-    if (rect.Contains(bounds))
-        return true;
-
-    if (!allowIntersect || !rect.Overlaps(bounds))
-        return false;
-
-    const auto bezier = GetCurve();
-
-    const auto p0 = rect.GetTL();
-    const auto p1 = rect.GetTR();
-    const auto p2 = rect.GetBR();
-    const auto p3 = rect.GetBL();
-
-    if (ImCubicBezierLineIntersect(bezier.P0, bezier.P1, bezier.P2, bezier.P3, p0, p1).Count > 0)
-        return true;
-    if (ImCubicBezierLineIntersect(bezier.P0, bezier.P1, bezier.P2, bezier.P3, p1, p2).Count > 0)
-        return true;
-    if (ImCubicBezierLineIntersect(bezier.P0, bezier.P1, bezier.P2, bezier.P3, p2, p3).Count > 0)
-        return true;
-    if (ImCubicBezierLineIntersect(bezier.P0, bezier.P1, bezier.P2, bezier.P3, p3, p0).Count > 0)
-        return true;
-
-    return false;
+    return wire_geom::hitTestWirePathRect(
+        m_Path, Rect{rect.Min.x, rect.Min.y, rect.Max.x, rect.Max.y}, allowIntersect);
 }
 
 ImRect ed::Link::GetBounds() const
 {
     if (m_IsLive)
     {
-        const auto curve = GetCurve();
-        auto bounds = ImCubicBezierBoundingRect(curve.P0, curve.P1, curve.P2, curve.P3);
+        ImRect bounds(
+            ImVec2(m_Path.bounds.min.x, m_Path.bounds.min.y),
+            ImVec2(m_Path.bounds.max.x, m_Path.bounds.max.y));
+
+        if (m_LabelVisible && !ImRect_IsEmpty(m_LabelRect))
+            bounds.Add(m_LabelRect);
 
         if (bounds.GetWidth() == 0.0f)
         {
@@ -831,28 +848,6 @@ ImRect ed::Link::GetBounds() const
         {
             bounds.Min.y -= 0.5f;
             bounds.Max.y += 0.5f;
-        }
-
-        if (m_StartPin->m_ArrowSize)
-        {
-            const auto start_dir = ImNormalized(ImCubicBezierTangent(curve.P0, curve.P1, curve.P2, curve.P3, 0.0f));
-            const auto p0 = curve.P0;
-            const auto p1 = curve.P0 - start_dir * m_StartPin->m_ArrowSize;
-            const auto min = ImMin(p0, p1);
-            const auto max = ImMax(p0, p1);
-            auto arrowBounds = ImRect(min, ImMax(max, min + ImVec2(1, 1)));
-            bounds.Add(arrowBounds);
-        }
-
-        if (m_EndPin->m_ArrowSize)
-        {
-            const auto end_dir = ImNormalized(ImCubicBezierTangent(curve.P0, curve.P1, curve.P2, curve.P3, 1.0f));
-            const auto p0 = curve.P3;
-            const auto p1 = curve.P3 + end_dir * m_EndPin->m_ArrowSize;
-            const auto min = ImMin(p0, p1);
-            const auto max = ImMax(p0, p1);
-            auto arrowBounds = ImRect(min, ImMax(max, min + ImVec2(1, 1)));
-            bounds.Add(arrowBounds);
         }
 
         return bounds;
@@ -884,6 +879,7 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
     , m_Links()
     , m_SelectionId(1)
     , m_LastActiveLink(nullptr)
+    , m_LastActiveWaypoint()
     , m_Canvas()
     , m_IsCanvasVisible(false)
     , m_NodeBuilder(this)
@@ -902,6 +898,12 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
     , m_DoubleClickedNode(0)
     , m_DoubleClickedPin(0)
     , m_DoubleClickedLink(0)
+    , m_DoubleClickedLinkPos(0, 0)
+    , m_DoubleClickedLinkInsertIndex(-1)
+    , m_HoveredWaypoint()
+    , m_SelectedWaypoint()
+    , m_DoubleClickedWaypoint()
+    , m_DeletedWaypoint()
     , m_BackgroundClickButtonIndex(-1)
     , m_BackgroundDoubleClickButtonIndex(-1)
     , m_IsInitialized(false)
@@ -926,6 +928,7 @@ void ed::EditorContext::Begin(const char* id, const ImVec2& size)
     ImGui::PushID(id);
 
     m_DragAction.ClearFrameDragState();
+    m_DeletedWaypoint = WaypointRef{};
 
     auto availableContentSize = ImGui::GetContentRegionAvail();
     ImVec2 canvasSize = ImFloor(size);
@@ -1073,11 +1076,27 @@ void ed::EditorContext::End()
     m_HoveredNode             = control.HotNode && m_CurrentAction == nullptr ? control.HotNode->m_ID : 0;
     m_HoveredPin              = control.HotPin  && m_CurrentAction == nullptr ? control.HotPin->m_ID  : 0;
     m_HoveredLink             = control.HotLink && m_CurrentAction == nullptr ? control.HotLink->m_ID : 0;
+    m_HoveredWaypoint         = control.HotWaypoint.IsValid() && m_CurrentAction == nullptr ? control.HotWaypoint : WaypointRef{};
     m_DoubleClickedNode       = control.DoubleClickedNode ? control.DoubleClickedNode->m_ID : 0;
     m_DoubleClickedPin        = control.DoubleClickedPin  ? control.DoubleClickedPin->m_ID  : 0;
     m_DoubleClickedLink       = control.DoubleClickedLink ? control.DoubleClickedLink->m_ID : 0;
+    m_DoubleClickedLinkPos         = control.DoubleClickedLinkPos;
+    m_DoubleClickedLinkInsertIndex = control.DoubleClickedLinkInsertIndex;
+    m_DoubleClickedWaypoint        = control.DoubleClickedWaypoint;
     m_BackgroundClickButtonIndex       = control.BackgroundClickButtonIndex;
     m_BackgroundDoubleClickButtonIndex = control.BackgroundDoubleClickButtonIndex;
+
+    // Validate selected waypoint against live link & current waypoint count
+    if (m_SelectedWaypoint.IsValid())
+    {
+        auto selLink = FindLink(m_SelectedWaypoint.Link);
+        if (!selLink || !selLink->m_IsLive ||
+            m_SelectedWaypoint.Index < 0 ||
+            static_cast<size_t>(m_SelectedWaypoint.Index) >= selLink->m_Waypoints.size())
+        {
+            m_SelectedWaypoint = WaypointRef{};
+        }
+    }
 
     //if (DoubleClickedNode) LOG_TRACE(0, "DOUBLE CLICK NODE: %d", DoubleClickedNode);
     //if (DoubleClickedPin)  LOG_TRACE(0, "DOUBLE CLICK PIN:  %d", DoubleClickedPin);
@@ -1140,6 +1159,34 @@ void ed::EditorContext::End()
     // Draw animations
     for (auto controller : m_AnimationControllers)
         controller->Draw(m_DrawList);
+
+    // Draw waypoint handles (for hovered/selected/dragged links) and connection flow labels
+    {
+        const WaypointRef activeHoverWp = m_DragAction.IsDraggingWaypoint()
+            ? m_DragAction.m_DraggedWaypoint
+            : (isSelecting ? WaypointRef{} : control.HotWaypoint);
+
+        for (auto link : m_Links)
+        {
+            if (!link->m_IsLive || !link->IsVisible())
+                continue;
+
+            const bool isSelectedLink = IsSelected(link);
+            const bool isHoveredLink  = !isSelecting && (control.HotLink == link);
+            const bool showWaypoints  = !link->m_Waypoints.empty() && (
+                isSelectedLink ||
+                isHoveredLink ||
+                (m_SelectedWaypoint.Link == link->m_ID) ||
+                (activeHoverWp.Link == link->m_ID) ||
+                m_DragAction.IsDraggingWaypoint(link->m_ID));
+
+            if (showWaypoints)
+                link->DrawWaypoints(m_DrawList, activeHoverWp, m_SelectedWaypoint);
+
+            if (link->m_LabelVisible && !link->m_LabelText.empty())
+                link->DrawLabel(m_DrawList, isHoveredLink, isSelectedLink);
+        }
+    }
 
     if (m_CurrentAction && !m_CurrentAction->Process(control))
         m_CurrentAction = nullptr;
@@ -1361,10 +1408,8 @@ void ed::EditorContext::End()
     m_IsFirstFrame = false;
 }
 
-bool ed::EditorContext::DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU32 color, float thickness)
+bool ed::EditorContext::DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU32 color, float thickness, std::span<const ImVec2> waypoints)
 {
-    //auto& editorStyle = GetStyle();
-
     auto startPin = FindPin(startPinId);
     auto endPin   = FindPin(endPinId);
 
@@ -1382,9 +1427,53 @@ bool ed::EditorContext::DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU3
     link->m_Thickness     = thickness;
     link->m_IsLive        = true;
 
+    bool waypointsChanged = (link->m_Waypoints.size() != waypoints.size());
+    if (!waypointsChanged)
+    {
+        for (size_t i = 0; i < waypoints.size(); ++i)
+        {
+            if (link->m_Waypoints[i].x != waypoints[i].x ||
+                link->m_Waypoints[i].y != waypoints[i].y)
+            {
+                waypointsChanged = true;
+                break;
+            }
+        }
+    }
+    if (waypointsChanged)
+    {
+        link->m_Waypoints.resize(waypoints.size());
+        for (size_t i = 0; i < waypoints.size(); ++i)
+            link->m_Waypoints[i] = Vec2{waypoints[i].x, waypoints[i].y};
+    }
+
     link->UpdateEndpoints();
+    link->UpdateGeometry(waypointsChanged);
 
     return true;
+}
+
+void ed::EditorContext::SetLinkLabel(LinkId id, const char* text, int staggerIndex, float alpha, const ImVec4* borderOverride)
+{
+    auto link = FindLink(id);
+    if (!link || !link->m_IsLive)
+        return;
+
+    link->m_LabelText = (text != nullptr) ? text : "";
+    link->m_LabelStaggerIndex = staggerIndex;
+    link->m_LabelAlpha = alpha;
+    if (borderOverride != nullptr)
+    {
+        link->m_HasLabelBorderOverride = true;
+        link->m_LabelBorderOverride = ImColor(*borderOverride);
+    }
+    else
+    {
+        link->m_HasLabelBorderOverride = false;
+        link->m_LabelBorderOverride = 0;
+    }
+
+    link->UpdateLabelGeometry();
 }
 
 void ed::EditorContext::SetNodeZPosition(NodeId nodeId, float z)
@@ -1437,9 +1526,16 @@ void ed::EditorContext::ResetTransientState()
     m_DoubleClickedNode = NodeId::Invalid;
     m_DoubleClickedPin = PinId::Invalid;
     m_DoubleClickedLink = LinkId::Invalid;
+    m_DoubleClickedLinkPos = ImVec2(0, 0);
+    m_DoubleClickedLinkInsertIndex = -1;
+    m_HoveredWaypoint = WaypointRef{};
+    m_SelectedWaypoint = WaypointRef{};
+    m_DoubleClickedWaypoint = WaypointRef{};
+    m_DeletedWaypoint = WaypointRef{};
     m_BackgroundClickButtonIndex = -1;
     m_BackgroundDoubleClickButtonIndex = -1;
     m_LastActiveLink = nullptr;
+    m_LastActiveWaypoint = WaypointRef{};
 
     m_CurrentAction = nullptr;
     m_NavigateAction.StopNavigation();
@@ -1466,16 +1562,109 @@ int ed::EditorContext::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bo
     return m_DragAction.QueryDraggedNodes(outNodes, maxCount, outFinished);
 }
 
+bool ed::EditorContext::QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished) const
+{
+    return m_DragAction.QueryDraggedWaypoint(outWaypoint, outFinished);
+}
+
+bool ed::EditorContext::QueryDeletedWaypoint(LinkId* outLinkId, int* outIndex) const
+{
+    if (!m_DeletedWaypoint.IsValid())
+        return false;
+    if (outLinkId) *outLinkId = m_DeletedWaypoint.Link;
+    if (outIndex)  *outIndex  = m_DeletedWaypoint.Index;
+    return true;
+}
+
+bool ed::EditorContext::GetHoveredWaypoint(LinkId* outLinkId, int* outIndex) const
+{
+    if (!m_HoveredWaypoint.IsValid())
+        return false;
+    if (outLinkId) *outLinkId = m_HoveredWaypoint.Link;
+    if (outIndex)  *outIndex  = m_HoveredWaypoint.Index;
+    return true;
+}
+
+bool ed::EditorContext::GetSelectedWaypoint(LinkId* outLinkId, int* outIndex) const
+{
+    if (!HasValidSelectedWaypoint())
+        return false;
+    if (outLinkId) *outLinkId = m_SelectedWaypoint.Link;
+    if (outIndex)  *outIndex  = m_SelectedWaypoint.Index;
+    return true;
+}
+
+void ed::EditorContext::SelectWaypoint(LinkId linkId, int index)
+{
+    auto link = FindLink(linkId);
+    if (!link || !link->m_IsLive || index < 0 || static_cast<size_t>(index) >= link->m_Waypoints.size())
+    {
+        m_SelectedWaypoint = WaypointRef{};
+        return;
+    }
+    m_SelectedWaypoint = WaypointRef{ linkId, index };
+}
+
+void ed::EditorContext::ClearSelectedWaypoint()
+{
+    m_SelectedWaypoint = WaypointRef{};
+}
+
+bool ed::EditorContext::HasValidSelectedWaypoint() const
+{
+    if (!m_SelectedWaypoint.IsValid())
+        return false;
+    for (const auto& wrapper : m_Links)
+    {
+        if (wrapper.m_ID == m_SelectedWaypoint.Link)
+        {
+            const Link* link = wrapper.m_Object;
+            return link && link->m_IsLive &&
+                   m_SelectedWaypoint.Index >= 0 &&
+                   static_cast<size_t>(m_SelectedWaypoint.Index) < link->m_Waypoints.size();
+        }
+    }
+    return false;
+}
+
+void ed::EditorContext::RequestDeleteWaypoint(const WaypointRef& wp)
+{
+    m_DeletedWaypoint = wp;
+    m_SelectedWaypoint = WaypointRef{};
+}
+
+bool ed::EditorContext::GetDoubleClickedWaypoint(LinkId* outLinkId, int* outIndex) const
+{
+    if (!m_DoubleClickedWaypoint.IsValid())
+        return false;
+    if (outLinkId) *outLinkId = m_DoubleClickedWaypoint.Link;
+    if (outIndex)  *outIndex  = m_DoubleClickedWaypoint.Index;
+    return true;
+}
+
+bool ed::EditorContext::GetDoubleClickedLinkInfo(LinkId* outLinkId, ImVec2* outCanvasPos, int* outInsertIndex) const
+{
+    if (m_DoubleClickedLink == LinkId::Invalid)
+        return false;
+    if (outLinkId)      *outLinkId      = m_DoubleClickedLink;
+    if (outCanvasPos)   *outCanvasPos   = m_DoubleClickedLinkPos;
+    if (outInsertIndex) *outInsertIndex = m_DoubleClickedLinkInsertIndex;
+    return true;
+}
+
 void ed::EditorContext::ClearSelection()
 {
     for (auto& object : m_SelectedObjects)
         object->m_IsSelected = false;
 
     m_SelectedObjects.clear();
+    m_SelectedWaypoint = WaypointRef{};
 }
 
 void ed::EditorContext::SelectObject(Object* object)
 {
+    if (object && object->AsNode())
+        m_SelectedWaypoint = WaypointRef{};
     m_SelectedObjects.push_back(object);
     object->m_IsSelected = true;
 }
@@ -1485,6 +1674,12 @@ void ed::EditorContext::DeselectObject(Object* object)
     auto objectIt = std::find(m_SelectedObjects.begin(), m_SelectedObjects.end(), object);
     if (objectIt == m_SelectedObjects.end())
         return;
+
+    if (object)
+    {
+        if (auto* link = object->AsLink(); link && m_SelectedWaypoint.Link == link->m_ID)
+            m_SelectedWaypoint = WaypointRef{};
+    }
 
     object->m_IsSelected = false;
     m_SelectedObjects.erase(objectIt);
@@ -1663,6 +1858,10 @@ void ed::EditorContext::NotifyLinkDeleted(Link* link)
 {
     if (m_LastActiveLink == link)
         m_LastActiveLink = nullptr;
+    if (link && m_LastActiveWaypoint.Link == link->m_ID)
+        m_LastActiveWaypoint = WaypointRef{};
+    if (link && m_SelectedWaypoint.Link == link->m_ID)
+        m_SelectedWaypoint = WaypointRef{};
 }
 
 void ed::EditorContext::Suspend(SuspendFlags flags)
@@ -1834,6 +2033,46 @@ ed::Link* ed::EditorContext::FindLinkAt(const ImVec2& p)
             return link;
 
     return nullptr;
+}
+
+ed::WaypointRef ed::EditorContext::FindWaypointAt(const ImVec2& p) const
+{
+    const float viewScale = m_Canvas.ViewScale();
+    const float hitRadius = ImClamp(c_WaypointHitRadius / ImMax(0.35f, viewScale), c_WaypointHitRadius, 16.0f);
+    const float hitRadiusSq = hitRadius * hitRadius;
+
+    auto searchLinks = [&](bool onlySelected) -> WaypointRef
+    {
+        WaypointRef best;
+        float bestDistSq = hitRadiusSq;
+        for (const auto& wrapper : m_Links)
+        {
+            const Link* link = wrapper.m_Object;
+            if (!link || !link->m_IsLive || link->m_Waypoints.empty())
+                continue;
+            if (onlySelected && !link->m_IsSelected)
+                continue;
+            if (!onlySelected && link->m_IsSelected)
+                continue;
+
+            for (size_t i = 0; i < link->m_Waypoints.size(); ++i)
+            {
+                const ImVec2 wp(link->m_Waypoints[i].x, link->m_Waypoints[i].y);
+                const float dSq = ImLengthSqr(p - wp);
+                if (dSq <= bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    best = WaypointRef{ link->m_ID, static_cast<int>(i) };
+                }
+            }
+        }
+        return best;
+    };
+
+    WaypointRef hit = searchLinks(true);
+    if (hit.IsValid())
+        return hit;
+    return searchLinks(false);
 }
 
 ImU32 ed::EditorContext::GetColor(StyleColor colorIndex) const
@@ -2060,8 +2299,15 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
 
     // Links are just over background. So if anything else
     // is hovered we can skip them.
+    WaypointRef hotWaypoint;
     if (nullptr == hotObject)
-        hotObject = FindLinkAt(mousePos);
+    {
+        hotWaypoint = FindWaypointAt(mousePos);
+        if (hotWaypoint.IsValid())
+            hotObject = FindLink(hotWaypoint.Link);
+        else
+            hotObject = FindLinkAt(mousePos);
+    }
 
     ImGuiButtonFlags backgroundExtraFlags = ImGuiButtonFlags_None;
     if (m_Config.DragButtonIndex == 0 || m_Config.SelectButtonIndex == 0 || m_Config.NavigateButtonIndex == 0)
@@ -2102,33 +2348,83 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
     if (isMouseOffscreen)
         ImGui::PopClipRect();
 
-    // Process link input using background interactions.
+    // Process link & waypoint input using background interactions.
     auto hotLink = hotObject ? hotObject->AsLink() : nullptr;
+
+    WaypointRef activeWaypoint;
+    WaypointRef clickedWaypoint;
+    WaypointRef doubleClickedWaypoint;
+    ImVec2 doubleClickedLinkPos(0, 0);
+    int doubleClickedLinkInsertIndex = -1;
+
+    // Track active waypoint before falling back to active link.
+    if (!isDragging && isBackgroundActive && hotWaypoint.IsValid() && !m_LastActiveWaypoint.IsValid())
+        m_LastActiveWaypoint = hotWaypoint;
+    if (isBackgroundActive && m_LastActiveWaypoint.IsValid())
+    {
+        if (auto* activeWpLink = FindLink(m_LastActiveWaypoint.Link);
+            activeWpLink && activeWpLink->m_IsLive &&
+            m_LastActiveWaypoint.Index >= 0 &&
+            static_cast<size_t>(m_LastActiveWaypoint.Index) < activeWpLink->m_Waypoints.size())
+        {
+            activeWaypoint     = m_LastActiveWaypoint;
+            activeObject       = activeWpLink;
+            isBackgroundActive = false;
+        }
+        else
+        {
+            m_LastActiveWaypoint = WaypointRef{};
+        }
+    }
+    else if (!isBackgroundActive && m_LastActiveWaypoint.IsValid())
+    {
+        m_LastActiveWaypoint = WaypointRef{};
+    }
 
     // ImGui take care of tracking active items. With link
     // we must do this ourself.
-    if (!isDragging && isBackgroundActive && hotLink && !m_LastActiveLink)
-        m_LastActiveLink = hotLink;
-    if (isBackgroundActive && m_LastActiveLink)
+    if (!activeWaypoint.IsValid())
     {
-        activeObject       = m_LastActiveLink;
-        isBackgroundActive = false;
+        if (!isDragging && isBackgroundActive && hotLink && !m_LastActiveLink)
+            m_LastActiveLink = hotLink;
+        if (isBackgroundActive && m_LastActiveLink)
+        {
+            activeObject       = m_LastActiveLink;
+            isBackgroundActive = false;
+        }
+        else if (!isBackgroundActive && m_LastActiveLink)
+            m_LastActiveLink = nullptr;
     }
-    else if (!isBackgroundActive && m_LastActiveLink)
-        m_LastActiveLink = nullptr;
 
-    // Steal click from backgrounds if link is hovered.
-    if (!isDragging && backgroundClickButonIndex >= 0 && hotLink)
+    // Steal click from background if waypoint or link is hovered.
+    if (!isDragging && backgroundClickButonIndex >= 0 && hotWaypoint.IsValid())
+    {
+        clickedWaypoint           = hotWaypoint;
+        clickedObject             = hotLink;
+        backgroundClickButonIndex = -1;
+    }
+    else if (!isDragging && backgroundClickButonIndex >= 0 && hotLink)
     {
         clickedObject             = hotLink;
         backgroundClickButonIndex = -1;
     }
 
-    // Steal double-click from backgrounds if link is hovered.
-    if (!isDragging && backgroundDoubleClickButtonIndex >= 0 && hotLink)
+    // Steal double-click from background if waypoint or link is hovered (DragButtonIndex only).
+    if (!isDragging && backgroundDoubleClickButtonIndex >= 0 &&
+        ImGui::IsMouseDoubleClicked(m_Config.DragButtonIndex))
     {
-        doubleClickedObject              = hotLink;
-        backgroundDoubleClickButtonIndex = -1;
+        if (hotWaypoint.IsValid())
+        {
+            doubleClickedWaypoint            = hotWaypoint;
+            backgroundDoubleClickButtonIndex = -1;
+        }
+        else if (hotLink)
+        {
+            doubleClickedObject              = hotLink;
+            doubleClickedLinkPos             = mousePos;
+            doubleClickedLinkInsertIndex     = hotLink->FindInsertIndex(mousePos);
+            backgroundDoubleClickButtonIndex = -1;
+        }
     }
 
     if (activeId)
@@ -2151,7 +2447,9 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
 # endif
 
     return Control(hotObject, activeObject, clickedObject, doubleClickedObject,
-        isBackgroundHot, isBackgroundActive, backgroundClickButonIndex, backgroundDoubleClickButtonIndex);
+        isBackgroundHot, isBackgroundActive, backgroundClickButonIndex, backgroundDoubleClickButtonIndex,
+        hotWaypoint, activeWaypoint, clickedWaypoint, doubleClickedWaypoint,
+        doubleClickedLinkPos, doubleClickedLinkInsertIndex);
 }
 
 void ed::EditorContext::ShowMetrics(const Control& control)
@@ -2377,6 +2675,7 @@ ed::FlowAnimation::FlowAnimation(FlowAnimationController* controller):
     Controller(controller),
     m_Link(nullptr),
     m_Offset(0.0f),
+    m_LastGeometryVersion(0),
     m_PathLength(0.0f)
 {
 }
@@ -2441,7 +2740,9 @@ bool ed::FlowAnimation::IsLinkValid() const
 
 bool ed::FlowAnimation::IsPathValid() const
 {
-    return m_Path.size() > 1 && m_PathLength > 0.0f && m_Link->m_Start == m_LastStart && m_Link->m_End == m_LastEnd;
+    return m_Path.size() > 1 && m_PathLength > 0.0f &&
+           m_LastGeometryVersion == m_Link->m_GeometryVersion &&
+           m_Link->m_Start == m_LastStart && m_Link->m_End == m_LastEnd;
 }
 
 void ed::FlowAnimation::UpdatePath()
@@ -2452,27 +2753,32 @@ void ed::FlowAnimation::UpdatePath()
         return;
     }
 
-    const auto curve  = m_Link->GetCurve();
+    m_LastStart           = m_Link->m_Start;
+    m_LastEnd             = m_Link->m_End;
+    m_LastGeometryVersion = m_Link->m_GeometryVersion;
 
-    m_LastStart  = m_Link->m_Start;
-    m_LastEnd    = m_Link->m_End;
-    m_PathLength = ImCubicBezierLength(curve.P0, curve.P1, curve.P2, curve.P3);
-
-    auto collectPointsCallback = [this](ImCubicBezierFixedStepSample& result)
-    {
-        m_Path.push_back(CurvePoint{ result.Length, result.Point });
-    };
-
-    const auto step = ImMax(m_MarkerDistance * 0.5f, 15.0f);
-
+    const auto& poly = m_Link->m_Path.polyline;
+    const auto& cum  = m_Link->m_Path.cumulativeLengths;
     m_Path.resize(0);
-    ImCubicBezierFixedStep(collectPointsCallback, curve, step, false, 0.5f, 0.001f);
+    if (poly.size() < 2 || poly.size() != cum.size() || m_Link->m_Path.totalLength <= 0.0f)
+    {
+        m_PathLength = 0.0f;
+        return;
+    }
+
+    m_PathLength = m_Link->m_Path.totalLength;
+    m_Path.reserve(poly.size());
+    for (size_t i = 0; i < poly.size(); ++i)
+    {
+        m_Path.push_back(CurvePoint{ cum[i], ImVec2(poly[i].x, poly[i].y) });
+    }
 }
 
 void ed::FlowAnimation::ClearPath()
 {
     vector<CurvePoint>().swap(m_Path);
     m_PathLength = 0.0f;
+    m_LastGeometryVersion = 0;
 }
 
 ImVec2 ed::FlowAnimation::SamplePath(float distance) const
@@ -3012,7 +3318,14 @@ ed::DragAction::DragAction(EditorContext* editor):
     m_IsActive(false),
     m_Clear(false),
     m_DraggedObject(nullptr),
-    m_FrameDragFinished(false)
+    m_FrameDragFinished(false),
+    m_IsDraggingWaypoint(false),
+    m_DraggedWaypoint(),
+    m_WaypointDragStart(0, 0),
+    m_WaypointDragCurrent(0, 0),
+    m_HasFrameDraggedWaypoint(false),
+    m_FrameWaypointDragFinished(false),
+    m_FrameDraggedWaypoint()
 {
 }
 
@@ -3020,6 +3333,9 @@ void ed::DragAction::ClearFrameDragState()
 {
     m_FrameDraggedNodes.clear();
     m_FrameDragFinished = false;
+    m_HasFrameDraggedWaypoint = false;
+    m_FrameWaypointDragFinished = false;
+    m_FrameDraggedWaypoint = DraggedWaypoint{};
 }
 
 void ed::DragAction::Reset()
@@ -3030,6 +3346,13 @@ void ed::DragAction::Reset()
     m_Objects.clear();
     m_FrameDraggedNodes.clear();
     m_FrameDragFinished = false;
+    m_IsDraggingWaypoint = false;
+    m_DraggedWaypoint = WaypointRef{};
+    m_WaypointDragStart = ImVec2(0, 0);
+    m_WaypointDragCurrent = ImVec2(0, 0);
+    m_HasFrameDraggedWaypoint = false;
+    m_FrameWaypointDragFinished = false;
+    m_FrameDraggedWaypoint = DraggedWaypoint{};
 }
 
 int ed::DragAction::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished) const
@@ -3048,6 +3371,19 @@ int ed::DragAction::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool*
     return count;
 }
 
+bool ed::DragAction::QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished) const
+{
+    if (outFinished)
+        *outFinished = m_FrameWaypointDragFinished;
+
+    if (!m_HasFrameDraggedWaypoint)
+        return false;
+
+    if (outWaypoint)
+        *outWaypoint = m_FrameDraggedWaypoint;
+    return true;
+}
+
 ed::EditorAction::AcceptResult ed::DragAction::Accept(const Control& control)
 {
     IM_ASSERT(!m_IsActive);
@@ -3055,11 +3391,36 @@ ed::EditorAction::AcceptResult ed::DragAction::Accept(const Control& control)
     if (m_IsActive)
         return False;
 
+    if (Editor->CanAcceptUserInput() && control.ActiveWaypoint.IsValid() &&
+        ImGui::IsMouseDragging(Editor->GetConfig().DragButtonIndex, 1))
+    {
+        auto* link = Editor->FindLink(control.ActiveWaypoint.Link);
+        if (link && link->m_IsLive &&
+            control.ActiveWaypoint.Index >= 0 &&
+            static_cast<size_t>(control.ActiveWaypoint.Index) < link->m_Waypoints.size())
+        {
+            m_IsDraggingWaypoint  = true;
+            m_DraggedWaypoint     = control.ActiveWaypoint;
+            m_DraggedObject       = link;
+            const Vec2& startWp   = link->m_Waypoints[static_cast<size_t>(control.ActiveWaypoint.Index)];
+            m_WaypointDragStart   = ImVec2(startWp.x, startWp.y);
+            m_WaypointDragCurrent = m_WaypointDragStart;
+            m_Objects.resize(0);
+            if (!Editor->IsSelected(link))
+                Editor->SetSelectedObject(link);
+            Editor->SelectWaypoint(link->m_ID, control.ActiveWaypoint.Index);
+            m_IsActive = true;
+            return True;
+        }
+    }
+
     if (Editor->CanAcceptUserInput() && control.ActiveObject && ImGui::IsMouseDragging(Editor->GetConfig().DragButtonIndex, 1))
     {
         if (!control.ActiveObject->AcceptDrag())
             return False;
 
+        m_IsDraggingWaypoint = false;
+        m_DraggedWaypoint = WaypointRef{};
         m_DraggedObject = control.ActiveObject;
 
         m_Objects.resize(0);
@@ -3089,6 +3450,58 @@ bool ed::DragAction::Process(const Control& control)
 
     if (!m_IsActive)
         return false;
+
+    if (m_IsDraggingWaypoint)
+    {
+        if (control.ActiveWaypoint == m_DraggedWaypoint)
+        {
+            auto dragOffset = Editor->GetMouseDragDelta(Editor->GetConfig().DragButtonIndex, 0.0f);
+            ImVec2 targetPos = m_WaypointDragStart + dragOffset;
+            if (!ImGui::GetIO().KeyAlt)
+                targetPos = Editor->AlignPointToGrid(targetPos);
+
+            m_WaypointDragCurrent = targetPos;
+            if (auto* link = Editor->FindLink(m_DraggedWaypoint.Link);
+                link && link->m_IsLive &&
+                m_DraggedWaypoint.Index >= 0 &&
+                static_cast<size_t>(m_DraggedWaypoint.Index) < link->m_Waypoints.size())
+            {
+                link->m_Waypoints[static_cast<size_t>(m_DraggedWaypoint.Index)] = Vec2{targetPos.x, targetPos.y};
+                link->UpdateEndpoints();
+                link->UpdateGeometry(true);
+                link->UpdateLabelGeometry();
+            }
+
+            m_HasFrameDraggedWaypoint   = true;
+            m_FrameWaypointDragFinished = false;
+            m_FrameDraggedWaypoint      = DraggedWaypoint{
+                m_DraggedWaypoint.Link,
+                m_DraggedWaypoint.Index,
+                m_WaypointDragStart,
+                m_WaypointDragCurrent
+            };
+        }
+        else
+        {
+            m_HasFrameDraggedWaypoint   = true;
+            m_FrameWaypointDragFinished = true;
+            m_FrameDraggedWaypoint      = DraggedWaypoint{
+                m_DraggedWaypoint.Link,
+                m_DraggedWaypoint.Index,
+                m_WaypointDragStart,
+                m_WaypointDragCurrent
+            };
+
+            m_IsDraggingWaypoint = false;
+            m_DraggedWaypoint    = WaypointRef{};
+            m_DraggedObject      = nullptr;
+            m_Clear              = true;
+            m_IsActive           = false;
+            return true;
+        }
+
+        return m_IsActive;
+    }
 
     if (control.ActiveObject == m_DraggedObject)
     {
@@ -3222,6 +3635,7 @@ ed::EditorAction::AcceptResult ed::SelectAction::Accept(const Control& control)
         m_IsActive = true;
         m_StartPoint = ImGui_GetMouseClickPos(Editor->GetConfig().SelectButtonIndex);
         m_EndPoint   = m_StartPoint;
+        Editor->ClearSelectedWaypoint();
 
         // Links and nodes cannot be selected together
         if ((m_SelectLinkMode && Editor->IsAnyNodeSelected()) ||
@@ -3237,12 +3651,27 @@ ed::EditorAction::AcceptResult ed::SelectAction::Accept(const Control& control)
     {
         Editor->ClearSelection();
     }
+    else if (control.ClickedWaypoint.IsValid())
+    {
+        if (auto* link = Editor->FindLink(control.ClickedWaypoint.Link))
+        {
+            if (Editor->IsAnyNodeSelected())
+                Editor->ClearSelection();
+
+            if (!Editor->IsSelected(link))
+                Editor->SetSelectedObject(link);
+
+            Editor->SelectWaypoint(control.ClickedWaypoint.Link, control.ClickedWaypoint.Index);
+        }
+    }
     else
     {
         Object* clickedObject = control.ClickedNode ? static_cast<Object*>(control.ClickedNode) : static_cast<Object*>(control.ClickedLink);
 
         if (clickedObject)
         {
+            Editor->ClearSelectedWaypoint();
+
             // Links and nodes cannot be selected together
             if ((clickedObject->AsLink() && Editor->IsAnyNodeSelected()) ||
                 (clickedObject->AsNode() && Editor->IsAnyLinkSelected()))
@@ -3364,7 +3793,11 @@ ed::ContextMenuAction::ContextMenuAction(EditorContext* editor):
     EditorAction(editor),
     m_CandidateMenu(Menu::None),
     m_CurrentMenu(Menu::None),
-    m_ContextId()
+    m_ContextId(),
+    m_CandidateWaypoint(),
+    m_CurrentWaypoint(),
+    m_LinkClickPos(0, 0),
+    m_LinkInsertIndex(-1)
 {
 }
 
@@ -3379,8 +3812,15 @@ ed::EditorAction::AcceptResult ed::ContextMenuAction::Accept(const Control& cont
     {
         Menu candidateMenu = ContextMenuAction::None;
         ObjectId contextId;
+        WaypointRef candidateWaypoint;
 
-        if (auto hotObejct = control.HotObject)
+        if (control.HotWaypoint.IsValid())
+        {
+            candidateMenu     = Waypoint;
+            contextId         = control.HotWaypoint.Link;
+            candidateWaypoint = control.HotWaypoint;
+        }
+        else if (auto hotObejct = control.HotObject)
         {
             if (hotObejct->AsNode())
                 candidateMenu = Node;
@@ -3397,21 +3837,40 @@ ed::EditorAction::AcceptResult ed::ContextMenuAction::Accept(const Control& cont
 
         if (isPressed)
         {
-            m_CandidateMenu = candidateMenu;
-            m_ContextId     = contextId;
+            m_CandidateMenu     = candidateMenu;
+            m_ContextId         = contextId;
+            m_CandidateWaypoint = candidateWaypoint;
             return Possible;
         }
-        else if (isReleased && m_CandidateMenu == candidateMenu && m_ContextId == contextId)
+        else if (isReleased && m_CandidateMenu == candidateMenu && m_ContextId == contextId &&
+                 m_CandidateWaypoint == candidateWaypoint)
         {
-            m_CurrentMenu   = m_CandidateMenu;
-            m_CandidateMenu = ContextMenuAction::None;
+            m_CurrentMenu       = m_CandidateMenu;
+            m_CurrentWaypoint   = m_CandidateWaypoint;
+            m_CandidateMenu     = ContextMenuAction::None;
+            m_CandidateWaypoint = WaypointRef{};
+
+            if (m_CurrentMenu == Link && control.HotLink)
+            {
+                m_LinkClickPos    = ImGui::GetMousePos();
+                m_LinkInsertIndex = control.HotLink->FindInsertIndex(m_LinkClickPos);
+            }
+            else
+            {
+                m_LinkClickPos    = ImVec2(0, 0);
+                m_LinkInsertIndex = -1;
+            }
             return True;
         }
         else
         {
-            m_CandidateMenu = None;
-            m_CurrentMenu   = None;
-            m_ContextId     = ObjectId();
+            m_CandidateMenu     = None;
+            m_CurrentMenu       = None;
+            m_ContextId         = ObjectId();
+            m_CandidateWaypoint = WaypointRef{};
+            m_CurrentWaypoint   = WaypointRef{};
+            m_LinkClickPos      = ImVec2(0, 0);
+            m_LinkInsertIndex   = -1;
             return False;
         }
     }
@@ -3423,17 +3882,25 @@ bool ed::ContextMenuAction::Process(const Control& control)
 {
     IM_UNUSED(control);
 
-    m_CandidateMenu = None;
-    m_CurrentMenu   = None;
-    m_ContextId     = ObjectId();
+    m_CandidateMenu     = None;
+    m_CurrentMenu       = None;
+    m_ContextId         = ObjectId();
+    m_CandidateWaypoint = WaypointRef{};
+    m_CurrentWaypoint   = WaypointRef{};
+    m_LinkClickPos      = ImVec2(0, 0);
+    m_LinkInsertIndex   = -1;
     return false;
 }
 
 void ed::ContextMenuAction::Reject()
 {
-    m_CandidateMenu = None;
-    m_CurrentMenu   = None;
-    m_ContextId     = ObjectId();
+    m_CandidateMenu     = None;
+    m_CurrentMenu       = None;
+    m_ContextId         = ObjectId();
+    m_CandidateWaypoint = WaypointRef{};
+    m_CurrentWaypoint   = WaypointRef{};
+    m_LinkClickPos      = ImVec2(0, 0);
+    m_LinkInsertIndex   = -1;
 }
 
 void ed::ContextMenuAction::ShowMetrics()
@@ -3449,6 +3916,7 @@ void ed::ContextMenuAction::ShowMetrics()
             case Node:        return "Node";
             case Pin:         return "Pin";
             case Link:        return "Link";
+            case Waypoint:    return "Waypoint";
             case Background:  return "Background";
         }
     };
@@ -3478,12 +3946,25 @@ bool ed::ContextMenuAction::ShowPinContextMenu(PinId* pinId)
     return true;
 }
 
-bool ed::ContextMenuAction::ShowLinkContextMenu(LinkId* linkId)
+bool ed::ContextMenuAction::ShowLinkContextMenu(LinkId* linkId, ImVec2* outCanvasPos, int* outInsertIndex)
 {
     if (m_CurrentMenu != Link)
         return false;
 
     *linkId = m_ContextId.AsLinkId();
+    if (outCanvasPos)   *outCanvasPos   = m_LinkClickPos;
+    if (outInsertIndex) *outInsertIndex = m_LinkInsertIndex;
+    Editor->SetUserContext();
+    return true;
+}
+
+bool ed::ContextMenuAction::ShowWaypointContextMenu(LinkId* linkId, int* waypointIndex)
+{
+    if (m_CurrentMenu != Waypoint || !m_CurrentWaypoint.IsValid())
+        return false;
+
+    if (linkId)        *linkId        = m_CurrentWaypoint.Link;
+    if (waypointIndex) *waypointIndex = m_CurrentWaypoint.Index;
     Editor->SetUserContext();
     return true;
 }
@@ -3589,6 +4070,7 @@ bool ed::CreateItemAction::Process(const Control& control)
         drawList->ChannelsSetCurrent(c_LinkChannel_NewLink);
 
         candidate.UpdateEndpoints();
+        candidate.UpdateGeometry(true);
         candidate.Draw(drawList, m_LinkColor, m_LinkThickness);
     }
     else if (m_CurrentStage == Possible || !control.ActivePin)
@@ -3878,6 +4360,11 @@ ed::EditorAction::AcceptResult ed::DeleteItemsAction::Accept(const Control& cont
     auto& io = ImGui::GetIO();
     if (Editor->CanAcceptUserInput() && ImGui::IsKeyPressed(ImGuiKey_Delete) && Editor->AreShortcutsEnabled())
     {
+        if (Editor->HasValidSelectedWaypoint())
+        {
+            Editor->RequestDeleteWaypoint(Editor->GetSelectedWaypointRef());
+            return False;
+        }
         auto& selection = Editor->GetSelectedObjects();
         if (!selection.empty())
         {
@@ -3886,7 +4373,7 @@ ed::EditorAction::AcceptResult ed::DeleteItemsAction::Accept(const Control& cont
             return True;
         }
     }
-    else if (control.ClickedLink && io.KeyAlt)
+    else if (control.ClickedLink && !control.ClickedWaypoint.IsValid() && io.KeyAlt)
     {
         m_CandidateObjects.clear();
         m_CandidateObjects.push_back(control.ClickedLink);
@@ -4457,6 +4944,15 @@ const char* ed::Style::GetColorName(StyleColor colorIndex) const
         case StyleColor_PinRectBorder: return "PinRectBorder";
         case StyleColor_Flow: return "Flow";
         case StyleColor_FlowMarker: return "FlowMarker";
+        case StyleColor_LinkLabelBg: return "LinkLabelBg";
+        case StyleColor_LinkLabelBorder: return "LinkLabelBorder";
+        case StyleColor_LinkLabelText: return "LinkLabelText";
+        case StyleColor_LinkLabelHoverBg: return "LinkLabelHoverBg";
+        case StyleColor_LinkLabelHoverBorder: return "LinkLabelHoverBorder";
+        case StyleColor_WaypointHandle: return "WaypointHandle";
+        case StyleColor_WaypointHandleBorder: return "WaypointHandleBorder";
+        case StyleColor_WaypointHandleHover: return "WaypointHandleHover";
+        case StyleColor_WaypointHandleSelected: return "WaypointHandleSelected";
         case StyleColor_Count: break;
     }
 
@@ -4544,6 +5040,10 @@ void ed::ContextMenuAction::Reset()
     m_CandidateMenu = None;
     m_CurrentMenu = None;
     m_ContextId = ObjectId::Invalid;
+    m_CandidateWaypoint = WaypointRef{};
+    m_CurrentWaypoint = WaypointRef{};
+    m_LinkClickPos = ImVec2(0, 0);
+    m_LinkInsertIndex = -1;
 }
 
 void ed::CreateItemAction::Reset()

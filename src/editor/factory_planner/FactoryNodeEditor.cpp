@@ -467,7 +467,7 @@ FactoryNodeEditor::FactoryNodeEditor(const GameData& game_data, const std::files
 
 FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, const std::filesystem::path &projectFilePath, std::string title)
     : m_editorName(std::move(title)), m_projectFilePath(projectFilePath), m_selectedPortId(static_cast<uint64_t>(-1)), m_contextNodeId(0), m_contextPinId(0),
-      m_contextLinkId(0), m_undoRedoManager(SettingsManager::instance().getSettings().maxUndoHistory) {
+      m_contextLinkId(0), m_contextWaypointLinkId(0), m_undoRedoManager(SettingsManager::instance().getSettings().maxUndoHistory) {
     try {
         VLOG(1) << "Initializing FactoryNodeEditor for project: " << projectFilePath;
         m_graph = std::make_unique<FactoryGraph>(std::move(game_data));
@@ -480,6 +480,7 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
         cfg.DisableInternalFitView = true;
         cfg.ShowGrid = SettingsManager::instance().getSettings().showGrid;
         cfg.NavigateButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
+        cfg.LinkStyle = SettingsManager::instance().getSettings().linkStyle;
         m_context = ed::CreateEditor(&cfg);
         ed::SetCurrentEditor(m_context);
 
@@ -892,23 +893,68 @@ void FactoryNodeEditor::draw() {
             draggedCount = ed::QueryDraggedNodes(dragged.data(), draggedCount, &dragFinished);
             dragged.resize(static_cast<size_t>(std::max(0, draggedCount)));
 
+            std::unordered_map<uint64_t, Vec2> draggedNodeDeltas;
+            draggedNodeDeltas.reserve(dragged.size());
+
             bool anyPosChanged = false;
             for (const auto& dn : dragged) {
                 const uint64_t nid = IdUtils::fromNodeId(dn.Id);
                 if (Node* n = m_graph->getNode(nid)) {
+                    const Vec2 startPos{dn.StartPosition.x, dn.StartPosition.y};
                     const Vec2 newPos{dn.CurrentPosition.x, dn.CurrentPosition.y};
-                    if (newPos.isFinite() && n->position != newPos) {
-                        n->position = newPos;
-                        anyPosChanged = true;
+                    if (startPos.isFinite() && newPos.isFinite()) {
+                        draggedNodeDeltas[nid] = newPos - startPos;
+                        if (n->position != newPos) {
+                            n->position = newPos;
+                            anyPosChanged = true;
+                        }
                     }
                 }
             }
+
+            // Capture initial waypoints on first frame of a node drag for live co-translation
+            if (!m_nodeDragTrackingActive) {
+                m_dragInitialWaypoints.clear();
+                for (const auto& conn : m_graph->getConnections()) {
+                    if (conn.waypoints.empty()) continue;
+                    const Port* fp = m_graph->getPort(conn.from_port);
+                    const Port* tp = m_graph->getPort(conn.to_port);
+                    if (fp && tp &&
+                        draggedNodeDeltas.contains(fp->node_id) &&
+                        draggedNodeDeltas.contains(tp->node_id)) {
+                        m_dragInitialWaypoints.emplace(conn.id, conn.waypoints);
+                    }
+                }
+                m_nodeDragTrackingActive = true;
+            }
+
+            // Live co-translation of waypoints whose both endpoint nodes are dragged together
+            for (const auto& [connId, initialWps] : m_dragInitialWaypoints) {
+                const Connection* conn = m_graph->getConnection(connId);
+                if (!conn) continue;
+                const Port* fp = m_graph->getPort(conn->from_port);
+                const Port* tp = m_graph->getPort(conn->to_port);
+                if (!fp || !tp) continue;
+                auto fIt = draggedNodeDeltas.find(fp->node_id);
+                auto tIt = draggedNodeDeltas.find(tp->node_id);
+                if (fIt == draggedNodeDeltas.end() || tIt == draggedNodeDeltas.end()) continue;
+                const Vec2 delta = (fIt->second + tIt->second) * 0.5f;
+                if (!delta.isFinite()) continue;
+                std::vector<Vec2> shifted;
+                shifted.reserve(initialWps.size());
+                for (const Vec2& wp : initialWps) {
+                    shifted.push_back(wp + delta);
+                }
+                m_graph->setConnectionWaypoints(connId, std::move(shifted));
+            }
+
             if (anyPosChanged) {
                 m_quadtreeNeedsRebuild = true;
+                m_staggerDirty = true;
             }
 
             if (dragFinished) {
-                std::vector<std::unique_ptr<MoveNodeCommand>> moves;
+                std::vector<NodeMoveSpec> moves;
                 moves.reserve(dragged.size());
                 for (const auto& dn : dragged) {
                     const uint64_t nid = IdUtils::fromNodeId(dn.Id);
@@ -916,17 +962,110 @@ void FactoryNodeEditor::draw() {
                     const Vec2 startPos{dn.StartPosition.x, dn.StartPosition.y};
                     const Vec2 finalPos{dn.CurrentPosition.x, dn.CurrentPosition.y};
                     if (startPos.isFinite() && finalPos.isFinite() && startPos != finalPos) {
-                        moves.push_back(std::make_unique<MoveNodeCommand>(nid, startPos, finalPos));
+                        moves.push_back(NodeMoveSpec{nid, startPos, finalPos});
                     }
                 }
-                if (moves.size() == 1) {
-                    executeCommand(std::move(moves[0]));
-                } else if (moves.size() > 1) {
-                    auto cmd = std::make_unique<CompositeCommand>("Move Nodes Command", CommandFlags{false, true});
-                    for (auto& m : moves) {
-                        cmd->addCommand(std::move(m));
-                    }
+                if (auto cmd = buildMoveNodesWithWaypointsCommand(*m_graph, moves, &m_dragInitialWaypoints)) {
                     executeCommand(std::move(cmd));
+                }
+                m_dragInitialWaypoints.clear();
+                m_nodeDragTrackingActive = false;
+                m_staggerDirty = true;
+            }
+        } else if (m_nodeDragTrackingActive) {
+            for (const auto& [connId, initialWps] : m_dragInitialWaypoints) {
+                m_graph->setConnectionWaypoints(connId, initialWps);
+            }
+            m_dragInitialWaypoints.clear();
+            m_nodeDragTrackingActive = false;
+        }
+    }
+
+    // Apply live & finished waypoint drags reported by DragAction
+    {
+        ed::DraggedWaypoint draggedWp;
+        bool wpDragFinished = false;
+        if (ed::QueryDraggedWaypoint(&draggedWp, &wpDragFinished) && draggedWp.Index >= 0) {
+            const uint64_t connId = IdUtils::fromLinkId(draggedWp.Link);
+            const size_t wpIdx = static_cast<size_t>(draggedWp.Index);
+            const Vec2 startPos{draggedWp.StartPosition.x, draggedWp.StartPosition.y};
+            const Vec2 curPos{draggedWp.CurrentPosition.x, draggedWp.CurrentPosition.y};
+            if (curPos.isFinite()) {
+                m_graph->moveConnectionWaypoint(connId, wpIdx, curPos);
+                if (wpDragFinished && startPos.isFinite() && startPos != curPos) {
+                    executeCommand(std::make_unique<MoveWaypointCommand>(connId, wpIdx, startPos, curPos));
+                }
+            }
+        }
+    }
+
+    // Handle Delete key on a selected waypoint handle
+    {
+        ed::LinkId deletedWpLink = ed::LinkId::Invalid;
+        int deletedWpIdx = -1;
+        if (ed::QueryDeletedWaypoint(&deletedWpLink, &deletedWpIdx) && deletedWpIdx >= 0) {
+            const uint64_t connId = IdUtils::fromLinkId(deletedWpLink);
+            if (const Connection* conn = m_graph->getConnection(connId)) {
+                const size_t idx = static_cast<size_t>(deletedWpIdx);
+                if (idx < conn->waypoints.size()) {
+                    executeCommand(std::make_unique<RemoveWaypointCommand>(connId, idx, conn->waypoints[idx]));
+                }
+            }
+        }
+    }
+
+    // Handle double-click on waypoint (delete) or link segment (insert waypoint)
+    if (m_isFocused && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+        ed::LinkId dblWpLink = ed::LinkId::Invalid;
+        int dblWpIdx = -1;
+        if (ed::GetDoubleClickedWaypoint(&dblWpLink, &dblWpIdx) && dblWpIdx >= 0) {
+            const uint64_t connId = IdUtils::fromLinkId(dblWpLink);
+            if (const Connection* conn = m_graph->getConnection(connId)) {
+                const size_t idx = static_cast<size_t>(dblWpIdx);
+                if (idx < conn->waypoints.size()) {
+                    executeCommand(std::make_unique<RemoveWaypointCommand>(connId, idx, conn->waypoints[idx]));
+                    ed::ClearSelectedWaypoint();
+                }
+            }
+        } else {
+            ed::LinkId dblLink = ed::LinkId::Invalid;
+            ImVec2 dblPos(0.0f, 0.0f);
+            int insertIdx = -1;
+            if (ed::GetDoubleClickedLinkInfo(&dblLink, &dblPos, &insertIdx)) {
+                const uint64_t connId = IdUtils::fromLinkId(dblLink);
+                if (const Connection* conn = m_graph->getConnection(connId)) {
+                    const Vec2 wpPos{dblPos.x, dblPos.y};
+                    if (wpPos.isFinite()) {
+                        const size_t clampedIdx = (insertIdx >= 0)
+                            ? std::min(static_cast<size_t>(insertIdx), conn->waypoints.size())
+                            : conn->waypoints.size();
+                        executeCommand(std::make_unique<AddWaypointCommand>(connId, clampedIdx, wpPos));
+                        m_pendingSelectWaypoint = std::make_pair(connId, static_cast<int>(clampedIdx));
+                    }
+                }
+            }
+        }
+    }
+
+    // Show link hover tooltip (always visible on hover, even when zoomed out or wire is short)
+    if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+        ed::LinkId hoveredLink = ed::GetHoveredLink();
+        if (hoveredLink != ed::LinkId::Invalid) {
+            ed::LinkId hoveredWpLink = ed::LinkId::Invalid;
+            int hoveredWpIdx = -1;
+            const bool hoveringWp = ed::GetHoveredWaypoint(&hoveredWpLink, &hoveredWpIdx);
+            if (const Connection* conn = m_graph->getConnection(IdUtils::fromLinkId(hoveredLink))) {
+                const std::string tip = buildLinkTooltipText(*conn, hoveringWp);
+                if (!tip.empty()) {
+                    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+                    ImGui::PushStyleColor(ImGuiCol_PopupBg, pal.panelBg);
+                    ImGui::PushStyleColor(ImGuiCol_Text, pal.textPrimary);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, pal.popupRounding);
+                    ImGui::BeginTooltip();
+                    ImGui::TextUnformatted(tip.c_str());
+                    ImGui::EndTooltip();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor(2);
                 }
             }
         }
@@ -1421,6 +1560,17 @@ void FactoryNodeEditor::focusConnection(uint64_t connId) {
     };
     addNode(fromNode);
     addNode(toNode);
+    for (const Vec2& wp : conn->waypoints) {
+        if (wp.isFinite() && std::abs(wp.x) < kMaxCanvasCoord && std::abs(wp.y) < kMaxCanvasCoord) {
+            const ImVec2 p(wp.x, wp.y);
+            if (!hasBounds) {
+                bounds = ImRect(p, p);
+                hasBounds = true;
+            } else {
+                bounds.Add(p);
+            }
+        }
+    }
     if (hasBounds) {
         bounds.Expand(80.0f);
         m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
@@ -1547,6 +1697,7 @@ void FactoryNodeEditor::updateDebugInfo() {
 }
 
 void FactoryNodeEditor::rebuildQuadtree() {
+    m_staggerDirty = true;
     float maxAbsCoord = 0.0f;
 
     std::vector<NodeQuadtreeData> items;
@@ -1764,11 +1915,22 @@ void FactoryNodeEditor::drawNodes() {
     visibleNodeIds.reserve(visibleNodes.size());
     for (const auto &nd : visibleNodes) visibleNodeIds.insert(nd.nodeId);
 
-    // Keep dragged nodes visible so they don't disappear mid-drag
+    // Keep dragged nodes (and endpoints of an actively dragged waypoint link) visible mid-drag
     if (detailContext && detailContext->GetDragAction().m_IsActive) {
         for (auto* obj : detailContext->GetDragAction().m_Objects) {
             if (auto* draggedNode = obj ? obj->AsNode() : nullptr) {
                 visibleNodeIds.insert(IdUtils::fromNodeId(draggedNode->m_ID));
+            }
+        }
+        if (detailContext->GetDragAction().IsDraggingWaypoint()) {
+            const uint64_t draggedConnId = IdUtils::fromLinkId(detailContext->GetDragAction().m_DraggedWaypoint.Link);
+            if (const Connection* draggedConn = m_graph->getConnection(draggedConnId)) {
+                if (const Port* fp = m_graph->getPort(draggedConn->from_port)) {
+                    visibleNodeIds.insert(fp->node_id);
+                }
+                if (const Port* tp = m_graph->getPort(draggedConn->to_port)) {
+                    visibleNodeIds.insert(tp->node_id);
+                }
             }
         }
     }
@@ -1878,7 +2040,25 @@ void FactoryNodeEditor::drawNodes() {
         ImVec2 paddedBoxMin(canvasMin.x - wirePadding, canvasMin.y - wirePadding);
         ImVec2 paddedBoxMax(canvasMax.x + wirePadding, canvasMax.y + wirePadding);
 
-        if (segmentIntersectsAABB(centerA, centerB, paddedBoxMin, paddedBoxMax)) {
+        bool wireCrossesView = false;
+        if (conn.waypoints.empty()) {
+            wireCrossesView = segmentIntersectsAABB(centerA, centerB, paddedBoxMin, paddedBoxMax);
+        } else {
+            ImVec2 prevPt = centerA;
+            for (const Vec2& wp : conn.waypoints) {
+                if (!wp.isFinite()) continue;
+                ImVec2 curPt(wp.x, wp.y);
+                if (segmentIntersectsAABB(prevPt, curPt, paddedBoxMin, paddedBoxMax)) {
+                    wireCrossesView = true;
+                    break;
+                }
+                prevPt = curPt;
+            }
+            if (!wireCrossesView && segmentIntersectsAABB(prevPt, centerB, paddedBoxMin, paddedBoxMax)) {
+                wireCrossesView = true;
+            }
+        }
+        if (wireCrossesView) {
             nodesToRegister.insert(nodeAId);
             nodesToRegister.insert(nodeBId);
         }
@@ -2332,16 +2512,110 @@ void FactoryNodeEditor::drawNodes() {
     }
 }
 
-void FactoryNodeEditor::drawConnections() {
-    for (const auto &c: m_graph->getConnections()) {
-        ImVec4 color = SettingsManager::instance().getSettings().themeName == "Dark" ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(0.0f, 0.0f, 0.0f,  1.0f);
-        if (c.state == WireState::INVALID) {
-            color = ImVec4(0.95f, 0.25f, 0.25f, 1.0f);
-        } else if (c.state == WireState::INACTIVE) {
-            color.w = 0.45f;
-        }
-        ed::Link(IdUtils::toLinkId(c.id), IdUtils::toPinId(c.from_port), IdUtils::toPinId(c.to_port), color, 1.5f);
+void FactoryNodeEditor::ensureConnectionStaggerFresh() const {
+    const uint64_t topoGen = m_graph ? m_graph->getTopologyGen() : 0;
+    if (!m_staggerDirty && m_staggerCacheTopologyGen == topoGen) {
+        return;
     }
+
+    m_cachedConnectionStagger.clear();
+    if (!m_graph) {
+        m_staggerCacheTopologyGen = topoGen;
+        m_staggerDirty = false;
+        return;
+    }
+
+    const auto& conns = m_graph->getConnections();
+    if (conns.empty()) {
+        m_staggerCacheTopologyGen = topoGen;
+        m_staggerDirty = false;
+        return;
+    }
+
+    auto portOrderInNode = [&](const Node* node, uint64_t portId, bool isInput) -> size_t {
+        if (!node) return 0;
+        const auto& list = isInput ? node->input_ports : node->output_ports;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i] == portId) return i;
+        }
+        return 0;
+    };
+
+    std::vector<LinkTopologyEntry> entries;
+    entries.reserve(conns.size());
+    for (const auto& c : conns) {
+        const Port* fp = m_graph->getPort(c.from_port);
+        const Port* tp = m_graph->getPort(c.to_port);
+        const Node* fn = fp ? m_graph->getNode(fp->node_id) : nullptr;
+        const Node* tn = tp ? m_graph->getNode(tp->node_id) : nullptr;
+        LinkTopologyEntry e;
+        e.connectionId = c.id;
+        e.fromPortId = c.from_port;
+        e.toPortId = c.to_port;
+        e.fromNodeId = fn ? fn->id : 0;
+        e.toNodeId = tn ? tn->id : 0;
+        e.fromNodeY = fn ? fn->position.y : 0.0f;
+        e.toNodeY = tn ? tn->position.y : 0.0f;
+        e.fromPortOrder = portOrderInNode(fn, c.from_port, false);
+        e.toPortOrder = portOrderInNode(tn, c.to_port, true);
+        entries.push_back(e);
+    }
+
+    const std::vector<size_t> indices = wire_geom::computeLinkStaggerIndices(entries);
+    m_cachedConnectionStagger.reserve(conns.size());
+    for (size_t i = 0; i < conns.size(); ++i) {
+        m_cachedConnectionStagger[conns[i].id] = indices[i];
+    }
+
+    m_staggerCacheTopologyGen = topoGen;
+    m_staggerDirty = false;
+}
+
+void FactoryNodeEditor::drawConnections() {
+    ensureConnectionStaggerFresh();
+
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    auto& edStyle = ed::GetStyle();
+    edStyle.LinkLabelFont = FontRegistry::resolveMathFont();
+    edStyle.LinkLabelFontSize = std::max(10.0f, ImGui::GetFontSize() * 0.80f);
+
+    std::vector<ImVec2> wpBuf;
+    for (const auto& c : m_graph->getConnections()) {
+        ImVec4 color = pal.isDark ? ImVec4(0.85f, 0.85f, 0.88f, 0.92f) : ImVec4(0.18f, 0.20f, 0.24f, 0.92f);
+        float labelAlpha = 1.0f;
+        const ImVec4* labelBorderOverride = nullptr;
+        if (c.state == WireState::INVALID) {
+            color = pal.statusError;
+            labelBorderOverride = &pal.statusError;
+        } else if (c.state == WireState::INACTIVE) {
+            color.w = 0.40f;
+            labelAlpha = 0.45f;
+        }
+
+        wpBuf.clear();
+        if (!c.waypoints.empty()) {
+            wpBuf.reserve(c.waypoints.size());
+            for (const Vec2& wp : c.waypoints) {
+                wpBuf.emplace_back(wp.x, wp.y);
+            }
+        }
+
+        const ed::LinkId linkId = IdUtils::toLinkId(c.id);
+        if (ed::Link(linkId, IdUtils::toPinId(c.from_port), IdUtils::toPinId(c.to_port), color, 1.5f, wpBuf)) {
+            const std::string pillText = formatLinkPillText(c);
+            auto stIt = m_cachedConnectionStagger.find(c.id);
+            const int staggerIdx = (stIt != m_cachedConnectionStagger.end())
+                ? static_cast<int>(stIt->second)
+                : 0;
+            ed::SetLinkLabel(linkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride);
+            if (m_pendingSelectWaypoint.has_value() && m_pendingSelectWaypoint->first == c.id) {
+                ed::SelectLink(linkId, /*append=*/false);
+                ed::SelectWaypoint(linkId, m_pendingSelectWaypoint->second);
+                m_pendingSelectWaypoint.reset();
+            }
+        }
+    }
+    m_pendingSelectWaypoint.reset();
 }
 
 void FactoryNodeEditor::handleUserInteractions() {
@@ -2473,7 +2747,10 @@ void FactoryNodeEditor::handleContextMenus() {
             m_isContextMenuInitialized = false;
         }
     }
-    if (ed::ShowLinkContextMenu(&m_contextLinkId)) {
+    if (ed::ShowWaypointContextMenu(&m_contextWaypointLinkId, &m_contextWaypointIndex)) {
+        ImGui::OpenPopup("Waypoint Context Menu");
+    }
+    if (ed::ShowLinkContextMenu(&m_contextLinkId, &m_contextLinkCanvasPos, &m_contextLinkInsertIndex)) {
         ImGui::OpenPopup("Link Context Menu");
     }
     ed::Resume();
@@ -3021,6 +3298,28 @@ void FactoryNodeEditor::handlePopups() {
         m_pinMathSession.clear();
     }
 
+    if (ImGui::BeginPopup("Waypoint Context Menu")) {
+        auto connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextWaypointLinkId));
+        if (connection && m_contextWaypointIndex >= 0 &&
+            static_cast<size_t>(m_contextWaypointIndex) < connection->waypoints.size()) {
+            const size_t wpIdx = static_cast<size_t>(m_contextWaypointIndex);
+            ImGui::Text("Waypoint #%zu", wpIdx + 1);
+            ImGui::Separator();
+
+            if (ImGui::MenuItem("Delete Waypoint")) {
+                executeCommand(std::make_unique<RemoveWaypointCommand>(
+                    connection->id, wpIdx, connection->waypoints[wpIdx]));
+                ed::ClearSelectedWaypoint();
+            }
+            if (connection->waypoints.size() > 1 && ImGui::MenuItem("Clear All Waypoints")) {
+                executeCommand(std::make_unique<ClearWaypointsCommand>(
+                    connection->id, connection->waypoints));
+                ed::ClearSelectedWaypoint();
+            }
+        }
+        ImGui::EndPopup();
+    }
+
     if (ImGui::BeginPopup("Link Context Menu")) {
         auto connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextLinkId));
         if (connection) {
@@ -3036,7 +3335,27 @@ void FactoryNodeEditor::handlePopups() {
             ImGui::Separator();
 
             const std::string linkRateText = formatLinkRateText(*connection);
-            ImGui::TextUnformatted(linkRateText.c_str());
+            {
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                ImGui::TextUnformatted(linkRateText.c_str());
+            }
+
+            ImGui::Separator();
+
+            if (ImGui::MenuItem("Add Waypoint Here")) {
+                const Vec2 wpPos{m_contextLinkCanvasPos.x, m_contextLinkCanvasPos.y};
+                if (wpPos.isFinite()) {
+                    const size_t insertIdx = (m_contextLinkInsertIndex >= 0)
+                        ? std::min(static_cast<size_t>(m_contextLinkInsertIndex), connection->waypoints.size())
+                        : connection->waypoints.size();
+                    executeCommand(std::make_unique<AddWaypointCommand>(connection->id, insertIdx, wpPos));
+                    m_pendingSelectWaypoint = std::make_pair(connection->id, static_cast<int>(insertIdx));
+                }
+            }
+            if (!connection->waypoints.empty() && ImGui::MenuItem("Clear All Waypoints")) {
+                executeCommand(std::make_unique<ClearWaypointsCommand>(connection->id, connection->waypoints));
+                ed::ClearSelectedWaypoint();
+            }
 
             ImGui::Separator();
 
@@ -3054,6 +3373,7 @@ void FactoryNodeEditor::handlePopups() {
                 ImGui::Text("Link ID: %" PRIu64, connection->id);
                 ImGui::Text("From Port: %" PRIu64, connection->from_port);
                 ImGui::Text("To Port: %" PRIu64, connection->to_port);
+                ImGui::Text("Waypoints: %zu", connection->waypoints.size());
             }
         }
         ImGui::EndPopup();
@@ -5647,6 +5967,32 @@ std::string FactoryNodeEditor::formatPinRateText(const Port& port) const {
 
 std::string FactoryNodeEditor::formatLinkRateText(const Connection& connection) const {
     return "Current Rate: " + formatResourceValueWithUnit(*m_graph, connection.resource_key, connection.rate);
+}
+
+std::string FactoryNodeEditor::formatLinkPillText(const Connection& connection) const {
+    if (connection.state == WireState::INVALID) {
+        return "Mismatch";
+    }
+    return formatResourceValueWithUnit(*m_graph, connection.resource_key, connection.rate);
+}
+
+std::string FactoryNodeEditor::buildLinkTooltipText(const Connection& connection, bool hoveringWaypoint) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(connection.resource_key);
+    std::string tip = res ? res->name : connection.resource_key;
+    if (tip.empty()) {
+        tip = "Connection";
+    }
+    tip += "\nFlow: " + formatResourceValueWithUnit(*m_graph, connection.resource_key, connection.rate);
+    if (connection.state == WireState::INVALID) {
+        tip += "\nStatus: Invalid (resource mismatch)";
+    } else if (connection.state == WireState::INACTIVE) {
+        tip += "\nStatus: Inactive (endpoint muted or blocked)";
+    }
+    if (hoveringWaypoint) {
+        tip += "\nWaypoint: Drag to move · Double-click or Delete to remove";
+    }
+    return tip;
 }
 
 std::string FactoryNodeEditor::buildPinTooltipText(

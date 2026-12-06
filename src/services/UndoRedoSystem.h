@@ -379,6 +379,87 @@ public:
     }
 };
 
+class AddWaypointCommand : public Command {
+private:
+    uint64_t connId;
+    size_t insertIndex;
+    Vec2 position;
+public:
+    AddWaypointCommand(uint64_t connId, size_t insertIndex, const Vec2& position)
+        : connId(connId), insertIndex(insertIndex), position(position) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, false}; }
+    std::string getDescription() const override {
+        return "Add Waypoint on Link ID " + std::to_string(connId);
+    }
+};
+
+class MoveWaypointCommand : public Command {
+private:
+    uint64_t connId;
+    size_t index;
+    Vec2 oldPosition;
+    Vec2 newPosition;
+public:
+    MoveWaypointCommand(uint64_t connId, size_t index, const Vec2& oldPosition, const Vec2& newPosition)
+        : connId(connId), index(index), oldPosition(oldPosition), newPosition(newPosition) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, false}; }
+    std::string getDescription() const override {
+        return "Move Waypoint #" + std::to_string(index) + " on Link ID " + std::to_string(connId);
+    }
+};
+
+class RemoveWaypointCommand : public Command {
+private:
+    uint64_t connId;
+    size_t index;
+    Vec2 oldPosition;
+public:
+    RemoveWaypointCommand(uint64_t connId, size_t index, const Vec2& oldPosition)
+        : connId(connId), index(index), oldPosition(oldPosition) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, false}; }
+    std::string getDescription() const override {
+        return "Remove Waypoint #" + std::to_string(index) + " on Link ID " + std::to_string(connId);
+    }
+};
+
+class ClearWaypointsCommand : public Command {
+private:
+    uint64_t connId;
+    std::vector<Vec2> oldWaypoints;
+public:
+    ClearWaypointsCommand(uint64_t connId, std::vector<Vec2> oldWaypoints)
+        : connId(connId), oldWaypoints(std::move(oldWaypoints)) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, false}; }
+    std::string getDescription() const override {
+        return "Clear Waypoints on Link ID " + std::to_string(connId);
+    }
+};
+
+struct NodeMoveSpec {
+    uint64_t nodeId = 0;
+    Vec2 oldPosition{};
+    Vec2 newPosition{};
+};
+
+// Builds a MoveNodeCommand or CompositeCommand moving the specified nodes and
+// co-translating waypoints on every connection whose both endpoint nodes are moved.
+std::unique_ptr<Command> buildMoveNodesWithWaypointsCommand(
+    const FactoryGraph& graph,
+    const std::vector<NodeMoveSpec>& moves,
+    const std::unordered_map<uint64_t, std::vector<Vec2>>* initialWaypointsOverride = nullptr);
+
 class ChangeMachineCommand : public Command {
 private:
     uint64_t nodeId;

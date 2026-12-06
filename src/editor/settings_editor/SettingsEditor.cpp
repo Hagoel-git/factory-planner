@@ -263,6 +263,15 @@ void SettingsEditor::drawRightPanel() {
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Controls how much detail is displayed on node cards.");
 
+        const char* linkStyles[] = { "Bezier", "Straight", "Right-Angle" };
+        int linkStyleIdx = static_cast<int>(m_editSettings.linkStyle);
+        if (linkStyleIdx < 0 || linkStyleIdx >= IM_ARRAYSIZE(linkStyles)) linkStyleIdx = 0;
+        if (ImGui::Combo("Link Style", &linkStyleIdx, linkStyles, IM_ARRAYSIZE(linkStyles))) {
+            m_editSettings.linkStyle = static_cast<LinkStyle>(linkStyleIdx);
+            m_isDirty = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Routing style for wires between pins (Bezier, Straight, or Orthogonal Right-Angle).");
+
         if (ImGui::Checkbox("Show Resource Names in Node Editor", &m_editSettings.showResourceNames)) {
             m_isDirty = true;
         }

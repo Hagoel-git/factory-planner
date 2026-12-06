@@ -74,6 +74,16 @@ add_library(imgui STATIC ${IMGUI_SOURCES} ${IMGUI_BACKENDS})
 target_include_directories(imgui PUBLIC ${EXTERNAL_DIR}/imgui)
 target_link_libraries(imgui PUBLIC OpenGL::GL glfw)
 
+# ---- Headless graph_geometry static lib (ImGui-free Vec2/Rect & WireGeometry) ----
+set(GRAPH_GEOMETRY_SRC
+        src/core/graph/GraphMath.h
+        src/core/graph/WireGeometry.h
+        src/core/graph/WireGeometry.cpp
+)
+add_library(graph_geometry STATIC ${GRAPH_GEOMETRY_SRC})
+target_include_directories(graph_geometry PUBLIC ${CMAKE_SOURCE_DIR}/src)
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${GRAPH_GEOMETRY_SRC})
+
 # ---- ImGui Node Editor static lib ----
 file(GLOB NODE_EDITOR_SOURCES
         ${EXTERNAL_DIR}/imgui-node-editor/*.cpp
@@ -86,7 +96,7 @@ endif()
 
 add_library(imgui_node_editor STATIC ${NODE_EDITOR_SOURCES})
 target_include_directories(imgui_node_editor PUBLIC ${EXTERNAL_DIR}/imgui-node-editor)
-target_link_libraries(imgui_node_editor PUBLIC imgui)
+target_link_libraries(imgui_node_editor PUBLIC imgui graph_geometry)
 
 # ---- Headless core_gamedata static lib (no ImGui, GLFW, GL, NFD, or OR-Tools) ----
 set(CORE_GAMEDATA_SRC
@@ -211,7 +221,6 @@ set(FACTORY_PLANNER_LIB_SRC
         src/common/NumberFormat.h
 
         src/core/graph/Connection.h
-        src/core/graph/GraphMath.h
         src/core/graph/Port.h
         src/core/graph/Node.h
         src/core/graph/NodeLayout.h
@@ -294,6 +303,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${FACTORY_PLANNER_LIB_SRC})
 target_link_libraries(factory_planner_lib
         PUBLIC
         core_gamedata
+        graph_geometry
         imgui
         imgui_node_editor
         nfd

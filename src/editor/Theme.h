@@ -50,6 +50,15 @@ struct ThemePalette {
     ImVec4 selectionRectBorder;
     ImVec4 flowColor;
     ImVec4 flowMarkerColor;
+    ImVec4 linkLabelBg;
+    ImVec4 linkLabelBorder;
+    ImVec4 linkLabelText;
+    ImVec4 linkLabelHoverBg;
+    ImVec4 linkLabelHoverBorder;
+    ImVec4 waypointHandle;
+    ImVec4 waypointHandleBorder;
+    ImVec4 waypointHandleHover;
+    ImVec4 waypointHandleSelected;
 
     // Semantic statuses & formulas
     ImVec4 statusOk;

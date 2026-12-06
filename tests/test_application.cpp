@@ -5788,6 +5788,110 @@ TEST_F(ApplicationLifecycleTest, WorkbenchShell_ScopedTotalsCachingScopeSwitchin
     }
 }
 
+TEST_F(ApplicationLifecycleTest, LinkStylesWaypointsAndFlowLabelZoomLodIntegration) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wire_ui_test", "name": "Wire UI Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "resources": [
+        { "id": "iron_ore", "name": "Iron Ore" },
+        { "id": "iron_ingot", "name": "Iron Ingot" }
+      ],
+      "machines": [
+        { "id": "miner", "name": "Miner", "speed": 1.0, "categories": ["mine"] },
+        { "id": "smelter", "name": "Smelter", "speed": 1.0, "categories": ["smelt"] }
+      ],
+      "recipes": [
+        { "id": "mine_iron", "name": "Mine Iron", "category": "mine", "time": 1.0,
+          "in": [], "out": [["iron_ore", 1]] },
+        { "id": "smelt_iron", "name": "Smelt Iron", "category": "smelt", "time": 1.0,
+          "in": [["iron_ore", 1]], "out": [["iron_ingot", 1]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    const AppSettings savedSettings = SettingsManager::instance().getSettings();
+    Application app;
+    auto edPtr = std::make_unique<FactoryNodeEditor>(pkg, tempRoot / "wires.fpp", "Wires");
+    FactoryNodeEditor* editor = edPtr.get();
+    addEditorDirectly(app, std::move(edPtr));
+
+    FactoryGraph* graph = editor->getGraph();
+    ASSERT_NE(graph, nullptr);
+    const uint64_t n1 = graph->addNode("Miner", "mine_iron", "miner");
+    const uint64_t n2 = graph->addNode("Smelter", "smelt_iron", "smelter");
+    graph->setNodePosition(n1, {0.0f, 0.0f});
+    graph->setNodePosition(n2, {320.0f, 80.0f});
+    const uint64_t cid = graph->addConnection(graph->getNode(n1)->output_ports[0], graph->getNode(n2)->input_ports[0]);
+    ASSERT_NE(cid, static_cast<uint64_t>(-1));
+    ASSERT_TRUE(graph->setConnectionWaypoints(cid, {{150.0f, 160.0f}, {240.0f, 160.0f}}));
+    graph->setPortConstraint(graph->getNode(n2)->output_ports[0], 1.0, ConstraintMode::TARGET);
+    ASSERT_EQ(editor->getSolver()->solve(*graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    auto drawFrames = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            ImGui::NewFrame();
+            app.draw();
+            ImGui::Render();
+        }
+    };
+
+    // Switch through all 3 LinkStyles via SettingsManager and confirm live propagation to editor config
+    for (LinkStyle style : {LinkStyle::Bezier, LinkStyle::Straight, LinkStyle::RightAngle}) {
+        AppSettings s = SettingsManager::instance().getSettings();
+        s.linkStyle = style;
+        SettingsManager::instance().setSettings(s);
+        drawFrames(2);
+
+        const auto& cfg = ax::NodeEditor::GetConfig(editor->getContext());
+        EXPECT_EQ(cfg.LinkStyle, style);
+
+        auto* detailCtx = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(editor->getContext());
+        ASSERT_NE(detailCtx, nullptr);
+        auto* link = detailCtx->FindLink(IdUtils::toLinkId(cid));
+        ASSERT_NE(link, nullptr);
+        EXPECT_EQ(link->m_Path.style, style);
+        EXPECT_EQ(link->m_Waypoints.size(), 2u);
+        EXPECT_TRUE(link->m_LabelVisible);
+        EXPECT_FALSE(link->m_LabelText.empty());
+    }
+
+    // Waypoint selection + ResetTransientState clearing
+    {
+        ax::NodeEditor::SetCurrentEditor(editor->getContext());
+        const ax::NodeEditor::LinkId lid = IdUtils::toLinkId(cid);
+        ax::NodeEditor::SelectLink(lid, false);
+        ax::NodeEditor::SelectWaypoint(lid, 1);
+        ax::NodeEditor::LinkId outLink = ax::NodeEditor::LinkId::Invalid;
+        int outIdx = -1;
+        EXPECT_TRUE(ax::NodeEditor::GetSelectedWaypoint(&outLink, &outIdx));
+        EXPECT_EQ(outLink, lid);
+        EXPECT_EQ(outIdx, 1);
+
+        // Zoom out below 0.45 -> connection flow label must hide automatically
+        ax::NodeEditor::SetViewState(ImVec2(0.0f, 0.0f), 0.30f);
+        ax::NodeEditor::SetCurrentEditor(nullptr);
+        drawFrames(2);
+
+        auto* detailCtx = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(editor->getContext());
+        auto* link = detailCtx->FindLink(lid);
+        ASSERT_NE(link, nullptr);
+        EXPECT_FALSE(link->m_LabelVisible);
+
+        // ResetTransientState clears selected waypoint cleanly
+        ax::NodeEditor::SetCurrentEditor(editor->getContext());
+        ax::NodeEditor::ResetTransientState();
+        EXPECT_FALSE(ax::NodeEditor::GetSelectedWaypoint(&outLink, &outIdx));
+        ax::NodeEditor::SetCurrentEditor(nullptr);
+    }
+
+    SettingsManager::instance().setSettings(savedSettings);
+}
+
+
 
 
 

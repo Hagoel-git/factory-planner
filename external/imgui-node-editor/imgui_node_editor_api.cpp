@@ -196,9 +196,14 @@ ImDrawList* ax::NodeEditor::GetNodeBackgroundDrawList(NodeId nodeId)
         return nullptr;
 }
 
-bool ax::NodeEditor::Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color/* = ImVec4(1, 1, 1, 1)*/, float thickness/* = 1.0f*/)
+bool ax::NodeEditor::Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color/* = ImVec4(1, 1, 1, 1)*/, float thickness/* = 1.0f*/, std::span<const ImVec2> waypoints/* = {}*/)
 {
-    return s_Editor->DoLink(id, startPinId, endPinId, ImColor(color), thickness);
+    return s_Editor->DoLink(id, startPinId, endPinId, ImColor(color), thickness, waypoints);
+}
+
+void ax::NodeEditor::SetLinkLabel(LinkId id, const char* text, int staggerIndex, float alpha, const ImVec4* borderOverride)
+{
+    s_Editor->SetLinkLabel(id, text, staggerIndex, alpha, borderOverride);
 }
 
 void ax::NodeEditor::Flow(LinkId linkId, FlowDirection direction)
@@ -355,6 +360,46 @@ void ax::NodeEditor::EndDelete()
 int ax::NodeEditor::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished)
 {
     return s_Editor->QueryDraggedNodes(outNodes, maxCount, outFinished);
+}
+
+bool ax::NodeEditor::QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished)
+{
+    return s_Editor->QueryDraggedWaypoint(outWaypoint, outFinished);
+}
+
+bool ax::NodeEditor::QueryDeletedWaypoint(LinkId* outLinkId, int* outIndex)
+{
+    return s_Editor->QueryDeletedWaypoint(outLinkId, outIndex);
+}
+
+bool ax::NodeEditor::GetHoveredWaypoint(LinkId* outLinkId, int* outIndex)
+{
+    return s_Editor->GetHoveredWaypoint(outLinkId, outIndex);
+}
+
+bool ax::NodeEditor::GetSelectedWaypoint(LinkId* outLinkId, int* outIndex)
+{
+    return s_Editor->GetSelectedWaypoint(outLinkId, outIndex);
+}
+
+void ax::NodeEditor::SelectWaypoint(LinkId linkId, int index)
+{
+    s_Editor->SelectWaypoint(linkId, index);
+}
+
+void ax::NodeEditor::ClearSelectedWaypoint()
+{
+    s_Editor->ClearSelectedWaypoint();
+}
+
+bool ax::NodeEditor::GetDoubleClickedWaypoint(LinkId* outLinkId, int* outIndex)
+{
+    return s_Editor->GetDoubleClickedWaypoint(outLinkId, outIndex);
+}
+
+bool ax::NodeEditor::GetDoubleClickedLinkInfo(LinkId* outLinkId, ImVec2* outCanvasPos, int* outInsertIndex)
+{
+    return s_Editor->GetDoubleClickedLinkInfo(outLinkId, outCanvasPos, outInsertIndex);
 }
 
 void ax::NodeEditor::SetNodeZPosition(NodeId nodeId, float z)
@@ -544,9 +589,14 @@ bool ax::NodeEditor::ShowPinContextMenu(PinId* pinId)
     return s_Editor->GetContextMenu().ShowPinContextMenu(pinId);
 }
 
-bool ax::NodeEditor::ShowLinkContextMenu(LinkId* linkId)
+bool ax::NodeEditor::ShowLinkContextMenu(LinkId* linkId, ImVec2* outCanvasPos, int* outInsertIndex)
 {
-    return s_Editor->GetContextMenu().ShowLinkContextMenu(linkId);
+    return s_Editor->GetContextMenu().ShowLinkContextMenu(linkId, outCanvasPos, outInsertIndex);
+}
+
+bool ax::NodeEditor::ShowWaypointContextMenu(LinkId* linkId, int* waypointIndex)
+{
+    return s_Editor->GetContextMenu().ShowWaypointContextMenu(linkId, waypointIndex);
 }
 
 bool ax::NodeEditor::ShowBackgroundContextMenu()

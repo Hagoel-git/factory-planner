@@ -17,7 +17,9 @@
 //------------------------------------------------------------------------------
 # include <imgui.h>
 # include <cstdint> // std::uintXX_t
+# include <span>
 # include <utility> // std::move
+# include "core/graph/WireGeometry.h"
 
 
 //------------------------------------------------------------------------------
@@ -80,6 +82,7 @@ struct Config
     float                   SmoothZoomPower;
     bool                    DisableInternalFitView;
     bool                    ShowGrid;
+    ::LinkStyle             LinkStyle;
     Config()
         : CustomZoomLevels()
         , CanvasSizeMode(CanvasSizeModeAlias::FitVerticalView)
@@ -95,6 +98,7 @@ struct Config
     # endif
         , DisableInternalFitView(false)
         , ShowGrid(true)
+        , LinkStyle(::LinkStyle::Bezier)
     {
     }
 };
@@ -120,6 +124,15 @@ enum StyleColor
     StyleColor_PinRectBorder,
     StyleColor_Flow,
     StyleColor_FlowMarker,
+    StyleColor_LinkLabelBg,
+    StyleColor_LinkLabelBorder,
+    StyleColor_LinkLabelText,
+    StyleColor_LinkLabelHoverBg,
+    StyleColor_LinkLabelHoverBorder,
+    StyleColor_WaypointHandle,
+    StyleColor_WaypointHandleBorder,
+    StyleColor_WaypointHandleHover,
+    StyleColor_WaypointHandleSelected,
 
     StyleColor_Count
 };
@@ -182,6 +195,10 @@ struct Style
     float   PinArrowWidth;
     float   HighlightConnectedLinks;
     float   SnapLinkToPinDir; // when true link will start on the line defined by pin direction
+    ImFont* LinkLabelFont;
+    float   LinkLabelFontSize;
+    float   LinkLabelMinZoom;
+    float   LinkLabelMinScreenLength;
     ImVec4  Colors[StyleColor_Count];
 
     Style()
@@ -215,6 +232,10 @@ struct Style
         PinArrowWidth            = 0.0f;
         HighlightConnectedLinks  = 0.0f;
         SnapLinkToPinDir         = 0.0f;
+        LinkLabelFont            = nullptr;
+        LinkLabelFontSize        = 14.0f;
+        LinkLabelMinZoom         = 0.45f;
+        LinkLabelMinScreenLength = 24.0f;
 
         Colors[StyleColor_Bg]                 = ImColor( 60,  60,  70, 200);
         Colors[StyleColor_Grid]               = ImColor(120, 120, 120,  40);
@@ -233,6 +254,15 @@ struct Style
         Colors[StyleColor_PinRectBorder]      = ImColor( 60, 180, 255, 128);
         Colors[StyleColor_Flow]               = ImColor(255, 128,  64, 255);
         Colors[StyleColor_FlowMarker]         = ImColor(255, 128,  64, 255);
+        Colors[StyleColor_LinkLabelBg]             = ImColor( 30,  30,  34, 224);
+        Colors[StyleColor_LinkLabelBorder]         = ImColor( 62,  64,  71, 242);
+        Colors[StyleColor_LinkLabelText]           = ImColor(226, 226, 230, 255);
+        Colors[StyleColor_LinkLabelHoverBg]        = ImColor( 37,  42,  52, 245);
+        Colors[StyleColor_LinkLabelHoverBorder]    = ImColor( 55, 148, 255, 255);
+        Colors[StyleColor_WaypointHandle]          = ImColor(212, 212, 216, 255);
+        Colors[StyleColor_WaypointHandleBorder]    = ImColor( 55, 148, 255, 255);
+        Colors[StyleColor_WaypointHandleHover]     = ImColor( 96, 165, 250, 255);
+        Colors[StyleColor_WaypointHandleSelected]  = ImColor(245, 158,  11, 255);
     }
 };
 
@@ -240,6 +270,7 @@ struct Style
 //------------------------------------------------------------------------------
 struct EditorContext;
 struct DraggedNode;
+struct DraggedWaypoint;
 
 
 //------------------------------------------------------------------------------
@@ -276,7 +307,8 @@ IMGUI_NODE_EDITOR_API void EndNode(ImVec2* outMeasured = nullptr);
 // TODO: Add a way to manage node background channels
 IMGUI_NODE_EDITOR_API ImDrawList* GetNodeBackgroundDrawList(NodeId nodeId);
 
-IMGUI_NODE_EDITOR_API bool Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color = ImVec4(1, 1, 1, 1), float thickness = 1.0f);
+IMGUI_NODE_EDITOR_API bool Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color = ImVec4(1, 1, 1, 1), float thickness = 1.0f, std::span<const ImVec2> waypoints = {});
+IMGUI_NODE_EDITOR_API void SetLinkLabel(LinkId id, const char* text, int staggerIndex = 0, float alpha = 1.0f, const ImVec4* borderOverride = nullptr);
 
 IMGUI_NODE_EDITOR_API void Flow(LinkId linkId, FlowDirection direction = FlowDirection::Forward);
 
@@ -299,6 +331,14 @@ IMGUI_NODE_EDITOR_API void RejectDeletedItem();
 IMGUI_NODE_EDITOR_API void EndDelete();
 
 IMGUI_NODE_EDITOR_API int  QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished = nullptr);
+IMGUI_NODE_EDITOR_API bool QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished = nullptr);
+IMGUI_NODE_EDITOR_API bool QueryDeletedWaypoint(LinkId* outLinkId, int* outIndex);
+IMGUI_NODE_EDITOR_API bool GetHoveredWaypoint(LinkId* outLinkId, int* outIndex);
+IMGUI_NODE_EDITOR_API bool GetSelectedWaypoint(LinkId* outLinkId, int* outIndex);
+IMGUI_NODE_EDITOR_API void SelectWaypoint(LinkId linkId, int index);
+IMGUI_NODE_EDITOR_API void ClearSelectedWaypoint();
+IMGUI_NODE_EDITOR_API bool GetDoubleClickedWaypoint(LinkId* outLinkId, int* outIndex);
+IMGUI_NODE_EDITOR_API bool GetDoubleClickedLinkInfo(LinkId* outLinkId, ImVec2* outCanvasPos, int* outInsertIndex);
 
 IMGUI_NODE_EDITOR_API void SetNodeZPosition(NodeId nodeId, float z); // Sets node z position, nodes with higher value are drawn over nodes with lower value
 IMGUI_NODE_EDITOR_API float GetNodeZPosition(NodeId nodeId); // Returns node z position, defaults is 0.0f
@@ -339,7 +379,8 @@ IMGUI_NODE_EDITOR_API void NavigateToSelection(bool zoomIn = false, float durati
 
 IMGUI_NODE_EDITOR_API bool ShowNodeContextMenu(NodeId* nodeId);
 IMGUI_NODE_EDITOR_API bool ShowPinContextMenu(PinId* pinId);
-IMGUI_NODE_EDITOR_API bool ShowLinkContextMenu(LinkId* linkId);
+IMGUI_NODE_EDITOR_API bool ShowLinkContextMenu(LinkId* linkId, ImVec2* outCanvasPos = nullptr, int* outInsertIndex = nullptr);
+IMGUI_NODE_EDITOR_API bool ShowWaypointContextMenu(LinkId* linkId, int* waypointIndex);
 IMGUI_NODE_EDITOR_API bool ShowBackgroundContextMenu();
 
 IMGUI_NODE_EDITOR_API void EnableShortcuts(bool enable);
@@ -461,6 +502,14 @@ struct PinId final: Details::SafePointerType<PinId>
 struct DraggedNode
 {
     NodeId Id;
+    ImVec2 StartPosition;
+    ImVec2 CurrentPosition;
+};
+
+struct DraggedWaypoint
+{
+    LinkId Link;
+    int    Index = -1;
     ImVec2 StartPosition;
     ImVec2 CurrentPosition;
 };

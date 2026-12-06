@@ -113,6 +113,7 @@ Application::Application() {
     m_currentNavButtonIndex = startupSettings.navigationButtonIndex;
     m_currentFontSize = startupSettings.fontSize;
     m_currentNodeDensity = startupSettings.nodeDensity;
+    m_currentLinkStyle = startupSettings.linkStyle;
 
     applyThemeToAllEditors();
 }
@@ -242,13 +243,15 @@ void Application::draw() {
         curSettings.showGrid != m_currentShowGrid ||
         curSettings.navigationButtonIndex != m_currentNavButtonIndex ||
         std::abs(curSettings.fontSize - m_currentFontSize) > 1e-3f ||
-        curSettings.nodeDensity != m_currentNodeDensity) {
-        VLOG(1) << "Theme, DPI, font, density, or grid setting changed, updating editors.";
+        curSettings.nodeDensity != m_currentNodeDensity ||
+        curSettings.linkStyle != m_currentLinkStyle) {
+        VLOG(1) << "Theme, DPI, font, density, link style, or grid setting changed, updating editors.";
         m_currentTheme = curSettings.themeName;
         m_currentShowGrid = curSettings.showGrid;
         m_currentNavButtonIndex = curSettings.navigationButtonIndex;
         m_currentFontSize = curSettings.fontSize;
         m_currentNodeDensity = curSettings.nodeDensity;
+        m_currentLinkStyle = curSettings.linkStyle;
         applyThemeToAllEditors();
         VLOG(1) << "Applied theme: " << m_currentTheme;
     }
@@ -825,6 +828,7 @@ float Application::drawStatusBar() {
             zoomText = zBuf;
         }
         const std::string densityText = std::string("Density: ") + nodeDensityShortLabel(settings.nodeDensity);
+        const std::string linkStyleText = std::string("Links: ") + linkStyleShortLabel(settings.linkStyle);
         const std::string gridText = settings.showGrid ? "Grid: On" : "Grid: Off";
 
         auto measureBtn = [&](const std::string& label, bool useMathFont) -> float {
@@ -837,7 +841,9 @@ float Application::drawStatusBar() {
 
         const float sp = style.ItemSpacing.x;
         const float divW = 5.0f * m_dpiScale;
-        float rightTotalW = measureBtn(densityText, false) + sp + measureBtn(gridText, false);
+        float rightTotalW = measureBtn(densityText, false) + sp +
+                            measureBtn(linkStyleText, false) + sp +
+                            measureBtn(gridText, false);
         if (activeEd && activeEd->getGraph()) {
             rightTotalW += measureBtn(rateUnitText, true) + sp +
                            measureBtn(precisionText, true) + sp +
@@ -930,7 +936,7 @@ float Application::drawStatusBar() {
                 ImGui::SetCursorPosY(btnY);
             }
 
-            // 2. App & Canvas View controls (Density, Grid, Zoom %)
+            // 2. App & Canvas View controls (Density, Link Style, Grid, Zoom %)
             if (ImGui::Button((densityText + "##sb_density").c_str(),
                               ImVec2(measureBtn(densityText, false), btnH))) {
                 ImGui::OpenPopup("##sb_density_popup");
@@ -945,6 +951,29 @@ float Application::drawStatusBar() {
                     if (ImGui::Selectable(nodeDensityDisplayLabel(d), sel) && !sel) {
                         AppSettings updated = settings;
                         updated.nodeDensity = d;
+                        SettingsManager::instance().setSettings(updated);
+                        SettingsManager::instance().save();
+                    }
+                }
+                ImGui::EndPopup();
+            }
+
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(btnY);
+            if (ImGui::Button((linkStyleText + "##sb_link_style").c_str(),
+                              ImVec2(measureBtn(linkStyleText, false), btnH))) {
+                ImGui::OpenPopup("##sb_link_style_popup");
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Wire Link Style (Bezier / Straight / Right-Angle)");
+            }
+            if (ImGui::BeginPopup("##sb_link_style_popup")) {
+                const LinkStyle styles[] = { LinkStyle::Bezier, LinkStyle::Straight, LinkStyle::RightAngle };
+                for (LinkStyle s : styles) {
+                    const bool sel = (settings.linkStyle == s);
+                    if (ImGui::Selectable(linkStyleDisplayLabel(s), sel) && !sel) {
+                        AppSettings updated = settings;
+                        updated.linkStyle = s;
                         SettingsManager::instance().setSettings(updated);
                         SettingsManager::instance().save();
                     }
@@ -1046,7 +1075,7 @@ void Application::drawShortcutsModal() {
             {"Ctrl+Shift+V", "Paste Special (preserve external wires)"},
             {"Ctrl+D", "Duplicate Selection (+offset)"},
             {"Ctrl+A", "Select All Nodes"},
-            {"Delete", "Delete Selected Nodes or Links"},
+            {"Delete", "Delete Selected Nodes, Links, or Waypoint"},
             {"M", "Mute / Unmute Selected Node(s)"}
         });
         drawCategory("Navigation & View", {
@@ -1063,6 +1092,9 @@ void Application::drawShortcutsModal() {
             {"Drag Pin -> Canvas", "Open Filtered Recipe Picker"},
             {"Alt + Click Link", "Delete Link Immediately"},
             {"Alt + Drag Canvas", "Link Selection Marquee"},
+            {"Double-Click Link", "Insert Waypoint on Link"},
+            {"Double-Click Waypoint", "Delete Waypoint"},
+            {"Drag Waypoint", "Move Waypoint"},
             {"Double-Click Pin", "Quick Pin Constraint Popover"},
             {"Click Machine Count", "Quick Machine-Count Constraint Popover"},
             {"Enter (Math Input)", "Evaluate Formula (e.g. 144*16) and Commit"}
@@ -1098,6 +1130,7 @@ void Application::applyThemeToAllEditors() {
             auto& config = const_cast<ed::Config&>(ed::GetConfig());
             config.ShowGrid = settings.showGrid;
             config.NavigateButtonIndex = settings.navigationButtonIndex;
+            config.LinkStyle = settings.linkStyle;
             ed::SetCurrentEditor(nullptr);
         }
     }
@@ -1418,6 +1451,19 @@ void Application::drawMenuBar() {
                     if (ImGui::MenuItem(nodeDensityDisplayLabel(d), nullptr, sel) && !sel) {
                         AppSettings updated = viewSettings;
                         updated.nodeDensity = d;
+                        SettingsManager::instance().setSettings(updated);
+                        SettingsManager::instance().save();
+                    }
+                }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Link Style")) {
+                const LinkStyle styles[] = { LinkStyle::Bezier, LinkStyle::Straight, LinkStyle::RightAngle };
+                for (LinkStyle s : styles) {
+                    const bool sel = (viewSettings.linkStyle == s);
+                    if (ImGui::MenuItem(linkStyleDisplayLabel(s), nullptr, sel) && !sel) {
+                        AppSettings updated = viewSettings;
+                        updated.linkStyle = s;
                         SettingsManager::instance().setSettings(updated);
                         SettingsManager::instance().save();
                     }

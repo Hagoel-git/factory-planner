@@ -4,6 +4,9 @@
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
+
+#include "core/graph/GraphMath.h"
 
 enum class WireState {
     OK,
@@ -20,6 +23,7 @@ struct Connection {
     uint64_t to_port = 0; // Port number on the destination node
     std::string resource_key;
     WireState state = WireState::OK;
+    std::vector<Vec2> waypoints; // Canvas-space intermediate points ordered from_port -> to_port
 
     Connection() = default;
 
