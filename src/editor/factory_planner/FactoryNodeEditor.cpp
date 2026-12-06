@@ -2349,10 +2349,16 @@ void FactoryNodeEditor::drawNodes() {
 
     const auto& gameDataRef = m_graph->getGameData();
     const bool isDraggingNode = detailContext && detailContext->GetDragAction().m_IsActive;
+    ImGuiContext* imguiCtx = ImGui::GetCurrentContext();
+    const bool activeItemOutsideCanvas =
+        imguiCtx && imguiCtx->ActiveId != 0 &&
+        imguiCtx->ActiveIdWindow != nullptr &&
+        imguiCtx->ActiveIdWindow != ImGui::GetCurrentWindow();
     const bool canvasHoverAllowed =
         !m_recipePickerOpen &&
         !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
-        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+        !activeItemOutsideCanvas &&
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
 
     std::string deferredTooltip;
     m_suppressNodeContextMenuThisFrame = false;

@@ -192,6 +192,10 @@ protected:
         editor.m_selectedPortId = portId;
     }
 
+    uint64_t getInlineMachineEditNodeId(const FactoryNodeEditor& editor) const {
+        return editor.m_inlineMachineEditNodeId;
+    }
+
     void handleApplicationShortcuts(Application& app) {
         app.handleShortcuts();
     }
@@ -5222,6 +5226,101 @@ TEST_F(ApplicationLifecycleTest, NodeEditor_MiddleClickOnNodeDoesNotSelectNode) 
     ax::NodeEditor::SetCurrentEditor(nullptr);
 
     ax::NodeEditor::DestroyEditor(ctx);
+}
+
+TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMachineConstraintEditAndRightClickClear) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "inline_mc_pack", "name": "Inline MC Pack" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [ { "id": "smelter", "name": "Smelter", "categories": ["smelt"] } ],
+      "recipes": [
+        { "id": "r_smelt", "name": "Smelt Plate", "category": "smelt", "time": 2, "in": [["ore", 1]], "out": [["plate", 1]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage gd;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, gd, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryNodeEditor editor(gd, dirA / "inline_mc.fpp", "InlineMcTest");
+    ASSERT_TRUE(editor.isLoadedSuccessfully());
+
+    auto* graph = editor.getGraph();
+    const uint64_t nodeId = graph->addNode("Smelter", "r_smelt");
+    ASSERT_NE(nodeId, static_cast<uint64_t>(-1));
+    Node* node = graph->getNode(nodeId);
+    ASSERT_NE(node, nullptr);
+    node->position = {120.0, 120.0};
+
+    ImVec2 mcCenterScreen(0.0f, 0.0f);
+    auto renderFrame = [&]() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f));
+        ImGui::Begin("InlineMcHost", nullptr, ImGuiWindowFlags_NoDecoration);
+        editor.draw();
+
+        const NodeLayout layout = computeNodeLayout(*node, gd, NodeDensity::Default);
+        const ImVec2 mcCanvasCenter(
+            static_cast<float>(node->position.x) + (layout.machineCountRect.min.x + layout.machineCountRect.max.x) * 0.5f,
+            static_cast<float>(node->position.y) + (layout.machineCountRect.min.y + layout.machineCountRect.max.y) * 0.5f);
+
+        ax::NodeEditor::SetCurrentEditor(editor.getContext());
+        mcCenterScreen = ax::NodeEditor::CanvasToScreen(mcCanvasCenter);
+        ax::NodeEditor::SetCurrentEditor(nullptr);
+
+        ImGui::End();
+        ImGui::Render();
+    };
+
+    // Warm up canvas & node bounds.
+    renderFrame();
+    renderFrame();
+
+    ImGuiIO& io = ImGui::GetIO();
+    auto clickAt = [&](ImVec2 pos, int button) {
+        io.AddMousePosEvent(pos.x, pos.y);
+        renderFrame();
+        io.AddMouseButtonEvent(button, true);
+        renderFrame();
+        io.AddMouseButtonEvent(button, false);
+        renderFrame();
+    };
+
+    // 1. Left-click directly on machine count in node body -> opens inline edit!
+    clickAt(mcCenterScreen, ImGuiMouseButton_Left);
+    EXPECT_EQ(getInlineMachineEditNodeId(editor), nodeId);
+
+    // Frame 1: SetKeyboardFocusHere submits nav activation; Frame 2: InputText activates.
+    renderFrame();
+    renderFrame();
+    EXPECT_EQ(getInlineMachineEditNodeId(editor), nodeId);
+    io.AddInputCharacter('5');
+    renderFrame();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    renderFrame();
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderFrame();
+
+    EXPECT_EQ(getInlineMachineEditNodeId(editor), static_cast<uint64_t>(-1));
+    node = graph->getNode(nodeId);
+    ASSERT_NE(node, nullptr);
+    EXPECT_EQ(node->machine_constraint_expr, "5");
+    EXPECT_DOUBLE_EQ(node->machine_constraint, 5.0);
+
+    // 2. Right-click directly on machine count -> clears constraint and does not open Node Context Menu.
+    clickAt(mcCenterScreen, ImGuiMouseButton_Right);
+    node = graph->getNode(nodeId);
+    ASSERT_NE(node, nullptr);
+    EXPECT_TRUE(node->machine_constraint_expr.empty());
+    EXPECT_LT(node->machine_constraint, 0.0);
+    EXPECT_FALSE(ImGui::IsPopupOpen("Node Context Menu", ImGuiPopupFlags_AnyPopupId));
 }
 
 TEST_F(ApplicationLifecycleTest, FontRegistry_LoadsBundledJetBrainsMonoAndExcludesFromUiFonts) {
