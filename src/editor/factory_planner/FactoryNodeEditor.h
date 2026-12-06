@@ -58,6 +58,7 @@ struct DebugInfo {
     int totalConnections = 0;
     int totalPorts = 0;
     int visibleNodes = 0;
+    int visibleConnections = 0;
     int selectionSize = 0;
     double lastTotalSolveDurationMs = 0;
     double lastSetupSolveDurationMs = 0;
@@ -170,6 +171,8 @@ public:
     float getCurrentZoom() const { return m_lastZoom; }
     const std::vector<uint64_t>& getSelectedNodeIds() const { return m_selectedNodeIds; }
     const std::vector<uint64_t>& getSelectedLinkIds() const { return m_selectedLinkIds; }
+    const std::vector<uint64_t>& getVisibleConnectionIds() const { return m_visibleConnectionIds; }
+    size_t getConnectionBoundsRebuildCount() const { return m_connectionBoundsRebuildCount; }
     uint64_t getTopologyGen() const { return m_graph ? m_graph->getTopologyGen() : 0; }
     uint64_t getSolveGen() const { return m_solveGen; }
     uint64_t getSelectionGen() const { return m_selectionGen; }
@@ -320,6 +323,20 @@ private:
     mutable uint64_t m_staggerCacheTopologyGen = 0;
     mutable bool m_staggerDirty = true;
     mutable std::unordered_map<uint64_t, size_t> m_cachedConnectionStagger;
+
+    // Cached conservative link AABBs (endpoints + waypoints) for viewport culling and showFlow() (REV-8)
+    struct CachedConnectionBounds {
+        uint64_t connectionId = 0;
+        uint64_t fromNodeId = 0;
+        uint64_t toNodeId = 0;
+        Rect bounds{};
+    };
+    mutable std::vector<CachedConnectionBounds> m_cachedConnectionBounds;
+    mutable uint64_t m_connectionBoundsGeometryGen = 0;
+    mutable NodeDensity m_connectionBoundsDensity = NodeDensity::Default;
+    mutable bool m_connectionBoundsDirty = true;
+    mutable size_t m_connectionBoundsRebuildCount = 0;
+    std::vector<uint64_t> m_visibleConnectionIds;
 
     ImVec2 m_storedPopupPosition = ImVec2(0.0f, 0.0f);
     ImVec2 m_windowPos;
@@ -516,6 +533,7 @@ private:
     std::string formatLinkPillText(const Connection& connection) const;
     std::string buildLinkTooltipText(const Connection& connection, bool hoveringWaypoint, bool hoveringLinkLabel) const;
     void ensureConnectionStaggerFresh() const;
+    void ensureConnectionBoundsFresh() const;
 
     void drawNodes();
     void drawConnections();

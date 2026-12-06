@@ -74,9 +74,10 @@ add_library(imgui STATIC ${IMGUI_SOURCES} ${IMGUI_BACKENDS})
 target_include_directories(imgui PUBLIC ${EXTERNAL_DIR}/imgui)
 target_link_libraries(imgui PUBLIC OpenGL::GL glfw)
 
-# ---- Headless graph_geometry static lib (ImGui-free Vec2/Rect & WireGeometry) ----
+# ---- Headless graph_geometry static lib (ImGui-free Vec2/Rect, GridSnap & WireGeometry) ----
 set(GRAPH_GEOMETRY_SRC
         src/core/graph/GraphMath.h
+        src/core/graph/GridSnap.h
         src/core/graph/WireGeometry.h
         src/core/graph/WireGeometry.cpp
 )

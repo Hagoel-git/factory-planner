@@ -494,9 +494,13 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
 
         ed::Config cfg = ed::Config();
         cfg.DisableInternalFitView = true;
-        cfg.ShowGrid = SettingsManager::instance().getSettings().showGrid;
-        cfg.NavigateButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
-        cfg.LinkStyle = SettingsManager::instance().getSettings().linkStyle;
+        const AppSettings& initSettings = SettingsManager::instance().getSettings();
+        cfg.ShowGrid = initSettings.showGrid;
+        cfg.SnapToGrid = initSettings.snapToGrid;
+        cfg.GridSnapSize = grid_snap::clampGridSnapSize(initSettings.gridSnapSize);
+        cfg.SnapModifierMode = initSettings.snapModifierMode;
+        cfg.NavigateButtonIndex = initSettings.navigationButtonIndex;
+        cfg.LinkStyle = initSettings.linkStyle;
         m_context = ed::CreateEditor(&cfg);
         ed::SetCurrentEditor(m_context);
 
@@ -922,7 +926,7 @@ void FactoryNodeEditor::draw() {
                     if (startPos.isFinite() && newPos.isFinite()) {
                         draggedNodeDeltas[nid] = newPos - startPos;
                         if (n->position != newPos) {
-                            n->position = newPos;
+                            m_graph->setNodePosition(nid, newPos);
                             anyPosChanged = true;
                         }
                     }
@@ -1582,8 +1586,8 @@ void FactoryNodeEditor::createConnectedVirtualTerminal(uint64_t fromPortId, cons
 void FactoryNodeEditor::showFlow() {
     ed::SetCurrentEditor(m_context);
     m_flowAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().FlowDuration);
-    for (const auto& connection : m_graph->getConnections()) {
-        ed::Flow(IdUtils::toLinkId(connection.id)); // Show flow for all connections
+    for (uint64_t connId : m_visibleConnectionIds) {
+        ed::Flow(IdUtils::toLinkId(connId)); // Show flow only for viewport-visible connections (REV-8)
     }
 }
 
@@ -1900,6 +1904,7 @@ void FactoryNodeEditor::updateDebugInfo() {
 
 void FactoryNodeEditor::rebuildQuadtree() {
     m_staggerDirty = true;
+    m_connectionBoundsDirty = true;
     float maxAbsCoord = 0.0f;
 
     std::vector<NodeQuadtreeData> items;
@@ -1914,6 +1919,12 @@ void FactoryNodeEditor::rebuildQuadtree() {
             m_graph->setNodePosition(node.id, Vec2{0.0f, 0.0f});
         }
         const ImVec2 nodeSize = resolveNodeSizeForBounds(node, *m_graph);
+        if (!std::isfinite(node.size.x) || !std::isfinite(node.size.y) ||
+            node.size.x <= 0.0f || node.size.y <= 0.0f) {
+            if (Node* mutableNode = m_graph->getNode(node.id)) {
+                mutableNode->size = Vec2{nodeSize.x, nodeSize.y};
+            }
+        }
         maxAbsCoord = std::max({maxAbsCoord,
                                 std::abs(nodePos.x),
                                 std::abs(nodePos.y),
@@ -2182,82 +2193,29 @@ void FactoryNodeEditor::drawNodes() {
 
     std::unordered_set<uint64_t> nodesToRegister = visibleNodeIds;
 
-    for (uint64_t nodeId : visibleNodeIds) {
-        auto* node = m_graph->getNode(nodeId);
-        if (!node) continue;
+    // Viewport-cull links using cached endpoint + waypoint AABBs and register both endpoints
+    // of every visible link so their pins exist for ed::Link() and showFlow() (REV-8).
+    ensureConnectionBoundsFresh();
+    m_visibleConnectionIds.clear();
+    const Rect viewRect(canvasMin.x, canvasMin.y, canvasMax.x, canvasMax.y);
+    const bool validViewRect = viewRect.min.isFinite() && viewRect.max.isFinite();
+    const uint64_t draggedWpConnId =
+        (detailContext && detailContext->GetDragAction().IsDraggingWaypoint())
+            ? IdUtils::fromLinkId(detailContext->GetDragAction().m_DraggedWaypoint.Link)
+            : static_cast<uint64_t>(-1);
+    const uint64_t pendingWpConnId =
+        m_pendingSelectWaypoint.has_value()
+            ? m_pendingSelectWaypoint->first
+            : static_cast<uint64_t>(-1);
 
-        for (uint64_t portId : node->input_ports) {
-            for (const auto& conn : m_graph->getConnectionsForPort(portId)) {
-                if (conn->to_port == portId) {
-                    if (auto* fromPort = m_graph->getPort(conn->from_port)) {
-                        nodesToRegister.insert(fromPort->node_id);
-                    }
-                }
-            }
-        }
-        for (uint64_t portId : node->output_ports) {
-            for (const auto& conn : m_graph->getConnectionsForPort(portId)) {
-                if (conn->from_port == portId) {
-                    if (auto* toPort = m_graph->getPort(conn->to_port)) {
-                        nodesToRegister.insert(toPort->node_id);
-                    }
-                }
-            }
-        }
-    }
-
-    for (const auto& conn : m_graph->getConnections()) {
-        auto* fromPort = m_graph->getPort(conn.from_port);
-        auto* toPort = m_graph->getPort(conn.to_port);
-        if (!fromPort || !toPort) continue;
-
-        const uint64_t nodeAId = fromPort->node_id;
-        const uint64_t nodeBId = toPort->node_id;
-        if (nodesToRegister.contains(nodeAId) && nodesToRegister.contains(nodeBId)) {
-            continue;
-        }
-
-        const Node* nodeA = m_graph->getNode(nodeAId);
-        const Node* nodeB = m_graph->getNode(nodeBId);
-        if (!nodeA || !nodeB) continue;
-
-        const ImVec2 posA(nodeA->position.x, nodeA->position.y);
-        const ImVec2 posB(nodeB->position.x, nodeB->position.y);
-        if (!std::isfinite(posA.x) || !std::isfinite(posA.y) ||
-            !std::isfinite(posB.x) || !std::isfinite(posB.y)) {
-            continue;
-        }
-
-        const ImVec2 sizeA = resolveNodeSizeForBounds(*nodeA, *m_graph);
-        const ImVec2 sizeB = resolveNodeSizeForBounds(*nodeB, *m_graph);
-        const ImVec2 centerA(posA.x + sizeA.x * 0.5f, posA.y + sizeA.y * 0.5f);
-        const ImVec2 centerB(posB.x + sizeB.x * 0.5f, posB.y + sizeB.y * 0.5f);
-
-        const float wirePadding = std::max({sizeA.x * 0.5f + 150.0f, sizeB.x * 0.5f + 150.0f, 300.0f});
-        const ImVec2 paddedBoxMin(canvasMin.x - wirePadding, canvasMin.y - wirePadding);
-        const ImVec2 paddedBoxMax(canvasMax.x + wirePadding, canvasMax.y + wirePadding);
-
-        bool wireCrossesView = false;
-        if (conn.waypoints.empty()) {
-            wireCrossesView = segmentIntersectsAABB(centerA, centerB, paddedBoxMin, paddedBoxMax);
-        } else {
-            ImVec2 prevPt = centerA;
-            for (const Vec2& wp : conn.waypoints) {
-                if (!wp.isFinite()) continue;
-                ImVec2 curPt(wp.x, wp.y);
-                if (segmentIntersectsAABB(prevPt, curPt, paddedBoxMin, paddedBoxMax)) {
-                    wireCrossesView = true;
-                    break;
-                }
-                prevPt = curPt;
-            }
-            if (!wireCrossesView && segmentIntersectsAABB(prevPt, centerB, paddedBoxMin, paddedBoxMax)) {
-                wireCrossesView = true;
-            }
-        }
-        if (wireCrossesView) {
-            nodesToRegister.insert(nodeAId);
-            nodesToRegister.insert(nodeBId);
+    for (const auto& entry : m_cachedConnectionBounds) {
+        const bool forceVisible =
+            (entry.connectionId == draggedWpConnId) ||
+            (entry.connectionId == pendingWpConnId);
+        if (forceVisible || (validViewRect && wire_geom::rectsOverlap(entry.bounds, viewRect))) {
+            m_visibleConnectionIds.push_back(entry.connectionId);
+            nodesToRegister.insert(entry.fromNodeId);
+            nodesToRegister.insert(entry.toNodeId);
         }
     }
 
@@ -3509,6 +3467,55 @@ void FactoryNodeEditor::ensureConnectionStaggerFresh() const {
     m_staggerDirty = false;
 }
 
+void FactoryNodeEditor::ensureConnectionBoundsFresh() const {
+    if (!m_graph) {
+        m_cachedConnectionBounds.clear();
+        m_connectionBoundsDirty = false;
+        return;
+    }
+
+    const uint64_t geomGen = m_graph->getGeometryGen();
+    const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
+    if (!m_connectionBoundsDirty &&
+        m_connectionBoundsGeometryGen == geomGen &&
+        m_connectionBoundsDensity == density) {
+        return;
+    }
+
+    m_cachedConnectionBounds.clear();
+    const auto& connections = m_graph->getConnections();
+    m_cachedConnectionBounds.reserve(connections.size());
+    for (const auto& conn : connections) {
+        const Port* fp = m_graph->getPort(conn.from_port);
+        const Port* tp = m_graph->getPort(conn.to_port);
+        if (!fp || !tp) continue;
+        const Node* nodeA = m_graph->getNode(fp->node_id);
+        const Node* nodeB = m_graph->getNode(tp->node_id);
+        if (!nodeA || !nodeB) continue;
+        if (!nodeA->position.isFinite() || !nodeB->position.isFinite()) continue;
+
+        const ImVec2 sizeA = resolveNodeSizeForBounds(*nodeA, *m_graph);
+        const ImVec2 sizeB = resolveNodeSizeForBounds(*nodeB, *m_graph);
+        const Rect fromPinEdge(
+            nodeA->position.x + sizeA.x, nodeA->position.y,
+            nodeA->position.x + sizeA.x, nodeA->position.y + sizeA.y);
+        const Rect toPinEdge(
+            nodeB->position.x, nodeB->position.y,
+            nodeB->position.x, nodeB->position.y + sizeB.y);
+        const Rect bounds = wire_geom::computeConnectionAABB(
+            fromPinEdge, toPinEdge, conn.waypoints, wire_geom::kDefaultLinkCullPadding);
+
+        m_cachedConnectionBounds.push_back(CachedConnectionBounds{
+            conn.id, nodeA->id, nodeB->id, bounds
+        });
+    }
+
+    m_connectionBoundsGeometryGen = geomGen;
+    m_connectionBoundsDensity = density;
+    m_connectionBoundsDirty = false;
+    ++m_connectionBoundsRebuildCount;
+}
+
 void FactoryNodeEditor::drawConnections() {
     ensureConnectionStaggerFresh();
 
@@ -3518,7 +3525,12 @@ void FactoryNodeEditor::drawConnections() {
     edStyle.LinkLabelFontSize = std::max(10.0f, ImGui::GetFontSize() * 0.80f);
 
     std::vector<ImVec2> wpBuf;
-    for (const auto& c : m_graph->getConnections()) {
+    int submittedConnections = 0;
+    for (uint64_t connId : m_visibleConnectionIds) {
+        const Connection* connPtr = m_graph->getConnection(connId);
+        if (!connPtr) continue;
+        const Connection& c = *connPtr;
+
         ImVec4 color = pal.isDark ? ImVec4(0.85f, 0.85f, 0.88f, 0.92f) : ImVec4(0.18f, 0.20f, 0.24f, 0.92f);
         float labelAlpha = 1.0f;
         const ImVec4* labelBorderOverride = nullptr;
@@ -3540,6 +3552,7 @@ void FactoryNodeEditor::drawConnections() {
 
         const ed::LinkId linkId = IdUtils::toLinkId(c.id);
         if (ed::Link(linkId, IdUtils::toPinId(c.from_port), IdUtils::toPinId(c.to_port), color, 1.5f, wpBuf)) {
+            ++submittedConnections;
             const std::string pillText = formatLinkPillText(c);
             auto stIt = m_cachedConnectionStagger.find(c.id);
             const int staggerIdx = (stIt != m_cachedConnectionStagger.end())
@@ -3557,6 +3570,7 @@ void FactoryNodeEditor::drawConnections() {
             }
         }
     }
+    m_debugInfo.visibleConnections = submittedConnections;
     m_pendingSelectWaypoint.reset();
 }
 

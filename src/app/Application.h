@@ -11,6 +11,7 @@
 #include "common/CopyBuffer.h"
 #include "core/data/GameData.h"
 #include "core/data/GameDataScanner.h"
+#include "core/graph/GridSnap.h"
 #include "editor/settings_editor/SettingsEditor.h"
 #include "services/SettingsManager.h"
 
@@ -96,6 +97,10 @@ private:
     SettingsEditor m_settingsEditor;
     std::string m_currentTheme;
     bool m_currentShowGrid = false;
+    bool m_currentSnapToGrid = false;
+    float m_currentGridSnapSize = grid_snap::kDefaultGridSnapSize;
+    SnapModifierMode m_currentSnapModifierMode = SnapModifierMode::TapToggle;
+    grid_snap::SnapModifierState m_snapModifierState;
     int m_currentNavButtonIndex = -1;
     float m_currentFontSize = 18.0f;
     NodeDensity m_currentNodeDensity = NodeDensity::Default;

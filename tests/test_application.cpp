@@ -18,6 +18,8 @@
 #include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include <GLFW/glfw3.h>
+#include <absl/log/log.h>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -56,6 +58,7 @@ protected:
         ImGui::SetCurrentContext(m_imguiContext);
         ImGuiIO& io = ImGui::GetIO();
         io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
         io.IniFilename = nullptr;
         io.DisplaySize = ImVec2(1920, 1080);
         io.DeltaTime = 1.0f / 60.0f;
@@ -6223,6 +6226,576 @@ TEST_F(ApplicationLifecycleTest, LinkStylesWaypointsAndFlowLabelZoomLodIntegrati
 
     SettingsManager::instance().setSettings(savedSettings);
 }
+
+// =============================================================================
+// Task 6.10: Configurable Snapping (Alt Toggle), Viewport Link Culling & showFlow LOD
+// =============================================================================
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_ConfigurableSnappingOffOnAndHoldInvert) {
+    const AppSettings savedSettings = SettingsManager::instance().getSettings();
+
+    GameData gd;
+    gd.game.id = "snap_drag_game";
+    gd.game.name = "SnapDragGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "iron_ore", "Iron Ore");
+    gamedata::upsertResource(gd, "iron_plate", "Iron Plate");
+    gamedata::upsertMachine(gd, "smelter", "Smelter", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "smelt", "Smelt", 1.0, {"smelter"},
+                           {{"iron_plate", 1.0}}, {{"iron_plate", 1.0}});
+
+    AppSettings s = savedSettings;
+    s.snapToGrid = false;
+    s.gridSnapSize = 32.0f;
+    s.snapModifierMode = SnapModifierMode::TapToggle;
+    SettingsManager::instance().setSettings(s);
+
+    FactoryNodeEditor editor(gd, dirA / "snap_drag.fpp", "SnapDrag");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t nodeId = graph->addNode("Smelt", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(nodeId, Vec2{100.0f, 100.0f}));
+    const uint64_t nodeId2 = graph->addNode("Smelt", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(nodeId2, Vec2{500.0f, 100.0f}));
+    const uint64_t outPort = graph->getNode(nodeId)->output_ports.front();
+    const uint64_t inPort = graph->getNode(nodeId2)->input_ports.front();
+    const uint64_t connId = graph->addConnection(outPort, inPort);
+    ASSERT_NE(connId, static_cast<uint64_t>(-1));
+    ASSERT_TRUE(graph->insertConnectionWaypoint(connId, 0, Vec2{350.0f, 200.0f}));
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    auto dragNodeBy = [&](float dx, float dy, bool holdAlt) {
+        const ImVec2 startScreen = getNodeCenterScreenPos(editor, nodeId);
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddKeyEvent(ImGuiMod_Alt, holdAlt);
+        io.AddMousePosEvent(startScreen.x, startScreen.y);
+        renderEditorFrame(editor);
+        io.AddMouseButtonEvent(0, true);
+        renderEditorFrame(editor);
+        io.AddMousePosEvent(startScreen.x + dx, startScreen.y + dy);
+        renderEditorFrame(editor);
+        renderEditorFrame(editor);
+        io.AddMouseButtonEvent(0, false);
+        renderEditorFrame(editor);
+        io.AddKeyEvent(ImGuiMod_Alt, false);
+        renderEditorFrame(editor);
+    };
+
+    // 1. Default SnapToGrid = false -> free placement (no 16px pin-pivot snapping!)
+    dragNodeBy(23.0f, 19.0f, /*holdAlt=*/false);
+    const Vec2 freePos = graph->getNode(nodeId)->position;
+    EXPECT_NEAR(freePos.x, 123.0f, 1.5f);
+    EXPECT_NEAR(freePos.y, 119.0f, 1.5f);
+
+    // 2. SnapToGrid = true with GridSnapSize = 32 -> snaps node top-left cleanly to multiples of 32
+    {
+        ed::SetCurrentEditor(editor.getContext());
+        auto& cfg = const_cast<ed::Config&>(ed::GetConfig());
+        cfg.SnapToGrid = true;
+        cfg.GridSnapSize = 32.0f;
+        cfg.SnapModifierMode = SnapModifierMode::TapToggle;
+        ed::SetCurrentEditor(nullptr);
+    }
+    ASSERT_TRUE(graph->setNodePosition(nodeId, Vec2{100.0f, 100.0f}));
+    renderEditorFrame(editor);
+    dragNodeBy(23.0f, 19.0f, /*holdAlt=*/false);
+    const Vec2 snappedPos = graph->getNode(nodeId)->position;
+    // 100 + 23 = 123 -> nearest multiple of 32 is 128; 100 + 19 = 119 -> nearest multiple of 32 is 128
+    EXPECT_FLOAT_EQ(std::fmod(std::abs(snappedPos.x), 32.0f), 0.0f);
+    EXPECT_FLOAT_EQ(std::fmod(std::abs(snappedPos.y), 32.0f), 0.0f);
+    EXPECT_FLOAT_EQ(snappedPos.x, 128.0f);
+    EXPECT_FLOAT_EQ(snappedPos.y, 128.0f);
+
+    // 3. HoldInvert mode: SnapToGrid = false + Alt held -> snaps to 32px without mutating SnapToGrid
+    {
+        ed::SetCurrentEditor(editor.getContext());
+        auto& cfg = const_cast<ed::Config&>(ed::GetConfig());
+        cfg.SnapToGrid = false;
+        cfg.GridSnapSize = 32.0f;
+        cfg.SnapModifierMode = SnapModifierMode::HoldInvert;
+        ed::SetCurrentEditor(nullptr);
+    }
+    ASSERT_TRUE(graph->setNodePosition(nodeId, Vec2{100.0f, 100.0f}));
+    renderEditorFrame(editor);
+    dragNodeBy(23.0f, 19.0f, /*holdAlt=*/true);
+    const Vec2 holdSnappedPos = graph->getNode(nodeId)->position;
+    EXPECT_FLOAT_EQ(holdSnappedPos.x, 128.0f);
+    EXPECT_FLOAT_EQ(holdSnappedPos.y, 128.0f);
+    {
+        ed::SetCurrentEditor(editor.getContext());
+        EXPECT_FALSE(ed::GetConfig().SnapToGrid);
+        ed::SetCurrentEditor(nullptr);
+    }
+
+    // 4. Waypoint dragging respects SnapToGrid (snapped when true, free when false)
+    {
+        ed::SetCurrentEditor(editor.getContext());
+        auto& cfg = const_cast<ed::Config&>(ed::GetConfig());
+        cfg.SnapToGrid = true;
+        cfg.GridSnapSize = 32.0f;
+        cfg.SnapModifierMode = SnapModifierMode::TapToggle;
+        const ImVec2 wpScreen = ed::CanvasToScreen(ImVec2(350.0f, 200.0f));
+        ed::SetCurrentEditor(nullptr);
+
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(wpScreen.x, wpScreen.y);
+        renderEditorFrame(editor);
+        io.AddMouseButtonEvent(0, true);
+        renderEditorFrame(editor);
+        io.AddMousePosEvent(wpScreen.x + 17.0f, wpScreen.y + 13.0f);
+        renderEditorFrame(editor);
+        renderEditorFrame(editor);
+        io.AddMouseButtonEvent(0, false);
+        renderEditorFrame(editor);
+
+        const Connection* conn = graph->getConnection(connId);
+        ASSERT_NE(conn, nullptr);
+        ASSERT_EQ(conn->waypoints.size(), 1u);
+        // 350 + 17 = 367 -> 352; 200 + 13 = 213 -> 224
+        EXPECT_FLOAT_EQ(std::fmod(std::abs(conn->waypoints[0].x), 32.0f), 0.0f);
+        EXPECT_FLOAT_EQ(std::fmod(std::abs(conn->waypoints[0].y), 32.0f), 0.0f);
+    }
+
+    SettingsManager::instance().setSettings(savedSettings);
+}
+
+TEST_F(ApplicationLifecycleTest, Application_AltTapTogglesSnapWhileAltClickDoesNot) {
+    const AppSettings savedSettings = SettingsManager::instance().getSettings();
+
+    AppSettings s = savedSettings;
+    s.snapToGrid = false;
+    s.gridSnapSize = 16.0f;
+    s.snapModifierMode = SnapModifierMode::TapToggle;
+    SettingsManager::instance().setSettings(s);
+
+    Application app;
+    GameData gd;
+    gd.game.id = "alt_tap_game";
+    gd.game.name = "AltTapGame";
+    auto editor = std::make_unique<FactoryNodeEditor>(gd, dirA / "alt_tap.fpp", "AltTap");
+    FactoryNodeEditor* edPtr = editor.get();
+    addEditorDirectly(app, std::move(editor));
+    setEditorFocused(*edPtr, true);
+
+    ImGuiIO& io = ImGui::GetIO();
+    auto stepShortcutFrame = [&]() {
+        ImGui::NewFrame();
+        handleApplicationShortcuts(app);
+        ImGui::EndFrame();
+    };
+
+    // Baseline idle frame
+    stepShortcutFrame();
+    EXPECT_FALSE(SettingsManager::instance().getSettings().snapToGrid);
+
+    // 1. Clean Alt tap -> toggles snap OFF -> ON immediately and syncs editor Config
+    io.AddKeyEvent(ImGuiKey_LeftAlt, true);
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    stepShortcutFrame();
+    EXPECT_FALSE(SettingsManager::instance().getSettings().snapToGrid);
+
+    io.AddKeyEvent(ImGuiKey_LeftAlt, false);
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    stepShortcutFrame();
+    EXPECT_TRUE(SettingsManager::instance().getSettings().snapToGrid);
+    ed::SetCurrentEditor(edPtr->getContext());
+    EXPECT_TRUE(ed::GetConfig().SnapToGrid);
+    ed::SetCurrentEditor(nullptr);
+
+    // 2. Alt + Left Click -> MUST NOT toggle snap
+    io.AddKeyEvent(ImGuiKey_LeftAlt, true);
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    stepShortcutFrame();
+    io.AddMouseButtonEvent(0, true);
+    stepShortcutFrame();
+    io.AddMouseButtonEvent(0, false);
+    stepShortcutFrame();
+    io.AddKeyEvent(ImGuiKey_LeftAlt, false);
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    stepShortcutFrame();
+    EXPECT_TRUE(SettingsManager::instance().getSettings().snapToGrid);
+
+    // 3. Another clean Alt tap -> toggles snap ON -> OFF
+    io.AddKeyEvent(ImGuiKey_LeftAlt, true);
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    stepShortcutFrame();
+    io.AddKeyEvent(ImGuiKey_LeftAlt, false);
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    stepShortcutFrame();
+    EXPECT_FALSE(SettingsManager::instance().getSettings().snapToGrid);
+    ed::SetCurrentEditor(edPtr->getContext());
+    EXPECT_FALSE(ed::GetConfig().SnapToGrid);
+    ed::SetCurrentEditor(nullptr);
+
+    SettingsManager::instance().setSettings(savedSettings);
+    SettingsManager::instance().save();
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_ViewportLinkCulling_WaypointsAndGeometryCache) {
+    GameData gd;
+    gd.game.id = "cull_game";
+    gd.game.name = "CullGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "iron", "Iron");
+    gamedata::upsertMachine(gd, "m", "Machine", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "r", "Recipe", 1.0, {"m"}, {{"iron", 1.0}}, {{"iron", 1.0}});
+
+    FactoryNodeEditor editor(gd, dirA / "cull.fpp", "Cull");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Pair 1: on-screen inside [0..1280, 0..720]
+    const uint64_t n1 = graph->addNode("R", "r");
+    const uint64_t n2 = graph->addNode("R", "r");
+    ASSERT_TRUE(graph->setNodePosition(n1, Vec2{100.0f, 100.0f}));
+    ASSERT_TRUE(graph->setNodePosition(n2, Vec2{450.0f, 100.0f}));
+    const uint64_t cVisible = graph->addConnection(graph->getNode(n1)->output_ports[0],
+                                                   graph->getNode(n2)->input_ports[0]);
+
+    // Pair 2: far off-screen, no waypoints
+    const uint64_t n3 = graph->addNode("R", "r");
+    const uint64_t n4 = graph->addNode("R", "r");
+    ASSERT_TRUE(graph->setNodePosition(n3, Vec2{5000.0f, 5000.0f}));
+    ASSERT_TRUE(graph->setNodePosition(n4, Vec2{5400.0f, 5000.0f}));
+    const uint64_t cOffscreen = graph->addConnection(graph->getNode(n3)->output_ports[0],
+                                                     graph->getNode(n4)->input_ports[0]);
+
+    // Pair 3: far off-screen endpoints, but waypoint detours right into viewport!
+    const uint64_t n5 = graph->addNode("R", "r");
+    const uint64_t n6 = graph->addNode("R", "r");
+    ASSERT_TRUE(graph->setNodePosition(n5, Vec2{-4000.0f, -4000.0f}));
+    ASSERT_TRUE(graph->setNodePosition(n6, Vec2{-3600.0f, -4000.0f}));
+    const uint64_t cWaypointDetour = graph->addConnection(graph->getNode(n5)->output_ports[0],
+                                                          graph->getNode(n6)->input_ports[0]);
+    ASSERT_TRUE(graph->insertConnectionWaypoint(cWaypointDetour, 0, Vec2{600.0f, 350.0f}));
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor.getContext());
+    ASSERT_NE(detail, nullptr);
+
+    const auto& visConns = editor.getVisibleConnectionIds();
+    EXPECT_EQ(visConns.size(), 2u);
+    EXPECT_NE(std::find(visConns.begin(), visConns.end(), cVisible), visConns.end());
+    EXPECT_NE(std::find(visConns.begin(), visConns.end(), cWaypointDetour), visConns.end());
+    EXPECT_EQ(std::find(visConns.begin(), visConns.end(), cOffscreen), visConns.end());
+    EXPECT_EQ(detail->CountLiveLinks(), 2);
+    EXPECT_EQ(editor.getDebugInfo().visibleConnections, 2);
+
+    // Idle frame must NOT rebuild cached connection AABBs
+    const size_t rebuildsBeforeIdle = editor.getConnectionBoundsRebuildCount();
+    renderEditorFrame(editor);
+    EXPECT_EQ(editor.getConnectionBoundsRebuildCount(), rebuildsBeforeIdle);
+
+    // Moving the detour waypoint off-screen invalidates geometryGen and culls cWaypointDetour
+    ASSERT_TRUE(graph->moveConnectionWaypoint(cWaypointDetour, 0, Vec2{-3800.0f, -3800.0f}));
+    renderEditorFrame(editor);
+    EXPECT_GT(editor.getConnectionBoundsRebuildCount(), rebuildsBeforeIdle);
+    EXPECT_EQ(editor.getVisibleConnectionIds().size(), 1u);
+    EXPECT_EQ(editor.getVisibleConnectionIds().front(), cVisible);
+    EXPECT_EQ(detail->CountLiveLinks(), 1);
+    EXPECT_EQ(editor.getDebugInfo().visibleConnections, 1);
+}
+
+TEST_F(ApplicationLifecycleTest, NodeEditor_FlowLodZoomTiersAndZeroLeaks) {
+    GameData gd;
+    gd.game.id = "flow_lod_game";
+    gd.game.name = "FlowLodGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "iron", "Iron");
+    gamedata::upsertMachine(gd, "m", "Machine", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "r", "Recipe", 1.0, {"m"}, {{"iron", 1.0}}, {{"iron", 1.0}});
+
+    FactoryNodeEditor editor(gd, dirA / "flow_lod.fpp", "FlowLod");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t n1 = graph->addNode("R", "r");
+    const uint64_t n2 = graph->addNode("R", "r");
+    ASSERT_TRUE(graph->setNodePosition(n1, Vec2{50.0f, 150.0f}));
+    ASSERT_TRUE(graph->setNodePosition(n2, Vec2{700.0f, 150.0f}));
+    ASSERT_NE(graph->addConnection(graph->getNode(n1)->output_ports[0],
+                                   graph->getNode(n2)->input_ports[0]),
+              static_cast<uint64_t>(-1));
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::GetStyle().FlowDuration = 1.0f;
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor.getContext());
+    const auto& flowCtrl = detail->GetFlowAnimationController();
+
+    editor.showFlow();
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 1u);
+
+    // Re-triggering showFlow while already playing must not duplicate or leak slots
+    editor.showFlow();
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 1u);
+    EXPECT_EQ(flowCtrl.GetFreePoolCount(), 0u);
+
+    // 1. zoom = 1.0 -> full 12-segment markers + wire glow
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetLastFrameGlowDraws(), 1u);
+    EXPECT_GT(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+    EXPECT_EQ(flowCtrl.GetLastFrameMarkerSegments(), 12);
+    const size_t markersAtZoom1 = flowCtrl.GetLastFrameMarkerDraws();
+
+    // 2. zoom = 0.5 -> low-poly 6-segment markers, fewer markers due to 24/zoom spacing
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.50f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetLastFrameGlowDraws(), 1u);
+    EXPECT_GT(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+    EXPECT_LE(flowCtrl.GetLastFrameMarkerDraws(), markersAtZoom1);
+    EXPECT_EQ(flowCtrl.GetLastFrameMarkerSegments(), 6);
+
+    // 3. zoom = 0.25 -> wire glow only, zero markers
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.25f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetLastFrameGlowDraws(), 1u);
+    EXPECT_EQ(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+
+    // 4. zoom = 0.10 -> skipped completely (0 wire glows, 0 markers)
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.10f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetLastFrameGlowDraws(), 0u);
+    EXPECT_EQ(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+
+    // 5. Advance past FlowDuration -> 0 active animations, 0 live animations, pooled cleanly
+    io.DeltaTime = 1.2f;
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 0u);
+    EXPECT_EQ(detail->GetLiveAnimationCount(), 0u);
+    EXPECT_EQ(flowCtrl.GetFreePoolCount(), 1u);
+    const size_t totalAllocated = flowCtrl.GetTotalAllocatedCount();
+    EXPECT_EQ(totalAllocated, 1u);
+
+    // 6. Triggering showFlow again reuses pooled animation (zero allocation growth)
+    io.DeltaTime = 1.0f / 60.0f;
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    editor.showFlow();
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 1u);
+    EXPECT_EQ(flowCtrl.GetTotalAllocatedCount(), totalAllocated);
+}
+
+TEST_F(ApplicationLifecycleTest, Perf_1000Nodes_2000Links_ViewportCullingAndShowFlow) {
+    GameData gd;
+    gd.game.id = "perf_1k_game";
+    gd.game.name = "Perf1kGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "res_a", "Resource A");
+    gamedata::upsertResource(gd, "res_b", "Resource B");
+    gamedata::upsertMachine(gd, "asm", "Assembler", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "step", "Step", 1.0, {"asm"},
+                           {{"res_a", 1.0}, {"res_b", 1.0}},
+                           {{"res_a", 1.0}, {"res_b", 1.0}});
+
+    FactoryNodeEditor editor(gd, dirA / "perf_1k.fpp", "Perf1k");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Construct a deterministic 40 x 25 = 1,000-node grid with exactly 2,000 directed links.
+    constexpr int kCols = 40;
+    constexpr int kRows = 25;
+    constexpr float kSpacingX = 480.0f;
+    constexpr float kSpacingY = 320.0f;
+    std::vector<uint64_t> nodeGrid(static_cast<size_t>(kCols * kRows), 0);
+
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            const uint64_t nid = graph->addNode("Step", "step");
+            ASSERT_NE(nid, static_cast<uint64_t>(-1));
+            ASSERT_TRUE(graph->setNodePosition(nid, Vec2{c * kSpacingX, r * kSpacingY}));
+            nodeGrid[static_cast<size_t>(r * kCols + c)] = nid;
+        }
+    }
+    ASSERT_EQ(graph->getNodes().size(), 1000u);
+
+    size_t linkCount = 0;
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            const uint64_t srcId = nodeGrid[static_cast<size_t>(r * kCols + c)];
+            const Node* srcNode = graph->getNode(srcId);
+            // Horizontal link (wraps last col to col 0 on next row) + diagonal/vertical link -> 2,000 total
+            const int dstC1 = (c + 1) % kCols;
+            const int dstR1 = (c + 1 < kCols) ? r : ((r + 1) % kRows);
+            const Node* dstNode1 = graph->getNode(nodeGrid[static_cast<size_t>(dstR1 * kCols + dstC1)]);
+            if (graph->addConnection(srcNode->output_ports[0], dstNode1->input_ports[0]) != static_cast<uint64_t>(-1)) {
+                ++linkCount;
+            }
+            const int dstC2 = c;
+            const int dstR2 = (r + 1) % kRows;
+            const Node* dstNode2 = graph->getNode(nodeGrid[static_cast<size_t>(dstR2 * kCols + dstC2)]);
+            if (graph->addConnection(srcNode->output_ports[1], dstNode2->input_ports[1]) != static_cast<uint64_t>(-1)) {
+                ++linkCount;
+            }
+        }
+    }
+    ASSERT_EQ(linkCount, 2000u);
+    ASSERT_EQ(graph->getConnections().size(), 2000u);
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::GetStyle().FlowDuration = 1.0f;
+    // Part 1: Zoomed in at 1.0x on top-left viewport (1280 x 720)
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+
+    // Warm-up frames (builds quadtree & cached connection AABBs)
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor.getContext());
+    ASSERT_NE(detail, nullptr);
+    const auto& flowCtrl = detail->GetFlowAnimationController();
+
+    // Structural invariant 1: culled link submission count == exact visible AABB hits (<< 2,000)
+    const ImRect edViewRect = detail->GetViewRect();
+    const Rect viewRect(edViewRect.Min.x, edViewRect.Min.y, edViewRect.Max.x, edViewRect.Max.y);
+    size_t expectedVisibleLinks = 0;
+    for (const auto& conn : graph->getConnections()) {
+        const Port* fp = graph->getPort(conn.from_port);
+        const Port* tp = graph->getPort(conn.to_port);
+        const Node* na = graph->getNode(fp->node_id);
+        const Node* nb = graph->getNode(tp->node_id);
+        const Rect fromEdge(na->position.x + na->size.x, na->position.y,
+                            na->position.x + na->size.x, na->position.y + na->size.y);
+        const Rect toEdge(nb->position.x, nb->position.y,
+                          nb->position.x, nb->position.y + nb->size.y);
+        if (wire_geom::isConnectionVisibleInRect(fromEdge, toEdge, conn.waypoints, viewRect)) {
+            ++expectedVisibleLinks;
+        }
+    }
+
+    const size_t visibleAt1x = editor.getVisibleConnectionIds().size();
+    EXPECT_GT(visibleAt1x, 0u);
+    EXPECT_LT(visibleAt1x, 200u); // Dramatic culling out of 2,000 links
+    EXPECT_EQ(visibleAt1x, expectedVisibleLinks);
+    EXPECT_EQ(static_cast<size_t>(detail->CountLiveLinks()), visibleAt1x);
+    EXPECT_EQ(static_cast<size_t>(editor.getDebugInfo().visibleConnections), visibleAt1x);
+
+    // Structural invariant 2: showFlow() only activates viewport-visible links
+    const auto tFlowStart = std::chrono::steady_clock::now();
+    editor.showFlow();
+    const double showFlow1xMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tFlowStart).count();
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), visibleAt1x);
+
+    const auto tDraw1xStart = std::chrono::steady_clock::now();
+    for (int f = 0; f < 5; ++f) {
+        renderEditorFrame(editor);
+    }
+    const double draw1xAvgMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tDraw1xStart).count() / 5.0;
+    EXPECT_GT(flowCtrl.GetLastFrameGlowDraws(), 0u);
+    EXPECT_GT(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+
+    // Structural invariant 3: 0 leaked FlowAnimations after FlowDuration elapses
+    io.DeltaTime = 1.5f;
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 0u);
+    EXPECT_EQ(detail->GetLiveAnimationCount(), 0u);
+
+    // Part 2: Zoomed out to 0.10x showing the entire 1,000-node / 2,000-link graph
+    io.DeltaTime = 1.0f / 60.0f;
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.10f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    const size_t visibleAt01x = editor.getVisibleConnectionIds().size();
+    EXPECT_GT(visibleAt01x, 1000u);
+
+    const auto tFlowAllStart = std::chrono::steady_clock::now();
+    editor.showFlow();
+    const double showFlowAllMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tFlowAllStart).count();
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), visibleAt01x);
+
+    // At 0.10x zoom, flow draw skips completely (0 glows, 0 markers)
+    const auto tDraw01xStart = std::chrono::steady_clock::now();
+    for (int f = 0; f < 5; ++f) {
+        renderEditorFrame(editor);
+    }
+    const double draw01xAvgMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tDraw01xStart).count() / 5.0;
+    EXPECT_EQ(flowCtrl.GetLastFrameGlowDraws(), 0u);
+    EXPECT_EQ(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+
+    // At 0.25x zoom, wire glow draws without markers
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.25f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    EXPECT_GT(flowCtrl.GetLastFrameGlowDraws(), 0u);
+    EXPECT_EQ(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+
+    // Expire all active animations simultaneously -> O(N) cleanup, 0 leaks
+    const auto tExpireStart = std::chrono::steady_clock::now();
+    io.DeltaTime = 1.5f;
+    renderEditorFrame(editor);
+    const double expireAllMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tExpireStart).count();
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 0u);
+    EXPECT_EQ(detail->GetLiveAnimationCount(), 0u);
+
+    LOG(INFO) << "[Perf 1000-node / 2000-link] "
+              << "visible@1.0x=" << visibleAt1x << "/2000"
+              << ", showFlow@1.0x=" << showFlow1xMs << "ms"
+              << ", avgFrame@1.0x=" << draw1xAvgMs << "ms"
+              << ", visible@0.10x=" << visibleAt01x << "/2000"
+              << ", showFlow@0.10x=" << showFlowAllMs << "ms"
+              << ", avgFrame@0.10x=" << draw01xAvgMs << "ms"
+              << ", expireAll=" << expireAllMs << "ms";
+
+    // Generous catastrophic-regression bounds for CI; strict budget gated on FP_STRICT_PERF=1 (§7.3)
+    EXPECT_LT(showFlowAllMs, 2000.0);
+    EXPECT_LT(expireAllMs, 2000.0);
+    if (const char* strictEnv = std::getenv("FP_STRICT_PERF");
+        strictEnv && std::string(strictEnv) == "1") {
+        EXPECT_LT(showFlowAllMs, 20.0);
+        EXPECT_LT(draw1xAvgMs, 16.0);
+        EXPECT_LT(expireAllMs, 50.0);
+    }
+}
+
 
 
 

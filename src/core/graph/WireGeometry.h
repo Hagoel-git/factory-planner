@@ -81,8 +81,61 @@ inline constexpr float kRightAngleCornerRadius = 6.0f;
 inline constexpr float kDefaultMinLabelZoom = 0.45f;
 inline constexpr float kDefaultMinLabelScreenLength = 24.0f;
 inline constexpr float kWaypointLabelClearance = 18.0f;
+inline constexpr float kDefaultLinkCullPadding = 120.0f;
+
+inline constexpr float kFlowLodWireMinZoom = 0.15f;
+inline constexpr float kFlowLodMarkerMinZoom = 0.35f;
+inline constexpr float kFlowLodHighPolyMinZoom = 0.75f;
+inline constexpr float kFlowMinScreenMarkerSpacing = 24.0f;
+
+enum class FlowLodMode {
+    Skip,
+    WireOnly,
+    LowPolyMarkers,
+    FullMarkers
+};
+
+struct FlowLodParams {
+    FlowLodMode mode = FlowLodMode::Skip;
+    float effectiveMarkerDistance = 30.0f;
+    int markerSegments = 0;
+};
 
 inline constexpr float kStaggerFractions[5] = { 0.50f, 0.36f, 0.64f, 0.28f, 0.72f };
+
+// Computes zoom-adaptive flow animation LOD parameters (REV-8, §5.2):
+// - zoom < 0.15: Skip draw entirely
+// - 0.15 <= zoom < 0.35: Wire glow only (0 markers)
+// - 0.35 <= zoom < 0.75: Wire glow + 6-segment markers, spacing >= max(base, 24/zoom)
+// - zoom >= 0.75: Wire glow + 12-segment markers, spacing >= max(base, 24/zoom)
+FlowLodParams computeFlowLodParams(float zoom, float baseMarkerDistance);
+
+// Computes a conservative axis-aligned bounding box enclosing endpoint rects `fromBounds` and
+// `toBounds` plus all finite `waypoints`, expanded outward by `padding`.
+Rect computeConnectionAABB(
+    const Rect& fromBounds,
+    const Rect& toBounds,
+    std::span<const Vec2> waypoints,
+    float padding = kDefaultLinkCullPadding);
+
+// Computes an axis-aligned bounding box enclosing points `start`, `end`, and all finite `waypoints`,
+// expanded outward by `padding`.
+Rect computeLinkPointsAABB(
+    Vec2 start,
+    Vec2 end,
+    std::span<const Vec2> waypoints,
+    float padding = 0.0f);
+
+// Returns true iff two axis-aligned rectangles overlap (inclusive of edges).
+bool rectsOverlap(const Rect& a, const Rect& b);
+
+// Returns true iff a connection's conservative AABB (endpoints + waypoints + padding) overlaps `viewRect`.
+bool isConnectionVisibleInRect(
+    const Rect& fromBounds,
+    const Rect& toBounds,
+    std::span<const Vec2> waypoints,
+    const Rect& viewRect,
+    float padding = kDefaultLinkCullPadding);
 
 // Computes render-ready, hit-test-ready multi-segment geometry for a wire
 // connecting `start` (exiting along `startDir`) through `waypoints` to `end`

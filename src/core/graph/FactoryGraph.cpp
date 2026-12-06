@@ -127,7 +127,11 @@ const Node* FactoryGraph::getNode(uint64_t id) const {
 bool FactoryGraph::setNodePosition(uint64_t node_id, const Vec2& pos) {
     Node* node = getNode(node_id);
     if (!node) return false;
-    node->position = pos.isFinite() ? pos : Vec2{0.0f, 0.0f};
+    const Vec2 sanitized = pos.isFinite() ? pos : Vec2{0.0f, 0.0f};
+    if (node->position != sanitized) {
+        node->position = sanitized;
+        ++m_geometryGen;
+    }
     return true;
 }
 
@@ -390,6 +394,7 @@ bool FactoryGraph::setConnectionWaypoints(uint64_t conn_id, std::vector<Vec2> wa
     if (conn->label_waypoint_index.has_value() && *conn->label_waypoint_index >= conn->waypoints.size()) {
         conn->label_waypoint_index.reset();
     }
+    ++m_geometryGen;
     return true;
 }
 
@@ -401,6 +406,7 @@ bool FactoryGraph::setConnectionLabelWaypoint(uint64_t conn_id, std::optional<si
         return false;
     }
     conn->label_waypoint_index = label_waypoint_index;
+    ++m_geometryGen;
     return true;
 }
 
@@ -415,6 +421,7 @@ bool FactoryGraph::insertConnectionWaypoint(uint64_t conn_id, size_t index, cons
     } else if (conn->label_waypoint_index.has_value() && clamped <= *conn->label_waypoint_index) {
         ++(*conn->label_waypoint_index);
     }
+    ++m_geometryGen;
     return true;
 }
 
@@ -423,6 +430,7 @@ bool FactoryGraph::moveConnectionWaypoint(uint64_t conn_id, size_t index, const 
     Connection* conn = getConnection(conn_id);
     if (!conn || index >= conn->waypoints.size()) return false;
     conn->waypoints[index] = pos;
+    ++m_geometryGen;
     return true;
 }
 
@@ -437,6 +445,7 @@ bool FactoryGraph::removeConnectionWaypoint(uint64_t conn_id, size_t index) {
             --(*conn->label_waypoint_index);
         }
     }
+    ++m_geometryGen;
     return true;
 }
 
@@ -445,6 +454,7 @@ bool FactoryGraph::clearConnectionWaypoints(uint64_t conn_id) {
     if (!conn) return false;
     conn->waypoints.clear();
     conn->label_waypoint_index.reset();
+    ++m_geometryGen;
     return true;
 }
 

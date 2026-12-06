@@ -110,6 +110,9 @@ Application::Application() {
     const AppSettings& startupSettings = SettingsManager::instance().getSettings();
     m_currentTheme = startupSettings.themeName;
     m_currentShowGrid = startupSettings.showGrid;
+    m_currentSnapToGrid = startupSettings.snapToGrid;
+    m_currentGridSnapSize = startupSettings.gridSnapSize;
+    m_currentSnapModifierMode = startupSettings.snapModifierMode;
     m_currentNavButtonIndex = startupSettings.navigationButtonIndex;
     m_currentFontSize = startupSettings.fontSize;
     m_currentNodeDensity = startupSettings.nodeDensity;
@@ -241,13 +244,19 @@ void Application::draw() {
     const AppSettings& curSettings = SettingsManager::instance().getSettings();
     if (curSettings.themeName != m_currentTheme ||
         curSettings.showGrid != m_currentShowGrid ||
+        curSettings.snapToGrid != m_currentSnapToGrid ||
+        std::abs(curSettings.gridSnapSize - m_currentGridSnapSize) > 1e-3f ||
+        curSettings.snapModifierMode != m_currentSnapModifierMode ||
         curSettings.navigationButtonIndex != m_currentNavButtonIndex ||
         std::abs(curSettings.fontSize - m_currentFontSize) > 1e-3f ||
         curSettings.nodeDensity != m_currentNodeDensity ||
         curSettings.linkStyle != m_currentLinkStyle) {
-        VLOG(1) << "Theme, DPI, font, density, link style, or grid setting changed, updating editors.";
+        VLOG(1) << "Theme, DPI, font, density, link style, snap, or grid setting changed, updating editors.";
         m_currentTheme = curSettings.themeName;
         m_currentShowGrid = curSettings.showGrid;
+        m_currentSnapToGrid = curSettings.snapToGrid;
+        m_currentGridSnapSize = curSettings.gridSnapSize;
+        m_currentSnapModifierMode = curSettings.snapModifierMode;
         m_currentNavButtonIndex = curSettings.navigationButtonIndex;
         m_currentFontSize = curSettings.fontSize;
         m_currentNodeDensity = curSettings.nodeDensity;
@@ -263,8 +272,11 @@ void Application::draw() {
         m_activeEditor = -1;
     }
 
-    // Prevent Alt key from focusing menu bar
+    // Prevent Alt key from focusing menu bar (preserve RightAlt/AltGr when typing text)
     ImGui::SetKeyOwner(ImGuiKey_LeftAlt, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+    if (!ImGui::GetIO().WantTextInput) {
+        ImGui::SetKeyOwner(ImGuiKey_RightAlt, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
+    }
 
     handleShortcuts();
 
@@ -815,7 +827,7 @@ float Application::drawStatusBar() {
             ImGui::TextDisabled("No project open");
         }
 
-        // --- Right Cluster: [Project Display: Rate Unit | Precision] | [App View: Density | Grid | Zoom %] ---
+        // --- Right Cluster: [Project Display: Rate Unit | Precision] | [App View: Density | Links | Snap | Grid | Zoom %] ---
         const AppSettings& settings = SettingsManager::instance().getSettings();
         std::string rateUnitText;
         std::string precisionText;
@@ -829,6 +841,14 @@ float Application::drawStatusBar() {
         }
         const std::string densityText = std::string("Density: ") + nodeDensityShortLabel(settings.nodeDensity);
         const std::string linkStyleText = std::string("Links: ") + linkStyleShortLabel(settings.linkStyle);
+        std::string snapText;
+        if (settings.snapToGrid) {
+            char snapBuf[32];
+            std::snprintf(snapBuf, sizeof(snapBuf), "Snap: %.0fpx", grid_snap::clampGridSnapSize(settings.gridSnapSize));
+            snapText = snapBuf;
+        } else {
+            snapText = "Snap: Off";
+        }
         const std::string gridText = settings.showGrid ? "Grid: On" : "Grid: Off";
 
         auto measureBtn = [&](const std::string& label, bool useMathFont) -> float {
@@ -843,6 +863,7 @@ float Application::drawStatusBar() {
         const float divW = 5.0f * m_dpiScale;
         float rightTotalW = measureBtn(densityText, false) + sp +
                             measureBtn(linkStyleText, false) + sp +
+                            measureBtn(snapText, false) + sp +
                             measureBtn(gridText, false);
         if (activeEd && activeEd->getGraph()) {
             rightTotalW += measureBtn(rateUnitText, true) + sp +
@@ -983,6 +1004,21 @@ float Application::drawStatusBar() {
 
             ImGui::SameLine();
             ImGui::SetCursorPosY(btnY);
+            if (ImGui::Button((snapText + "##sb_snap").c_str(),
+                              ImVec2(measureBtn(snapText, false), btnH))) {
+                AppSettings updated = settings;
+                updated.snapToGrid = !updated.snapToGrid;
+                SettingsManager::instance().setSettings(updated);
+                SettingsManager::instance().save();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Toggle Grid Snapping (%.0f px)\nAlt modifier: %s (configurable in Settings -> Editor)",
+                                  grid_snap::clampGridSnapSize(settings.gridSnapSize),
+                                  snapModifierModeDisplayLabel(settings.snapModifierMode));
+            }
+
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(btnY);
             if (ImGui::Button((gridText + "##sb_grid").c_str(),
                               ImVec2(measureBtn(gridText, false), btnH))) {
                 AppSettings updated = settings;
@@ -1091,6 +1127,7 @@ void Application::drawShortcutsModal() {
             {"Right-Click Canvas", "Open Recipe Picker"},
             {"Drag Pin -> Canvas", "Open Filtered Recipe Picker"},
             {"Shift + Drag Pin -> Canvas", "Create Connected Resource Import / Export"},
+            {"Alt (Tap / Hold)", "Toggle Grid Snapping (or Hold to Invert in Settings)"},
             {"Alt + Click Link", "Delete Link Immediately"},
             {"Alt + Drag Canvas", "Link Selection Marquee"},
             {"Double-Click Link", "Insert Waypoint on Link"},
@@ -1130,6 +1167,9 @@ void Application::applyThemeToAllEditors() {
             theme::applyNodeEditorTheme(palette);
             auto& config = const_cast<ed::Config&>(ed::GetConfig());
             config.ShowGrid = settings.showGrid;
+            config.SnapToGrid = settings.snapToGrid;
+            config.GridSnapSize = grid_snap::clampGridSnapSize(settings.gridSnapSize);
+            config.SnapModifierMode = settings.snapModifierMode;
             config.NavigateButtonIndex = settings.navigationButtonIndex;
             config.LinkStyle = settings.linkStyle;
             ed::SetCurrentEditor(nullptr);
@@ -1169,6 +1209,7 @@ void Application::drawDebugWindow() {
         ImGui::Text("Total connections: %d", debugInfo.totalConnections);
         ImGui::Text("Total ports: %d", debugInfo.totalPorts);
         ImGui::Text("Visible nodes: %d / %d", debugInfo.visibleNodes, debugInfo.totalNodes);
+        ImGui::Text("Visible connections: %d / %d", debugInfo.visibleConnections, debugInfo.totalConnections);
         ImGui::Text("Selection size: %d", debugInfo.selectionSize);
         ImGui::Text("Solver time: %.2fms", debugInfo.lastTotalSolveDurationMs);
         ImGui::Text(" - Setup time: %.2fms", debugInfo.lastSetupSolveDurationMs);
@@ -1445,6 +1486,14 @@ void Application::drawMenuBar() {
                 SettingsManager::instance().setSettings(updated);
                 SettingsManager::instance().save();
             }
+            bool snapVal = viewSettings.snapToGrid;
+            const char* snapShortcut = (viewSettings.snapModifierMode == SnapModifierMode::TapToggle) ? "Alt" : nullptr;
+            if (ImGui::MenuItem("Snap to Grid", snapShortcut, &snapVal)) {
+                AppSettings updated = viewSettings;
+                updated.snapToGrid = snapVal;
+                SettingsManager::instance().setSettings(updated);
+                SettingsManager::instance().save();
+            }
             if (ImGui::BeginMenu("Node Density")) {
                 const NodeDensity options[] = { NodeDensity::Minimal, NodeDensity::Default, NodeDensity::Detailed };
                 for (NodeDensity d : options) {
@@ -1507,6 +1556,74 @@ void Application::handleShortcuts() {
     FactoryNodeEditor* activeEd = getActiveEditor();
     const bool hasActiveProject = (activeEd != nullptr);
     const bool canvasFocused = hasActiveProject && activeEd->isFocused();
+
+    // Update Alt snap modifier state machine (REV-7): clean Alt tap toggles snapToGrid in TapToggle mode
+    // while ignoring Alt+Click, Alt+Drag, chorded keys, popups, text inputs, and OS focus loss.
+    {
+        const AppSettings& snapSettings = SettingsManager::instance().getSettings();
+        const bool altDown = io.KeyAlt ||
+                             ImGui::IsKeyDown(ImGuiKey_LeftAlt) ||
+                             ImGui::IsKeyDown(ImGuiKey_RightAlt);
+        const bool altPressed = ImGui::IsKeyPressed(ImGuiKey_LeftAlt, /*repeat=*/false) ||
+                                ImGui::IsKeyPressed(ImGuiKey_RightAlt, /*repeat=*/false);
+        bool anyMouseDown = ImGui::IsAnyMouseDown();
+        for (int b = 0; b < ImGuiMouseButton_COUNT && !anyMouseDown; ++b) {
+            if (ImGui::IsMouseClicked(b) || ImGui::IsMouseReleased(b)) {
+                anyMouseDown = true;
+            }
+        }
+        bool anyOtherKeyDown = io.KeyCtrl || io.KeyShift || io.KeySuper ||
+                               io.MouseWheel != 0.0f || io.MouseWheelH != 0.0f;
+        if (!anyOtherKeyDown && (altDown || altPressed || m_snapModifierState.prevAltDown)) {
+            for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_MouseLeft; ++k) {
+                const ImGuiKey key = static_cast<ImGuiKey>(k);
+                if (key == ImGuiKey_LeftAlt || key == ImGuiKey_RightAlt) {
+                    continue;
+                }
+                if (ImGui::IsKeyDown(key) ||
+                    ImGui::IsKeyPressed(key, /*repeat=*/false) ||
+                    ImGui::IsKeyReleased(key)) {
+                    anyOtherKeyDown = true;
+                    break;
+                }
+            }
+        }
+        const bool snapEligible = canvasFocused &&
+                                  !io.WantTextInput &&
+                                  !io.AppFocusLost &&
+                                  !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
+                                  !m_showNewProjectDialog &&
+                                  !m_showOpenProjectDialog &&
+                                  !m_showSaveDialog &&
+                                  !m_showShortcutsModal &&
+                                  !m_showUnsavedChangesDialog;
+        grid_snap::SnapModifierInput snapInput;
+        snapInput.mode = snapSettings.snapModifierMode;
+        snapInput.eligible = snapEligible;
+        snapInput.altDown = altDown;
+        snapInput.altPressedThisFrame = altPressed;
+        snapInput.anyMouseDown = anyMouseDown;
+        snapInput.anyOtherKeyDown = anyOtherKeyDown;
+
+        const grid_snap::SnapModifierResult snapRes =
+            grid_snap::updateSnapModifierState(m_snapModifierState, snapInput, snapSettings.snapToGrid);
+        if (snapRes.toggledSnap) {
+            AppSettings updated = snapSettings;
+            updated.snapToGrid = !updated.snapToGrid;
+            SettingsManager::instance().setSettings(updated);
+            SettingsManager::instance().save();
+            m_currentSnapToGrid = updated.snapToGrid;
+            for (auto& editor : m_editors) {
+                if (editor) {
+                    ed::SetCurrentEditor(editor->getContext());
+                    auto& config = const_cast<ed::Config&>(ed::GetConfig());
+                    config.SnapToGrid = updated.snapToGrid;
+                    ed::SetCurrentEditor(nullptr);
+                }
+            }
+            VLOG(1) << "Alt tap toggled Snap to Grid -> " << (updated.snapToGrid ? "ON" : "OFF");
+        }
+    }
 
     if (io.KeyCtrl) {
         // --- Global shortcuts ---

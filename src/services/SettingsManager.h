@@ -7,6 +7,7 @@
 
 #include "common/FilesystemUtils.h"
 #include "core/data/GameDataScanner.h"
+#include "core/graph/GridSnap.h"
 #include "core/graph/NodeLayout.h"
 #include "core/graph/WireGeometry.h"
 
@@ -79,6 +80,29 @@ inline NodeDensity nodeDensityFromString(std::string_view s) {
     return NodeDensity::Default;
 }
 
+inline const char* snapModifierModeToString(SnapModifierMode mode) {
+    switch (mode) {
+        case SnapModifierMode::HoldInvert: return "hold_invert";
+        case SnapModifierMode::TapToggle:
+        default:                           return "tap_toggle";
+    }
+}
+
+inline const char* snapModifierModeDisplayLabel(SnapModifierMode mode) {
+    switch (mode) {
+        case SnapModifierMode::HoldInvert: return "Hold to Invert";
+        case SnapModifierMode::TapToggle:
+        default:                           return "Tap to Toggle";
+    }
+}
+
+inline SnapModifierMode snapModifierModeFromString(std::string_view s) {
+    if (s == "hold_invert" || s == "hold-invert" || s == "HoldInvert" || s == "Hold to Invert") {
+        return SnapModifierMode::HoldInvert;
+    }
+    return SnapModifierMode::TapToggle;
+}
+
 struct IconFallbackSettings {
     bool enabled = false;
     std::vector<std::string> order;
@@ -102,6 +126,9 @@ struct AppSettings {
     std::string fontName = "NotoSans-Regular.ttf"; // must match ImFont debug name
     float fontSize = 18;
     bool showGrid = false;
+    bool snapToGrid = false;
+    float gridSnapSize = grid_snap::kDefaultGridSnapSize;
+    SnapModifierMode snapModifierMode = SnapModifierMode::TapToggle;
     NodeDensity nodeDensity = NodeDensity::Default;
     LinkStyle linkStyle = LinkStyle::Bezier;
     bool showResourceNames = false;

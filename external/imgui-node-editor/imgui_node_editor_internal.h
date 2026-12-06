@@ -688,36 +688,21 @@ private:
 struct FlowAnimation final: Animation
 {
     FlowAnimationController* Controller;
-    Link* m_Link;
-    float m_Speed;
-    float m_MarkerDistance;
-    float m_Offset;
+    Link*  m_Link;
+    LinkId m_LinkId;
+    float  m_Speed;
+    float  m_MarkerDistance;
+    float  m_Offset;
+    bool   m_InFreePool;
 
     FlowAnimation(FlowAnimationController* controller);
 
     void Flow(Link* link, float markerDistance, float speed, float duration);
 
-    void Draw(ImDrawList* drawList);
+    void Draw(ImDrawList* drawList, const wire_geom::FlowLodParams& lod, size_t& outGlowDraws, size_t& outMarkerDraws);
 
 private:
-    struct CurvePoint
-    {
-        float  Distance;
-        ImVec2 Point;
-    };
-
-    ImVec2 m_LastStart;
-    ImVec2 m_LastEnd;
-    uint64_t m_LastGeometryVersion;
-    float  m_PathLength;
-    vector<CurvePoint> m_Path;
-
     bool IsLinkValid() const;
-    bool IsPathValid() const;
-    void UpdatePath();
-    void ClearPath();
-
-    ImVec2 SamplePath(float distance) const;
 
     void OnUpdate(float progress) override final;
     void OnStop() override final;
@@ -748,16 +733,30 @@ struct FlowAnimationController final : AnimationController
     virtual ~FlowAnimationController();
 
     void Flow(Link* link, FlowDirection direction = FlowDirection::Forward);
+    void StopForLink(Link* link);
+    void StopAll();
 
     virtual void Draw(ImDrawList* drawList) override final;
 
     void Release(FlowAnimation* animation);
 
+    size_t GetActiveAnimationCount() const { return m_ActiveAnimations.size(); }
+    size_t GetFreePoolCount() const { return m_FreePool.size(); }
+    size_t GetTotalAllocatedCount() const { return m_ActiveAnimations.size() + m_FreePool.size(); }
+    size_t GetLastFrameGlowDraws() const { return m_LastFrameGlowDraws; }
+    size_t GetLastFrameMarkerDraws() const { return m_LastFrameMarkerDraws; }
+    int    GetLastFrameMarkerSegments() const { return m_LastFrameMarkerSegments; }
+
 private:
     FlowAnimation* GetOrCreate(Link* link);
 
-    vector<FlowAnimation*> m_Animations;
-    vector<FlowAnimation*> m_FreePool;
+    vector<FlowAnimation*>                 m_ActiveAnimations;
+    std::unordered_map<uintptr_t, size_t>  m_ActiveByLinkId;
+    vector<FlowAnimation*>                 m_FreePool;
+
+    size_t m_LastFrameGlowDraws      = 0;
+    size_t m_LastFrameMarkerDraws    = 0;
+    int    m_LastFrameMarkerSegments = 0;
 };
 
 struct EditorAction
@@ -1389,6 +1388,8 @@ struct EditorContext
 
     void RegisterAnimation(Animation* animation);
     void UnregisterAnimation(Animation* animation);
+    size_t GetLiveAnimationCount() const { return m_LiveAnimations.size(); }
+    const FlowAnimationController& GetFlowAnimationController() const { return m_FlowAnimationController; }
 
     void Flow(Link* link, FlowDirection direction);
 
@@ -1408,17 +1409,28 @@ struct EditorContext
     ImGuiMouseButton GetBackgroundClickButtonIndex()       const { return m_BackgroundClickButtonIndex; }
     ImGuiMouseButton GetBackgroundDoubleClickButtonIndex() const { return m_BackgroundDoubleClickButtonIndex; }
 
+    bool ShouldSnapToGrid() const
+    {
+        return grid_snap::shouldSnapToGrid(m_Config.SnapToGrid, m_Config.SnapModifierMode, ImGui::GetIO().KeyAlt);
+    }
+
     float AlignPointToGrid(float p) const
     {
-        if (!ImGui::GetIO().KeyAlt)
-            return p - ImFmod(p, 16.0f);
+        if (ShouldSnapToGrid())
+            return grid_snap::snapScalarToGrid(p, grid_snap::clampGridSnapSize(m_Config.GridSnapSize));
         else
             return p;
     }
 
     ImVec2 AlignPointToGrid(const ImVec2& p) const
     {
-        return ImVec2(AlignPointToGrid(p.x), AlignPointToGrid(p.y));
+        if (ShouldSnapToGrid())
+        {
+            const float step = grid_snap::clampGridSnapSize(m_Config.GridSnapSize);
+            return ImVec2(grid_snap::snapScalarToGrid(p.x, step),
+                          grid_snap::snapScalarToGrid(p.y, step));
+        }
+        return p;
     }
 
     ImDrawList* GetDrawList() { return m_DrawList; }
@@ -1448,7 +1460,9 @@ private:
     vector<ObjectWrapper<Node>>             m_Nodes;
     std::unordered_map<uintptr_t, Node*>    m_NodeMap;
     vector<ObjectWrapper<Pin>>              m_Pins;
+    std::unordered_map<uintptr_t, Pin*>     m_PinMap;
     vector<ObjectWrapper<Link>>             m_Links;
+    std::unordered_map<uintptr_t, Link*>    m_LinkMap;
 
     vector<Object*>     m_SelectedObjects;
 
@@ -1459,8 +1473,9 @@ private:
     Link*               m_LastActiveLabelLink;
     WaypointRef         m_LastActiveWaypoint;
 
-    vector<Animation*>  m_LiveAnimations;
-    vector<Animation*>  m_LastLiveAnimations;
+    vector<Animation*>                        m_LiveAnimations;
+    std::unordered_map<Animation*, size_t>    m_LiveAnimationIndices;
+    vector<Animation*>                        m_LastLiveAnimations;
 
     ImGuiEx::Canvas     m_Canvas;
     bool                m_IsCanvasVisible;

@@ -224,6 +224,45 @@ void SettingsEditor::drawRightPanel() {
         }
 
         ImGui::Spacing();
+        ImGui::SeparatorText("Grid Snapping");
+
+        if (ImGui::Checkbox("Snap to Grid", &m_editSettings.snapToGrid)) {
+            m_isDirty = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Snap dragged nodes and link waypoints to the grid (off by default).");
+        }
+
+        ImGui::PushItemWidth(120);
+        if (ImGui::InputFloat("Grid Snap Size (px)", &m_editSettings.gridSnapSize, 4.0f, 16.0f, "%.0f")) {
+            m_editSettings.gridSnapSize = grid_snap::clampGridSnapSize(m_editSettings.gridSnapSize);
+            m_isDirty = true;
+        }
+        ImGui::PopItemWidth();
+        ImGui::SameLine();
+        ImGui::TextDisabled("(4 - 128 px)");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Grid spacing in canvas units used when snapping nodes and waypoints.");
+        }
+
+        const char* snapModes[] = { "Tap to Toggle", "Hold to Invert" };
+        int snapModeIdx = (m_editSettings.snapModifierMode == SnapModifierMode::HoldInvert) ? 1 : 0;
+        ImGui::PushItemWidth(180);
+        if (ImGui::Combo("Alt Snap Modifier", &snapModeIdx, snapModes, IM_ARRAYSIZE(snapModes))) {
+            m_editSettings.snapModifierMode = (snapModeIdx == 1)
+                ? SnapModifierMode::HoldInvert
+                : SnapModifierMode::TapToggle;
+            m_isDirty = true;
+        }
+        ImGui::PopItemWidth();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Tap to Toggle (default): Tap Alt cleanly on the canvas to toggle Snap to Grid on/off\n"
+                "(Alt+Click link delete and Alt+Drag marquee never toggle snap).\n"
+                "Hold to Invert: Hold Alt while dragging to temporarily invert Snap to Grid.");
+        }
+
+        ImGui::Spacing();
 
         if (ImGui::Checkbox("Show Debug Info", &m_editSettings.showDebugInfo)) {
             m_isDirty = true;

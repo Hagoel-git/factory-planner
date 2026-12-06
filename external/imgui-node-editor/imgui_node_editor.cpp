@@ -891,11 +891,16 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
     , m_Nodes()
     , m_NodeMap()
     , m_Pins()
+    , m_PinMap()
     , m_Links()
+    , m_LinkMap()
     , m_SelectionId(1)
     , m_LastActiveLink(nullptr)
     , m_LastActiveLabelLink(nullptr)
     , m_LastActiveWaypoint()
+    , m_LiveAnimations()
+    , m_LiveAnimationIndices()
+    , m_LastLiveAnimations()
     , m_Canvas()
     , m_IsCanvasVisible(false)
     , m_NodeBuilder(this)
@@ -931,7 +936,10 @@ ed::EditorContext::EditorContext(const ax::NodeEditor::Config* config)
 
 ed::EditorContext::~EditorContext()
 {
+    m_FlowAnimationController.StopAll();
     m_NodeMap.clear();
+    m_PinMap.clear();
+    m_LinkMap.clear();
     for (auto link  : m_Links)  delete link.m_Object;
     for (auto pin   : m_Pins)   delete pin.m_Object;
     for (auto node  : m_Nodes)  delete node.m_Object;
@@ -983,25 +991,36 @@ void ed::EditorContext::Begin(const char* id, const ImVec2& size)
         }
     }), m_Nodes.end());
 
-    static auto resetAndCollect = [](auto& objects)
+    m_Pins.erase(std::remove_if(m_Pins.begin(), m_Pins.end(), [this](auto objectWrapper)
     {
-        objects.erase(std::remove_if(objects.begin(), objects.end(), [](auto objectWrapper)
+        if (objectWrapper->m_DeleteOnNewFrame)
         {
-            if (objectWrapper->m_DeleteOnNewFrame)
-            {
-                delete objectWrapper.m_Object;
-                return true;
-            }
-            else
-            {
-                objectWrapper->Reset();
-                return false;
-            }
-        }), objects.end());
-    };
+            m_PinMap.erase(objectWrapper.m_ID.Get());
+            delete objectWrapper.m_Object;
+            return true;
+        }
+        else
+        {
+            objectWrapper->Reset();
+            return false;
+        }
+    }), m_Pins.end());
 
-    resetAndCollect(m_Pins);
-    resetAndCollect(m_Links);
+    m_Links.erase(std::remove_if(m_Links.begin(), m_Links.end(), [this](auto objectWrapper)
+    {
+        if (objectWrapper->m_DeleteOnNewFrame)
+        {
+            m_FlowAnimationController.StopForLink(objectWrapper.m_Object);
+            m_LinkMap.erase(objectWrapper.m_ID.Get());
+            delete objectWrapper.m_Object;
+            return true;
+        }
+        else
+        {
+            objectWrapper->Reset();
+            return false;
+        }
+    }), m_Links.end());
 
     m_DrawList = ImGui::GetWindowDrawList();
 
@@ -1332,14 +1351,15 @@ void ed::EditorContext::End()
 
         m_DrawList->AddRectFilled(VIEW_POS, VIEW_POS + VIEW_SIZE, GetColor(StyleColor_Bg));
 
-        if (m_Config.ShowGrid)
+        if (m_Config.ShowGrid && m_Canvas.ViewScale() >= wire_geom::kFlowLodMarkerMinZoom)
         {
             ImU32 GRID_COLOR = GetColor(StyleColor_Grid, ImClamp(m_Canvas.ViewScale() * m_Canvas.ViewScale(), 0.0f, 1.0f));
             if ((GRID_COLOR & IM_COL32_A_MASK) != 0)
             {
                 ImVec2 offset    = m_Canvas.ViewOrigin() * (1.0f / m_Canvas.ViewScale());
-                float GRID_SX    = 32.0f;// * m_Canvas.ViewScale();
-                float GRID_SY    = 32.0f;// * m_Canvas.ViewScale();
+                const float gridStep = grid_snap::computeVisualGridStep(m_Config.GridSnapSize);
+                float GRID_SX    = gridStep;
+                float GRID_SY    = gridStep;
 
                 for (float x = fmodf(offset.x, GRID_SX); x < VIEW_SIZE.x; x += GRID_SX)
                     m_DrawList->AddLine(ImVec2(x, 0.0f) + VIEW_POS, ImVec2(x, VIEW_SIZE.y) + VIEW_POS, GRID_COLOR);
@@ -1592,6 +1612,7 @@ void ed::EditorContext::ResetTransientState()
             anim->Stop();
     }
     m_LiveAnimations.clear();
+    m_LiveAnimationIndices.clear();
     m_LastLiveAnimations.clear();
 }
 
@@ -1902,6 +1923,7 @@ bool ed::EditorContext::PinHadAnyLinks(PinId pinId)
 
 void ed::EditorContext::NotifyLinkDeleted(Link* link)
 {
+    m_FlowAnimationController.StopForLink(link);
     if (m_LastActiveLink == link)
         m_LastActiveLink = nullptr;
     if (m_LastActiveLabelLink == link)
@@ -1981,7 +2003,7 @@ ed::Pin* ed::EditorContext::CreatePin(PinId id, PinKind kind)
     IM_ASSERT(nullptr == FindObject(id));
     auto pin = new Pin(this, id, kind);
     m_Pins.push_back({id, pin});
-    std::sort(m_Pins.begin(), m_Pins.end());
+    m_PinMap[id.Get()] = pin;
     return pin;
 }
 
@@ -2001,22 +2023,9 @@ ed::Link* ed::EditorContext::CreateLink(LinkId id)
     IM_ASSERT(nullptr == FindObject(id));
     auto link = new Link(this, id);
     m_Links.push_back({id, link});
-    std::sort(m_Links.begin(), m_Links.end());
+    m_LinkMap[id.Get()] = link;
 
     return link;
-}
-
-template <typename C, typename Id>
-static inline auto FindItemIn(C& container, Id id)
-{
-    auto key = typename C::value_type{ id, nullptr };
-    auto first = container.cbegin();
-    auto last  = container.cend();
-    auto it    = std::lower_bound(first, last, key);
-    if (it != last && (key.m_ID == it->m_ID))
-        return it->m_Object;
-    else
-        return static_cast<decltype(it->m_Object)>(nullptr);
 }
 
 ed::Node* ed::EditorContext::FindNode(NodeId id)
@@ -2027,12 +2036,14 @@ ed::Node* ed::EditorContext::FindNode(NodeId id)
 
 ed::Pin* ed::EditorContext::FindPin(PinId id)
 {
-    return FindItemIn(m_Pins, id);
+    auto it = m_PinMap.find(id.Get());
+    return (it != m_PinMap.end()) ? it->second : nullptr;
 }
 
 ed::Link* ed::EditorContext::FindLink(LinkId id)
 {
-    return FindItemIn(m_Links, id);
+    auto it = m_LinkMap.find(id.Get());
+    return (it != m_LinkMap.end()) ? it->second : nullptr;
 }
 
 ed::Object* ed::EditorContext::FindObject(ObjectId id)
@@ -2196,14 +2207,29 @@ int ed::EditorContext::GetNodeIds(NodeId* nodes, int size) const
 
 void ed::EditorContext::RegisterAnimation(Animation* animation)
 {
+    if (!animation || m_LiveAnimationIndices.find(animation) != m_LiveAnimationIndices.end())
+        return;
+
+    m_LiveAnimationIndices.emplace(animation, m_LiveAnimations.size());
     m_LiveAnimations.push_back(animation);
 }
 
 void ed::EditorContext::UnregisterAnimation(Animation* animation)
 {
-    auto it = std::find(m_LiveAnimations.begin(), m_LiveAnimations.end(), animation);
-    if (it != m_LiveAnimations.end())
-        m_LiveAnimations.erase(it);
+    auto it = m_LiveAnimationIndices.find(animation);
+    if (it == m_LiveAnimationIndices.end())
+        return;
+
+    const size_t idx = it->second;
+    const size_t lastIdx = m_LiveAnimations.size() - 1;
+    if (idx != lastIdx)
+    {
+        Animation* moved = m_LiveAnimations[lastIdx];
+        m_LiveAnimations[idx] = moved;
+        m_LiveAnimationIndices[moved] = idx;
+    }
+    m_LiveAnimations.pop_back();
+    m_LiveAnimationIndices.erase(it);
 }
 
 void ed::EditorContext::UpdateAnimations()
@@ -2212,9 +2238,7 @@ void ed::EditorContext::UpdateAnimations()
 
     for (auto animation : m_LastLiveAnimations)
     {
-        const bool isLive = (std::find(m_LiveAnimations.begin(), m_LiveAnimations.end(), animation) != m_LiveAnimations.end());
-
-        if (isLive)
+        if (m_LiveAnimationIndices.find(animation) != m_LiveAnimationIndices.end())
             animation->Update();
     }
 }
@@ -2828,128 +2852,95 @@ ed::FlowAnimation::FlowAnimation(FlowAnimationController* controller):
     Animation(controller->Editor),
     Controller(controller),
     m_Link(nullptr),
+    m_LinkId(LinkId::Invalid),
+    m_Speed(0.0f),
+    m_MarkerDistance(30.0f),
     m_Offset(0.0f),
-    m_LastGeometryVersion(0),
-    m_PathLength(0.0f)
+    m_InFreePool(false)
 {
 }
 
 void ed::FlowAnimation::Flow(ed::Link* link, float markerDistance, float speed, float duration)
 {
-    Stop();
-
-    if (m_Link != link)
+    // If restarting an already-active flow on the same link, unregister cleanly without
+    // triggering OnStop() -> Controller->Release() (which would pool this active instance).
+    if (IsPlaying())
     {
-        m_Offset = 0.0f;
-        ClearPath();
+        m_State = Stopped;
+        Editor->UnregisterAnimation(this);
     }
 
-    if (m_MarkerDistance != markerDistance)
-        ClearPath();
+    if (m_Link != link)
+        m_Offset = 0.0f;
 
     m_MarkerDistance = markerDistance;
     m_Speed          = speed;
     m_Link           = link;
+    m_LinkId         = link ? link->m_ID : LinkId::Invalid;
 
     Play(duration);
 }
 
-void ed::FlowAnimation::Draw(ImDrawList* drawList)
+void ed::FlowAnimation::Draw(ImDrawList* drawList, const wire_geom::FlowLodParams& lod, size_t& outGlowDraws, size_t& outMarkerDraws)
 {
     if (!IsPlaying() || !IsLinkValid() || !m_Link->IsVisible())
         return;
 
-    if (!IsPathValid())
-        UpdatePath();
+    if (lod.mode == wire_geom::FlowLodMode::Skip)
+        return;
 
-    m_Offset = fmodf(m_Offset, m_MarkerDistance);
-    if (m_Offset < 0)
-        m_Offset += m_MarkerDistance;
-
-    const auto progress    = GetProgress();
-
+    const auto progress  = GetProgress();
     const auto flowAlpha = 1.0f - progress * progress;
     const auto flowColor = Editor->GetColor(StyleColor_Flow, flowAlpha);
-    //const auto flowPath  = Link->GetCurve();
 
     m_Link->Draw(drawList, flowColor, 2.0f);
+    ++outGlowDraws;
 
-    if (IsPathValid())
+    if (lod.mode == wire_geom::FlowLodMode::WireOnly)
+        return;
+
+    const auto& poly = m_Link->m_Path.polyline;
+    const auto& cum  = m_Link->m_Path.cumulativeLengths;
+    const float pathLength = m_Link->m_Path.totalLength;
+    if (poly.size() < 2 || poly.size() != cum.size() || pathLength <= 0.0f)
+        return;
+
+    const float effectiveDistance = lod.effectiveMarkerDistance;
+    if (effectiveDistance <= 1e-3f)
+        return;
+
+    float offset = fmodf(m_Offset, effectiveDistance);
+    if (offset < 0.0f)
+        offset += effectiveDistance;
+
+    const auto markerAlpha  = powf(1.0f - progress, 0.35f);
+    const auto markerRadius = 4.0f * (1.0f - progress) + 2.0f;
+    const auto markerColor  = Editor->GetColor(StyleColor_FlowMarker, markerAlpha);
+    const int  numSegments  = lod.markerSegments;
+
+    // O(M) single monotonic cursor walk along m_Link->m_Path (zero copy, no per-marker search)
+    size_t cursor = 1;
+    const size_t pathCount = poly.size();
+    for (float d = offset; d < pathLength; d += effectiveDistance)
     {
-        //Offset = 0;
+        while (cursor + 1 < pathCount && cum[cursor] < d)
+            ++cursor;
 
-        const auto markerAlpha  = powf(1.0f - progress, 0.35f);
-        const auto markerRadius = 4.0f * (1.0f - progress) + 2.0f;
-        const auto markerColor  = Editor->GetColor(StyleColor_FlowMarker, markerAlpha);
-
-        for (float d = m_Offset; d < m_PathLength; d += m_MarkerDistance)
-            drawList->AddCircleFilled(SamplePath(d), markerRadius, markerColor);
+        const float d0 = cum[cursor - 1];
+        const float d1 = cum[cursor];
+        const float segLen = d1 - d0;
+        const float t = (segLen > 1e-6f) ? ImClamp((d - d0) / segLen, 0.0f, 1.0f) : 0.0f;
+        const Vec2& p0 = poly[cursor - 1];
+        const Vec2& p1 = poly[cursor];
+        const ImVec2 pos(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t);
+        drawList->AddCircleFilled(pos, markerRadius, markerColor, numSegments);
+        ++outMarkerDraws;
     }
 }
 
 bool ed::FlowAnimation::IsLinkValid() const
 {
     return m_Link && m_Link->m_IsLive;
-}
-
-bool ed::FlowAnimation::IsPathValid() const
-{
-    return m_Path.size() > 1 && m_PathLength > 0.0f &&
-           m_LastGeometryVersion == m_Link->m_GeometryVersion &&
-           m_Link->m_Start == m_LastStart && m_Link->m_End == m_LastEnd;
-}
-
-void ed::FlowAnimation::UpdatePath()
-{
-    if (!IsLinkValid())
-    {
-        ClearPath();
-        return;
-    }
-
-    m_LastStart           = m_Link->m_Start;
-    m_LastEnd             = m_Link->m_End;
-    m_LastGeometryVersion = m_Link->m_GeometryVersion;
-
-    const auto& poly = m_Link->m_Path.polyline;
-    const auto& cum  = m_Link->m_Path.cumulativeLengths;
-    m_Path.resize(0);
-    if (poly.size() < 2 || poly.size() != cum.size() || m_Link->m_Path.totalLength <= 0.0f)
-    {
-        m_PathLength = 0.0f;
-        return;
-    }
-
-    m_PathLength = m_Link->m_Path.totalLength;
-    m_Path.reserve(poly.size());
-    for (size_t i = 0; i < poly.size(); ++i)
-    {
-        m_Path.push_back(CurvePoint{ cum[i], ImVec2(poly[i].x, poly[i].y) });
-    }
-}
-
-void ed::FlowAnimation::ClearPath()
-{
-    vector<CurvePoint>().swap(m_Path);
-    m_PathLength = 0.0f;
-    m_LastGeometryVersion = 0;
-}
-
-ImVec2 ed::FlowAnimation::SamplePath(float distance) const
-{
-    //distance = ImMax(0.0f, std::min(distance, PathLength));
-
-    auto endPointIt = std::find_if(m_Path.begin(), m_Path.end(), [distance](const CurvePoint& p) { return distance < p.Distance; });
-    if (endPointIt == m_Path.end())
-        endPointIt = m_Path.end() - 1;
-    else if (endPointIt == m_Path.begin())
-        endPointIt = m_Path.begin() + 1;
-
-    const auto& start = endPointIt[-1];
-    const auto& end   = *endPointIt;
-    const auto  t     = (distance - start.Distance) / (end.Distance - start.Distance);
-
-    return start.Point + (end.Point - start.Point) * t;
 }
 
 void ed::FlowAnimation::OnUpdate(float progress)
@@ -2979,7 +2970,15 @@ ed::FlowAnimationController::FlowAnimationController(EditorContext* editor):
 
 ed::FlowAnimationController::~FlowAnimationController()
 {
-    for (auto animation : m_Animations)
+    vector<FlowAnimation*> active;
+    vector<FlowAnimation*> pooled;
+    active.swap(m_ActiveAnimations);
+    pooled.swap(m_FreePool);
+    m_ActiveByLinkId.clear();
+
+    for (auto animation : active)
+        delete animation;
+    for (auto animation : pooled)
         delete animation;
 }
 
@@ -2988,7 +2987,7 @@ void ed::FlowAnimationController::Flow(Link* link, FlowDirection direction)
     if (!link || !link->m_IsLive)
         return;
 
-    auto& editorStyle = GetStyle();
+    auto& editorStyle = Editor->GetStyle();
 
     auto animation = GetOrCreate(link);
 
@@ -2999,44 +2998,118 @@ void ed::FlowAnimationController::Flow(Link* link, FlowDirection direction)
     animation->Flow(link, editorStyle.FlowMarkerDistance, editorStyle.FlowSpeed * speedDirection, editorStyle.FlowDuration);
 }
 
-void ed::FlowAnimationController::Draw(ImDrawList* drawList)
+void ed::FlowAnimationController::StopForLink(Link* link)
 {
-    if (m_Animations.empty())
+    if (!link)
         return;
 
+    auto it = m_ActiveByLinkId.find(link->m_ID.Get());
+    if (it == m_ActiveByLinkId.end())
+        return;
+
+    FlowAnimation* animation = m_ActiveAnimations[it->second];
+    if (animation)
+    {
+        if (animation->IsPlaying())
+            animation->Stop(); // triggers OnStop() -> Release(animation)
+        else
+            Release(animation);
+    }
+}
+
+void ed::FlowAnimationController::StopAll()
+{
+    vector<FlowAnimation*> activeCopy = m_ActiveAnimations;
+    for (auto animation : activeCopy)
+    {
+        if (!animation)
+            continue;
+        if (animation->IsPlaying())
+            animation->Stop();
+        else
+            Release(animation);
+    }
+}
+
+void ed::FlowAnimationController::Draw(ImDrawList* drawList)
+{
+    m_LastFrameGlowDraws      = 0;
+    m_LastFrameMarkerDraws    = 0;
+    m_LastFrameMarkerSegments = 0;
+
+    if (m_ActiveAnimations.empty())
+        return;
+
+    const float zoom = Editor->GetCanvas().ViewScale();
+    const wire_geom::FlowLodParams lod =
+        wire_geom::computeFlowLodParams(zoom, Editor->GetStyle().FlowMarkerDistance);
+    if (lod.mode == wire_geom::FlowLodMode::Skip)
+        return;
+
+    m_LastFrameMarkerSegments = lod.markerSegments;
     drawList->ChannelsSetCurrent(c_LinkChannel_Flow);
 
-    for (auto animation : m_Animations)
-        animation->Draw(drawList);
+    for (auto animation : m_ActiveAnimations)
+        animation->Draw(drawList, lod, m_LastFrameGlowDraws, m_LastFrameMarkerDraws);
 }
 
 ed::FlowAnimation* ed::FlowAnimationController::GetOrCreate(Link* link)
 {
-    // Return live animation which match target link
-    {
-        auto animationIt = std::find_if(m_Animations.begin(), m_Animations.end(), [link](FlowAnimation* animation) { return animation->m_Link == link; });
-        if (animationIt != m_Animations.end())
-            return *animationIt;
-    }
+    const uintptr_t key = link->m_ID.Get();
+    if (auto it = m_ActiveByLinkId.find(key); it != m_ActiveByLinkId.end())
+        return m_ActiveAnimations[it->second];
 
-    // There are no live animations for target link, try to reuse inactive old one
+    FlowAnimation* animation = nullptr;
     if (!m_FreePool.empty())
     {
-        auto animation = m_FreePool.back();
+        animation = m_FreePool.back();
         m_FreePool.pop_back();
-        return animation;
+        animation->m_InFreePool = false;
+    }
+    else
+    {
+        animation = new FlowAnimation(this);
     }
 
-    // Cache miss, allocate new one
-    auto animation = new FlowAnimation(this);
-    m_Animations.push_back(animation);
+    animation->m_LinkId = link->m_ID;
+    m_ActiveByLinkId.emplace(key, m_ActiveAnimations.size());
+    m_ActiveAnimations.push_back(animation);
 
     return animation;
 }
 
 void ed::FlowAnimationController::Release(FlowAnimation* animation)
 {
-    IM_UNUSED(animation);
+    if (!animation)
+        return;
+
+    const uintptr_t key = animation->m_LinkId.Get();
+    if (auto it = m_ActiveByLinkId.find(key); it != m_ActiveByLinkId.end())
+    {
+        const size_t idx = it->second;
+        if (idx < m_ActiveAnimations.size() && m_ActiveAnimations[idx] == animation)
+        {
+            const size_t lastIdx = m_ActiveAnimations.size() - 1;
+            if (idx != lastIdx)
+            {
+                FlowAnimation* moved = m_ActiveAnimations[lastIdx];
+                m_ActiveAnimations[idx] = moved;
+                m_ActiveByLinkId[moved->m_LinkId.Get()] = idx;
+            }
+            m_ActiveAnimations.pop_back();
+        }
+        m_ActiveByLinkId.erase(it);
+    }
+
+    animation->m_Link   = nullptr;
+    animation->m_LinkId = LinkId::Invalid;
+    animation->m_Offset = 0.0f;
+
+    if (!animation->m_InFreePool)
+    {
+        animation->m_InFreePool = true;
+        m_FreePool.push_back(animation);
+    }
 }
 
 
@@ -3590,9 +3663,7 @@ ed::EditorAction::AcceptResult ed::DragAction::Accept(const Control& control)
         m_DraggedObject            = link;
         m_WaypointDragStart        = ImVec2(link->m_LabelAnchor.position.x, link->m_LabelAnchor.position.y);
         auto initOffset            = Editor->GetMouseDragDelta(Editor->GetConfig().DragButtonIndex, 0.0f);
-        m_WaypointDragCurrent      = m_WaypointDragStart + initOffset;
-        if (!ImGui::GetIO().KeyAlt)
-            m_WaypointDragCurrent = Editor->AlignPointToGrid(m_WaypointDragCurrent);
+        m_WaypointDragCurrent      = Editor->AlignPointToGrid(m_WaypointDragStart + initOffset);
         m_Objects.resize(0);
         if (!Editor->IsSelected(link))
             Editor->SetSelectedObject(link);
@@ -3648,9 +3719,7 @@ bool ed::DragAction::Process(const Control& control)
         if (stillActive)
         {
             auto dragOffset = Editor->GetMouseDragDelta(Editor->GetConfig().DragButtonIndex, 0.0f);
-            ImVec2 targetPos = m_WaypointDragStart + dragOffset;
-            if (!ImGui::GetIO().KeyAlt)
-                targetPos = Editor->AlignPointToGrid(targetPos);
+            ImVec2 targetPos = Editor->AlignPointToGrid(m_WaypointDragStart + dragOffset);
 
             m_WaypointDragCurrent = targetPos;
             if (auto* link = Editor->FindLink(m_DraggedWaypoint.Link); link && link->m_IsLive)
@@ -3724,46 +3793,12 @@ bool ed::DragAction::Process(const Control& control)
     {
         auto dragOffset = Editor->GetMouseDragDelta(Editor->GetConfig().DragButtonIndex, 0.0f);
 
-        auto draggedOrigin  = m_DraggedObject->DragStartLocation();
-        auto alignPivot     = ImVec2(0, 0);
-
-        // TODO: Move this experimental alignment to closes pivot out of internals to node API
-        if (auto draggedNode = m_DraggedObject->AsNode())
+        if (Editor->ShouldSnapToGrid())
         {
-            float x = FLT_MAX;
-            float y = FLT_MAX;
-
-            auto testPivot = [this, &x, &y, &draggedOrigin, &dragOffset, &alignPivot](const ImVec2& pivot)
-            {
-                auto initial   = draggedOrigin + dragOffset + pivot;
-                auto candidate = Editor->AlignPointToGrid(initial) - draggedOrigin - pivot;
-
-                if (ImFabs(candidate.x) < ImFabs(ImMin(x, FLT_MAX)))
-                {
-                    x = candidate.x;
-                    alignPivot.x = pivot.x;
-                }
-
-                if (ImFabs(candidate.y) < ImFabs(ImMin(y, FLT_MAX)))
-                {
-                    y = candidate.y;
-                    alignPivot.y = pivot.y;
-                }
-            };
-
-            for (auto pin = draggedNode->m_LastPin; pin; pin = pin->m_PreviousPin)
-            {
-                auto pivot = pin->m_Pivot.GetCenter() - draggedNode->m_Bounds.Min;
-                testPivot(pivot);
-            }
-
-            //testPivot(point(0, 0));
+            const auto draggedOrigin = m_DraggedObject->DragStartLocation();
+            const auto snappedOrigin = Editor->AlignPointToGrid(draggedOrigin + dragOffset);
+            dragOffset = snappedOrigin - draggedOrigin;
         }
-
-        auto alignedOffset  = Editor->AlignPointToGrid(draggedOrigin + dragOffset + alignPivot) - draggedOrigin - alignPivot;
-
-        if (!ImGui::GetIO().KeyAlt)
-            dragOffset = alignedOffset;
 
         m_FrameDraggedNodes.clear();
         m_FrameDragFinished = false;

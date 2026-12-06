@@ -19,6 +19,7 @@
 # include <cstdint> // std::uintXX_t
 # include <span>
 # include <utility> // std::move
+# include "core/graph/GridSnap.h"
 # include "core/graph/WireGeometry.h"
 
 
@@ -82,6 +83,9 @@ struct Config
     float                   SmoothZoomPower;
     bool                    DisableInternalFitView;
     bool                    ShowGrid;
+    bool                    SnapToGrid;
+    float                   GridSnapSize;
+    ::SnapModifierMode      SnapModifierMode;
     ::LinkStyle             LinkStyle;
     Config()
         : CustomZoomLevels()
@@ -98,6 +102,9 @@ struct Config
     # endif
         , DisableInternalFitView(false)
         , ShowGrid(true)
+        , SnapToGrid(false)
+        , GridSnapSize(grid_snap::kDefaultGridSnapSize)
+        , SnapModifierMode(::SnapModifierMode::TapToggle)
         , LinkStyle(::LinkStyle::Bezier)
     {
     }

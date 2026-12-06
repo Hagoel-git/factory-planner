@@ -1087,4 +1087,97 @@ std::vector<size_t> computeLinkStaggerIndices(std::span<const LinkTopologyEntry>
     return result;
 }
 
+FlowLodParams computeFlowLodParams(float zoom, float baseMarkerDistance) {
+    FlowLodParams params;
+    if (!std::isfinite(zoom) || zoom < kFlowLodWireMinZoom) {
+        params.mode = FlowLodMode::Skip;
+        params.effectiveMarkerDistance = (std::isfinite(baseMarkerDistance) && baseMarkerDistance > 0.0f)
+            ? baseMarkerDistance : 30.0f;
+        params.markerSegments = 0;
+        return params;
+    }
+
+    const float base = (std::isfinite(baseMarkerDistance) && baseMarkerDistance > 0.0f)
+        ? baseMarkerDistance : 30.0f;
+
+    if (zoom < kFlowLodMarkerMinZoom) {
+        params.mode = FlowLodMode::WireOnly;
+        params.effectiveMarkerDistance = base;
+        params.markerSegments = 0;
+        return params;
+    }
+
+    params.effectiveMarkerDistance = std::max(base, kFlowMinScreenMarkerSpacing / zoom);
+    if (zoom < kFlowLodHighPolyMinZoom) {
+        params.mode = FlowLodMode::LowPolyMarkers;
+        params.markerSegments = 6;
+    } else {
+        params.mode = FlowLodMode::FullMarkers;
+        params.markerSegments = 12;
+    }
+    return params;
+}
+
+Rect computeConnectionAABB(
+    const Rect& fromBounds,
+    const Rect& toBounds,
+    std::span<const Vec2> waypoints,
+    float padding) {
+    Rect result{};
+    bool hasPoint = false;
+    expandRect(result, hasPoint, fromBounds.min);
+    expandRect(result, hasPoint, fromBounds.max);
+    expandRect(result, hasPoint, toBounds.min);
+    expandRect(result, hasPoint, toBounds.max);
+    for (const Vec2& wp : waypoints) {
+        expandRect(result, hasPoint, wp);
+    }
+    if (!hasPoint) {
+        return Rect{};
+    }
+    const float pad = (std::isfinite(padding) && padding > 0.0f) ? padding : 0.0f;
+    result.min.x -= pad;
+    result.min.y -= pad;
+    result.max.x += pad;
+    result.max.y += pad;
+    return result;
+}
+
+Rect computeLinkPointsAABB(
+    Vec2 start,
+    Vec2 end,
+    std::span<const Vec2> waypoints,
+    float padding) {
+    return computeConnectionAABB(Rect{start, start}, Rect{end, end}, waypoints, padding);
+}
+
+bool rectsOverlap(const Rect& a, const Rect& b) {
+    if (!a.min.isFinite() || !a.max.isFinite() || !b.min.isFinite() || !b.max.isFinite()) {
+        return false;
+    }
+    const float aMinX = std::min(a.min.x, a.max.x);
+    const float aMaxX = std::max(a.min.x, a.max.x);
+    const float aMinY = std::min(a.min.y, a.max.y);
+    const float aMaxY = std::max(a.min.y, a.max.y);
+    const float bMinX = std::min(b.min.x, b.max.x);
+    const float bMaxX = std::max(b.min.x, b.max.x);
+    const float bMinY = std::min(b.min.y, b.max.y);
+    const float bMaxY = std::max(b.min.y, b.max.y);
+    return aMaxX >= bMinX && aMinX <= bMaxX && aMaxY >= bMinY && aMinY <= bMaxY;
+}
+
+bool isConnectionVisibleInRect(
+    const Rect& fromBounds,
+    const Rect& toBounds,
+    std::span<const Vec2> waypoints,
+    const Rect& viewRect,
+    float padding) {
+    if (!fromBounds.min.isFinite() || !fromBounds.max.isFinite() ||
+        !toBounds.min.isFinite() || !toBounds.max.isFinite()) {
+        return false;
+    }
+    const Rect linkBounds = computeConnectionAABB(fromBounds, toBounds, waypoints, padding);
+    return rectsOverlap(linkBounds, viewRect);
+}
+
 } // namespace wire_geom
