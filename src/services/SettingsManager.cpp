@@ -147,6 +147,9 @@ void SettingsManager::loadAppSettings() {
         if (j.contains("showGrid") && j["showGrid"].is_boolean()) {
             m_settings.showGrid = j["showGrid"].get<bool>();
         }
+        if (j.contains("nodeDensity") && j["nodeDensity"].is_string()) {
+            m_settings.nodeDensity = nodeDensityFromString(j["nodeDensity"].get<std::string>());
+        }
         if (j.contains("showResourceNames") && j["showResourceNames"].is_boolean()) {
             m_settings.showResourceNames = j["showResourceNames"].get<bool>();
         }
@@ -224,6 +227,7 @@ void SettingsManager::saveAppSettings() const {
     j["fontName"] = m_settings.fontName;
     j["fontSize"] = m_settings.fontSize;
     j["showGrid"] = m_settings.showGrid;
+    j["nodeDensity"] = nodeDensityToString(m_settings.nodeDensity);
     j["showResourceNames"] = m_settings.showResourceNames;
     j["showDebug"] = m_settings.showDebugInfo;
     j["autoSaveEnabled"] = m_settings.autoSaveEnabled;

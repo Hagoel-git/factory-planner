@@ -15,6 +15,7 @@ uint64_t FactoryGraph::addNode(const std::string& name, std::string recipe_key, 
     m_nodes.emplace_back(name, id);
     addNodeToIndex(id, index);
     setNodeRecipe(id, std::move(recipe_key), {}, std::move(machine_key));
+    ++m_topologyGen;
     VLOG(3) << "Added node: " << name << " (ID: " << id << ")";
     return id;
 }
@@ -34,6 +35,7 @@ void FactoryGraph::restoreNode(const Node& node, const std::vector<Port>& ports)
         addPortToIndex(port.id, this->m_ports.size() - 1);
     }
     evaluateNode(node.id);
+    ++m_topologyGen;
     VLOG(3) << "Restored node: " << node.name << " (ID: " << node.id << ")";
 }
 
@@ -66,6 +68,7 @@ bool FactoryGraph::removeNode(uint64_t node_id) {
     removeNodeFromIndex(node_id);
     m_nodeEvals.erase(node_id);
     m_nodes.pop_back();
+    ++m_topologyGen;
     VLOG(3) << "Removed node ID: " << node_id;
     return true;
 }
@@ -107,6 +110,7 @@ uint64_t FactoryGraph::addPort(const std::string& resource_key, uint64_t node_id
     size_t index = m_ports.size();
     m_ports.emplace_back(port_id, node_id, resource_key, slot_key);
     addPortToIndex(port_id, index);
+    ++m_topologyGen;
     VLOG(3) << "Added port ID: " << port_id << " (slot: " << slot_key
             << ") to node ID: " << node_id << " with resource: " << resource_key;
     return port_id;
@@ -154,6 +158,7 @@ bool FactoryGraph::removePort(uint64_t port_id) {
 
     removePortFromIndex(port_id);
     m_ports.pop_back();
+    ++m_topologyGen;
 
     VLOG(3) << "Removed port ID: " << port_id;
     return true;
@@ -207,6 +212,7 @@ uint64_t FactoryGraph::addConnection(uint64_t from_port, uint64_t to_port) {
     addConnectionToIndex(id, index);
     m_connectionsByPort.insert({from_port, id});
     m_connectionsByPort.insert({to_port, id});
+    ++m_topologyGen;
     VLOG(3) << "Added connection ID: " << id << " from port ID: " << from_port << " to port ID: " << to_port;
     return id;
 }
@@ -221,6 +227,7 @@ void FactoryGraph::restoreConnection(const Connection& connection) {
     m_connectionsByPort.insert({connection.from_port, connection.id});
     m_connectionsByPort.insert({connection.to_port, connection.id});
     updateWireStates();
+    ++m_topologyGen;
     VLOG(3) << "Restored connection ID: " << connection.id
             << " from port ID: " << connection.from_port
             << " to port ID: " << connection.to_port;
@@ -261,6 +268,7 @@ bool FactoryGraph::removeConnection(uint64_t conn_id) {
 
     removeConnectionFromIndex(conn_id);
     m_connections.pop_back();
+    ++m_topologyGen;
     VLOG(3) << "Removed connection ID: " << conn_id << " from port ID: " << from_port << " to port ID: " << to_port;
     return true;
 }
@@ -352,6 +360,7 @@ void FactoryGraph::clear() {
     m_nextPortId = 0;
     m_nextNodeId = 0;
     m_nextConnectionId = 0;
+    ++m_topologyGen;
     VLOG(3) << "Cleared FactoryGraph.";
 }
 
@@ -924,6 +933,7 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
     node->selected_recipe_key = recipe_key;
     node->is_unresolved = false;
     node->unresolved_json = nlohmann::json::object();
+    ++m_topologyGen;
 
     refreshResolvedGlobals();
 
@@ -1035,6 +1045,7 @@ bool FactoryGraph::changeMachine(uint64_t node_id, const std::string& machine_ke
     refreshResolvedGlobals();
     migrateNodeParams(*node, oldMachineKey, node->selected_recipe_key, machine_key, node->selected_recipe_key);
     node->machine_key = machine_key;
+    ++m_topologyGen;
 
     std::unordered_map<std::string, uint64_t> oldInputBySlot;
     for (uint64_t pid : node->input_ports) {
@@ -1860,6 +1871,7 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, std::shared_ptr<const Ga
     }
 
     evaluateAllNodes();
+    ++m_topologyGen;
 
     VLOG(3) << "Deserialized FactoryGraph.";
     return true;

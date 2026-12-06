@@ -8,6 +8,7 @@
 
 #include "nfd_glfw3.h"
 #include "app/Application.h"
+#include "editor/Theme.h"
 #include "services/SettingsManager.h"
 #include "common/FramePacer.h"
 
@@ -207,8 +208,8 @@ int main(int argc, char **argv) {
     io.IniFilename = iniFilePath.c_str();
     io.LogFilename = nullptr;
 
-    // Setup Dear ImGui style
-    ImGui::StyleColorsDark();
+    // Setup Dear ImGui style (VS Code Dark+ / Light+ palette)
+    theme::applyImGuiTheme(theme::getThemePalette(settings.themeName), 1.0f, settings.fontSize);
 
     LOG(INFO) << "ImGui context created";
 
@@ -219,6 +220,20 @@ int main(int argc, char **argv) {
     LOG(INFO) << "ImGui backends initialized";
     {
         Application app;
+
+        // Wire HiDPI monitor content scaling (§7.2). ImGui_ImplGlfw_GetContentScaleForWindow uses
+        // glfwGetWindowContentScale on X11/Windows and returns 1.0 on Wayland/macOS where
+        // DisplayFramebufferScale already provides crisp HiDPI rasterization without double scaling.
+        const float initialDpiScale = ImGui_ImplGlfw_GetContentScaleForWindow(window);
+        app.setDpiScale(initialDpiScale);
+        glfwSetWindowUserPointer(window, &app);
+        glfwSetWindowContentScaleCallback(window, [](GLFWwindow* w, float /*xscale*/, float /*yscale*/) {
+            if (auto* appPtr = static_cast<Application*>(glfwGetWindowUserPointer(w))) {
+                const float nextScale = ImGui_ImplGlfw_GetContentScaleForWindow(w);
+                LOG(INFO) << "Window content scale changed: " << nextScale;
+                appPtr->setDpiScale(nextScale);
+            }
+        });
 
         double lastActivityTime = glfwGetTime();
 #if __linux__
@@ -277,7 +292,8 @@ int main(int argc, char **argv) {
             int display_w, display_h;
             glfwGetFramebufferSize(window, &display_w, &display_h);
             glViewport(0, 0, display_w, display_h);
-            glClearColor(0.1569f, 0.1647f, 0.1726f, 1.00f);
+            const ImVec4 clearCol = theme::getActiveThemePalette().canvasBg;
+            glClearColor(clearCol.x, clearCol.y, clearCol.z, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
@@ -315,6 +331,8 @@ int main(int argc, char **argv) {
         }
 
         SettingsManager::instance().setSettings(newSettings);
+        glfwSetWindowContentScaleCallback(window, nullptr);
+        glfwSetWindowUserPointer(window, nullptr);
         // Application destructor will run here and call SettingsManager::save()
     }
     // Cleanup

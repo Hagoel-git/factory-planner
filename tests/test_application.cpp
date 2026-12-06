@@ -3,6 +3,7 @@
 #include "app/Application.h"
 #include "editor/factory_planner/FactoryNodeEditor.h"
 #include "editor/settings_editor/SettingsEditor.h"
+#include "editor/Theme.h"
 #include "core/data/GameDataManager.h"
 #include "services/SettingsManager.h"
 #include "services/RecentFiles.h"
@@ -54,6 +55,7 @@ protected:
         m_imguiContext = ImGui::CreateContext();
         ImGui::SetCurrentContext(m_imguiContext);
         ImGuiIO& io = ImGui::GetIO();
+        io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
         io.IniFilename = nullptr;
         io.DisplaySize = ImVec2(1920, 1080);
         io.DeltaTime = 1.0f / 60.0f;
@@ -271,7 +273,8 @@ protected:
 
     void renderEditorFrame(FactoryNodeEditor& editor,
                            bool openNodeContextMenu = false,
-                           uint64_t contextNodeId = 0) {
+                           uint64_t contextNodeId = 0,
+                           bool drawGlobalsPanel = true) {
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(ImVec2(1280, 720));
@@ -284,6 +287,34 @@ protected:
         }
         editor.draw();
         ImGui::End();
+
+        const ImGuiWindowFlags helperFlags = ImGuiWindowFlags_NoFocusOnAppearing;
+
+        ImGui::SetNextWindowPos(ImVec2(1280, 0));
+        ImGui::SetNextWindowSize(ImVec2(320, 720));
+        if (ImGui::Begin("Inspector###panel_inspector", nullptr, helperFlags)) {
+            editor.drawInspectorPanel();
+        }
+        ImGui::End();
+
+        ImGui::SetNextWindowPos(ImVec2(1280, 720));
+        ImGui::SetNextWindowSize(ImVec2(320, 320));
+        if (ImGui::Begin("Totals & Balance###panel_totals", nullptr, helperFlags)) {
+            editor.drawTotalsPanel();
+        }
+        ImGui::End();
+
+        if (drawGlobalsPanel) {
+            ImGui::SetNextWindowPos(ImVec2(1600, 0));
+            ImGui::SetNextWindowSize(ImVec2(320, 720));
+            if (ImGui::Begin("Project Globals###panel_globals", nullptr, helperFlags)) {
+                editor.drawGlobalsPanel();
+            }
+            ImGui::End();
+        } else {
+            editor.commitActiveGlobalParamEdit();
+        }
+
         ImGui::Render();
     }
 
@@ -507,7 +538,6 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_V4Parameters_WidgetsVisibilit
         << (report.errors.empty() ? "" : report.errors.front().formatted);
 
     FactoryNodeEditor editor(pkg, tempRoot / "params_ui.fpp", "V4ParamsUI");
-    ASSERT_TRUE(editor.isSidePanelOpen());
 
     executeEditorCommand(
         editor, std::make_unique<AddNodeCommand>("Smelt", "smelt", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
@@ -523,20 +553,20 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_V4Parameters_WidgetsVisibilit
     const double initialMachines = graph.getNode(nodeId)->machine_count;
     EXPECT_NEAR(initialMachines, 10.0, 1e-6);
 
-    // Select node so side panel displays "Node Properties", then draw initial frames.
+    // Select node so Inspector displays node properties, then draw initial frames.
     renderEditorFrame(editor);
     ax::NodeEditor::SetCurrentEditor(editor.getContext());
     ax::NodeEditor::SelectNode(IdUtils::toNodeId(nodeId));
     ax::NodeEditor::SetCurrentEditor(nullptr);
     renderEditorFrame(editor);
 
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    EXPECT_TRUE(sidePanel->Active);
-    EXPECT_GT(sidePanel->ContentSize.y, 0.0f);
+    ImGuiWindow* inspectorPanel = findEditorWindowContaining("###panel_inspector");
+    ASSERT_NE(inspectorPanel, nullptr);
+    EXPECT_TRUE(inspectorPanel->Active);
+    EXPECT_GT(inspectorPanel->ContentSize.y, 0.0f);
 
     const size_t undoBeforeEdits = getEditorUndoStackSize(editor);
-    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
+    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, inspectorPanel->ID);
 
     // 1. Int stepper (`+##inc` / `-##dec`) in side panel + clamping at dynamic max (2) + undo/redo.
     const ImGuiID sloopScope = ImHashStr("somersloops", 0, panelParamsRoot);
@@ -834,25 +864,23 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_V4MetricsAndTotalsPanel_Split
     EXPECT_EQ(totals[3].metric_id, "peak_only");
     EXPECT_FALSE(totals[3].has_value); // renders empty dash cleanly
 
-    // Render full UI with side panel open, Graph Totals + Node Properties + hover tooltip on zeroNodeId.
+    // Render full UI with dockable Totals & Inspector panels + hover tooltip on zeroNodeId.
     renderEditorFrame(editor);
     const ImVec2 hoverPos = getNodeCenterScreenPos(editor, zeroNodeId);
     ImGuiIO& io = ImGui::GetIO();
     io.AddMousePosEvent(hoverPos.x, hoverPos.y);
     renderEditorFrame(editor);
 
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    EXPECT_TRUE(sidePanel->Active);
+    ImGuiWindow* totalsPanel = findEditorWindowContaining("###panel_totals");
+    ASSERT_NE(totalsPanel, nullptr);
+    EXPECT_TRUE(totalsPanel->Active);
 
-    // Switch rate unit via `##rate_unit` combo in side panel (PerSecond -> PerMinute).
+    // Switch rate unit via undoable SetRateUnitCommand (PerSecond -> PerMinute).
     EXPECT_EQ(graph.getRateUnit(), gamedata::RateUnit::PerSecond);
     EXPECT_NEAR(graph.toDisplayRate(totals[1].value), 1.0, 1e-6);
-    const ImGuiID rateComboId = ImHashStr("##rate_unit", 0, sidePanel->ID);
-    ImGui::ActivateItemByID(rateComboId);
+    executeEditorCommand(editor, std::make_unique<SetRateUnitCommand>(
+        gamedata::RateUnit::PerSecond, gamedata::RateUnit::PerMinute));
     renderEditorFrame(editor);
-    ASSERT_NE(findOpenPopupWindow("##Combo"), nullptr);
-    selectComboNextItem(editor);
     EXPECT_EQ(graph.getRateUnit(), gamedata::RateUnit::PerMinute);
     EXPECT_NEAR(graph.toDisplayRate(totals[1].value), 60.0, 1e-6);
 
@@ -863,11 +891,6 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_V4MetricsAndTotalsPanel_Split
     editor.redo();
     renderEditorFrame(editor);
     EXPECT_EQ(graph.getRateUnit(), gamedata::RateUnit::PerMinute);
-
-    // Side panel collapse toggle hides "##EditorSidePanel".
-    editor.setSidePanelOpen(false);
-    renderEditorFrame(editor);
-    EXPECT_FALSE(editor.isSidePanelOpen());
 }
 
 // -----------------------------------------------------------------------------
@@ -2550,9 +2573,9 @@ TEST_F(ApplicationLifecycleTest, Audit15_LiveEdits_IncludedInIsDirtyAndCommitted
         ax::NodeEditor::SetCurrentEditor(nullptr);
         renderEditorFrame(*editor);
 
-        ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-        ASSERT_NE(sidePanel, nullptr);
-        const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
+        ImGuiWindow* inspectorPanel = findEditorWindowContaining("###panel_inspector");
+        ASSERT_NE(inspectorPanel, nullptr);
+        const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, inspectorPanel->ID);
         const ImGuiID scaleInputId = ImHashStr("##val", 0, ImHashStr("input_scale", 0, panelParamsRoot));
 
         // 1. Live parameter edit without Enter/deactivation must mark isDirty() and trigger quit prompt.
@@ -2855,9 +2878,9 @@ TEST_F(ApplicationLifecycleTest, Audit18_NumberStepper_RejectsNonFiniteTempInput
     ax::NodeEditor::SetCurrentEditor(nullptr);
     renderEditorFrame(editor);
 
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
+    ImGuiWindow* inspectorPanel = findEditorWindowContaining("###panel_inspector");
+    ASSERT_NE(inspectorPanel, nullptr);
+    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, inspectorPanel->ID);
     const ImGuiID ocValId = ImHashStr("##val", 0, ImHashStr("overclock_bounded", 0, panelParamsRoot));
     const ImGuiID rateValId = ImHashStr("##val", 0, ImHashStr("rate_unbounded", 0, panelParamsRoot));
 
@@ -3376,7 +3399,6 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_ProjectGlobals_WidgetsVisibil
 
     const fs::path projPath = tempRoot / "globals_ui.fpp";
     FactoryNodeEditor editor(pkg, projPath, "GlobalsUI");
-    ASSERT_TRUE(editor.isSidePanelOpen());
 
     executeEditorCommand(
         editor, std::make_unique<AddNodeCommand>("Smelt Iron", "smelt_iron", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
@@ -3397,10 +3419,12 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_ProjectGlobals_WidgetsVisibil
     ax::NodeEditor::SetCurrentEditor(nullptr);
     renderEditorFrame(editor);
 
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    const ImGuiID globalsRoot = ImHashStr("##project_globals", 0, sidePanel->ID);
-    const ImGuiID nodePropsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
+    ImGuiWindow* globalsPanel = findEditorWindowContaining("###panel_globals");
+    ImGuiWindow* inspectorPanel = findEditorWindowContaining("###panel_inspector");
+    ASSERT_NE(globalsPanel, nullptr);
+    ASSERT_NE(inspectorPanel, nullptr);
+    const ImGuiID globalsRoot = ImHashStr("##project_globals", 0, globalsPanel->ID);
+    const ImGuiID nodePropsRoot = ImHashStr("##props_node", 0, inspectorPanel->ID);
     ImGuiIO& io = ImGui::GetIO();
 
     // 1. Live edit on `recipe_cost_mult` marks dirty and updates solved input rate before Enter,
@@ -3538,18 +3562,16 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_ProjectGlobals_WidgetsVisibil
     renderEditorFrame(editor);
     EXPECT_TRUE(graph.getGlobals().empty());
 
-    // 9. Collapsing "Project Globals" header commits an active global edit.
+    // 9. Hiding/closing Project Globals panel commits an active global edit.
     ImGui::ActivateItemByID(costInputId);
     renderEditorFrame(editor);
     io.AddInputCharactersUTF8("4.0");
     renderEditorFrame(editor);
     ASSERT_TRUE(isActiveParamEdit(editor));
-    sidePanel->StateStorage.SetInt(ImHashStr("Project Globals", 0, sidePanel->ID), 0);
-    renderEditorFrame(editor);
+    renderEditorFrame(editor, false, 0, /*drawGlobalsPanel=*/false);
     EXPECT_FALSE(isActiveParamEdit(editor));
     EXPECT_NEAR(graph.getGlobals().at("recipe_cost_mult").asNumber(), 4.0, 1e-6);
-    sidePanel->StateStorage.SetInt(ImHashStr("Project Globals", 0, sidePanel->ID), 1);
-    renderEditorFrame(editor);
+    renderEditorFrame(editor, false, 0, /*drawGlobalsPanel=*/true);
 
     // 10. Invalid raw global from project JSON renders warning without crash and clears once edited.
     const fs::path badGlobalProj = tempRoot / "bad_global.fpp";
@@ -3576,7 +3598,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_ProjectGlobals_WidgetsVisibil
     EXPECT_FALSE(badEditor.getGraph()->getResolvedGlobals().messages_by_global.at("recipe_cost_mult").empty());
     renderEditorFrame(badEditor);
 
-    ImGuiWindow* badPanel = findEditorWindowContaining("##EditorSidePanel");
+    ImGuiWindow* badPanel = findEditorWindowContaining("###panel_globals");
     ASSERT_NE(badPanel, nullptr);
     const ImGuiID badGlobalsRoot = ImHashStr("##project_globals", 0, badPanel->ID);
     const ImGuiID badCostInputId = ImHashStr("##val", 0, ImHashStr("recipe_cost_mult", 0, badGlobalsRoot));
@@ -3591,7 +3613,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_ProjectGlobals_WidgetsVisibil
               gamedata::EvalStatus::OK);
     EXPECT_FALSE(badEditor.getGraph()->getResolvedGlobals().messages_by_global.contains("recipe_cost_mult"));
 
-    // 11. Package with no globals renders Summary & Inspector without Project Globals.
+    // 11. Package with no globals renders Project Globals empty state without crash.
     const std::string noGlobalsManifest = R"JSON({
       "schema_version": 4,
       "game": { "id": "no_globals_ui_test", "name": "No Globals UI Test" },
@@ -3605,7 +3627,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_ProjectGlobals_WidgetsVisibil
     ASSERT_TRUE(gamedata::loadGamePackageFromMemory(noGlobalsManifest, {}, noGlobPkg, noGlobReport));
     FactoryNodeEditor noGlobEditor(noGlobPkg, tempRoot / "no_globals.fpp", "NoGlobalsUI");
     renderEditorFrame(noGlobEditor);
-    ImGuiWindow* noGlobPanel = findEditorWindowContaining("##EditorSidePanel");
+    ImGuiWindow* noGlobPanel = findEditorWindowContaining("###panel_globals");
     ASSERT_NE(noGlobPanel, nullptr);
     EXPECT_TRUE(noGlobPanel->Active);
 }
@@ -3750,7 +3772,6 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_OptionIcons_DispatchedForEnum
 
     FactoryNodeEditor editor(pkg, tempRoot / "option_icons.fpp", "OptionIconsUI");
     ASSERT_TRUE(editor.isLoadedSuccessfully());
-    ASSERT_TRUE(editor.isSidePanelOpen());
 
     executeEditorCommand(
         editor, std::make_unique<AddNodeCommand>("Mine Iron", "mine_iron", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
@@ -3795,10 +3816,12 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_OptionIcons_DispatchedForEnum
     EXPECT_EQ(IconCache::instance().getOptionIconIfReady(editor.getIconPackageId(), "", "pure"), 0);
     EXPECT_EQ(IconCache::instance().getOptionIconIfReady(editor.getIconPackageId(), "node_purity", ""), 0);
 
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    const ImGuiID nodePropsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
-    const ImGuiID globalsRoot = ImHashStr("##project_globals", 0, sidePanel->ID);
+    ImGuiWindow* inspectorPanel = findEditorWindowContaining("###panel_inspector");
+    ImGuiWindow* globalsPanel = findEditorWindowContaining("###panel_globals");
+    ASSERT_NE(inspectorPanel, nullptr);
+    ASSERT_NE(globalsPanel, nullptr);
+    const ImGuiID nodePropsRoot = ImHashStr("##props_node", 0, inspectorPanel->ID);
+    const ImGuiID globalsRoot = ImHashStr("##project_globals", 0, globalsPanel->ID);
 
     // Open Node Properties "purity" combo, pump IconCache for dropdown items, and select "Normal" ("normal").
     const ImGuiID purityComboId = ImHashStr("##val", 0, ImHashStr("purity", 0, nodePropsRoot));
@@ -4142,9 +4165,9 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_RateInvariantResourcesSplitSi
     renderEditorFrame(editor);
 
     // Open enum dropdown and slot picker popup to exercise dropdown tooltip paths cleanly.
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    const ImGuiID nodePropsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
+    ImGuiWindow* inspectorPanel = findEditorWindowContaining("###panel_inspector");
+    ASSERT_NE(inspectorPanel, nullptr);
+    const ImGuiID nodePropsRoot = ImHashStr("##props_node", 0, inspectorPanel->ID);
     const ImGuiID modeComboId = ImHashStr("##val", 0, ImHashStr("mode", 0, nodePropsRoot));
     ImGui::ActivateItemByID(modeComboId);
     renderEditorFrame(editor);
@@ -4378,15 +4401,10 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_DisplayPrecisionAndSiAutoScal
     io.AddMouseButtonEvent(0, false);
     drawEditorPinPopupFrame(editor, outHeatId, false);
 
-    // 4. Switch precision via Inspector `##display_precision` combo (Auto -> Fixed0), then undo/redo
+    // 4. Switch precision via undoable SetDisplayPrecisionCommand (Auto -> Fixed0), then undo/redo
+    executeEditorCommand(editor, std::make_unique<SetDisplayPrecisionCommand>(
+        numfmt::DisplayPrecision::Auto, numfmt::DisplayPrecision::Fixed0));
     renderEditorFrame(editor);
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    const ImGuiID precComboId = ImHashStr("##display_precision", 0, sidePanel->ID);
-    ImGui::ActivateItemByID(precComboId);
-    renderEditorFrame(editor);
-    ASSERT_NE(findOpenPopupWindow("##Combo"), nullptr);
-    selectComboNextItem(editor);
     EXPECT_EQ(graph->getDisplayPrecision(), numfmt::DisplayPrecision::Fixed0);
     EXPECT_EQ(formatEditorLinkRateText(editor, *heatConn), "Current Rate: 1 GW");
 
@@ -5158,9 +5176,9 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMathExpressionsAndRateU
     ax::NodeEditor::SetCurrentEditor(nullptr);
     renderEditorFrame(editor);
 
-    ImGuiWindow* sidePanel = findEditorWindowContaining("##EditorSidePanel");
-    ASSERT_NE(sidePanel, nullptr);
-    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, sidePanel->ID);
+    ImGuiWindow* inspectorPanel = findEditorWindowContaining("###panel_inspector");
+    ASSERT_NE(inspectorPanel, nullptr);
+    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, inspectorPanel->ID);
     const ImGuiID clockValId = ImHashStr("##val", 0, ImHashStr("clock", 0, panelParamsRoot));
 
     ImGui::GetCurrentContext()->NavNextActivateId = clockValId;
@@ -5241,6 +5259,325 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_MachineConstraintPopoverAndMu
     editor.undo();
     EXPECT_FALSE(graph->getNode(nSmelt)->muted);
 }
+
+// -----------------------------------------------------------------------------
+// Task 6.6 — VS Code Workbench Shell, Theme, HiDPI, Inspector, Problems & Explorer Tests
+// -----------------------------------------------------------------------------
+
+TEST_F(ApplicationLifecycleTest, WorkbenchShell_DockablePanelsLifecycleResetLayoutAndTabSwitchCommit) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wb_shell_test", "name": "Workbench Shell Test", "data_version": "2.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "iron_ore", "name": "Iron Ore" },
+        { "id": "iron_plate", "name": "Iron Plate" }
+      ],
+      "parameters": {
+        "input_scale": {
+          "label": "Input Scale", "type": "number", "min": "0.5", "max": "10", "default": 1.0,
+          "ui": { "widget": "input", "placement": "panel" }
+        }
+      },
+      "profiles": {
+        "prof": {
+          "params": ["input_scale"],
+          "craft_time": "recipe.time / param.input_scale"
+        }
+      },
+      "machines": [
+        { "id": "smelter_a", "name": "Smelter A", "profile": "prof", "speed": 1.0, "categories": ["smelt"] },
+        { "id": "smelter_b", "name": "Smelter B", "profile": "prof", "speed": 2.0, "categories": ["smelt"] }
+      ],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt Iron", "category": "smelt", "time": 1.0,
+          "in": [["iron_ore", 1]], "out": [["iron_plate", 1]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    Application app;
+    auto edA = std::make_unique<FactoryNodeEditor>(pkg, dirA / "tab_a.fpp", "TabA");
+    auto edB = std::make_unique<FactoryNodeEditor>(pkg, dirB / "tab_b.fpp", "TabB");
+    FactoryNodeEditor* ptrA = edA.get();
+    FactoryNodeEditor* ptrB = edB.get();
+    addEditorDirectly(app, std::move(edA));
+    addEditorDirectly(app, std::move(edB));
+    app.setActiveEditor(0);
+
+    executeEditorCommand(*ptrA, std::make_unique<AddNodeCommand>(
+        "Smelt A", "smelt", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
+    const uint64_t nodeA = ptrA->getGraph()->getNodes().front().id;
+
+    auto drawAppFrame = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    // Initial dockable workbench windows & status bar render cleanly.
+    drawAppFrame();
+    EXPECT_TRUE(app.isInspectorOpen());
+    EXPECT_TRUE(app.isTotalsOpen());
+    EXPECT_TRUE(app.isGlobalsOpen());
+    EXPECT_FALSE(app.isExplorerOpen());
+    EXPECT_FALSE(app.isProblemsOpen());
+    EXPECT_NE(findEditorWindowContaining("###panel_inspector"), nullptr);
+    EXPECT_NE(findEditorWindowContaining("###panel_totals"), nullptr);
+    EXPECT_NE(findEditorWindowContaining("###panel_globals"), nullptr);
+    EXPECT_NE(findEditorWindowContaining("##WorkbenchStatusBar"), nullptr);
+    EXPECT_NE(findEditorWindowContaining("##CanvasBreadcrumbBar"), nullptr);
+    EXPECT_EQ(findEditorWindowContaining("##EditorSidePanel"), nullptr);
+
+    // Open Explorer & Problems, then Reset Window Layout restores clean defaults.
+    app.setExplorerOpen(true);
+    app.setProblemsOpen(true);
+    drawAppFrame();
+    EXPECT_NE(findEditorWindowContaining("###panel_explorer"), nullptr);
+    EXPECT_NE(findEditorWindowContaining("###panel_problems"), nullptr);
+
+    app.resetWindowLayout();
+    EXPECT_TRUE(app.isResetLayoutRequested());
+    EXPECT_TRUE(app.isInspectorOpen());
+    EXPECT_TRUE(app.isTotalsOpen());
+    EXPECT_TRUE(app.isGlobalsOpen());
+    EXPECT_FALSE(app.isExplorerOpen());
+    EXPECT_FALSE(app.isProblemsOpen());
+    drawAppFrame();
+    EXPECT_FALSE(app.isResetLayoutRequested());
+
+    // Start a live parameter edit in TabA's Inspector, then switch active tab to TabB ->
+    // setActiveEditor(1) must commit TabA's pending edit cleanly!
+    ImGui::SetWindowFocus(findEditorWindowContaining("TabA")->Name);
+    app.setActiveEditor(0);
+    ptrA->selectNodes({nodeA});
+    drawAppFrame();
+    ASSERT_EQ(app.getActiveEditor(), ptrA);
+    ImGuiWindow* inspWin = findEditorWindowContaining("###panel_inspector");
+    ASSERT_NE(inspWin, nullptr);
+    const ImGuiID panelParamsRoot = ImHashStr("##props_node", 0, inspWin->ID);
+    const ImGuiID scaleInputId = ImHashStr("##val", 0, ImHashStr("input_scale", 0, panelParamsRoot));
+    const size_t undoBefore = getEditorUndoStackSize(*ptrA);
+
+    ImGui::ActivateItemByID(scaleInputId);
+    drawAppFrame();
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddInputCharactersUTF8("3.5");
+    drawAppFrame();
+    ASSERT_TRUE(isActiveParamEdit(*ptrA));
+
+    // Switch active tab from A (0) to B (1)
+    app.setActiveEditor(1);
+    EXPECT_EQ(app.getActiveEditor(), ptrB);
+    EXPECT_FALSE(isActiveParamEdit(*ptrA));
+    EXPECT_EQ(getEditorUndoStackSize(*ptrA), undoBefore + 1);
+    EXPECT_NEAR(ptrA->getGraph()->getNodeParam(nodeA, "input_scale")->asNumber(), 3.5, 1e-6);
+}
+
+TEST_F(ApplicationLifecycleTest, WorkbenchShell_ActiveProjectVsCanvasOnlyShortcutsWhilePanelFocused) {
+    GameData gd;
+    gd.game.id = "shortcut_scope_test";
+    gd.game.name = "ShortcutScopeTest";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "ore", "Ore");
+    gamedata::upsertMachine(gd, "miner", "Miner", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "mine", "Mine", 1.0, {"miner"}, {}, {{"ore", 10.0}});
+
+    Application app;
+    const fs::path projPath = dirA / "shortcuts.fpp";
+    auto ed = std::make_unique<FactoryNodeEditor>(gd, projPath, "ShortcutsProj");
+    FactoryNodeEditor* editor = ed.get();
+    addEditorDirectly(app, std::move(ed));
+
+    executeEditorCommand(*editor, std::make_unique<AddNodeCommand>(
+        "Mine", "mine", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
+    ASSERT_EQ(editor->getGraph()->getNodes().size(), 1u);
+    const uint64_t n1 = editor->getGraph()->getNodes().front().id;
+    editor->selectNodes({n1});
+
+    // Simulate focus inside a dockable panel (canvas NOT focused: editor->isFocused() == false).
+    setEditorFocused(*editor, false);
+
+    auto runShortcutFrame = [&](ImGuiKey key, bool ctrl, bool shift, bool wantTextInput = false) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.WantTextInput = wantTextInput;
+        io.AddKeyEvent(ImGuiMod_Ctrl, ctrl);
+        io.AddKeyEvent(ImGuiMod_Shift, shift);
+        io.AddKeyEvent(key, true);
+        ImGui::NewFrame();
+        io.WantTextInput = wantTextInput;
+        handleApplicationShortcuts(app);
+        ImGui::EndFrame();
+        io.AddKeyEvent(key, false);
+        io.AddKeyEvent(ImGuiMod_Shift, false);
+        io.AddKeyEvent(ImGuiMod_Ctrl, false);
+        ImGui::NewFrame();
+        ImGui::EndFrame();
+    };
+
+    // 1. Active-project Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z work while panel is focused (!WantTextInput).
+    runShortcutFrame(ImGuiKey_Z, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_EQ(editor->getGraph()->getNodes().size(), 0u);
+
+    runShortcutFrame(ImGuiKey_Y, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_EQ(editor->getGraph()->getNodes().size(), 1u);
+
+    runShortcutFrame(ImGuiKey_Z, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_EQ(editor->getGraph()->getNodes().size(), 0u);
+
+    runShortcutFrame(ImGuiKey_Z, /*ctrl=*/true, /*shift=*/true, /*wantTextInput=*/false);
+    EXPECT_EQ(editor->getGraph()->getNodes().size(), 1u);
+
+    // 2. While typing in a text input inside a panel (WantTextInput == true), Ctrl+Z MUST NOT undo graph.
+    runShortcutFrame(ImGuiKey_Z, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/true);
+    EXPECT_EQ(editor->getGraph()->getNodes().size(), 1u);
+
+    // 3. Active-project Ctrl+S saves while panel is focused!
+    ASSERT_TRUE(editor->isDirty());
+    runShortcutFrame(ImGuiKey_S, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_FALSE(editor->isDirty());
+    EXPECT_TRUE(fs::exists(projPath));
+
+    // 4. Active-project Ctrl+F opens Graph Explorer while panel is focused!
+    EXPECT_FALSE(app.isExplorerOpen());
+    runShortcutFrame(ImGuiKey_F, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_TRUE(app.isExplorerOpen());
+
+    // 5. Global Ctrl+/ toggles Keyboard Shortcuts modal!
+    EXPECT_FALSE(app.isShortcutsModalOpen());
+    runShortcutFrame(ImGuiKey_Slash, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_TRUE(app.isShortcutsModalOpen());
+    runShortcutFrame(ImGuiKey_Slash, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_FALSE(app.isShortcutsModalOpen());
+
+    // 6. Canvas-only shortcuts (Ctrl+D, M, Ctrl+0, Z) MUST NOT fire when canvas is NOT focused!
+    editor->selectNodes({n1});
+    runShortcutFrame(ImGuiKey_D, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_EQ(editor->getGraph()->getNodes().size(), 1u);
+    runShortcutFrame(ImGuiKey_M, /*ctrl=*/false, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_FALSE(editor->getGraph()->getNode(n1)->muted);
+
+    // 7. When canvas IS focused: Ctrl+D duplicates selection (+32, +32), M mutes, Ctrl+0 resets zoom!
+    setEditorFocused(*editor, true);
+    ax::NodeEditor::SetCurrentEditor(editor->getContext());
+    ax::NodeEditor::SetViewState(ImVec2(50.0f, 50.0f), 2.0f);
+    ax::NodeEditor::SetCurrentEditor(nullptr);
+
+    runShortcutFrame(ImGuiKey_0, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_NEAR(editor->getCurrentZoom(), 1.0f, 1e-5f);
+
+    runShortcutFrame(ImGuiKey_D, /*ctrl=*/true, /*shift=*/false, /*wantTextInput=*/false);
+    ASSERT_EQ(editor->getGraph()->getNodes().size(), 2u);
+    const uint64_t dupId = editor->getSelectedNodeIds().front();
+    EXPECT_NE(dupId, n1);
+    EXPECT_NEAR(editor->getGraph()->getNode(dupId)->position.x, 132.0f, 1e-3f);
+    EXPECT_NEAR(editor->getGraph()->getNode(dupId)->position.y, 132.0f, 1e-3f);
+
+    runShortcutFrame(ImGuiKey_M, /*ctrl=*/false, /*shift=*/false, /*wantTextInput=*/false);
+    EXPECT_TRUE(editor->getGraph()->getNode(dupId)->muted);
+
+    // Shift+F triggers Fit Selection navigation animation cleanly
+    editor->setNavigationAnimationUntil(0.0);
+    runShortcutFrame(ImGuiKey_F, /*ctrl=*/false, /*shift=*/true, /*wantTextInput=*/false);
+    EXPECT_GT(editor->getNavigationAnimationUntil(), 0.0);
+}
+
+TEST_F(ApplicationLifecycleTest, WorkbenchShell_ProblemsAndExplorerGenerationCacheAndFocus) {
+    GameData gd;
+    gd.game.id = "cache_test";
+    gd.game.name = "CacheTest";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "ore", "Ore");
+    gamedata::upsertMachine(gd, "miner", "Miner", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "mine", "Mine", 1.0, {"miner"}, {}, {{"ore", 10.0}});
+
+    Application app;
+    auto ed = std::make_unique<FactoryNodeEditor>(gd, dirA / "cache.fpp", "CacheProj");
+    FactoryNodeEditor* editor = ed.get();
+    addEditorDirectly(app, std::move(ed));
+
+    executeEditorCommand(*editor, std::make_unique<AddNodeCommand>(
+        "Mine 1", "mine", static_cast<uint64_t>(-1), Vec2{400.0f, 250.0f}));
+    const uint64_t n1 = editor->getGraph()->getNodes().front().id;
+
+    app.setProblemsOpen(true);
+    app.setExplorerOpen(true);
+
+    // Render 5 idle frames: Problems & Explorer caches MUST compute only once (§7.1, §7.3)!
+    for (int f = 0; f < 5; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    const size_t probRecomputesIdle = editor->getProblemsRecomputeCount();
+    const size_t expRecomputesIdle = editor->getExplorerRecomputeCount();
+    EXPECT_EQ(probRecomputesIdle, 1u);
+    EXPECT_EQ(expRecomputesIdle, 1u);
+
+    // Mutate graph (add invalid machine constraint formula) -> caches recompute exactly once on next frame.
+    executeEditorCommand(*editor, std::make_unique<SetNodeMachineConstraintCommand>(n1, "", "bad +"));
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    EXPECT_EQ(editor->getProblemsRecomputeCount(), probRecomputesIdle + 1);
+    EXPECT_EQ(editor->getExplorerRecomputeCount(), expRecomputesIdle + 1);
+    EXPECT_GE(editor->getProblemCounts().errors, 1u);
+
+    // Click-to-focus selects the node and triggers navigation animation.
+    editor->focusNode(n1, /*zoomToFit=*/true);
+    ASSERT_EQ(editor->getSelectedNodeIds().size(), 1u);
+    EXPECT_EQ(editor->getSelectedNodeIds()[0], n1);
+    EXPECT_GT(editor->getNavigationAnimationUntil(), 0.0);
+}
+
+TEST_F(ApplicationLifecycleTest, WorkbenchShell_ThemePaletteDefaultFontAndHiDPIScaling) {
+    // Default UI prose font is NotoSans-Regular.ttf (REV-1)
+    AppSettings defaults;
+    EXPECT_EQ(defaults.fontName, "NotoSans-Regular.ttf");
+    EXPECT_EQ(defaults.nodeDensity, NodeDensity::Default);
+
+    const AppSettings orig = SettingsManager::instance().getSettings();
+    struct RestoreSettings {
+        AppSettings saved;
+        ~RestoreSettings() { SettingsManager::instance().setSettings(saved); }
+    } guard{orig};
+
+    Application app;
+    AppSettings s = SettingsManager::instance().getSettings();
+    s.themeName = "Dark";
+    s.fontSize = 18.0f;
+    SettingsManager::instance().setSettings(s);
+    app.setDpiScale(1.0f);
+    app.applyThemeToAllEditors();
+    const ImVec2 spacing1x = ImGui::GetStyle().ItemSpacing;
+    const ImVec4 darkWinBg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+    EXPECT_NEAR(darkWinBg.x, 0x1E / 255.0f, 1e-2f);
+
+    // Switch to 1.5x HiDPI and then back to 1.5x -> ScaleAllSizes must NOT compound!
+    app.setDpiScale(1.5f);
+    const ImVec2 spacing15x = ImGui::GetStyle().ItemSpacing;
+    EXPECT_GT(spacing15x.x, spacing1x.x);
+    EXPECT_NEAR(ImGui::GetStyle().FontScaleDpi * ImGui::GetStyle().FontSizeBase,
+                std::round(18.0f * 1.5f), 1e-3f);
+
+    // Switch to Light+ theme at 1.5x -> colors switch to Light+, spacing stays identical (no drift).
+    s.themeName = "Light";
+    SettingsManager::instance().setSettings(s);
+    app.applyThemeToAllEditors();
+    const ImVec4 lightWinBg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+    EXPECT_NEAR(lightWinBg.x, 1.0f, 1e-2f);
+    EXPECT_NEAR(ImGui::GetStyle().ItemSpacing.x, spacing15x.x, 1e-3f);
+}
+
 
 
 

@@ -6,6 +6,11 @@
 struct SessionState {
     std::vector<std::filesystem::path> openProjectPaths;
     int activeProjectIndex = -1; // -1 means no active project
+    bool showInspector = true;
+    bool showTotals = true;
+    bool showGlobals = true;
+    bool showExplorer = false;
+    bool showProblems = false;
 };
 
 class SessionManager {

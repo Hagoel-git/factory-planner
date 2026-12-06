@@ -62,6 +62,24 @@ void SessionManager::loadSession() {
         if (j.contains("activeProjectIndex") && j["activeProjectIndex"].is_number_integer()) {
             m_state.activeProjectIndex = j["activeProjectIndex"].get<int>();
         }
+        if (j.contains("panels") && j["panels"].is_object()) {
+            const auto& panels = j["panels"];
+            if (panels.contains("inspector") && panels["inspector"].is_boolean()) {
+                m_state.showInspector = panels["inspector"].get<bool>();
+            }
+            if (panels.contains("totals") && panels["totals"].is_boolean()) {
+                m_state.showTotals = panels["totals"].get<bool>();
+            }
+            if (panels.contains("globals") && panels["globals"].is_boolean()) {
+                m_state.showGlobals = panels["globals"].get<bool>();
+            }
+            if (panels.contains("explorer") && panels["explorer"].is_boolean()) {
+                m_state.showExplorer = panels["explorer"].get<bool>();
+            }
+            if (panels.contains("problems") && panels["problems"].is_boolean()) {
+                m_state.showProblems = panels["problems"].get<bool>();
+            }
+        }
     } catch (const std::exception &e) {
         LOG(ERROR) << "Failed to parse session file: " << e.what();
     }
@@ -83,6 +101,13 @@ void SessionManager::saveSession() const {
             j["openProjectPaths"].push_back(pathToUtf8(path));
         }
         j["activeProjectIndex"] = m_state.activeProjectIndex;
+        j["panels"] = {
+            {"inspector", m_state.showInspector},
+            {"totals", m_state.showTotals},
+            {"globals", m_state.showGlobals},
+            {"explorer", m_state.showExplorer},
+            {"problems", m_state.showProblems}
+        };
         {
             std::ofstream ofs(tmp);
             if (!ofs) {

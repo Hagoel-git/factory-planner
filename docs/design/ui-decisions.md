@@ -59,6 +59,7 @@ To keep the app clean, fast, and focused, the following ideas were evaluated and
 | Fork strategy | Own and customize `imgui-node-editor`; prune first, then extend. | `D-UI-13`, §6 |
 | GameData UI schema | Provisional; final schema rewritten after this plan. | `ADD-3` |
 | Comment frames | Not a priority. | Non-Goals |
+| Virtual Resource Source / Sink | `Shift+Drag` from any pin to empty canvas creates a connected compact Resource Source (from input) or Resource Sink (from output) node and focuses its rate `MathInput` (no dummy recipes or manual sum formulas needed). Included in Task 6.9. | `ADD-10`, §6 Task 6.9 |
 
 ---
 
@@ -406,6 +407,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
 | `ADD-7` | Link Waypoints (add, drag, delete, undo, serialize) | `Connection.h`, `FactoryGraph.*`, `UndoRedoSystem.*`, `imgui_node_editor.*` | **P0** | L |
 | `ADD-8` | Link Render Styles (`Bezier` / `Straight` / `Right-Angle`) & Connection Flow Labels | `imgui_node_editor.*`, `FactoryNodeEditor.*`, `SettingsManager.*` | **P0** | M |
 | `ADD-9` | Subgraphs Architectural Blueprint *(Dedicated Post-Step 6 Milestone, solver-transparent)* | `FactoryGraph`, `ProjectIo`, `UndoRedoSystem`, `FactoryNodeEditor`, `common/IdUtils.h` | **P1** | L |
+| `ADD-10` | Virtual Resource Source (Import) & Resource Sink (Export) Nodes (`Shift+Drag` from Pin) | `Node.h`, `FactoryGraph.*`, `FactorySolver.*`, `UndoRedoSystem.*`, `NodeLayout.*`, `FactoryNodeEditor.*`, `docs/solver.md` | **P0** | M |
 
 ---
 
@@ -693,6 +695,33 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
      - Copy/paste of a Subgraph Card copies its members recursively (with internal wires and waypoints); muting a Subgraph Card mutes all its members (composite command).
   5. **Scoped Totals:** Switching `Totals & Balance` (`REV-3`) to **`Current Subgraph`** aggregates metrics, Resource I/O Balance, and GameData `group_breakdown` recursively over all member nodes of the active subgraph (and selecting a Subgraph Card in the parent view aggregates its contents under **`Selection`**).
 
+#### `ADD-10` — Virtual Resource Source (Import) & Resource Sink (Export) Nodes (`Shift+Drag` from Pin)
+- **Priority:** `P0` · **Effort:** `M`
+- **Rationale:** Players frequently want to tap a specific side-output from a production chain (e.g., building a `Polyethylene` factory while also exporting `50/s` of intermediate `Ethylene`) or model an external resource supply arriving from another outpost/train without writing manual math constraints on the producer or authoring dummy GameData recipes. A quick `Shift+Drag` from any resource pin creates a lightweight, solver-native terminal node wired directly to that pin.
+- **Specification (must update `docs/solver.md` and add dedicated solver tests per `AGENTS.md` Hard Rule 3):**
+  - **Data Model (`src/core/graph/Node.h`, `FactoryGraph.*`, `.fpp` v2):**
+    - Add `enum class NodeKind { Recipe, ResourceSource, ResourceSink };`, `NodeKind kind = NodeKind::Recipe;`, and `std::string virtual_resource_key;` on `Node`.
+    - Virtual terminals have no recipe, no machine, no profile parameters, `machine_count = 0.0`, and zero post-solve pack metrics:
+      - **`ResourceSource` (Import):** 0 input ports, 1 active output port (`out:0`, `resource_key = virtual_resource_key`, `amount_per_craft = 1.0`).
+      - **`ResourceSink` (Export):** 1 active input port (`in:0`, `resource_key = virtual_resource_key`, `amount_per_craft = 1.0`), 0 output ports.
+    - **`.fpp` v2 Persistence (non-breaking):** Normal `Recipe` nodes omit `"kind"` (zero change to existing `.fpp` v2 files). Virtual terminals persist `"kind": "resource_source"` or `"kind": "resource_sink"` and `"resource": "<resource_id>"`, reusing existing `pos`, `ports`, formula-only `port_constraints` (`D-UI-8`), `port_constraint_modes`, and `muted` (`ADD-5`). Unknown resource IDs on load set `is_unresolved = true` (surfaced in `Problems`) and preserve verbatim on save.
+    - **Undo/Redo & Clipboard:** Creating a terminal via `Shift+Drag` executes as **one atomic undoable command** (creating the terminal node + connecting the wire together so one `Ctrl+Z` removes both); `RemoveNodeCommand`, `MoveNodeCommand`, `ToggleNodeMutedCommand`, `SetPortConstraintCommand`, and `CopyBuffer`/`PasteCommand` preserve `kind` and `virtual_resource_key`.
+  - **Exact Solver Semantics (`src/core/graph/FactorySolver.cpp`, documented in `docs/solver.md`):**
+    - Non-muted, non-unresolved virtual terminals are active in the solver with `craft_time = 1.0`, `amount_per_craft = 1.0`, and **zero machine objective weight ($w_n = 0$)** in Stage 2b/3a so adding a virtual terminal never biases real-machine tie-breaking (and an explicitly placed `ResourceSource` import is naturally utilized up to its cap before spinning up extra real extraction machines).
+    - **`ResourceSource` (`out:0`):** Classified as a Raw Source ($\mathcal{B}^{\text{raw}}_K$) by Rule R1 — unconstrained acts as unlimited import; positive `AUTO` resolves in Step 3 to **`LIMIT`** in demand-driven components (caps available import) or **`PUSH`** in supply-driven components (with standard auxiliary sink-supplier demotion). Explicit `LIMIT`/`TARGET`/`PUSH` overrides work identically.
+    - **`ResourceSink` (`in:0`):**
+      - Positively constrained (`user_constraint > 0`, `AUTO`): resolves to **`TARGET`** in **Step 1** (mirroring an export output port $\mathcal{X}_K$), entering $G^{\text{pre}}_K$ and $G_K$ so it pulls its desired quantity **simultaneously alongside other `TARGET`s** in the same component (e.g., pulling `50` `Ethylene` while `Polyethylene` pulls its own target) and placing upstream producers in $\mathcal{T}_K$.
+      - Zero-constrained (`user_constraint == 0`, `AUTO`): resolves to **`LIMIT`** (blocks flow cleanly without putting the component in demand mode).
+      - Unconstrained (`user_constraint < 0`, `AUTO`): passive sink — pulls `0` in demand-driven components (minimized by real upstream machine weights) and absorbs upstream `PUSH` / coproduct surplus cleanly in Stage 2a.
+      - Explicit `LIMIT` override caps absorption (e.g., capped byproduct disposal); explicit `TARGET` pulls.
+    - **Mute (`M`):** Muting a `ResourceSource` or `ResourceSink` excludes it identically to deletion (`WireState::INACTIVE`, zero flow), enabling one-key toggling of extra exports or external imports.
+  - **Interactive UX (`Shift+Drag` from Pin & Compact Terminal Card):**
+    - **Wire-drag creation (`FactoryNodeEditor::handleUserInteractions`, `ed::QueryNewNode`):** Holding `Shift` while dragging from any pin onto empty canvas switches the cursor hint to `"+ Create <Resource> Export"` (from an output pin) or `"+ Create <Resource> Import"` (from an input pin) — zero conflict with `Shift+Drag` marquee since `REM-4` pruned group marquee in Task 6.1 and `CreateItemAction` owns the active drag. Dropping on empty canvas spawns the wired terminal aligned horizontally to the pin and **immediately opens & focuses its inline `MathInput` rate popover** so the user can type `50` (or `144*16`) + `Enter` in one fluid gesture (or press `Esc` to leave unconstrained). Also accessible via Pin Context Menu (`"Create Connected Import / Export"`) for discoverability.
+    - **Compact Terminal Card (`computeNodeLayout()` & `drawNodes()`):** Deterministic compact card showing `[Direction Glyph] [Resource Icon] [Resource Name]`, a single opaque-safe outer socket (`out:0` right for Source, `in:0` left for Sink), vector `T`/`L`/`P` constraint glyph, outside rate/target pill, and dimmed `[MUTED]` styling when muted. Clicking/double-clicking the terminal card opens its inline `MathInput` rate popover directly.
+  - **Workbench Integration (`Totals & Balance`, `Inspector`, `Graph Explorer`, `Problems`):**
+    - `computeScopedTotals()` (`REV-3`): `ResourceSource` output flow counts as **Net Inputs (Imports)** and `ResourceSink` input flow counts as **Net Outputs (Exports)** in Resource I/O Balance (so wiring a producer to a `ResourceSink` keeps that flow visible as an intentional Export rather than hiding it or counting it as excess); virtual terminals are excluded from `group_breakdown` Machine BOM and pack metrics.
+    - `Inspector` shows Resource icon/name, terminal direction, inline `MathInput` rate constraint + `Auto`/`Limit`/`Target`/`Push` selector, saturation/bottleneck status, and `Muted (M)` checkbox. `Graph Explorer` indexes virtual terminals by resource name (`Import` / `Export`).
+
 ---
 
 ## 5. Discoverability, Keyboard Flow & Large-Graph Readability
@@ -718,6 +747,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
 | `Alt + Click` on link | Canvas | Delete clicked link immediately | Existing (now documented in `Ctrl+/`) |
 | `Alt + Drag` marquee | Canvas background | Select links inside marquee | Existing (now documented in `Ctrl+/`) |
 | `Double-Click` on link / waypoint | Canvas | Insert waypoint on link / Delete clicked waypoint | **New (`ADD-7`)** |
+| `Shift + Drag` from pin to empty canvas | Canvas | Create connected Resource Source (from input) or Resource Sink (from output) & focus rate `MathInput` | **New (`ADD-10`)** |
 | `Double-Click` on pin / machine count | Canvas | Open quick inline Pin / Machine-Count Constraint popover | **New (`REV-9`, `ADD-5`)** |
 | `Up`/`Down`/`Enter`/`Tab`/`Esc` | Recipe Picker popup | Navigate rows / Place recipe / Cycle filters / Close | **New (`REV-4`)** |
 | `Enter` | Any `MathInput` field | Evaluate math expression (`144*16`) and commit | **New (`ADD-4`)** |
@@ -750,7 +780,7 @@ flowchart TD
     S65 --> S66["6.6 Workbench Shell, Theme, HiDPI, Inspector, Problems & Explorer"]
     S66 --> S67["6.7 Scoped Totals, I/O Balance & GameData Custom Panels"]
     S67 --> S68["6.8 Link Waypoints, Styles & Connection Flow Labels"]
-    S68 --> S69["6.9 Node Card Redesign, Deterministic Layout, Opaque Pins & Drag Dimming"]
+    S68 --> S69["6.9 Node Cards, Deterministic Layout, Opaque Pins, Drag Dimming & Resource Source/Sink"]
     S69 --> S610["6.10 Configurable Snapping (Alt Toggle), Link Culling & showFlow LOD"]
     S610 --> SUB["Next Step: Solver-Transparent Subgraphs (spec + flat-graph UI)"]
     SUB --> S7["Step 7: Auto-Layout & Generate"]
@@ -768,7 +798,7 @@ flowchart TD
 | **6.6** | `feat/workbench-ui` | **Orchestrator (Neon)** | `REM-1`, `REM-2`, `REV-1`, `REV-2`, `REV-9`, `ADD-1`, `ADD-2` | 6.2, 6.4, 6.5 | `ThemePalette` Dark+/Light+, HiDPI content scale, dockable panels (Inspector single + bulk edit, Globals, Problems, Explorer, Totals shell), generation-cached panel state, Active-Project vs. Canvas-Only shortcuts, Status Bar (project `|` view split, vector glyphs), Breadcrumb slot, `Ctrl+/` shortcuts modal |
 | **6.7** | `feat/workbench-ui` | **Orchestrator (Neon)** | `ADD-3` *(§5)*, `REV-3` | 6.3, 6.6 | Provisional `totals_sections`/`panels` (`###pack_panel:<game>:<id>`) + `ExprContext::PanelNodeFilter` + `V-UI-5`, generation-cached Scoped Totals (`Project`/`Subgraph` slot/`Selection`), Resource I/O Balance, `group_breakdown` (`count_rounding`, cached hover summaries) |
 | **6.8** | `feat/canvas-visuals-and-perf` | **Orchestrator (Neon)** | `ADD-7`, `ADD-8` | 6.2, 6.6 | `Connection::waypoints` in `.fpp` v2 (insert/drag/delete/undo/co-translate), `Bezier`/`Straight`/`Right-Angle` pure geometry & hit-testing, Connection Flow Labels on `c_LinkChannel_Labels` (`< 0.45` zoom LOD, `< 24 px` cutoff, fan-out + parallel-wire stagger) |
-| **6.9** | `feat/canvas-visuals-and-perf` | **Orchestrator (Neon)** | `REM-3`, `REV-5`, `ADD-6`, `D-UI-14` *(final)* | 6.3, 6.7, 6.8 | Strip internal pin rates (wires already labeled in 6.8!), lock card geometry to `computeNodeLayout()` + `kOutsideLabelGutter`, floating outside rates (`+160 px` quadtree pad), `node_view` + Density, `icon_param` + badges, colorblind & opaque-safe sockets/accents, vector `T`/`L`/`P` glyphs, Compatible-Pin Dimming |
+| **6.9** | `feat/canvas-visuals-and-perf` | **Orchestrator (Neon)** | `REM-3`, `REV-5`, `ADD-6`, `ADD-10`, `D-UI-14` *(final)* | 6.3, 6.7, 6.8 | Strip internal pin rates (wires already labeled in 6.8!), lock card geometry to `computeNodeLayout()` + `kOutsideLabelGutter`, floating outside rates (`+160 px` quadtree pad), `node_view` + Density, `icon_param` + badges, colorblind & opaque-safe sockets/accents, vector `T`/`L`/`P` glyphs, Compatible-Pin Dimming, `Shift+Drag` virtual Resource Source/Sink terminals (+ solver/totals/docs) |
 | **6.10** | `feat/canvas-visuals-and-perf` | **Orchestrator (Neon)** | `REV-7`, `REV-8`, `REM-8` *(snap)* | 6.8, 6.9 | Configurable snapping (OFF default; `Alt` tap-toggle default, optional hold-invert in Settings), 4-part `showFlow` fix + link AABB culling + flow LOD, deterministic structural perf tests + 1k-node/2k-link benchmark |
 | **Next** | `design/subgraphs` → `feat/subgraphs` | **Neon (XHigh)** design → **Orchestrator (Neon)** impl | `ADD-9` | 6.10 | Dedicated `docs/design/subgraphs.md`, solver-transparent `Subgraph` membership on flat `FactoryGraph` (`SUBGRAPH_ID_OFFSET`), derived proxy pins & boundary stubs, `ResetTransientState()` step-in + Breadcrumbs, `Ctrl+G` Group/Ungroup + solver-invariance test, Explorer tree, `Current Subgraph` Totals |
 
@@ -856,16 +886,20 @@ flowchart TD
 - **Tests:** Headless unit tests for waypoint serialization, undo/redo commands, co-translation, and pure geometry helpers (multi-segment Bezier/Straight/RightAngle bounds, fan-out & parallel-wire stagger anchors, and point/rect hit-testing).
 - **Manual checks:** Insert, drag, undo/redo, and delete waypoints across all 3 link styles; verify flow labels stay legible on crossings, fan-out splitters, parallel wires, and tight `35–45 px` gaps, and disappear smoothly when zooming out.
 
-#### Task 6.9 — Node Card Redesign, Deterministic `computeNodeLayout`, Opaque-Safe Pins & Compatible-Pin Dimming (`feat/canvas-visuals-and-perf`)
-- **Model:** Orchestrator (Neon) · **Covers:** `REM-3`, `REV-5`, `ADD-6`, `D-UI-14` *(final)*
+#### Task 6.9 — Node Card Redesign, Deterministic `computeNodeLayout`, Opaque-Safe Pins, Compatible-Pin Dimming & Virtual Resource Source/Sink (`feat/canvas-visuals-and-perf`)
+- **Model:** Orchestrator (Neon) · **Covers:** `REM-3`, `REV-5`, `ADD-6`, `ADD-10`, `D-UI-14` *(final)*
 - **Scope:**
   - *(Note: Connection Flow Labels are already live from 6.8 and `Node::position` is already app-owned from 6.2 — zero blind `dev` window and zero layout rework!)*
   - Wire dynamic `icon_param` via `IconRef::fallback_id` (zero-flicker fallback to base machine icon) + corner `icon_badge` rendering.
   - Redesign `FactoryNodeEditor::drawNodes()` to draw strictly into `computeNodeLayout()` (`BeginNode(id, pos, layout.size)` with `EndNode` overflow debug check only): remove flow numbers from inside node pins, add compact header strip, render GameData `node_view` + user **View Density** (`Minimal` / `Default` / `Detailed`), clickable machine count with constraint glyph, and muted card visuals.
   - Replace behind-icon `AddRectFilled` with **colorblind & opaque-icon-safe outer socket shapes + 2 px outer accent strips + framed icon slots** (`resolvePinVisualState()`); replace `[P]`/`[T]`/`[L]`/`[!*]` with `ImDrawList` **vector constraint glyphs** + bottlenecked saturation bars; draw **floating outside rates** beside unconnected pins, floating amber `+excess` outside wired outputs, and bottlenecked wired targets on a canvas overlay channel (`pillHeight <= rowHeight - 2 px`, quadtree query margin `160 px`, auto-hidden below `zoom < 0.45`).
   - Expose `ed::GetActiveCreatePin()` and implement **Compatible-Pin Dimming** during wire dragging (`ADD-6`).
-- **Tests:** Headless unit tests for `node_view` evaluation, `computeNodeLayout()` exact sizes & `kOutsideLabelGutter` across density modes, `resolvePinVisualState()`, and compatible-pin predicate logic.
-- **Manual checks:** Verify GTNH opaque icons (all pin states clearly distinguishable by both shape and color) and 12–16 pin Distillation Tower / Assembly Line vertical stacking without overlap; switch `voltage_tier` to confirm instant icon/badge update; verify changing targets never resizes node width; drag an `Oxygen` wire and confirm all non-`Oxygen` pins dim immediately; zoom out `< 0.45` to verify outside & wire labels hide cleanly together.
+  - Implement **Virtual Resource Source (Import) & Resource Sink (Export) Nodes (`ADD-10`):**
+    - Add `NodeKind` (`Recipe` / `ResourceSource` / `ResourceSink`) + `virtual_resource_key` in `Node.h`, `FactoryGraph.*`, `.fpp` v2 (non-breaking), atomic `Shift+Drag` creation undo command, and `CopyBuffer`/`PasteCommand`.
+    - Integrate into `FactorySolver` (zero machine weight $w_n = 0$; `ResourceSource` as Raw Source $\mathcal{B}^{\text{raw}}_K$; positively constrained `AUTO` `ResourceSink` resolving to Step-1 `TARGET` so it pulls side-exports alongside other targets; passive unconstrained absorption; mute == delete) and update `docs/solver.md` per Hard Rule 3.
+    - Render compact deterministic terminal cards via `computeNodeLayout()` / `drawNodes()`, trigger on `Shift+Drag` from any pin onto empty canvas (opening & focusing its inline `MathInput` rate popover immediately) plus Pin Context Menu fallback, and hook into `computeScopedTotals()` (Net Inputs/Outputs, excluded from Machine BOM/metrics), `Inspector`, `Graph Explorer`, `Problems`, and `Ctrl+/` Shortcuts modal.
+- **Tests:** Headless unit tests for `node_view` evaluation, `computeNodeLayout()` exact sizes & `kOutsideLabelGutter` across density modes (including compact `ResourceSource`/`ResourceSink` cards), `resolvePinVisualState()`, compatible-pin predicate logic, `.fpp` v2 round-trip + atomic undo/redo + `computeScopedTotals()` I/O Balance for virtual terminals, and dedicated `FactorySolver` tests in `tests/test_factory_solver.cpp` (Polyethylene + side Ethylene `ResourceSink` simultaneous targets, `ResourceSource` import cap/push, zero machine weight preference, unconstrained sink surplus absorption, and mute equivalence).
+- **Manual checks:** Verify GTNH opaque icons (all pin states clearly distinguishable by both shape and color) and 12–16 pin Distillation Tower / Assembly Line vertical stacking without overlap; switch `voltage_tier` to confirm instant icon/badge update; verify changing targets never resizes node width; drag an `Oxygen` wire and confirm all non-`Oxygen` pins dim immediately; zoom out `< 0.45` to verify outside & wire labels hide cleanly together; `Shift+Drag` from an `Ethylene` output wired to `Polyethylene` onto empty canvas, enter a desired export amount (`50` or `144*16`) + `Enter`, verify both `Polyethylene` and extra `Ethylene` solve simultaneously and appear under Resource I/O Balance Exports (and test `Shift+Drag` from an input pin to create an Import source + `M` mute toggle).
 
 #### Task 6.10 — Configurable Snapping (`Alt` Toggle), Viewport Link Culling & `showFlow` LOD (`feat/canvas-visuals-and-perf`)
 - **Model:** Orchestrator (Neon) · **Covers:** `REV-7`, `REV-8`, `REM-8` *(snapping)*

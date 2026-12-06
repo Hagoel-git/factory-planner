@@ -1,4 +1,6 @@
 #include "NotificationManager.h"
+#include "editor/Theme.h"
+#include "editor/widgets/VectorIcons.h"
 #include <algorithm>
 #include <cstdio>
 #include <cinttypes>
@@ -19,42 +21,33 @@ void NotificationManager::addNotification(const std::string& title, const std::s
     m_notifications.push_back(n);
 }
 
-static ImVec4 GetNotificationColor(NotificationType type, bool isDarkTheme) {
-    if (isDarkTheme) {
-        switch (type) {
-            case NotificationType::Success: return {0.2f, 0.8f, 0.2f, 1.0f};
-            case NotificationType::Warning: return {1.0f, 0.8f, 0.0f, 1.0f};
-            case NotificationType::Error:   return {1.0f, 0.4f, 0.4f, 1.0f};
-            case NotificationType::Info:
-            default:                        return {0.4f, 0.7f, 1.0f, 1.0f};
-        }
-    }
+static ImVec4 GetNotificationColor(NotificationType type, const theme::ThemePalette& palette) {
     switch (type) {
-        case NotificationType::Success: return {0.0f, 0.6f, 0.1f, 1.0f};
-        case NotificationType::Warning: return {0.9f, 0.5f, 0.0f, 1.0f};
-        case NotificationType::Error:   return {0.8f, 0.1f, 0.1f, 1.0f};
+        case NotificationType::Success: return palette.statusOk;
+        case NotificationType::Warning: return palette.statusWarning;
+        case NotificationType::Error:   return palette.statusError;
         case NotificationType::Info:
-        default:                        return {0.0f, 0.4f, 0.8f, 1.0f};
+        default:                        return palette.statusInfo;
     }
 }
 
-void NotificationManager::draw() {
+void NotificationManager::draw(float bottomOffset) {
     if (m_notifications.empty()) return;
 
     const float PADDING = 16.0f;
     const float NOTIFICATION_WIDTH = 360.0f;
-    const float ROUNDING = 6.0f;
+    const float ROUNDING = 4.0f;
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImVec2 workPos = viewport->WorkPos;
     ImVec2 workSize = viewport->WorkSize;
-    ImVec2 nextWindowPos = ImVec2(workPos.x + workSize.x - PADDING, workPos.y + workSize.y - PADDING);
+    ImVec2 nextWindowPos = ImVec2(workPos.x + workSize.x - PADDING,
+                                  workPos.y + workSize.y - bottomOffset - PADDING);
 
     auto currentTime = std::chrono::steady_clock::now();
 
-    ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
-    float luminance = bg.x * 0.299f + bg.y * 0.587f + bg.z * 0.114f;
-    bool isDarkTheme = luminance < 0.5f;
+    const theme::ThemePalette& palette = theme::getActiveThemePalette();
+    ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_PopupBg];
 
     char windowIdBuffer[32];
 
@@ -74,7 +67,7 @@ void NotificationManager::draw() {
         else n.alpha = 1.0f;
 
         ImVec4 winBgColor = bg;
-        winBgColor.w = 0.9f;
+        winBgColor.w = 0.96f;
 
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, n.alpha);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ROUNDING);
@@ -94,28 +87,20 @@ void NotificationManager::draw() {
         ImGui::SetNextWindowSizeConstraints(ImVec2(NOTIFICATION_WIDTH, 0), ImVec2(NOTIFICATION_WIDTH, FLT_MAX));
 
         if (ImGui::Begin(windowIdBuffer, nullptr, flags)) {
-            ImVec4 typeColor = GetNotificationColor(n.type, isDarkTheme);
+            ImVec4 typeColor = GetNotificationColor(n.type, palette);
 
-            float closeBtnSize = ImGui::GetTextLineHeight();
+            float closeBtnSize = std::max(16.0f, ImGui::GetTextLineHeight());
             ImGui::PushStyleColor(ImGuiCol_Text, typeColor);
-            ImGui::PushTextWrapPos(ImGui::GetWindowContentRegionMax().x - closeBtnSize - 5.0f);
+            ImGui::PushTextWrapPos(ImGui::GetWindowContentRegionMax().x - closeBtnSize - 6.0f);
             ImGui::Text("%s", n.title.c_str());
             ImGui::PopTextWrapPos();
             ImGui::PopStyleColor();
 
             ImGui::SameLine();
             ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - closeBtnSize);
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.f, 0.f, 0.f, 0.f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.5f, 0.5f, 0.5f, 0.3f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.5f, 0.5f, 0.5f, 0.5f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.6f, 0.6f, 1.0f));
-
-            if (ImGui::Button("X", ImVec2(closeBtnSize, closeBtnSize))) {
+            if (ui_icons::closeIconButton("##dismiss_notify", closeBtnSize, ImGui::GetColorU32(palette.textMuted))) {
                 n.dismiss = true;
             }
-            ImGui::PopStyleColor(4);
-            ImGui::PopStyleVar();
 
             ImGui::Spacing();
 

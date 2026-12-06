@@ -2,6 +2,7 @@
 #include "editor/widgets/MathInput.h"
 
 #include "imgui_internal.h"
+#include "editor/Theme.h"
 #include "services/FontRegistry.h"
 #include "services/SettingsManager.h"
 
@@ -14,38 +15,25 @@
 
 namespace {
 
-bool isDarkTheme() {
-    return SettingsManager::instance().getSettings().themeName == "Dark";
-}
-
 ImVec4 formulaAccentBorderColor() {
-    return isDarkTheme()
-        ? ImVec4(0.32f, 0.64f, 0.98f, 0.92f)
-        : ImVec4(0.12f, 0.46f, 0.84f, 0.92f);
+    return theme::getActiveThemePalette().formulaBorder;
 }
 
 ImVec4 formulaErrorBorderColor() {
-    return isDarkTheme()
-        ? ImVec4(0.92f, 0.30f, 0.30f, 0.95f)
-        : ImVec4(0.80f, 0.16f, 0.16f, 0.95f);
+    const ImVec4 c = theme::getActiveThemePalette().statusError;
+    return ImVec4(c.x, c.y, c.z, 0.95f);
 }
 
 ImVec4 formulaErrorTextColor() {
-    return isDarkTheme()
-        ? ImVec4(0.98f, 0.44f, 0.44f, 1.0f)
-        : ImVec4(0.76f, 0.14f, 0.14f, 1.0f);
+    return theme::getActiveThemePalette().statusError;
 }
 
 ImVec4 formulaPreviewTextColor() {
-    return isDarkTheme()
-        ? ImVec4(0.54f, 0.82f, 0.98f, 1.0f)
-        : ImVec4(0.10f, 0.42f, 0.74f, 1.0f);
+    return theme::getActiveThemePalette().formulaPreview;
 }
 
 ImU32 formulaBadgeColor() {
-    return isDarkTheme()
-        ? IM_COL32(110, 180, 248, 200)
-        : IM_COL32(24, 102, 186, 200);
+    return ImGui::GetColorU32(theme::getActiveThemePalette().formulaBadge);
 }
 
 std::string formatPreviewNumber(

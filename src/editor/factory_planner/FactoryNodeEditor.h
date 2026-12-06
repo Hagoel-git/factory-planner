@@ -6,7 +6,9 @@
 #include "core/data/RecipeSearchIndex.h"
 #include "core/graph/FactorySolver.h"
 #include "core/graph/FactoryGraph.h"
+#include "core/graph/GraphDiagnostics.h"
 #include "editor/widgets/MathInput.h"
+#include "services/BulkEdit.h"
 #include <GLFW/glfw3.h>
 #include <optional>
 #include <string>
@@ -77,7 +79,7 @@ public:
 
     ~FactoryNodeEditor();
 
-    void draw();
+    void draw(bool* requestShortcutsOut = nullptr);
 
     bool save();
     bool saveAs(const std::filesystem::path& newFilePath, SaveAsMode mode = SaveAsMode::KeepCurrentFile);
@@ -85,6 +87,7 @@ public:
     void cut(CopyBuffer &copyBuffer);
     void copy(CopyBuffer &copy_buffer);
     void paste(const CopyBuffer &copy_buffer, bool mapExternalConnections = false);
+    void duplicateSelection();
 
     void selectAll();
 
@@ -93,6 +96,20 @@ public:
     void showFlow();
 
     void fitView(bool force = false);
+    void fitSelection();
+    void resetZoom();
+    void focusNode(uint64_t nodeId, bool zoomToFit = false);
+    void focusConnection(uint64_t connId);
+    void selectNodes(const std::vector<uint64_t>& nodeIds, bool append = false);
+    void commitPendingEdits();
+    void commitActiveGlobalParamEdit();
+
+    // Dockable workbench panel renderers (owned by Application shell, following m_activeEditor)
+    void drawInspectorPanel();
+    void drawTotalsPanel();
+    void drawGlobalsPanel();
+    void drawProblemsPanel(bool* requestFocusGlobalsOut = nullptr);
+    void drawGraphExplorerPanel(bool focusSearch = false);
 
     bool hasActiveAnimations() const {
         double now = glfwGetTime();
@@ -135,8 +152,16 @@ public:
     const FactoryGraph* getGraph() const { return m_graph.get(); }
     FactorySolver* getSolver() { return m_solver.get(); }
     const FactorySolver* getSolver() const { return m_solver.get(); }
-    bool isSidePanelOpen() const { return m_showSidePanel; }
-    void setSidePanelOpen(bool open) { m_showSidePanel = open; }
+    float getCurrentZoom() const { return m_lastZoom; }
+    const std::vector<uint64_t>& getSelectedNodeIds() const { return m_selectedNodeIds; }
+    const std::vector<uint64_t>& getSelectedLinkIds() const { return m_selectedLinkIds; }
+    uint64_t getTopologyGen() const { return m_graph ? m_graph->getTopologyGen() : 0; }
+    uint64_t getSolveGen() const { return m_solveGen; }
+    uint64_t getSelectionGen() const { return m_selectionGen; }
+    ProblemCounts getProblemCounts() const;
+    const std::vector<GraphProblem>& getCachedProblems() const;
+    size_t getProblemsRecomputeCount() const { return m_problemsRecomputeCount; }
+    size_t getExplorerRecomputeCount() const { return m_explorerRecomputeCount; }
     std::chrono::time_point<std::chrono::steady_clock> getNextAutosaveTime() const { return m_nextAutosaveTime; }
     void setNextAutosaveTime(std::chrono::time_point<std::chrono::steady_clock> t) { m_nextAutosaveTime = t; }
 
@@ -206,6 +231,7 @@ private:
     MathEditSession m_machineMathSession;
     MathEditSession m_inspectorMachineMathSession;
     MathEditSession m_paramMathSession;
+    MathEditSession m_bulkParamMathSession;
 
     struct RecipePickerUiState {
         bool contextDismissed = false;
@@ -281,8 +307,49 @@ private:
     PendingParamPopup m_pendingBodyParamPopup;
     PendingParamPopup m_activeBodyParamPopup;
     bool m_isNodeContextMenuInitialized = false;
-    bool m_showSidePanel = true;
-    uint64_t m_lastInspectedNodeId = static_cast<uint64_t>(-1);
+
+    // Generation counters and cached derived panel models (§7.1)
+    uint64_t m_solveGen = 1;
+    uint64_t m_selectionGen = 1;
+    uint64_t m_lastInspectedSelectionGen = 0;
+    std::vector<uint64_t> m_selectedNodeIds;
+    std::vector<uint64_t> m_selectedLinkIds;
+    float m_lastZoom = 1.0f;
+
+    enum class ProblemFilter {
+        All,
+        Errors,
+        Warnings,
+        Bottlenecks
+    };
+    ProblemFilter m_problemFilter = ProblemFilter::All;
+    char m_problemSearchBuf[128] = "";
+    char m_explorerSearchBuf[128] = "";
+
+    mutable uint64_t m_problemsCacheTopologyGen = 0;
+    mutable uint64_t m_problemsCacheSolveGen = 0;
+    mutable std::vector<GraphProblem> m_cachedProblems;
+    mutable ProblemCounts m_cachedProblemCounts;
+    mutable size_t m_problemsRecomputeCount = 0;
+
+    mutable uint64_t m_explorerCacheTopologyGen = 0;
+    mutable uint64_t m_explorerCacheSolveGen = 0;
+    mutable std::string m_explorerCacheQuery;
+    mutable std::vector<ExplorerNodeEntry> m_cachedExplorerRows;
+    mutable size_t m_explorerRecomputeCount = 0;
+
+    mutable uint64_t m_sharedCacheTopologyGen = 0;
+    mutable uint64_t m_sharedCacheSolveGen = 0;
+    mutable uint64_t m_sharedCacheSelectionGen = 0;
+    mutable SharedInspectorData m_cachedSharedInspector;
+
+    void runSolve(bool updateDebugTiming = true);
+    void syncSelectionCache();
+    void pruneDeletedSelectionIds();
+    void ensureProblemsCacheFresh() const;
+    void ensureExplorerCacheFresh() const;
+    void ensureSharedInspectorCacheFresh() const;
+    void drawBreadcrumbBar(bool* requestShortcutsOut);
 
     bool hasPendingParamEdit() const;
     bool hasPendingPinConstraintEdit() const;
@@ -291,7 +358,6 @@ private:
     void revertActiveParamEdit();
     void commitActivePinConstraintEdit();
     void commitActiveMachineConstraintEdit();
-    void commitPendingEdits();
     void applyLiveParamValue(uint64_t nodeId, const std::string& paramId, const gamedata::ParamValue& value);
     void applyLiveGlobalValue(const std::string& paramId, const gamedata::ParamValue& value);
     void applyLiveParamFormula(uint64_t nodeId, const std::string& paramId, const std::optional<std::string>& formula);
@@ -312,10 +378,11 @@ private:
                                    const gamedata::EvaluatedParamUi& ui, bool inNodeBody,
                                    float itemWidth, std::string* hoveredTooltipOut);
     void drawDeferredBodyParamPopup();
-    void drawSidePanel(const ImVec2& panelSize, const std::vector<uint64_t>& selectedNodeIds);
+    void drawMachineSelectorRow(const Node& node, float comboWidth, const char* starButtonId);
     void drawGraphTotalsSection();
     void drawProjectGlobalsSection();
     void drawNodePropertiesSection(uint64_t nodeId);
+    void drawMultiNodeInspectorSection();
     std::string buildNodeTooltipText(const Node& node, const gamedata::NodeEval* nodeEval,
                                      const gamedata::NodeMetricsResult* nodeMetrics) const;
     std::string formatPinRateText(const Port& port) const;

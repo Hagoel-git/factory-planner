@@ -34,6 +34,8 @@ public:
     void draw();
 
     void applyThemeToAllEditors();
+    void setDpiScale(float scale);
+    float getDpiScale() const { return m_dpiScale; }
 
     void requestQuit();
 
@@ -48,10 +50,29 @@ public:
     std::string getTabTitle(size_t index) const;
     size_t getEditorCount() const { return m_editors.size(); }
     FactoryNodeEditor* getEditor(size_t index) const { return (index < m_editors.size()) ? m_editors[index].get() : nullptr; }
+    FactoryNodeEditor* getActiveEditor() const {
+        return (m_activeEditor >= 0 && static_cast<size_t>(m_activeEditor) < m_editors.size())
+            ? m_editors[static_cast<size_t>(m_activeEditor)].get()
+            : nullptr;
+    }
+    int getActiveEditorIndex() const { return m_activeEditor; }
+    void setActiveEditor(int index);
     std::vector<FactoryNodeEditor*> getEditorsToClose() const { return m_editorsToClose; }
     bool isUnsavedChangesDialogOpen() const { return m_showUnsavedChangesDialog; }
     bool isSaveDialogOpen() const { return m_showSaveDialog; }
     bool isResetLayoutRequested() const { return m_resetLayoutRequested; }
+    bool isInspectorOpen() const { return m_showInspector; }
+    bool isTotalsOpen() const { return m_showTotals; }
+    bool isGlobalsOpen() const { return m_showGlobals; }
+    bool isExplorerOpen() const { return m_showExplorer; }
+    bool isProblemsOpen() const { return m_showProblems; }
+    bool isShortcutsModalOpen() const { return m_showShortcutsModal; }
+    void setInspectorOpen(bool open) { m_showInspector = open; }
+    void setTotalsOpen(bool open) { m_showTotals = open; }
+    void setGlobalsOpen(bool open) { m_showGlobals = open; }
+    void setExplorerOpen(bool open) { m_showExplorer = open; }
+    void setProblemsOpen(bool open) { m_showProblems = open; }
+    void setShortcutsModalOpen(bool open) { m_showShortcutsModal = open; }
     bool hasGameDataPackages() const { return !m_cachedGameDataPackages.empty(); }
     bool shouldShowNoGameDataNotice() const { return m_editors.empty() && m_cachedGameDataPackages.empty(); }
     bool hasActiveAnimations() const;
@@ -73,6 +94,9 @@ private:
     std::string m_currentTheme;
     bool m_currentShowGrid = false;
     int m_currentNavButtonIndex = -1;
+    float m_currentFontSize = 18.0f;
+    NodeDensity m_currentNodeDensity = NodeDensity::Default;
+    float m_dpiScale = 1.0f;
     uint64_t m_frameIndex = 0;
     IconFallbackSettings m_currentIconFallback;
     std::filesystem::path m_currentGameDataPath;
@@ -88,6 +112,23 @@ private:
 
     bool m_resetLayoutRequested = false;
     bool m_dockResetThisFrame = false;
+    bool m_dockLayoutInitialized = false;
+    unsigned int m_dockCenterId = 0;
+    unsigned int m_dockRightTopId = 0;
+    unsigned int m_dockRightBottomId = 0;
+    unsigned int m_dockLeftId = 0;
+    unsigned int m_dockBottomId = 0;
+
+    bool m_showInspector = true;
+    bool m_showTotals = true;
+    bool m_showGlobals = true;
+    bool m_showExplorer = false;
+    bool m_showProblems = false;
+    bool m_showShortcutsModal = false;
+    bool m_focusExplorerSearchNextFrame = false;
+    bool m_focusProblemsPanelNextFrame = false;
+    bool m_focusGlobalsPanelNextFrame = false;
+
     int m_activeEditor = -1; // No active editor initially
     int m_focusRequested = -1; // No focus request initially
 
@@ -105,6 +146,10 @@ private:
     bool m_firstFrame = true;
 
     void drawMenuBar();
+    float drawStatusBar();
+    void buildDefaultDockLayout(unsigned int dockspaceId, float width, float height);
+    void drawWorkbenchPanels();
+    void drawShortcutsModal();
 
     void handleShortcuts();
 
@@ -130,6 +175,7 @@ private:
     void copyActiveEditor();
     void cutActiveEditor();
     void pasteActiveEditor(bool mapExternalConnections);
+    void duplicateActiveEditor();
 
     void undoActiveEditor();
     void redoActiveEditor();
@@ -141,6 +187,8 @@ private:
     void showFlowActiveEditor();
 
     void fitViewActiveEditor();
+    void fitSelectionActiveEditor();
+    void resetZoomActiveEditor();
 
     void closeActiveEditor();
 

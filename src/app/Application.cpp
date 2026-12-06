@@ -10,7 +10,10 @@
 #include "nativefiledialog-extended/src/include/nfd.h"
 
 #include "editor/factory_planner/FactoryNodeEditor.h"
+#include "editor/Theme.h"
+#include "editor/widgets/VectorIcons.h"
 #include "common/FilesystemUtils.h"
+#include "common/NumberFormat.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
 #include "services/FontRegistry.h"
@@ -103,13 +106,14 @@ Application::Application() {
     FontRegistry::instance().loadFromFontsDirectory(
         folderPath, SettingsManager::instance().getSettings().fontName);
 
-    auto im_gui_style = &ImGui::GetStyle();
-    im_gui_style->_NextFrameFontSizeBase = SettingsManager::instance().getSettings().fontSize;
-    VLOG(2) << "Set default font size to " << SettingsManager::instance().getSettings().fontSize;
+    const AppSettings& startupSettings = SettingsManager::instance().getSettings();
+    m_currentTheme = startupSettings.themeName;
+    m_currentShowGrid = startupSettings.showGrid;
+    m_currentNavButtonIndex = startupSettings.navigationButtonIndex;
+    m_currentFontSize = startupSettings.fontSize;
+    m_currentNodeDensity = startupSettings.nodeDensity;
 
-    m_currentTheme = SettingsManager::instance().getSettings().themeName;
-    m_currentShowGrid = SettingsManager::instance().getSettings().showGrid;
-    m_currentNavButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
+    applyThemeToAllEditors();
 }
 
 Application::~Application() {
@@ -150,18 +154,78 @@ void Application::syncIconCacheWithSettings(bool forceRescan) {
     }
 }
 
+void Application::setDpiScale(float scale) {
+    const float clamped = std::clamp(std::isfinite(scale) ? scale : 1.0f, 0.5f, 4.0f);
+    if (std::abs(clamped - m_dpiScale) < 1e-3f) {
+        return;
+    }
+    m_dpiScale = clamped;
+    applyThemeToAllEditors();
+}
+
+void Application::setActiveEditor(int index) {
+    if (index == m_activeEditor) {
+        return;
+    }
+    if (m_activeEditor >= 0 && static_cast<size_t>(m_activeEditor) < m_editors.size() &&
+        m_editors[static_cast<size_t>(m_activeEditor)]) {
+        m_editors[static_cast<size_t>(m_activeEditor)]->commitPendingEdits();
+    }
+    if (index >= 0 && static_cast<size_t>(index) < m_editors.size()) {
+        m_activeEditor = index;
+    } else {
+        m_activeEditor = -1;
+    }
+}
+
+void Application::buildDefaultDockLayout(unsigned int dockspaceId, float width, float height) {
+    ImGui::DockBuilderRemoveNode(dockspaceId);
+    ImGui::DockBuilderAddNode(dockspaceId, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockspaceId, ImVec2(std::max(1.0f, width), std::max(1.0f, height)));
+
+    ImGuiID mainId = dockspaceId;
+    ImGuiID rightId = 0;
+    ImGui::DockBuilderSplitNode(mainId, ImGuiDir_Right, 0.22f, &rightId, &mainId);
+    ImGui::DockBuilderSplitNode(rightId, ImGuiDir_Down, 0.44f, &m_dockRightBottomId, &m_dockRightTopId);
+    ImGui::DockBuilderSplitNode(mainId, ImGuiDir_Left, 0.20f, &m_dockLeftId, &mainId);
+    ImGui::DockBuilderSplitNode(mainId, ImGuiDir_Down, 0.24f, &m_dockBottomId, &mainId);
+    m_dockCenterId = mainId;
+
+    ImGui::DockBuilderDockWindow("Inspector###panel_inspector", m_dockRightTopId);
+    ImGui::DockBuilderDockWindow("Totals & Balance###panel_totals", m_dockRightBottomId);
+    ImGui::DockBuilderDockWindow("Project Globals###panel_globals", m_dockRightBottomId);
+    ImGui::DockBuilderDockWindow("Graph Explorer###panel_explorer", m_dockLeftId);
+    ImGui::DockBuilderDockWindow("Problems###panel_problems", m_dockBottomId);
+
+    ImGui::DockBuilderFinish(dockspaceId);
+    m_dockLayoutInitialized = true;
+}
+
 void Application::draw() {
     syncIconCacheWithSettings(/*forceRescan=*/false);
     IconCache::instance().beginFrame(++m_frameIndex);
 
-    if (SettingsManager::instance().getSettings().themeName != m_currentTheme || SettingsManager::instance().getSettings().showGrid != m_currentShowGrid ||
-        SettingsManager::instance().getSettings().navigationButtonIndex != m_currentNavButtonIndex) {
-        VLOG(1) << "Theme or grid setting changed, updating editors.";
-        m_currentTheme = SettingsManager::instance().getSettings().themeName;
-        m_currentShowGrid = SettingsManager::instance().getSettings().showGrid;
-        m_currentNavButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
+    const AppSettings& curSettings = SettingsManager::instance().getSettings();
+    if (curSettings.themeName != m_currentTheme ||
+        curSettings.showGrid != m_currentShowGrid ||
+        curSettings.navigationButtonIndex != m_currentNavButtonIndex ||
+        std::abs(curSettings.fontSize - m_currentFontSize) > 1e-3f ||
+        curSettings.nodeDensity != m_currentNodeDensity) {
+        VLOG(1) << "Theme, DPI, font, density, or grid setting changed, updating editors.";
+        m_currentTheme = curSettings.themeName;
+        m_currentShowGrid = curSettings.showGrid;
+        m_currentNavButtonIndex = curSettings.navigationButtonIndex;
+        m_currentFontSize = curSettings.fontSize;
+        m_currentNodeDensity = curSettings.nodeDensity;
         applyThemeToAllEditors();
         VLOG(1) << "Applied theme: " << m_currentTheme;
+    }
+
+    // Ensure m_activeEditor stays latched to a valid tab when editors exist.
+    if (!m_editors.empty() && (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size())) {
+        m_activeEditor = 0;
+    } else if (m_editors.empty()) {
+        m_activeEditor = -1;
     }
 
     // Prevent Alt key from focusing menu bar
@@ -174,10 +238,16 @@ void Application::draw() {
     drawNewProjectDialog();
     drawOpenProjectDialog();
     drawSaveAsDialog();
+    drawShortcutsModal();
     m_settingsEditor.draw();
+
+    const float statusBarHeight = drawStatusBar();
+
     ImGuiViewport *viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(viewport->WorkPos);
-    ImGui::SetNextWindowSize(viewport->WorkSize);
+    const ImVec2 dockWorkPos = viewport->WorkPos;
+    const ImVec2 dockWorkSize(viewport->WorkSize.x, std::max(1.0f, viewport->WorkSize.y - statusBarHeight));
+    ImGui::SetNextWindowPos(dockWorkPos);
+    ImGui::SetNextWindowSize(dockWorkSize);
     ImGui::SetNextWindowViewport(viewport->ID);
     ImGuiWindowFlags host_flags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus |
@@ -189,19 +259,33 @@ void Application::draw() {
 
     ImGui::Begin("Root", nullptr, host_flags);
     ImGui::PopStyleVar(3); // Pop the style vars
+    const bool dockingEnabled = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_DockingEnable) != 0;
     ImGuiID dockspace_id = ImGui::GetID("Root");
-    if (m_resetLayoutRequested) {
-        m_resetLayoutRequested = false;
-        ImGui::DockBuilderRemoveNode(dockspace_id);
-        ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
-        ImGuiViewport* vp = ImGui::GetMainViewport();
-        if (vp) {
-            ImGui::DockBuilderSetNodeSize(dockspace_id, vp->Size);
+    if (dockingEnabled) {
+        const ImGuiDockNode* existingRoot = ImGui::DockBuilderGetNode(dockspace_id);
+        const bool needsInitialLayout =
+            !m_dockLayoutInitialized &&
+            (existingRoot == nullptr || (!existingRoot->IsSplitNode() && existingRoot->Windows.Size == 0));
+
+        if (m_resetLayoutRequested || needsInitialLayout) {
+            const bool isExplicitReset = m_resetLayoutRequested;
+            m_resetLayoutRequested = false;
+            buildDefaultDockLayout(dockspace_id, dockWorkSize.x, dockWorkSize.y);
+            if (isExplicitReset) {
+                m_dockResetThisFrame = true;
+            }
         }
-        ImGui::DockBuilderFinish(dockspace_id);
-        m_dockResetThisFrame = true;
+        ImGui::DockSpace(dockspace_id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
     }
-    ImGui::DockSpace(dockspace_id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
+
+    ImGuiID projectDockId = dockspace_id;
+    if (dockingEnabled) {
+        if (ImGuiDockNode* central = ImGui::DockBuilderGetCentralNode(dockspace_id)) {
+            projectDockId = central->ID;
+        } else if (m_dockCenterId != 0) {
+            projectDockId = m_dockCenterId;
+        }
+    }
 
     if (shouldShowNoGameDataNotice()) {
         ImVec2 centerPos = viewport->GetWorkCenter();
@@ -241,15 +325,18 @@ void Application::draw() {
             bool isAwaitingClose = std::find(m_editorsToClose.begin(), m_editorsToClose.end(), editor.get()) != m_editorsToClose.end();
             editor->setAutosaveSuspended(isAwaitingClose);
 
-            ImGuiCond dockCond = m_dockResetThisFrame ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
-            ImGui::SetNextWindowDockID(dockspace_id, dockCond);
+            if (dockingEnabled) {
+                ImGuiCond dockCond = m_dockResetThisFrame ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+                ImGui::SetNextWindowDockID(projectDockId, dockCond);
+            }
 
             if (m_focusRequested == i && !m_showUnsavedChangesDialog && !ImGui::IsPopupOpen("Unsaved Changes", ImGuiPopupFlags_AnyPopupId)) {
                 ImGui::SetNextWindowFocus();
             }
 
             // Give each window a unique ID if you have duplicate names
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(640, 480));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(320, 240));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
             bool is_open = true;
             ImGuiWindowFlags editorWindowFlags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
             if (editor->isDirty()) {
@@ -274,18 +361,26 @@ void Application::draw() {
             }
             windowTitle += "###" + windowId;
             
-            ImGui::Begin(windowTitle.c_str(), &is_open, editorWindowFlags);
-            ImGui::PopStyleVar();
+            const bool tabVisible = ImGui::Begin(windowTitle.c_str(), &is_open, editorWindowFlags);
+            ImGui::PopStyleVar(2);
             if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
-                m_activeEditor = i;
+                setActiveEditor(i);
             }
-            editor->draw();
+            if (tabVisible) {
+                bool openShortcuts = false;
+                editor->draw(&openShortcuts);
+                if (openShortcuts) {
+                    m_showShortcutsModal = true;
+                }
+            }
             ImGui::End();
             if (!is_open) {
                 editorsToClose.push_back(i);
             }
         }
     }
+
+    drawWorkbenchPanels();
 
     m_dockResetThisFrame = false;
 
@@ -381,47 +476,554 @@ void Application::draw() {
         ImGui::EndPopup();
     }
 
-    NotificationManager::instance().draw();
+    NotificationManager::instance().draw(statusBarHeight);
 
     m_firstFrame = false;
     ImGui::End();
 }
 
-void Application::applyThemeToAllEditors() {
-    if (SettingsManager::instance().getSettings().themeName == "Dark") {
-        ImGui::StyleColorsDark();
-    } else {
-        ImGui::StyleColorsLight();
+void Application::drawWorkbenchPanels() {
+    FactoryNodeEditor* activeEd = getActiveEditor();
+    const bool dockingEnabled = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_DockingEnable) != 0;
+    const ImGuiCond dockCond = m_dockResetThisFrame ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+
+    const ImGuiWindowFlags panelFlags = ImGuiWindowFlags_NoFocusOnAppearing;
+
+    // 1. Inspector
+    if (m_showInspector) {
+        if (dockingEnabled && m_dockRightTopId != 0) {
+            ImGui::SetNextWindowDockID(m_dockRightTopId, dockCond);
+        }
+        if (ImGui::Begin("Inspector###panel_inspector", &m_showInspector, panelFlags)) {
+            if (activeEd) {
+                activeEd->drawInspectorPanel();
+            } else {
+                ImGui::TextDisabled("No active project.");
+            }
+        }
+        ImGui::End();
     }
+
+    // 2. Totals & Balance
+    if (m_showTotals) {
+        if (dockingEnabled && m_dockRightBottomId != 0) {
+            ImGui::SetNextWindowDockID(m_dockRightBottomId, dockCond);
+        }
+        if (ImGui::Begin("Totals & Balance###panel_totals", &m_showTotals, panelFlags)) {
+            if (activeEd) {
+                activeEd->drawTotalsPanel();
+            } else {
+                ImGui::TextDisabled("No active project.");
+            }
+        }
+        ImGui::End();
+    }
+
+    // 3. Project Globals
+    bool globalsVisible = false;
+    if (m_showGlobals) {
+        if (dockingEnabled && m_dockRightBottomId != 0) {
+            ImGui::SetNextWindowDockID(m_dockRightBottomId, dockCond);
+        }
+        if (m_focusGlobalsPanelNextFrame) {
+            ImGui::SetNextWindowFocus();
+            m_focusGlobalsPanelNextFrame = false;
+        }
+        if (ImGui::Begin("Project Globals###panel_globals", &m_showGlobals, panelFlags)) {
+            globalsVisible = true;
+            if (activeEd) {
+                activeEd->drawGlobalsPanel();
+            } else {
+                ImGui::TextDisabled("No active project.");
+            }
+        }
+        ImGui::End();
+    }
+    if (!globalsVisible && activeEd) {
+        activeEd->commitActiveGlobalParamEdit();
+    }
+
+    // 4. Graph Explorer
+    if (m_showExplorer) {
+        if (dockingEnabled && m_dockLeftId != 0) {
+            ImGui::SetNextWindowDockID(m_dockLeftId, dockCond);
+        }
+        if (m_focusExplorerSearchNextFrame) {
+            ImGui::SetNextWindowFocus();
+        }
+        if (ImGui::Begin("Graph Explorer###panel_explorer", &m_showExplorer, panelFlags)) {
+            const bool focusSearch = m_focusExplorerSearchNextFrame;
+            m_focusExplorerSearchNextFrame = false;
+            if (activeEd) {
+                activeEd->drawGraphExplorerPanel(focusSearch);
+            } else {
+                ImGui::TextDisabled("No active project.");
+            }
+        }
+        ImGui::End();
+    } else {
+        m_focusExplorerSearchNextFrame = false;
+    }
+
+    // 5. Problems
+    if (m_showProblems) {
+        if (dockingEnabled && m_dockBottomId != 0) {
+            ImGui::SetNextWindowDockID(m_dockBottomId, dockCond);
+        }
+        if (m_focusProblemsPanelNextFrame) {
+            ImGui::SetNextWindowFocus();
+            m_focusProblemsPanelNextFrame = false;
+        }
+        if (ImGui::Begin("Problems###panel_problems", &m_showProblems, panelFlags)) {
+            if (activeEd) {
+                bool focusGlobals = false;
+                activeEd->drawProblemsPanel(&focusGlobals);
+                if (focusGlobals) {
+                    m_showGlobals = true;
+                    m_focusGlobalsPanelNextFrame = true;
+                }
+            } else {
+                ImGui::TextDisabled("No active project.");
+            }
+        }
+        ImGui::End();
+    } else {
+        m_focusProblemsPanelNextFrame = false;
+    }
+}
+
+float Application::drawStatusBar() {
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float barHeight = std::max(std::round(24.0f * m_dpiScale),
+                                     ImGui::GetFontSize() + style.FramePadding.y * 1.5f);
+
+    ImGuiViewport* viewport = ImGui::GetMainViewport();
+    if (!viewport) {
+        return barHeight;
+    }
+
+    const ImVec2 barPos(viewport->WorkPos.x, viewport->WorkPos.y + viewport->WorkSize.y - barHeight);
+    const ImVec2 barSize(viewport->WorkSize.x, barHeight);
+
+    ImGui::SetNextWindowPos(barPos);
+    ImGui::SetNextWindowSize(barSize);
+    ImGui::SetNextWindowViewport(viewport->ID);
+
+    const ImGuiWindowFlags sbFlags =
+        ImGuiWindowFlags_NoDecoration |
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoDocking |
+        ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse |
+        ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoNavFocus |
+        ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * m_dpiScale, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * m_dpiScale, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, pal.statusBarBg);
+
+    if (ImGui::Begin("##WorkbenchStatusBar", nullptr, sbFlags)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (dl) {
+            dl->AddLine(barPos, ImVec2(barPos.x + barSize.x, barPos.y),
+                        ImGui::GetColorU32(pal.border), 1.0f);
+        }
+
+        FactoryNodeEditor* activeEd = getActiveEditor();
+        const float textY = std::max(0.0f, (barHeight - ImGui::GetTextLineHeight()) * 0.5f);
+        const float btnH = std::max(18.0f, barHeight - 4.0f);
+        const float btnY = std::max(0.0f, (barHeight - btnH) * 0.5f);
+        const float padX = std::max(5.0f, 6.0f * m_dpiScale);
+
+        auto drawVerticalDivider = [&]() {
+            ImGui::SameLine();
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(5.0f * m_dpiScale, barHeight));
+            if (dl) {
+                const float x = std::floor(p.x + 2.5f * m_dpiScale) + 0.5f;
+                dl->AddLine(ImVec2(x, barPos.y + 4.0f), ImVec2(x, barPos.y + barHeight - 4.0f),
+                            ImGui::GetColorU32(pal.borderStrong), 1.0f);
+            }
+        };
+
+        // --- Left Cluster: Active Pack · Solver Status & Time / Problems · Selection Count ---
+        ImGui::SetCursorPosY(textY);
+        if (activeEd && activeEd->getGraph()) {
+            const auto& gd = activeEd->getGraph()->getGameData();
+            std::string packLabel = gd.game.name.empty() ? gd.game.id : gd.game.name;
+            if (!gd.game.data_version.empty()) {
+                packLabel += " " + gd.game.data_version;
+            }
+            if (packLabel.empty()) {
+                packLabel = "Untitled Pack";
+            }
+            ImGui::TextUnformatted(packLabel.c_str());
+
+            drawVerticalDivider();
+
+            // Clickable Solver Status + Time + Problems indicator (vector glyph, zero Unicode dingbats)
+            const ProblemCounts counts = activeEd->getProblemCounts();
+            const DebugInfo& dbg = activeEd->getDebugInfo();
+            const bool solverOk = (dbg.lastSolverResult == FactorySolver::SolverResultStatus::SUCCESS);
+            char statusText[96];
+            if (!solverOk) {
+                std::snprintf(statusText, sizeof(statusText), "%s", dbg.lastSolverStatus.c_str());
+            } else if (counts.total() > 0) {
+                std::snprintf(statusText, sizeof(statusText), "%zu %s  %.1f ms",
+                              counts.total(),
+                              counts.total() == 1 ? "problem" : "problems",
+                              dbg.lastTotalSolveDurationMs);
+            } else {
+                std::snprintf(statusText, sizeof(statusText), "%.1f ms", dbg.lastTotalSolveDurationMs);
+            }
+
+            const float glyphSz = std::max(11.0f, ImGui::GetFontSize() * 0.80f);
+            ImFont* mathFont = FontRegistry::resolveMathFont();
+            const float fontSize = ImGui::GetFontSize();
+            const ImVec2 txtSz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, statusText)
+                : ImGui::CalcTextSize(statusText);
+            const float statusBtnW = padX * 2.0f + glyphSz + 5.0f + txtSz.x;
+
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(btnY);
+            const ImVec2 sbBtnPos = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##sb_problems_btn", ImVec2(statusBtnW, btnH))) {
+                m_showProblems = true;
+                m_focusProblemsPanelNextFrame = true;
+            }
+            const bool sbHov = ImGui::IsItemHovered();
+            if (dl && sbHov) {
+                dl->AddRectFilled(sbBtnPos, ImVec2(sbBtnPos.x + statusBtnW, sbBtnPos.y + btnH),
+                                  ImGui::GetColorU32(pal.buttonHover), style.FrameRounding);
+            }
+            ImVec4 statusCol = pal.statusOk;
+            if (!solverOk || counts.errors > 0) statusCol = pal.statusError;
+            else if (counts.bottlenecks > 0) statusCol = pal.statusBottleneck;
+            else if (counts.warnings > 0) statusCol = pal.statusWarning;
+
+            const ImVec2 glyphCenter(sbBtnPos.x + padX + glyphSz * 0.5f, sbBtnPos.y + btnH * 0.5f);
+            if (!solverOk || counts.errors > 0) {
+                ui_icons::drawErrorCircle(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
+            } else if (counts.total() > 0) {
+                ui_icons::drawWarningTriangle(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
+            } else {
+                ui_icons::drawCheckmark(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
+            }
+            if (dl) {
+                dl->AddText(mathFont, fontSize,
+                            ImVec2(sbBtnPos.x + padX + glyphSz + 5.0f, sbBtnPos.y + (btnH - txtSz.y) * 0.5f),
+                            ImGui::GetColorU32(counts.total() > 0 || !solverOk ? statusCol : pal.textPrimary),
+                            statusText);
+            }
+            if (sbHov) {
+                ImGui::SetTooltip("Solver: %s (%.2f ms)\nErrors: %zu | Warnings: %zu | Bottlenecks: %zu\nClick to open Problems panel",
+                                  dbg.lastSolverStatus.c_str(), dbg.lastTotalSolveDurationMs,
+                                  counts.errors, counts.warnings, counts.bottlenecks);
+            }
+
+            const size_t selCount = activeEd->getSelectedNodeIds().size() + activeEd->getSelectedLinkIds().size();
+            if (selCount > 0) {
+                drawVerticalDivider();
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(textY);
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                ImGui::TextDisabled("%zu selected", selCount);
+            }
+        } else {
+            ImGui::TextDisabled("No project open");
+        }
+
+        // --- Right Cluster: [Project Display: Rate Unit | Precision] | [App View: Density | Grid | Zoom %] ---
+        const AppSettings& settings = SettingsManager::instance().getSettings();
+        std::string rateUnitText;
+        std::string precisionText;
+        std::string zoomText;
+        if (activeEd && activeEd->getGraph()) {
+            rateUnitText = gamedata::rateUnitSuffix(activeEd->getGraph()->getRateUnit());
+            precisionText = numfmt::displayPrecisionLabel(activeEd->getGraph()->getDisplayPrecision());
+            char zBuf[24];
+            std::snprintf(zBuf, sizeof(zBuf), "%.0f%%", std::round(activeEd->getCurrentZoom() * 100.0f));
+            zoomText = zBuf;
+        }
+        const std::string densityText = std::string("Density: ") + nodeDensityShortLabel(settings.nodeDensity);
+        const std::string gridText = settings.showGrid ? "Grid: On" : "Grid: Off";
+
+        auto measureBtn = [&](const std::string& label, bool useMathFont) -> float {
+            ImFont* f = useMathFont ? FontRegistry::resolveMathFont() : ImGui::GetFont();
+            const ImVec2 sz = f
+                ? f->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.0f, label.c_str())
+                : ImGui::CalcTextSize(label.c_str());
+            return sz.x + padX * 2.0f;
+        };
+
+        const float sp = style.ItemSpacing.x;
+        const float divW = 5.0f * m_dpiScale;
+        float rightTotalW = measureBtn(densityText, false) + sp + measureBtn(gridText, false);
+        if (activeEd && activeEd->getGraph()) {
+            rightTotalW += measureBtn(rateUnitText, true) + sp +
+                           measureBtn(precisionText, true) + sp +
+                           divW + sp +
+                           sp + measureBtn(zoomText, true);
+        }
+
+        const float rightStartX = barSize.x - rightTotalW - 8.0f * m_dpiScale;
+        if (rightStartX > ImGui::GetCursorPosX() + 8.0f) {
+            ImGui::SameLine();
+            ImGui::SetCursorPos(ImVec2(rightStartX, btnY));
+
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.buttonHover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, pal.buttonActive);
+
+            // 1. Project Display controls (Rate Unit, Precision)
+            if (activeEd && activeEd->getGraph()) {
+                FactoryGraph& graph = *activeEd->getGraph();
+                {
+                    ScopedFont mf(FontRegistry::resolveMathFont());
+                    if (ImGui::Button((rateUnitText + "##sb_rate_unit").c_str(),
+                                      ImVec2(measureBtn(rateUnitText, true), btnH))) {
+                        ImGui::OpenPopup("##sb_rate_unit_popup");
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Project Rate Unit (saved in .fpp, undoable)");
+                }
+                if (ImGui::BeginPopup("##sb_rate_unit_popup")) {
+                    const gamedata::RateUnit curUnit = graph.getRateUnit();
+                    const auto& gd = graph.getGameData();
+                    const gamedata::RateUnit candidates[] = {
+                        gamedata::RateUnit::PerTick,
+                        gamedata::RateUnit::PerSecond,
+                        gamedata::RateUnit::PerMinute,
+                        gamedata::RateUnit::PerHour
+                    };
+                    for (gamedata::RateUnit u : candidates) {
+                        if (u == gamedata::RateUnit::PerTick &&
+                            (!gd.units.has_ticks_per_second || gd.units.ticks_per_second <= 0.0)) {
+                            continue;
+                        }
+                        const bool sel = (u == curUnit);
+                        const std::string lbl = gamedata::rateUnitSuffix(u);
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        if (ImGui::Selectable(lbl.c_str(), sel) && !sel) {
+                            activeEd->executeCommand(std::make_unique<SetRateUnitCommand>(curUnit, u));
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
+
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(btnY);
+                {
+                    ScopedFont mf(FontRegistry::resolveMathFont());
+                    if (ImGui::Button((precisionText + "##sb_precision").c_str(),
+                                      ImVec2(measureBtn(precisionText, true), btnH))) {
+                        ImGui::OpenPopup("##sb_precision_popup");
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Project Display Precision (saved in .fpp, undoable)");
+                }
+                if (ImGui::BeginPopup("##sb_precision_popup")) {
+                    const numfmt::DisplayPrecision curPrec = graph.getDisplayPrecision();
+                    const numfmt::DisplayPrecision precisions[] = {
+                        numfmt::DisplayPrecision::Auto,
+                        numfmt::DisplayPrecision::Fixed0,
+                        numfmt::DisplayPrecision::Fixed1,
+                        numfmt::DisplayPrecision::Fixed2,
+                        numfmt::DisplayPrecision::Fixed3,
+                        numfmt::DisplayPrecision::Fixed4
+                    };
+                    for (numfmt::DisplayPrecision p : precisions) {
+                        const bool sel = (p == curPrec);
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        if (ImGui::Selectable(numfmt::displayPrecisionLabel(p), sel) && !sel) {
+                            activeEd->executeCommand(std::make_unique<SetDisplayPrecisionCommand>(curPrec, p));
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
+
+                // Vertical divider separating Project Display settings from App/Canvas View settings
+                drawVerticalDivider();
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(btnY);
+            }
+
+            // 2. App & Canvas View controls (Density, Grid, Zoom %)
+            if (ImGui::Button((densityText + "##sb_density").c_str(),
+                              ImVec2(measureBtn(densityText, false), btnH))) {
+                ImGui::OpenPopup("##sb_density_popup");
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Node Card Density (Minimal / Default / Detailed)");
+            }
+            if (ImGui::BeginPopup("##sb_density_popup")) {
+                const NodeDensity options[] = { NodeDensity::Minimal, NodeDensity::Default, NodeDensity::Detailed };
+                for (NodeDensity d : options) {
+                    const bool sel = (settings.nodeDensity == d);
+                    if (ImGui::Selectable(nodeDensityDisplayLabel(d), sel) && !sel) {
+                        AppSettings updated = settings;
+                        updated.nodeDensity = d;
+                        SettingsManager::instance().setSettings(updated);
+                        SettingsManager::instance().save();
+                    }
+                }
+                ImGui::EndPopup();
+            }
+
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(btnY);
+            if (ImGui::Button((gridText + "##sb_grid").c_str(),
+                              ImVec2(measureBtn(gridText, false), btnH))) {
+                AppSettings updated = settings;
+                updated.showGrid = !updated.showGrid;
+                SettingsManager::instance().setSettings(updated);
+                SettingsManager::instance().save();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Toggle Canvas Background Grid");
+            }
+
+            if (activeEd && activeEd->getGraph()) {
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(btnY);
+                {
+                    ScopedFont mf(FontRegistry::resolveMathFont());
+                    if (ImGui::Button((zoomText + "##sb_zoom").c_str(),
+                                      ImVec2(measureBtn(zoomText, true), btnH))) {
+                        resetZoomActiveEditor();
+                    }
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                    fitViewActiveEditor();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Left-click: Reset Zoom to 100%% (Ctrl+0)\nRight-click: Fit View (F)");
+                }
+            }
+
+            ImGui::PopStyleColor(3);
+            ImGui::PopStyleVar();
+        }
+    }
+    ImGui::End();
+
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(4);
+
+    return barHeight;
+}
+
+void Application::drawShortcutsModal() {
+    if (m_showShortcutsModal) {
+        ImGui::OpenPopup("Keyboard Shortcuts###shortcuts_modal");
+    }
+
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(580.0f * m_dpiScale, 520.0f * m_dpiScale), ImGuiCond_FirstUseEver);
+
+    bool open = m_showShortcutsModal;
+    if (ImGui::BeginPopupModal("Keyboard Shortcuts###shortcuts_modal", &open)) {
+        const theme::ThemePalette& pal = theme::getActiveThemePalette();
+        auto drawCategory = [&](const char* title,
+                                const std::vector<std::pair<const char*, const char*>>& rows) {
+            ImGui::Spacing();
+            ImGui::TextColored(pal.accent, "%s", title);
+            ImGui::Separator();
+            if (ImGui::BeginTable(title, 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthFixed, 175.0f * m_dpiScale);
+                ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+                for (const auto& [key, desc] : rows) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    {
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        ImGui::TextUnformatted(key);
+                    }
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(desc);
+                }
+                ImGui::EndTable();
+            }
+        };
+
+        ImGui::BeginChild("##shortcuts_scroll", ImVec2(0.0f, -ImGui::GetFrameHeightWithSpacing() - 6.0f), false);
+        drawCategory("File & Tabs", {
+            {"Ctrl+N", "New Project"},
+            {"Ctrl+O", "Open Project"},
+            {"Ctrl+S", "Save Active Project (works from panels)"},
+            {"Ctrl+Shift+S", "Save Project As..."},
+            {"Ctrl+W", "Close Active Project Tab"},
+            {"Ctrl+Shift+T", "Reopen Last Closed Project"},
+            {"Ctrl+Q", "Quit Application"}
+        });
+        drawCategory("Edit & Selection", {
+            {"Ctrl+Z", "Undo (works from canvas and panels)"},
+            {"Ctrl+Y / Ctrl+Shift+Z", "Redo (works from canvas and panels)"},
+            {"Ctrl+X / Ctrl+C / Ctrl+V", "Cut / Copy / Paste (canvas focused)"},
+            {"Ctrl+Shift+V", "Paste Special (preserve external wires)"},
+            {"Ctrl+D", "Duplicate Selection (+offset)"},
+            {"Ctrl+A", "Select All Nodes"},
+            {"Delete", "Delete Selected Nodes or Links"},
+            {"M", "Mute / Unmute Selected Node(s)"}
+        });
+        drawCategory("Navigation & View", {
+            {"Ctrl+F", "Find Node in Graph Explorer"},
+            {"F", "Fit All Nodes in View"},
+            {"Shift+F", "Fit Selected Nodes in View"},
+            {"Ctrl+0", "Reset Canvas Zoom to 100%"},
+            {"Z", "Show Flow Animation"},
+            {"Ctrl+/", "Toggle Keyboard Shortcuts Reference"},
+            {"F3", "Toggle Debug Window"}
+        });
+        drawCategory("Canvas & Mouse Interactions", {
+            {"Right-Click Canvas", "Open Recipe Picker"},
+            {"Drag Pin -> Canvas", "Open Filtered Recipe Picker"},
+            {"Alt + Click Link", "Delete Link Immediately"},
+            {"Alt + Drag Canvas", "Link Selection Marquee"},
+            {"Double-Click Pin", "Quick Pin Constraint Popover"},
+            {"Click Machine Count", "Quick Machine-Count Constraint Popover"},
+            {"Enter (Math Input)", "Evaluate Formula (e.g. 144*16) and Commit"}
+        });
+        drawCategory("Recipe Picker", {
+            {"Up / Down / PgUp / PgDn", "Navigate Recipe Rows"},
+            {"Tab / Shift+Tab", "Cycle Machine / Category Tabs"},
+            {"Enter", "Place Highlighted Recipe"},
+            {"Esc", "Close Recipe Picker"}
+        });
+        ImGui::EndChild();
+
+        ImGui::Separator();
+        if (ImGui::Button("Close", ImVec2(100.0f * m_dpiScale, 0.0f)) ||
+            ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            open = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    m_showShortcutsModal = open;
+}
+
+void Application::applyThemeToAllEditors() {
+    const AppSettings& settings = SettingsManager::instance().getSettings();
+    const theme::ThemePalette& palette = theme::getThemePalette(settings.themeName);
+    theme::applyImGuiTheme(palette, m_dpiScale, settings.fontSize);
 
     for (auto &editor : m_editors) {
         if (editor) {
             ed::SetCurrentEditor(editor->getContext());
-            auto& ed_style = ed::GetStyle();
-
-            if (SettingsManager::instance().getSettings().themeName == "Dark") {
-                ed_style.Colors[ed::StyleColor_Bg]            = ImColor( 24,  24,  27, 255);
-                ed_style.Colors[ed::StyleColor_Grid]          = ImColor( 36,  37,  40, 255);
-                ed_style.Colors[ed::StyleColor_NodeBg]        = ImColor( 68,  70,  76, 205);
-                ed_style.Colors[ed::StyleColor_NodeBorder]    = ImColor(106, 106, 106, 255);
-                ed_style.Colors[ed::StyleColor_HovNodeBorder] = ImColor( 50, 175, 255, 255);
-                ed_style.Colors[ed::StyleColor_HovLinkBorder] = ImColor( 50, 175, 255, 255);
-                ed_style.Colors[ed::StyleColor_SelNodeBorder] = ImColor(255, 176,  50, 255);
-                ed_style.Colors[ed::StyleColor_SelLinkBorder] = ImColor(255, 176,  50, 255);
-            } else {
-                ed_style.Colors[ed::StyleColor_Bg]            = ImColor(248, 248, 248, 255);
-                ed_style.Colors[ed::StyleColor_Grid]          = ImColor(220, 220, 220, 255);
-                ed_style.Colors[ed::StyleColor_NodeBg]        = ImColor(255, 255, 255, 205);
-                ed_style.Colors[ed::StyleColor_NodeBorder]    = ImColor(200, 200, 200, 255);
-                ed_style.Colors[ed::StyleColor_HovNodeBorder] = ImColor(  0, 120, 215, 255);
-                ed_style.Colors[ed::StyleColor_HovLinkBorder] = ImColor(  0, 120, 215, 255);
-                ed_style.Colors[ed::StyleColor_SelNodeBorder] = ImColor(255, 130, 255, 255);
-                ed_style.Colors[ed::StyleColor_SelLinkBorder] = ImColor(255, 130, 255, 255);
-            }
-
+            theme::applyNodeEditorTheme(palette);
             auto& config = const_cast<ed::Config&>(ed::GetConfig());
-            config.ShowGrid = SettingsManager::instance().getSettings().showGrid;
-            config.NavigateButtonIndex = SettingsManager::instance().getSettings().navigationButtonIndex;
+            config.ShowGrid = settings.showGrid;
+            config.NavigateButtonIndex = settings.navigationButtonIndex;
             ed::SetCurrentEditor(nullptr);
         }
     }
@@ -640,7 +1242,7 @@ void Application::drawMenuBar() {
                 VLOG(1) << "Menu: Undo selected.";
                 undoActiveEditor();
             }
-            if (ImGui::MenuItem("Redo", "Ctrl+Y", false, hasOpenProjects)) {
+            if (ImGui::MenuItem("Redo", "Ctrl+Y / Ctrl+Shift+Z", false, hasOpenProjects)) {
                 VLOG(1) << "Menu: Redo selected.";
                 redoActiveEditor();
             }
@@ -661,6 +1263,10 @@ void Application::drawMenuBar() {
                 VLOG(1) << "Menu: Paste Special selected.";
                 pasteActiveEditor(true);
             }
+            if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Duplicate selected.";
+                duplicateActiveEditor();
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Select All", "Ctrl+A", false, hasOpenProjects)) {
                 VLOG(1) << "Menu: Select All selected.";
@@ -670,9 +1276,29 @@ void Application::drawMenuBar() {
                 VLOG(1) << "Menu: Mute / Unmute Selected selected.";
                 toggleMuteActiveEditor();
             }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Find Node...", "Ctrl+F", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Find Node selected.";
+                m_showExplorer = true;
+                m_focusExplorerSearchNextFrame = true;
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
+            ImGui::MenuItem("Inspector", nullptr, &m_showInspector);
+            ImGui::MenuItem("Totals & Balance", nullptr, &m_showTotals);
+            ImGui::MenuItem("Project Globals", nullptr, &m_showGlobals);
+            if (ImGui::MenuItem("Graph Explorer", "Ctrl+F", &m_showExplorer)) {
+                if (m_showExplorer) {
+                    m_focusExplorerSearchNextFrame = true;
+                }
+            }
+            if (ImGui::MenuItem("Problems", nullptr, &m_showProblems)) {
+                if (m_showProblems) {
+                    m_focusProblemsPanelNextFrame = true;
+                }
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Show Flow", "Z", false, hasOpenProjects)) {
                 VLOG(1) << "Menu: Show Flow selected.";
                 showFlowActiveEditor();
@@ -680,6 +1306,36 @@ void Application::drawMenuBar() {
             if (ImGui::MenuItem("Fit View", "F", false, hasOpenProjects)) {
                 VLOG(1) << "Menu: Fit View selected.";
                 fitViewActiveEditor();
+            }
+            if (ImGui::MenuItem("Fit Selection", "Shift+F", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Fit Selection selected.";
+                fitSelectionActiveEditor();
+            }
+            if (ImGui::MenuItem("Reset Zoom (100%)", "Ctrl+0", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Reset Zoom selected.";
+                resetZoomActiveEditor();
+            }
+            ImGui::Separator();
+            const AppSettings& viewSettings = SettingsManager::instance().getSettings();
+            bool gridVal = viewSettings.showGrid;
+            if (ImGui::MenuItem("Show Grid", nullptr, &gridVal)) {
+                AppSettings updated = viewSettings;
+                updated.showGrid = gridVal;
+                SettingsManager::instance().setSettings(updated);
+                SettingsManager::instance().save();
+            }
+            if (ImGui::BeginMenu("Node Density")) {
+                const NodeDensity options[] = { NodeDensity::Minimal, NodeDensity::Default, NodeDensity::Detailed };
+                for (NodeDensity d : options) {
+                    const bool sel = (viewSettings.nodeDensity == d);
+                    if (ImGui::MenuItem(nodeDensityDisplayLabel(d), nullptr, sel) && !sel) {
+                        AppSettings updated = viewSettings;
+                        updated.nodeDensity = d;
+                        SettingsManager::instance().setSettings(updated);
+                        SettingsManager::instance().save();
+                    }
+                }
+                ImGui::EndMenu();
             }
             ImGui::EndMenu();
         }
@@ -690,25 +1346,41 @@ void Application::drawMenuBar() {
             }
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("Help")) {
+            if (ImGui::MenuItem("Keyboard Shortcuts", "Ctrl+/")) {
+                VLOG(1) << "Menu: Keyboard Shortcuts selected.";
+                m_showShortcutsModal = true;
+            }
+            ImGui::EndMenu();
+        }
         ImGui::EndMainMenuBar();
     }
 }
 
 void Application::handleShortcuts() {
-    // Handle keyboard shortcuts
+    // Handle keyboard shortcuts split into Global / Active-Project / Canvas-Only scopes (REV-1, REV-9).
     ImGuiIO &io = ImGui::GetIO();
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         VLOG(1) << "Escape key pressed, closing dialogs.";
         m_showNewProjectDialog = false;
+        m_showShortcutsModal = false;
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_F3)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_F3) && !io.WantTextInput) {
         VLOG(1) << "F3 key pressed, toggling debug window.";
         m_showDebugWindow = !m_showDebugWindow;
     }
-    bool editorFocused = (m_activeEditor >= 0 && static_cast<size_t>(m_activeEditor) < m_editors.size())
-                         && m_editors[m_activeEditor]
-                         && m_editors[m_activeEditor]->isFocused();
+
+    FactoryNodeEditor* activeEd = getActiveEditor();
+    const bool hasActiveProject = (activeEd != nullptr);
+    const bool canvasFocused = hasActiveProject && activeEd->isFocused();
+
     if (io.KeyCtrl) {
+        // --- Global shortcuts ---
+        if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Slash)) {
+            VLOG(1) << "Shortcut: Ctrl+/ pressed, toggling Keyboard Shortcuts modal.";
+            m_showShortcutsModal = !m_showShortcutsModal;
+            return;
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_N)) {
             VLOG(1) << "Shortcut: Ctrl+N pressed, opening New Project dialog.";
             m_showNewProjectDialog = true;
@@ -727,7 +1399,9 @@ void Application::handleShortcuts() {
                 reopenLastClosedEditor();
             }
         }
-        if (editorFocused) {
+
+        // --- Active-Project shortcuts (active in canvas AND inside dockable panels) ---
+        if (hasActiveProject) {
             if (ImGui::IsKeyPressed(ImGuiKey_W)) {
                 VLOG(1) << "Shortcut: Ctrl+W pressed, closing active editor.";
                 closeActiveEditor();
@@ -736,13 +1410,17 @@ void Application::handleShortcuts() {
                 if (io.KeyShift) {
                     VLOG(1) << "Shortcut: Ctrl+Shift+S pressed, opening Save As dialog.";
                     m_isSaveAsCopy = false;
-                    m_saveAsTargetEditor = (m_activeEditor >= 0 && static_cast<size_t>(m_activeEditor) < m_editors.size())
-                                               ? m_editors[m_activeEditor].get() : nullptr;
-                    m_showSaveDialog = true; // Show Save As dialog
+                    m_saveAsTargetEditor = activeEd;
+                    m_showSaveDialog = true;
                 } else {
                     VLOG(1) << "Shortcut: Ctrl+S pressed, saving active editor.";
-                    saveActiveEditor(); // Save current editor
+                    saveActiveEditor();
                 }
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_F)) {
+                VLOG(1) << "Shortcut: Ctrl+F pressed, focusing Graph Explorer search.";
+                m_showExplorer = true;
+                m_focusExplorerSearchNextFrame = true;
             }
             if (!io.WantTextInput) {
                 if (ImGui::IsKeyPressed(ImGuiKey_Y)) {
@@ -751,37 +1429,54 @@ void Application::handleShortcuts() {
                 }
                 if (ImGui::IsKeyPressed(ImGuiKey_Z)) {
                     if (io.KeyShift) {
-                        VLOG(1)<< "Shortcut: Ctrl+Shift+Z pressed, redoing in active editor.";
+                        VLOG(1) << "Shortcut: Ctrl+Shift+Z pressed, redoing in active editor.";
                         redoActiveEditor();
                     } else {
                         VLOG(1) << "Shortcut: Ctrl+Z pressed, undoing in active editor.";
                         undoActiveEditor();
                     }
                 }
-                if (ImGui::IsKeyPressed(ImGuiKey_X)) {
-                    VLOG(1) << "Shortcut: Ctrl+X pressed, cutting in active editor.";
-                    cutActiveEditor();
-                }
-                if (ImGui::IsKeyPressed(ImGuiKey_C)) {
-                    VLOG(1) << "Shortcut: Ctrl+C pressed, copying in active editor.";
-                    copyActiveEditor();
-                }
-                if (ImGui::IsKeyPressed(ImGuiKey_V)) {
-                    VLOG(1) << "Shortcut: Ctrl+V " << (io.KeyShift ? "(Special)" : "") << " pressed, pasting in active editor.";
-                    pasteActiveEditor(io.KeyShift); // Shift key to map external connections
-                }
-                if (ImGui::IsKeyPressed(ImGuiKey_A)) {
-                    VLOG(1) << "Shortcut: Ctrl+A pressed, selecting all in active editor.";
-                    selectAllActiveEditor();
-                }
+            }
+        }
+
+        // --- Canvas-Only Ctrl shortcuts ---
+        if (canvasFocused && !io.WantTextInput) {
+            if (ImGui::IsKeyPressed(ImGuiKey_X)) {
+                VLOG(1) << "Shortcut: Ctrl+X pressed, cutting in active editor.";
+                cutActiveEditor();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_C)) {
+                VLOG(1) << "Shortcut: Ctrl+C pressed, copying in active editor.";
+                copyActiveEditor();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_V)) {
+                VLOG(1) << "Shortcut: Ctrl+V " << (io.KeyShift ? "(Special)" : "") << " pressed, pasting in active editor.";
+                pasteActiveEditor(io.KeyShift);
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_D)) {
+                VLOG(1) << "Shortcut: Ctrl+D pressed, duplicating selection in active editor.";
+                duplicateActiveEditor();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_A)) {
+                VLOG(1) << "Shortcut: Ctrl+A pressed, selecting all in active editor.";
+                selectAllActiveEditor();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
+                VLOG(1) << "Shortcut: Ctrl+0 pressed, resetting zoom to 100% in active editor.";
+                resetZoomActiveEditor();
             }
         }
     } else {
-        if (editorFocused) {
-            if (io.WantTextInput) return;
+        // --- Canvas-Only unmodified / Shift shortcuts ---
+        if (canvasFocused && !io.WantTextInput) {
             if (ImGui::IsKeyPressed(ImGuiKey_F)) {
-                VLOG(1) << "F Key pressed, fitting view in active editor.";
-                fitViewActiveEditor();
+                if (io.KeyShift) {
+                    VLOG(1) << "Shift+F pressed, fitting selection in active editor.";
+                    fitSelectionActiveEditor();
+                } else {
+                    VLOG(1) << "F Key pressed, fitting view in active editor.";
+                    fitViewActiveEditor();
+                }
             }
             if (ImGui::IsKeyPressed(ImGuiKey_Z)) {
                 VLOG(1) << "Z Key pressed. Showing flow in active editor.";
@@ -1481,6 +2176,11 @@ void Application::restoreSession() {
     m_restoringSession = true;
     SessionManager::instance().load();
     const auto& session = SessionManager::instance().getSessionState();
+    m_showInspector = session.showInspector;
+    m_showTotals = session.showTotals;
+    m_showGlobals = session.showGlobals;
+    m_showExplorer = session.showExplorer;
+    m_showProblems = session.showProblems;
     for (const auto& path : session.openProjectPaths) {
         if (std::filesystem::exists(path)) {
             createNewEditor("", path, path.stem().string(), false);
@@ -1522,6 +2222,11 @@ void Application::saveSession() {
         }
     }
     state.activeProjectIndex = m_isQuitting ? m_activeEditorIndexBeforeQuit : m_activeEditor;
+    state.showInspector = m_showInspector;
+    state.showTotals = m_showTotals;
+    state.showGlobals = m_showGlobals;
+    state.showExplorer = m_showExplorer;
+    state.showProblems = m_showProblems;
     SessionManager::instance().setSessionState(state);
     SessionManager::instance().save();
 }
@@ -1600,7 +2305,7 @@ void Application::createNewEditor(const std::filesystem::path &gameDataFilePath,
     m_editors.push_back(std::move(newEditor));
 
     applyThemeToAllEditors();
-    m_activeEditor = static_cast<int>(m_editors.size()) - 1;
+    setActiveEditor(static_cast<int>(m_editors.size()) - 1);
     m_focusRequested = m_activeEditor;
     saveSession();
 
@@ -1693,6 +2398,12 @@ void Application::pasteActiveEditor(bool mapExternalConnections) {
     }
 }
 
+void Application::duplicateActiveEditor() {
+    if (FactoryNodeEditor* editor = getActiveEditor()) {
+        editor->duplicateSelection();
+    }
+}
+
 void Application::undoActiveEditor() {
     if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
         return; // No active editor to undo
@@ -1762,6 +2473,18 @@ void Application::fitViewActiveEditor() {
         ed::SetCurrentEditor(editor->getContext());
         editor->fitView();
         ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::fitSelectionActiveEditor() {
+    if (FactoryNodeEditor* editor = getActiveEditor()) {
+        editor->fitSelection();
+    }
+}
+
+void Application::resetZoomActiveEditor() {
+    if (FactoryNodeEditor* editor = getActiveEditor()) {
+        editor->resetZoom();
     }
 }
 
@@ -1875,6 +2598,12 @@ void Application::handleCloseEditors(const std::vector<int>& editorsToClose) {
 
 void Application::resetWindowLayout() {
     m_resetLayoutRequested = true;
+    m_dockLayoutInitialized = false;
+    m_showInspector = true;
+    m_showTotals = true;
+    m_showGlobals = true;
+    m_showExplorer = false;
+    m_showProblems = false;
     ImGui::ClearIniSettings();
     const std::filesystem::path iniPath = getExecutableDirectory().value_or(std::filesystem::current_path()) / "docking_layout.ini";
     std::error_code ec;

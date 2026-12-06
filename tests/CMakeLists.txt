@@ -16,6 +16,7 @@ add_executable(
         test_gamedata_tool.cpp
         test_gamedata_icons.cpp
         test_lazy_icons.cpp
+        test_workbench_helpers.cpp
 )
 
 target_link_libraries(

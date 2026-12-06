@@ -65,6 +65,7 @@ public:
     const std::unordered_map<std::string, std::string>& getGlobalExprErrors() const { return m_globalExprErrors; }
     const gamedata::ResolvedGlobals& getResolvedGlobals() const { return m_resolvedGlobals; }
     uint64_t getGlobalsRevision() const { return m_globalsRevision; }
+    uint64_t getTopologyGen() const { return m_topologyGen; }
     const gamedata::EntityVisibility& getEntityVisibility() const;
     bool isMachineVisibleForRecipe(std::string_view machineId, std::string_view recipeId) const;
 
@@ -240,6 +241,7 @@ private:
     mutable bool m_visibilityDirty = true;
     mutable uint64_t m_visibilityRevision = 0;
     uint64_t m_globalsRevision = 1;
+    uint64_t m_topologyGen = 1;
     std::unordered_map<uint64_t, gamedata::NodeEval> m_nodeEvals;
 
     std::string m_lastLoadError;

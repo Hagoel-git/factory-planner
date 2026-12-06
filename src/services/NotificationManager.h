@@ -32,7 +32,7 @@ public:
                         NotificationType type = NotificationType::Info,
                         float durationSeconds = 5.0f);
 
-    void draw();
+    void draw(float bottomOffset = 0.0f);
 
     bool hasActiveNotifications() const { return !m_notifications.empty(); }
     void clearNotifications() { m_notifications.clear(); }

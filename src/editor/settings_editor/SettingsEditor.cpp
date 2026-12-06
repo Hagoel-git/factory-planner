@@ -254,6 +254,15 @@ void SettingsEditor::drawRightPanel() {
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle background grid visibility in the node editor.");
 
+        const char* densities[] = { "Minimal", "Default", "Detailed" };
+        int densityIdx = static_cast<int>(m_editSettings.nodeDensity);
+        if (densityIdx < 0 || densityIdx >= IM_ARRAYSIZE(densities)) densityIdx = 1;
+        if (ImGui::Combo("Node Density", &densityIdx, densities, IM_ARRAYSIZE(densities))) {
+            m_editSettings.nodeDensity = static_cast<NodeDensity>(densityIdx);
+            m_isDirty = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Controls how much detail is displayed on node cards.");
+
         if (ImGui::Checkbox("Show Resource Names in Node Editor", &m_editSettings.showResourceNames)) {
             m_isDirty = true;
         }

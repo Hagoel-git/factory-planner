@@ -7,6 +7,40 @@
 
 #include "common/FilesystemUtils.h"
 #include "core/data/GameDataScanner.h"
+#include "core/graph/NodeLayout.h"
+
+inline const char* nodeDensityToString(NodeDensity density) {
+    switch (density) {
+        case NodeDensity::Minimal:  return "minimal";
+        case NodeDensity::Detailed: return "detailed";
+        case NodeDensity::Default:
+        default:                    return "default";
+    }
+}
+
+inline const char* nodeDensityDisplayLabel(NodeDensity density) {
+    switch (density) {
+        case NodeDensity::Minimal:  return "Minimal";
+        case NodeDensity::Detailed: return "Detailed";
+        case NodeDensity::Default:
+        default:                    return "Default";
+    }
+}
+
+inline const char* nodeDensityShortLabel(NodeDensity density) {
+    switch (density) {
+        case NodeDensity::Minimal:  return "Min";
+        case NodeDensity::Detailed: return "Det";
+        case NodeDensity::Default:
+        default:                    return "Std";
+    }
+}
+
+inline NodeDensity nodeDensityFromString(std::string_view s) {
+    if (s == "minimal" || s == "Minimal") return NodeDensity::Minimal;
+    if (s == "detailed" || s == "Detailed") return NodeDensity::Detailed;
+    return NodeDensity::Default;
+}
 
 struct IconFallbackSettings {
     bool enabled = false;
@@ -28,9 +62,10 @@ struct AppSettings {
     std::filesystem::path gameDataPath = executablePath / "game_data";
     std::filesystem::path defaultProjectPath = executablePath / "projects";
     std::string themeName = "Dark";
-    std::string fontName = "DroidSans.ttf"; // must match ImFont debug name
+    std::string fontName = "NotoSans-Regular.ttf"; // must match ImFont debug name
     float fontSize = 18;
     bool showGrid = false;
+    NodeDensity nodeDensity = NodeDensity::Default;
     bool showResourceNames = false;
     bool showDebugInfo = false;
     bool autoSaveEnabled = true;

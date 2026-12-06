@@ -218,6 +218,8 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/graph/NodeLayout.cpp
         src/core/graph/FactoryGraph.h
         src/core/graph/FactoryGraph.cpp
+        src/core/graph/GraphDiagnostics.h
+        src/core/graph/GraphDiagnostics.cpp
 
         src/core/graph/FactorySolver.h
         src/core/graph/FactorySolver.cpp
@@ -225,11 +227,17 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/data/GameDataManager.h
         src/core/data/GameDataManager.cpp
 
+        src/editor/Theme.h
+        src/editor/Theme.cpp
         src/editor/factory_planner/FactoryNodeEditor.h
         src/editor/factory_planner/FactoryNodeEditor.cpp
         src/editor/widgets/MathInput.h
         src/editor/widgets/MathInput.cpp
+        src/editor/widgets/VectorIcons.h
+        src/editor/widgets/VectorIcons.cpp
 
+        src/services/BulkEdit.h
+        src/services/BulkEdit.cpp
         src/services/ProjectIo.cpp
         src/services/ProjectIo.h
         src/services/UndoRedoSystem.cpp
