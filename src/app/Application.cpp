@@ -367,11 +367,7 @@ void Application::draw() {
                 setActiveEditor(i);
             }
             if (tabVisible) {
-                bool openShortcuts = false;
-                editor->draw(&openShortcuts);
-                if (openShortcuts) {
-                    m_showShortcutsModal = true;
-                }
+                editor->draw();
             }
             ImGui::End();
             if (!is_open) {
@@ -650,7 +646,7 @@ float Application::drawStatusBar() {
             }
         };
 
-        // --- Left Cluster: Active Pack · Solver Status & Time / Problems · Selection Count ---
+        // --- Left Cluster: Active Pack · Subgraph Breadcrumb · Solver Status & Time / Problems · Selection Count ---
         ImGui::SetCursorPosY(textY);
         if (activeEd && activeEd->getGraph()) {
             const auto& gd = activeEd->getGraph()->getGameData();
@@ -662,6 +658,18 @@ float Application::drawStatusBar() {
                 packLabel = "Untitled Pack";
             }
             ImGui::TextUnformatted(packLabel.c_str());
+
+            drawVerticalDivider();
+
+            // Subgraph Breadcrumb slot (ready for ADD-9 Subgraphs: Root > Petrochem > ...)
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(textY);
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.textMuted);
+            ImGui::TextUnformatted("Root");
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Active graph scope (Subgraphs navigation)");
+            }
 
             drawVerticalDivider();
 

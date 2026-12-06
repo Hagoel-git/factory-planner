@@ -79,7 +79,7 @@ public:
 
     ~FactoryNodeEditor();
 
-    void draw(bool* requestShortcutsOut = nullptr);
+    void draw();
 
     bool save();
     bool saveAs(const std::filesystem::path& newFilePath, SaveAsMode mode = SaveAsMode::KeepCurrentFile);
@@ -349,7 +349,6 @@ private:
     void ensureProblemsCacheFresh() const;
     void ensureExplorerCacheFresh() const;
     void ensureSharedInspectorCacheFresh() const;
-    void drawBreadcrumbBar(bool* requestShortcutsOut);
 
     bool hasPendingParamEdit() const;
     bool hasPendingPinConstraintEdit() const;

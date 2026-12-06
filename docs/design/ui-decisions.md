@@ -292,7 +292,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
        - **Left Column (Input Pins):** Only `[Outer Edge Socket] [2 px Status Accent] [Framed Resource Icon (padded 1.5 px)] [Vector Constraint Glyph if constrained]` (+ optional resource name in `Detailed` mode only). **No rate text inside node.**
        - **Middle Column (Machine & `node_view`):**
          - Dynamic Machine Icon (`icon_param` resolved, `2 × kLayoutEm` canvas square, with optional corner tier/option badge from `ADD-3`).
-         - **Clickable Machine Count** in `mathFont()` (e.g., `2.40`) + vector constraint glyph beside it if node has a Machine-Count Constraint (`ADD-5`). Clicking/right-clicking opens the quick Machine-Count Constraint popover with `MathInput`.
+         - **Inline Editable Machine Count** in `mathFont()` (e.g., `2.40`) + vector constraint glyph beside it if node has a Machine-Count Constraint (`ADD-5`). Left-click focuses an inline `MathInput` directly on the node body (no popover menu): `Enter` or left-click outside applies (empty clears constraint); `Esc` or right-click outside cancels; right-click on the machine count/input clears the constraint immediately. Explicit `Auto / Limit / Target / Push` mode override lives in the Inspector (and Node Context Menu).
          - GameData `node_view.rows` (or fallback `ui.placement == Body` params, `display == Body` metrics, and `setup` chips) — hidden in `Minimal` density.
        - **Right Column (Output Pins):** Mirror of Left Column: `[Vector Constraint Glyph if constrained] [Framed Resource Icon] [2 px Status Accent] [Outer Edge Socket]`. **No rate text inside node.**
   - **Opaque-Icon & Colorblind-Safe Pin Status Indicators (`D-UI-5`):**
@@ -388,7 +388,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
   - Add **`Shift+F`** → Fit camera to current selection (`F` remains Fit All).
   - Add **`Ctrl+0`** → Reset zoom to `100%`.
   - Unify Redo menu label (`Ctrl+Y / Ctrl+Shift+Z`) and add `View` panel toggles + `Help > Keyboard Shortcuts` (`Ctrl+/`) modal listing all shortcuts and mouse modifiers cleanly.
-  - Add **quick-click popovers**: left-clicking/double-clicking a node's machine count opens the inline Machine-Count Constraint popover; double-clicking a pin opens the Pin Constraint popover (right-click context menus remain available too).
+  - Add **quick pin & inline machine-count editing**: left-clicking a node's machine count focuses an inline `MathInput` directly on the node body (no popover; `Enter` or left-click outside applies, `Esc` or right-click outside cancels, right-click on the machine count/input clears the constraint; mode override in Inspector); double-clicking a pin opens the Pin Constraint popover (right-click context menus remain available too).
 
 ---
 
@@ -413,19 +413,16 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
 
 ### Detailed `ADD` Items
 
-#### `ADD-1` — Thin Status Bar & Subgraph-Ready Breadcrumb Bar
+#### `ADD-1` — Thin Status Bar (with Subgraph-Ready Breadcrumb Slot)
 - **Priority:** `P0` · **Effort:** `S`
-- **Rationale:** Moves high-frequency controls (`Rate Unit`, `Precision`, `Grid`, `Snap`, `Link Style`, `Density`) out of cramped sidebars into a persistent `24 px` VS Code-style footer always visible regardless of panel layout, while reserving the Subgraph navigation header.
+- **Rationale:** Moves high-frequency controls (`Rate Unit`, `Precision`, `Grid`, `Snap`, `Link Style`, `Density`) and Subgraph scope navigation out of cramped sidebars and redundant top bars into a single persistent `24 px` VS Code-style footer always visible regardless of panel layout, maximizing vertical canvas space.
 - **Specification:**
   - **Bottom Status Bar** (`ImGuiViewport` bottom strip, `24 px` high, non-dockable):
-    - *Left cluster:* Active Game Pack (`"GTNH 2.7.2"`) · Clickable **Solver Status & Time** (`ImDrawList` vector checkmark + `"1.4 ms"` or vector warning triangle + `"3 problems"` → opens/focuses `Problems` panel; never raw Unicode dingbats) · Selection count (`"3 selected"`).
+    - *Left cluster:* Active Game Pack (`"GTNH 2.7.2"`) · Subgraph Breadcrumb slot (`Root` in Step 6, ready for `ADD-9` Subgraphs to render clickable `Root > Petrochem > Polyethylene` segments directly in the Status Bar without adding a separate top canvas bar) · Clickable **Solver Status & Time** (`ImDrawList` vector checkmark + `"1.4 ms"` or vector warning triangle + `"3 problems"` → opens/focuses `Problems` panel; never raw Unicode dingbats) · Selection count (`"3 selected"`).
     - *Right cluster (split by a thin vertical divider `|` so **per-project** display settings are visually separated from **global app/view** preferences):*
       - *Project Display (saved in `.fpp`, undoable):* **Rate Unit** (`/s`, `/m`, `/h`, `/t`) · **Precision** (`Auto`, `.0`–`.4`)
       - `|`
       - *App & Canvas View:* **Density** (`Min` / `Std` / `Det`) · **Link Style** (`Bezier` / `Straight` / `Ortho`) · **Snap** (`Off` / `16px`) · **Grid** (`Off` / `On`) · **Zoom %** (`100%` in `mathFont()`, click to reset 100% / right-click Fit View).
-  - **Canvas Breadcrumb Bar** (`24 px` thin header strip at top of each project tab):
-    - In Step 6, displays compact project root path (or hides cleanly until Subgraphs exist) plus quick right-aligned canvas buttons (`Fit View`, `Show Flow`, `Shortcuts (Ctrl+/)`).
-    - Ready for **Subgraphs** (`ADD-9`) to render clickable `Root > Petrochem > Polyethylene` segments without re-architecting tab layout.
 
 #### `ADD-2` — Problems / Diagnostics Panel & Graph Explorer Panel
 - **Priority:** `P1` · **Effort:** `M`
@@ -437,7 +434,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
       - `BLOCKED` nodes (failed `requires` rule, e.g., `"Machine tier too low"`),
       - `WARNING` nodes (clamped params, fallback options),
       - `INVALID` wires (resource mismatch after dynamic `resource_param` change),
-      - **Bottlenecked Goals** (`isGoalBottlenecked()` pins or machine constraints showing `%` saturation).
+      - **Bottlenecked Goals & Root-Cause Attribution** (`isGoalBottlenecked()` / `isNodeGoalBottlenecked()` showing `%` saturation **plus** GLOP dual/reduced-cost root cause(s): which upstream/downstream binding `LIMIT`/`TARGET`/`PUSH` cap, no-overflow lock `E_p = 0`, or closed cycle without external supply is limiting the goal, with click-to-jump to either the victim or the limiting cause).
     - Filter pills (`All`, `Errors`, `Warnings`, `Bottlenecks`).
     - Clicking any row selects the node/link and smoothly centers/zooms the camera on it (`ed::NavigateTo`).
   - **Graph Explorer Panel** (left dockable window, focused via `Ctrl+F`):
@@ -615,7 +612,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
     - **Exact `AUTO` Resolution for Node Machine Constraints (`machine_constraint >= 0`):**
       1. **Raw source node** (0 active recipe inputs & 0 wired extra inputs): participates in Step 3 boundary resolution—resolves to **`LIMIT`** in a demand-driven component ($\ge 1$ effective `TARGET`), or **`PUSH`** in a supply-driven component (with the same auxiliary sink-supplier demotion to `LIMIT`).
       2. **Sink node** (0 active outputs): resolves to **`LIMIT`** if the component already has another effective `TARGET` or explicit `PUSH`, else **`TARGET`** (or `LIMIT` if $g_n == 0$).
-      3. **Intermediate / export node** (has active inputs and active outputs): resolves to **`LIMIT`** if any *other* downstream/component effective `TARGET` exists (acting as a capacity cap on that stage), or **`TARGET`** when no other effective `TARGET` exists in the component (pulling upstream and driving Stage 2a downstream absorption).
+      3. **Intermediate / export node** (has active inputs and active outputs): resolves to **`LIMIT`** if $g_n = 0$, if another effective `TARGET` exists **strictly downstream** of $n$ (or on a port of $n$ itself), or if another positive `AUTO` intermediate/export node exists strictly downstream of $n$; otherwise resolves to **`TARGET`** (so parallel non-upstream branches pull their requested machine count instead of sitting at `0`, while upstream nodes act as capacity caps without creating unwanted excess).
     - **Structural Set Participation ($\mathcal{S}^+_K$, $G_K$, $\mathcal{T}_K$, $Z_K$, Rule 3):**
       - `LIMIT`: hard cap $R_{p_{\text{ref}}} \le g^{\text{ref}}_n$ (never pulls/pushes).
       - `TARGET` ($g_n > 0$): enters `B_seeds` for $\mathcal{S}^+_K$, enters Stage 1 water-filling $G_K$ alongside port goals (saturation $M_n / g_n = R_{p_{\text{ref}}} / g^{\text{ref}}_n$), seeds $\mathcal{T}_K$ backward BFS from node $n$, and **satisfies No-Overflow Rule 3** (`docs/solver.md` §4.4) just like an active `TARGET` port on $n$ (so a capped downstream wire on a `TARGET`-constrained multi-output node sheds excess rather than stalling).
@@ -623,7 +620,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
       - Expose `getResolvedNodeConstraintMode(node_id)`, `getNodeGoalSaturation(node_id)`, and `isNodeGoalBottlenecked(node_id)` on `FactorySolver`.
       - Note: `machine_constraint == 0` enforces $M_n \le 0$ cleanly without muting wires.
   - **Undo & Persistence:** `SetNodeMachineConstraintCommand` and `ToggleNodeMutedCommand` (composite for multi-selection when pressing `M`); serialized on `Node` in `FactoryGraph::serialize()`.
-  - **UI:** Clicking/right-clicking the machine count text on a node opens a tiny anchored popover (`MathInput` + `Auto / Limit / Target / Push` + current actual/saturation); `M` toggles mute on selected node(s).
+  - **UI (upgraded to inline node-body edit in Task 6.9):** Left-clicking the machine count on a node focuses an inline `MathInput` directly on the node body (no popover menu): `Enter` or left-click outside applies (empty clears constraint); `Esc` or right-click outside cancels; right-click on the machine count/input clears the constraint directly. Explicit `Auto / Limit / Target / Push` mode override lives in the Inspector (and Node Context Menu); `M` toggles mute on selected node(s).
 
 #### `ADD-6` — Compatible-Pin Dimming During Wire Dragging
 - **Priority:** `P1` · **Effort:** `S`
@@ -859,7 +856,7 @@ flowchart TD
   - Centralize VS Code Dark+/Light+ tokens in `ThemePalette` (`Theme.h`), wire HiDPI monitor content scaling (`glfwGetWindowContentScale` + callback, §7.2), switch default UI font to `NotoSans-Regular.ttf`, render numbers in `mathFont()`, and draw all UI/status symbols as `ImDrawList` vector glyphs (zero Unicode dingbats).
   - Delete hardcoded `##EditorSidePanel`; promote to separate dockable ImGui panels following `m_activeEditor` (calling `commitPendingEdits()` on active-tab switch and caching derived panel rows on `(solveGen, selectionGen)` per §7.1): **Inspector** (single-node: machine combo + star preferred toggle, Change Recipe button, machine constraint + mute, params, metrics; multi-node: bulk-edit shared machine/params), **Project Globals**, **Problems** (bottom dockable, including `INVALID FORMULA` entries, click-to-focus using `Node::position` from 6.2), **Graph Explorer** (`Ctrl+F` search & jump), and a dockable **Totals & Balance** shell (upgraded in 6.7).
   - Split `Application::handleShortcuts()` into **Active-Project** vs. **Canvas-Only** scopes so `Ctrl+Z`/`Y`/`S`/`F`/`Ctrl+/` keep working inside dockable panels.
-  - Add thin **Status Bar** (with project `|` view divider and undoable `Precision`), subgraph-ready **Breadcrumb Bar** slot, `View` menu panel toggles, deterministic `Reset Window Layout`, `Ctrl+D` duplicate, `Shift+F` Fit Selection, `Ctrl+0` Reset Zoom, and `Help > Keyboard Shortcuts` (`Ctrl+/`) modal.
+  - Add thin **Status Bar** (with subgraph-ready breadcrumb slot, project `|` view divider, and undoable `Precision`), `View` menu panel toggles, deterministic `Reset Window Layout`, `Ctrl+D` duplicate, `Shift+F` Fit Selection, `Ctrl+0` Reset Zoom, and `Help > Keyboard Shortcuts` (`Ctrl+/`) modal.
 - **Tests:** Headless tests for bulk-edit `CompositeCommand` undo/redo and pure `collectProblems()` helper; update `tests/test_application.cpp` for dockable shell lifecycle and active-project shortcut dispatch while panels are focused.
 - **Manual checks:** Dock/undock panels, reset layout, test Dark & Light themes + HiDPI scale, edit a parameter in Inspector and immediately hit `Ctrl+Z` / `Ctrl+S`, verify multi-selection bulk parameter edit, press `Ctrl+/` for shortcuts, click Problems/Explorer rows to verify camera jump.
 
@@ -891,7 +888,10 @@ flowchart TD
 - **Scope:**
   - *(Note: Connection Flow Labels are already live from 6.8 and `Node::position` is already app-owned from 6.2 — zero blind `dev` window and zero layout rework!)*
   - Wire dynamic `icon_param` via `IconRef::fallback_id` (zero-flicker fallback to base machine icon) + corner `icon_badge` rendering.
-  - Redesign `FactoryNodeEditor::drawNodes()` to draw strictly into `computeNodeLayout()` (`BeginNode(id, pos, layout.size)` with `EndNode` overflow debug check only): remove flow numbers from inside node pins, add compact header strip, render GameData `node_view` + user **View Density** (`Minimal` / `Default` / `Detailed`), clickable machine count with constraint glyph, and muted card visuals.
+  - Redesign `FactoryNodeEditor::drawNodes()` to draw strictly into `computeNodeLayout()` (`BeginNode(id, pos, layout.size)` with `EndNode` overflow debug check only): remove flow numbers from inside node pins, add compact header strip, render GameData `node_view` + user **View Density** (`Minimal` / `Default` / `Detailed`), **inline node-body editable machine count** (left-click focuses inline `MathInput` without a popover; `Enter`/left-click outside applies; `Esc`/right-click outside cancels; right-click on machine count/input clears constraint; explicit mode override in Inspector) with constraint glyph, and muted card visuals.
+  - **Solver Bottleneck Root-Cause Attribution & `Auto` Parallel-Branch Refinement (update `docs/solver.md` + `tests/test_factory_solver.cpp` per Hard Rule 3):**
+    - Extract exact binding causes for every bottlenecked goal directly from GLOP's Stage 1 optimal basis reduced costs / dual values (identifying binding `LIMIT`/`TARGET`/`PUSH` port or machine caps, no-overflow `E_p = 0` locks, or closed-cycle starvation when no caps bind), expose cause lists on `FactorySolver`, surface `"Limited by <Node> (<Port/Machines>)"` with jump-to-cause in `Problems` & tooltips, and visually highlight active/binding caps on the canvas (`#E5A93C` active cap glyph + cause highlight on hover).
+    - Refine `AUTO` Step 1c node machine-constraint resolution to use directional downstream reachability (plus same-node port targets) so parallel non-upstream branches resolve to `TARGET` even when a sibling branch has a port `TARGET`.
   - Replace behind-icon `AddRectFilled` with **colorblind & opaque-icon-safe outer socket shapes + 2 px outer accent strips + framed icon slots** (`resolvePinVisualState()`); replace `[P]`/`[T]`/`[L]`/`[!*]` with `ImDrawList` **vector constraint glyphs** + bottlenecked saturation bars; draw **floating outside rates** beside unconnected pins, floating amber `+excess` outside wired outputs, and bottlenecked wired targets on a canvas overlay channel (`pillHeight <= rowHeight - 2 px`, quadtree query margin `160 px`, auto-hidden below `zoom < 0.45`).
   - Expose `ed::GetActiveCreatePin()` and implement **Compatible-Pin Dimming** during wire dragging (`ADD-6`).
   - Implement **Virtual Resource Source (Import) & Resource Sink (Export) Nodes (`ADD-10`):**

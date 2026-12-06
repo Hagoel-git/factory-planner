@@ -683,79 +683,7 @@ const std::vector<GraphProblem>& FactoryNodeEditor::getCachedProblems() const {
     return m_cachedProblems;
 }
 
-void FactoryNodeEditor::drawBreadcrumbBar(bool* requestShortcutsOut) {
-    const theme::ThemePalette& pal = theme::getActiveThemePalette();
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const float barHeight = std::max(24.0f, ImGui::GetFontSize() + style.FramePadding.y * 2.0f);
-
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 2.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 2.0f));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, pal.sidebarBg);
-    ImGui::BeginChild("##CanvasBreadcrumbBar", ImVec2(0.0f, barHeight), ImGuiChildFlags_None,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-
-    const float contentH = ImGui::GetContentRegionAvail().y;
-    const float textY = std::max(0.0f, (contentH - ImGui::GetTextLineHeight()) * 0.5f);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + textY);
-    ImGui::PushStyleColor(ImGuiCol_Text, pal.textMuted);
-    ImGui::TextUnformatted("Root");
-    ImGui::PopStyleColor();
-
-    // Right-aligned quick canvas actions (Fit View, Show Flow, Shortcuts)
-    const float btnH = std::max(18.0f, ImGui::GetTextLineHeight() + 4.0f);
-    const float btnY = std::max(0.0f, (barHeight - btnH) * 0.5f);
-    const float fitW = ImGui::CalcTextSize("Fit View").x + style.FramePadding.x * 2.0f;
-    const float flowW = ImGui::CalcTextSize("Show Flow").x + style.FramePadding.x * 2.0f;
-    const float keysW = ImGui::CalcTextSize("Shortcuts").x + style.FramePadding.x * 2.0f;
-    const float totalButtonsW = fitW + flowW + keysW + style.ItemSpacing.x * 2.0f;
-    const float rightStartX = ImGui::GetWindowWidth() - totalButtonsW - 8.0f;
-
-    if (rightStartX > ImGui::GetCursorPosX() + 12.0f) {
-        ImGui::SameLine();
-        ImGui::SetCursorPos(ImVec2(rightStartX, btnY));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, 2.0f));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-        if (ImGui::Button("Fit View##bc_fit", ImVec2(fitW, btnH))) {
-            fitView();
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Fit View (F) | Fit Selection (Shift+F)");
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Show Flow##bc_flow", ImVec2(flowW, btnH))) {
-            showFlow();
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Show Flow Animation (Z)");
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Shortcuts##bc_keys", ImVec2(keysW, btnH))) {
-            if (requestShortcutsOut) {
-                *requestShortcutsOut = true;
-            }
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Keyboard Shortcuts (Ctrl+/)");
-        }
-        ImGui::PopStyleColor();
-        ImGui::PopStyleVar();
-    }
-
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (dl) {
-        const ImVec2 winPos = ImGui::GetWindowPos();
-        const ImVec2 winSz = ImGui::GetWindowSize();
-        dl->AddLine(ImVec2(winPos.x, winPos.y + winSz.y - 1.0f),
-                    ImVec2(winPos.x + winSz.x, winPos.y + winSz.y - 1.0f),
-                    ImGui::GetColorU32(pal.border), 1.0f);
-    }
-
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
-}
-
-void FactoryNodeEditor::draw(bool* requestShortcutsOut) {
+void FactoryNodeEditor::draw() {
     if (!m_context) return;
 
     m_isFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
@@ -768,8 +696,6 @@ void FactoryNodeEditor::draw(bool* requestShortcutsOut) {
         m_nextAutosaveTime = std::chrono::steady_clock::now() +
                            std::chrono::minutes(std::max(1, SettingsManager::instance().getSettings().autoSaveIntervalMinutes));
     }
-
-    drawBreadcrumbBar(requestShortcutsOut);
 
     ed::SetCurrentEditor(m_context);
 

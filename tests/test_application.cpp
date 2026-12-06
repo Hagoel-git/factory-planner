@@ -5329,7 +5329,7 @@ TEST_F(ApplicationLifecycleTest, WorkbenchShell_DockablePanelsLifecycleResetLayo
     EXPECT_NE(findEditorWindowContaining("###panel_totals"), nullptr);
     EXPECT_NE(findEditorWindowContaining("###panel_globals"), nullptr);
     EXPECT_NE(findEditorWindowContaining("##WorkbenchStatusBar"), nullptr);
-    EXPECT_NE(findEditorWindowContaining("##CanvasBreadcrumbBar"), nullptr);
+    EXPECT_EQ(findEditorWindowContaining("##CanvasBreadcrumbBar"), nullptr);
     EXPECT_EQ(findEditorWindowContaining("##EditorSidePanel"), nullptr);
 
     // Open Explorer & Problems, then Reset Window Layout restores clean defaults.
