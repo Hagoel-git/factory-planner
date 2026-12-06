@@ -188,6 +188,19 @@ std::vector<EvaluatedRecipeRowMeta> evaluateRecipePickerRowMeta(
     const Recipe& recipe,
     const ResolvedGlobals& globals = {});
 
+// Evaluates a cross-profile `PanelNodeFilter` boolean predicate (`totals_sections` / `panels[]`,
+// ADD-3 §5) for one node. Missing `param.*` entries on the node's profile evaluate safely as
+// unset/null without producing runtime errors; evaluation failures fail closed as `false`.
+bool evaluatePanelNodeFilter(
+    const GamePackage& pkg,
+    const BoolOrExpr& filter,
+    std::string_view machineId,
+    std::string_view recipeId,
+    const NodeEval* nodeEval,
+    double solvedMachines,
+    double solvedCraftsPerSec,
+    const ResolvedGlobals& globals = {});
+
 } // namespace gamedata
 
 #endif // NODEEVALUATOR_H

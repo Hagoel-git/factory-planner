@@ -3659,5 +3659,249 @@ TEST(GameDataV4Test, RejectsVUi4InvalidRecipePickerAndNonRecipeContextExprs) {
     EXPECT_TRUE(hasDiag("V-UI-4", "/recipe_picker/sorts/1/expr"));
 }
 
+TEST(GameDataV4UiExtensionsTest, TotalsSectionsAndPanelsLoadShardMergeAndCrossProfileFilter) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "gtnh_panels_test", "name": "GTNH Panels Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "include": ["panels_shard.json"],
+      "resource_kinds": {
+        "item": { "display_unit": "" },
+        "fluid": { "display_unit": "L", "color": "#4EA1FF" }
+      },
+      "attributes": {
+        "machine": { "tier_cap": { "type": "number", "default": 1 } },
+        "recipe": { "cleanroom": { "type": "bool", "default": false } }
+      },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "v": { "type": "number", "default": 32 } },
+          "options": [
+            { "key": "lv", "label": "LV", "badge_color": "#DCDCDC", "attrs": { "v": 32 } },
+            { "key": "hv", "label": "HV", "badge_color": "#FF9800", "attrs": { "v": 512 } }
+          ]
+        }
+      },
+      "globals": {
+        "max_tier": { "type": "enum", "option_set": "tiers", "default": "hv" }
+      },
+      "parameters": {
+        "voltage_tier": { "type": "enum", "option_set": "tiers", "default": "lv" },
+        "overclock": { "type": "number", "min": 1, "max": 250, "default": 100 }
+      },
+      "metrics": {
+        "eut": { "label": "EU/t", "unit": "EU/t", "display": ["body", "totals"], "aggregate": "sum" },
+        "pollution": { "label": "Pollution", "unit": "gibbl/s", "display": ["totals"], "aggregate": "sum" }
+      },
+      "profiles": {
+        "electric": {
+          "params": ["voltage_tier", "overclock"],
+          "icon_param": "voltage_tier",
+          "metrics": {
+            "eut": { "per_machine": "param.voltage_tier.v" },
+            "pollution": { "per_machine": "10" }
+          }
+        },
+        "steam": {
+          "params": [],
+          "metrics": {
+            "pollution": { "per_machine": "25" }
+          }
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore", "kind": "item" },
+        { "id": "dust", "name": "Iron Dust", "kind": "item" },
+        { "id": "water", "name": "Water", "kind": "fluid" }
+      ],
+      "machines": [
+        { "id": "macerator", "name": "Macerator", "profile": "electric", "categories": ["macerate"], "attrs": { "tier_cap": 3 } },
+        { "id": "boiler", "name": "Steam Boiler", "profile": "steam", "categories": ["steam"], "attrs": { "tier_cap": 0 } }
+      ],
+      "recipes": [
+        { "id": "mac_ore", "name": "Macerate Ore", "category": "macerate", "time": 2, "in": [["ore", 1]], "out": [["dust", 2]], "attrs": { "cleanroom": true } },
+        { "id": "boil_water", "name": "Boil Water", "category": "steam", "time": 1, "in": [["water", 10]], "out": [["dust", 1]], "attrs": { "cleanroom": false } }
+      ],
+      "totals_sections": [
+        { "kind": "metrics_summary", "title": "Power & Energy", "metrics": ["eut", "pollution"] },
+        { "kind": "resource_balance", "title": "Fluids Only", "resource_kinds": ["fluid"], "show_inputs": true, "show_outputs": true, "show_excess": false },
+        {
+          "kind": "group_breakdown",
+          "title": "Machines by Tier",
+          "group_by": ["machine.id", "param.voltage_tier"],
+          "filter": "node.machines >= 0",
+          "count_rounding": "ceil_sum",
+          "row": {
+            "icon": "node_icon",
+            "label": "machine.name",
+            "badge": "param.voltage_tier",
+            "show_exact": true,
+            "show_rounded": true,
+            "inline_metric": "eut"
+          },
+          "tooltip": { "metrics": ["eut", "pollution"], "show_nodes": true },
+          "sort": "metric_desc"
+        }
+      ],
+      "panels": [
+        {
+          "id": "cleanroom_view",
+          "title": "Cleanroom & Progression",
+          "default_open": false,
+          "sections": [
+            { "kind": "globals_group", "title": "Progression", "globals": ["max_tier"] },
+            { "kind": "node_list", "title": "HV or Cleanroom", "filter": "param.voltage_tier == 'hv' || recipe.cleanroom", "columns": ["machine_count", "eut"] }
+          ]
+        }
+      ]
+    })JSON";
+
+    const std::string shard = R"JSON({
+      "totals_sections": [
+        { "kind": "node_list", "title": "Overclocked", "filter": "is_set(param.overclock) && param.overclock > 100", "columns": ["machine_count"] }
+      ],
+      "panels": [
+        {
+          "id": "steam_panel",
+          "title": "Steam Overview",
+          "default_open": true,
+          "sections": [
+            { "kind": "group_breakdown", "title": "By Category", "group_by": ["recipe.category"], "count_rounding": "sum_ceil" }
+          ]
+        }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {{"panels_shard.json", shard}}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    EXPECT_TRUE(pkg.has_totals_sections);
+    ASSERT_EQ(pkg.totals_sections.size(), 4u);
+    EXPECT_EQ(pkg.totals_sections[0].kind, PanelBlockKind::MetricsSummary);
+    EXPECT_EQ(pkg.totals_sections[1].kind, PanelBlockKind::ResourceBalance);
+    EXPECT_EQ(pkg.totals_sections[1].resource_kinds, (std::vector<std::string>{"fluid"}));
+    EXPECT_FALSE(pkg.totals_sections[1].show_excess);
+    EXPECT_EQ(pkg.totals_sections[2].kind, PanelBlockKind::GroupBreakdown);
+    EXPECT_EQ(pkg.totals_sections[2].count_rounding, CountRoundingMode::CeilSum);
+    EXPECT_EQ(pkg.totals_sections[2].sort, GroupBreakdownSort::MetricDesc);
+    ASSERT_TRUE(pkg.totals_sections[2].row.inline_metric.has_value());
+    EXPECT_EQ(*pkg.totals_sections[2].row.inline_metric, "eut");
+    EXPECT_EQ(pkg.totals_sections[3].kind, PanelBlockKind::NodeList);
+
+    ASSERT_EQ(pkg.panels.size(), 2u);
+    EXPECT_EQ(pkg.panels[0].id, "cleanroom_view");
+    EXPECT_FALSE(pkg.panels[0].default_open);
+    ASSERT_EQ(pkg.panels[0].sections.size(), 2u);
+    EXPECT_EQ(pkg.panels[1].id, "steam_panel");
+    EXPECT_TRUE(pkg.panels[1].default_open);
+    ASSERT_NE(pkg.findPanel("steam_panel"), nullptr);
+
+    // Cross-profile PanelNodeFilter evaluation: steam boiler has NO voltage_tier or overclock param
+    const ResolvedGlobals globals = resolveProjectGlobals(pkg, {});
+    const NodeEval macEval = evaluateNode(
+        pkg, "macerator", "mac_ore",
+        {{"voltage_tier", ParamValue::string("hv")}, {"overclock", ParamValue::number(150.0)}},
+        globals);
+    const NodeEval boilerEval = evaluateNode(pkg, "boiler", "boil_water", {}, globals);
+
+    const BoolOrExpr& cleanroomFilter = pkg.panels[0].sections[1].filter;
+    EXPECT_TRUE(evaluatePanelNodeFilter(pkg, cleanroomFilter, "macerator", "mac_ore", &macEval, 1.0, 0.5, globals));
+    EXPECT_FALSE(evaluatePanelNodeFilter(pkg, cleanroomFilter, "boiler", "boil_water", &boilerEval, 2.0, 2.0, globals));
+
+    const BoolOrExpr& ocFilter = pkg.totals_sections[3].filter;
+    EXPECT_TRUE(evaluatePanelNodeFilter(pkg, ocFilter, "macerator", "mac_ore", &macEval, 1.0, 0.5, globals));
+    EXPECT_FALSE(evaluatePanelNodeFilter(pkg, ocFilter, "boiler", "boil_water", &boilerEval, 2.0, 2.0, globals));
+}
+
+TEST(GameDataV4UiExtensionsTest, TotalsSectionsAndPanelsVUI5ValidationRejectsErrors) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "v_ui_5_test", "name": "V-UI-5 Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": { "options": [{ "key": "lv", "label": "LV" }] }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "option_set": "tiers", "default": "lv" },
+        "clock": { "type": "number", "min": 1, "max": 250, "default": 100 }
+      },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"] },
+        "info_only": { "label": "Info", "aggregate": "none", "display": ["body"] }
+      },
+      "profiles": {
+        "p": { "params": ["tier", "clock"], "metrics": { "power": { "per_machine": "1" }, "info_only": { "per_machine": "1" } } }
+      },
+      "resources": [{ "id": "a", "name": "A" }],
+      "machines": [{ "id": "m1", "name": "M1", "profile": "p", "categories": ["c"] }],
+      "recipes": [{ "id": "r1", "name": "R1", "category": "c", "time": 1, "out": [["a", 1]] }],
+      "totals_sections": [
+        { "kind": "unknown_block" },
+        { "kind": "metrics_summary", "metrics": ["no_such_metric", "info_only"] },
+        { "kind": "resource_balance", "resource_kinds": ["plasma"] },
+        { "kind": "globals_group", "globals": ["missing_global"] },
+        { "kind": "node_list", "filter": "port.amount > 0", "columns": ["no_such_col"] },
+        {
+          "kind": "group_breakdown",
+          "group_by": [],
+          "filter": "node.machines",
+          "count_rounding": "nearest",
+          "row": {
+            "icon": "param.clock",
+            "label": "machine.nope",
+            "badge": "param.missing",
+            "inline_metric": "info_only"
+          },
+          "tooltip": { "metrics": "some" },
+          "sort": "metric_desc"
+        },
+        {
+          "kind": "group_breakdown",
+          "group_by": ["machine.id"],
+          "sort": "metric_asc"
+        }
+      ],
+      "panels": [
+        { "id": "dup_panel", "title": "First", "sections": [{ "kind": "metrics_summary" }] },
+        { "id": "dup_panel", "title": "", "sections": [] },
+        { "title": "Missing Id" }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    EXPECT_FALSE(loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    auto hasDiag = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : report.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/0/kind"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/1/metrics/0"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/1/metrics/1"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/2/resource_kinds/0"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/3/globals/0"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/4/filter"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/4/columns/0"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/group_by"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/filter"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/count_rounding"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/row/icon"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/row/label"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/row/badge"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/row/inline_metric"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/5/tooltip/metrics"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/totals_sections/6/sort"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/panels/1/id"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/panels/1/title"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/panels/2/id"));
+    EXPECT_TRUE(hasDiag("V-UI-5", "/panels/2/sections"));
+}
+
 } // namespace
 } // namespace gamedata

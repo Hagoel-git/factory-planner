@@ -816,6 +816,163 @@ struct RecipePickerDef {
 };
 
 // ============================================================================
+// 4c. UI Schema: Flexible Totals Sections & Standalone Custom Panels (ADD-3 §5)
+// ============================================================================
+
+enum class PanelBlockKind {
+    MetricsSummary,
+    GroupBreakdown,
+    ResourceBalance,
+    GlobalsGroup,
+    NodeList
+};
+
+enum class CountRoundingMode {
+    SumCeil, // sum(ceil(max(0, node.machines - 1e-6)))
+    CeilSum  // ceil(max(0, sum(node.machines) - 1e-6))
+};
+
+enum class GroupKeyKind {
+    MachineId,
+    MachineName,
+    MachineSpeed,
+    MachineAttr,
+    RecipeId,
+    RecipeName,
+    RecipeCategory,
+    RecipeAttr,
+    Param
+};
+
+struct GroupKeySelector {
+    GroupKeyKind kind = GroupKeyKind::MachineId;
+    std::string field; // Attribute name or parameter ID when applicable
+    std::string raw;   // Original selector text (e.g. "machine.id", "param.voltage_tier")
+};
+
+enum class GroupRowIconMode {
+    NodeIcon, // Dynamic icon_param with base machine fallback
+    Machine,  // Base machine icon
+    Param,    // Option or resource icon from param.<id>
+    None
+};
+
+enum class GroupBreakdownSort {
+    RoundedDesc,
+    RoundedAsc,
+    ExactDesc,
+    ExactAsc,
+    LabelAsc,
+    LabelDesc,
+    MetricDesc,
+    MetricAsc
+};
+
+struct GroupBreakdownRowDef {
+    GroupRowIconMode icon_mode = GroupRowIconMode::NodeIcon;
+    std::string icon_param_id; // Used when icon_mode == Param
+    std::optional<GroupKeySelector> label;
+    std::optional<GroupKeySelector> badge;
+    bool badge_explicitly_null = false;
+    bool show_exact = true;
+    bool show_rounded = true;
+    std::optional<std::string> inline_metric;
+    std::string notes;
+};
+
+enum class GroupTooltipMetricsMode {
+    All,
+    None,
+    Explicit
+};
+
+struct GroupBreakdownTooltipDef {
+    GroupTooltipMetricsMode metrics_mode = GroupTooltipMetricsMode::All;
+    std::vector<std::string> metrics; // Used when metrics_mode == Explicit
+    bool show_nodes = true;
+    std::string notes;
+};
+
+struct PanelSectionDef {
+    PanelBlockKind kind = PanelBlockKind::MetricsSummary;
+    std::string title;
+    bool default_open = true;
+    std::string notes;
+
+    // metrics_summary
+    bool has_explicit_metrics = false;
+    std::vector<std::string> metrics;
+
+    // group_breakdown & node_list
+    BoolOrExpr filter;
+
+    // group_breakdown
+    std::vector<GroupKeySelector> group_by;
+    CountRoundingMode count_rounding = CountRoundingMode::SumCeil;
+    GroupBreakdownRowDef row;
+    GroupBreakdownTooltipDef tooltip;
+    GroupBreakdownSort sort = GroupBreakdownSort::RoundedDesc;
+
+    // resource_balance
+    std::vector<std::string> resource_kinds; // Empty = all resource kinds
+    bool show_inputs = true;
+    bool show_outputs = true;
+    bool show_excess = true;
+
+    // globals_group
+    bool has_explicit_globals = false;
+    std::vector<std::string> globals;
+
+    // node_list
+    std::vector<std::string> columns; // "machine_count" or metric IDs
+};
+
+struct CustomPanelDef {
+    std::string id;
+    std::string title;
+    bool default_open = false;
+    std::vector<PanelSectionDef> sections;
+    std::string notes;
+};
+
+inline std::vector<PanelSectionDef> makeDefaultTotalsSections() {
+    std::vector<PanelSectionDef> sections;
+    sections.reserve(3);
+
+    PanelSectionDef metricsSec;
+    metricsSec.kind = PanelBlockKind::MetricsSummary;
+    metricsSec.title = "Metrics";
+    metricsSec.default_open = true;
+    sections.push_back(std::move(metricsSec));
+
+    PanelSectionDef balanceSec;
+    balanceSec.kind = PanelBlockKind::ResourceBalance;
+    balanceSec.title = "Resource I/O Balance";
+    balanceSec.default_open = true;
+    balanceSec.show_inputs = true;
+    balanceSec.show_outputs = true;
+    balanceSec.show_excess = true;
+    sections.push_back(std::move(balanceSec));
+
+    PanelSectionDef machinesSec;
+    machinesSec.kind = PanelBlockKind::GroupBreakdown;
+    machinesSec.title = "Machines";
+    machinesSec.default_open = true;
+    machinesSec.group_by.push_back(GroupKeySelector{GroupKeyKind::MachineId, {}, "machine.id"});
+    machinesSec.count_rounding = CountRoundingMode::SumCeil;
+    machinesSec.row.icon_mode = GroupRowIconMode::NodeIcon;
+    machinesSec.row.label = GroupKeySelector{GroupKeyKind::MachineName, {}, "machine.name"};
+    machinesSec.row.show_exact = true;
+    machinesSec.row.show_rounded = true;
+    machinesSec.tooltip.metrics_mode = GroupTooltipMetricsMode::All;
+    machinesSec.tooltip.show_nodes = true;
+    machinesSec.sort = GroupBreakdownSort::RoundedDesc;
+    sections.push_back(std::move(machinesSec));
+
+    return sections;
+}
+
+// ============================================================================
 // 5. LoadReport & GamePackage (§2.9, §9.1–§9.2)
 // ============================================================================
 
@@ -1067,6 +1224,11 @@ struct GamePackage {
     // Optional declarative recipe picker configuration (ADD-3 §4)
     RecipePickerDef recipe_picker;
 
+    // Optional declarative Totals & Balance sections and standalone custom panels (ADD-3 §5)
+    bool has_totals_sections = false;
+    std::vector<PanelSectionDef> totals_sections;
+    std::vector<CustomPanelDef> panels;
+
     // True when any loaded profile, machine, or recipe defines visible_if / recipe_visible_if.
     bool has_entity_visibility = false;
 
@@ -1131,6 +1293,15 @@ struct GamePackage {
     const Recipe* findRecipe(std::string_view id) const {
         auto it = recipe_index.find(std::string(id));
         return (it != recipe_index.end()) ? &recipes[it->second] : nullptr;
+    }
+
+    const CustomPanelDef* findPanel(std::string_view id) const {
+        for (const auto& p : panels) {
+            if (p.id == id) {
+                return &p;
+            }
+        }
+        return nullptr;
     }
 
     Resource* findResourceMut(std::string_view id) {

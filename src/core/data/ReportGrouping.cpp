@@ -226,7 +226,8 @@ int stageRankForDiagnostic(const LoadDiagnostic& d) {
     if (startsWith(ptr, "/machines")) {
         return 7;
     }
-    if (startsWith(ptr, "/recipes") || startsWith(ptr, "/recipe_picker")) {
+    if (startsWith(ptr, "/recipes") || startsWith(ptr, "/recipe_picker") ||
+        startsWith(ptr, "/totals_sections") || startsWith(ptr, "/panels")) {
         return 8;
     }
 
@@ -239,7 +240,7 @@ int stageRankForDiagnostic(const LoadDiagnostic& d) {
     if (startsWith(d.rule_id, "V-PROF-") || d.rule_id == "V-UI-1" || d.rule_id == "V-UI-3") return 6;
     if (d.rule_id == "V-REF-4") return 7;
     if (d.rule_id == "V-REF-2" || d.rule_id == "V-REF-3" ||
-        d.rule_id == "V-UI-4" ||
+        d.rule_id == "V-UI-4" || d.rule_id == "V-UI-5" ||
         startsWith(d.rule_id, "V-OVR-") ||
         d.rule_id == "V-NUM-2" || d.rule_id == "V-NUM-3" || d.rule_id == "V-NUM-4") {
         return 8;

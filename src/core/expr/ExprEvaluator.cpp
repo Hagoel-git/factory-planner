@@ -177,6 +177,20 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
         case ResolvedAccessKind::ParamAccess: {
             auto it = env.params.find(node.resolved_key);
             if (it == env.params.end()) {
+                if (env.cross_profile_safe_params) {
+                    switch (node.resolved_type.kind) {
+                        case ValueKind::Option:
+                            return EvalResult::success(
+                                EvalValue::option(node.resolved_type.option_set, std::nullopt));
+                        case ValueKind::Resource:
+                            return EvalResult::success(EvalValue::resource(std::nullopt));
+                        case ValueKind::Slots:
+                            return EvalResult::success(
+                                EvalValue::slots(node.resolved_type.option_set, {}));
+                        default:
+                            return EvalResult::success(EvalValue::unset());
+                    }
+                }
                 return EvalResult::failure("unbound parameter 'param." + node.resolved_key + "'");
             }
             if (it->second.isNumber()) {
@@ -306,6 +320,9 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
 }
 
 bool evalEquality(const EvalValue& lhs, const EvalValue& rhs) {
+    if (lhs.isUnset() || rhs.isUnset()) {
+        return lhs.isUnset() && rhs.isUnset();
+    }
     if (lhs.isNumber() && rhs.isNumber()) {
         return lhs.asNumber() == rhs.asNumber();
     }
@@ -347,7 +364,8 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
             if (!cond_res.ok) {
                 return cond_res;
             }
-            if (cond_res.value.asBool()) {
+            const bool cond = !cond_res.value.isUnset() && cond_res.value.asBool();
+            if (cond) {
                 return evalNode(*node.args[1], env);
             }
             return evalNode(*node.args[2], env);
@@ -359,11 +377,17 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
             if (!first.ok) {
                 return first;
             }
+            if (first.value.isUnset()) {
+                return EvalResult::failure("cannot evaluate min/max on unset (null) parameter");
+            }
             double best = first.value.asNumber();
             for (size_t i = 1; i < node.args.size(); ++i) {
                 EvalResult cur = evalNode(*node.args[i], env);
                 if (!cur.ok) {
                     return cur;
+                }
+                if (cur.value.isUnset()) {
+                    return EvalResult::failure("cannot evaluate min/max on unset (null) parameter");
                 }
                 double v = cur.value.asNumber();
                 if (is_min ? (v < best) : (v > best)) {
@@ -384,6 +408,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
                 EvalResult def_res = evalNode(*node.args[1], env);
                 if (!def_res.ok) {
                     return def_res;
+                }
+                if (def_res.value.isUnset()) {
+                    return EvalResult::failure("cannot evaluate min/max default on unset (null) parameter");
                 }
                 def_val = def_res.value.asNumber();
             }
@@ -406,6 +433,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
             if (!lo_res.ok) return lo_res;
             EvalResult hi_res = evalNode(*node.args[2], env);
             if (!hi_res.ok) return hi_res;
+            if (x_res.value.isUnset() || lo_res.value.isUnset() || hi_res.value.isUnset()) {
+                return EvalResult::failure("cannot evaluate clamp() on unset (null) parameter");
+            }
 
             double x = x_res.value.asNumber();
             double lo = lo_res.value.asNumber();
@@ -421,26 +451,31 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
         case BuiltinFunc::Floor: {
             EvalResult r = evalNode(*node.args[0], env);
             if (!r.ok) return r;
+            if (r.value.isUnset()) return EvalResult::failure("cannot evaluate floor() on unset (null) parameter");
             return checkedNumber(std::floor(r.value.asNumber()));
         }
         case BuiltinFunc::Ceil: {
             EvalResult r = evalNode(*node.args[0], env);
             if (!r.ok) return r;
+            if (r.value.isUnset()) return EvalResult::failure("cannot evaluate ceil() on unset (null) parameter");
             return checkedNumber(std::ceil(r.value.asNumber()));
         }
         case BuiltinFunc::Round: {
             EvalResult r = evalNode(*node.args[0], env);
             if (!r.ok) return r;
+            if (r.value.isUnset()) return EvalResult::failure("cannot evaluate round() on unset (null) parameter");
             return checkedNumber(std::round(r.value.asNumber()));
         }
         case BuiltinFunc::Abs: {
             EvalResult r = evalNode(*node.args[0], env);
             if (!r.ok) return r;
+            if (r.value.isUnset()) return EvalResult::failure("cannot evaluate abs() on unset (null) parameter");
             return checkedNumber(std::abs(r.value.asNumber()));
         }
         case BuiltinFunc::Sqrt: {
             EvalResult r = evalNode(*node.args[0], env);
             if (!r.ok) return r;
+            if (r.value.isUnset()) return EvalResult::failure("cannot evaluate sqrt() on unset (null) parameter");
             double x = r.value.asNumber();
             if (x < 0.0) {
                 return EvalResult::failure(
@@ -453,18 +488,23 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
             if (!a_res.ok) return a_res;
             EvalResult b_res = evalNode(*node.args[1], env);
             if (!b_res.ok) return b_res;
+            if (a_res.value.isUnset() || b_res.value.isUnset()) {
+                return EvalResult::failure("cannot evaluate pow() on unset (null) parameter");
+            }
             double res = std::pow(a_res.value.asNumber(), b_res.value.asNumber());
             return checkedNumber(res, "pow() produced non-finite result");
         }
         case BuiltinFunc::Exp: {
             EvalResult r = evalNode(*node.args[0], env);
             if (!r.ok) return r;
+            if (r.value.isUnset()) return EvalResult::failure("cannot evaluate exp() on unset (null) parameter");
             double res = std::exp(r.value.asNumber());
             return checkedNumber(res, "exp() produced non-finite result");
         }
         case BuiltinFunc::Ln: {
             EvalResult r = evalNode(*node.args[0], env);
             if (!r.ok) return r;
+            if (r.value.isUnset()) return EvalResult::failure("cannot evaluate ln() on unset (null) parameter");
             double x = r.value.asNumber();
             if (x <= 0.0) {
                 return EvalResult::failure(
@@ -477,6 +517,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
             if (!x_res.ok) return x_res;
             EvalResult base_res = evalNode(*node.args[1], env);
             if (!base_res.ok) return base_res;
+            if (x_res.value.isUnset() || base_res.value.isUnset()) {
+                return EvalResult::failure("cannot evaluate log() on unset (null) parameter");
+            }
             double x = x_res.value.asNumber();
             double base = base_res.value.asNumber();
             if (x <= 0.0) {
@@ -494,6 +537,10 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
         case BuiltinFunc::LookupArray: {
             EvalResult key_res = evalNode(*node.args[1], env);
             if (!key_res.ok) return key_res;
+            if (key_res.value.isUnset()) {
+                return EvalResult::failure(
+                    "lookup(\"" + node.resolved_key + "\", ...): index parameter is unset (null)");
+            }
             double key = key_res.value.asNumber();
             if (!std::isfinite(key) || std::abs(key - std::round(key)) > 1e-9) {
                 return EvalResult::failure(
@@ -520,6 +567,10 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
         case BuiltinFunc::LookupObject: {
             EvalResult key_res = evalNode(*node.args[1], env);
             if (!key_res.ok) return key_res;
+            if (key_res.value.isUnset()) {
+                return EvalResult::failure(
+                    "lookup(\"" + node.resolved_key + "\", ...): key parameter is unset (null)");
+            }
 
             std::string key_str;
             if (key_res.value.isString()) {
@@ -560,6 +611,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
             if (!res_arg.ok) return res_arg;
             EvalResult tag_arg = evalNode(*node.args[1], env);
             if (!tag_arg.ok) return tag_arg;
+            if (res_arg.value.isUnset() || tag_arg.value.isUnset()) {
+                return EvalResult::failure("has_tag(): argument is unset (null)");
+            }
 
             const auto& rv = res_arg.value.asResource();
             if (!rv.id.has_value()) {
@@ -608,6 +662,9 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
         case BuiltinFunc::IsSetGlobal: {
             EvalResult arg_res = evalNode(*node.args[0], env);
             if (!arg_res.ok) return arg_res;
+            if (arg_res.value.isUnset()) {
+                return EvalResult::success(EvalValue::boolean(false));
+            }
             if (arg_res.value.isOption()) {
                 return EvalResult::success(
                     EvalValue::boolean(arg_res.value.asOption().key.has_value()));
@@ -623,7 +680,7 @@ EvalResult evalCall(const AstNode& node, const EvalEnv& env) {
                     [](const std::optional<std::string>& s) { return s.has_value(); });
                 return EvalResult::success(EvalValue::boolean(any_non_empty));
             }
-            return EvalResult::success(EvalValue::boolean(false));
+            return EvalResult::success(EvalValue::boolean(true));
         }
     }
     return EvalResult::failure("unknown built-in function");
@@ -644,27 +701,35 @@ EvalResult evalNode(const AstNode& node, const EvalEnv& env) {
             EvalResult op_res = evalNode(*node.left, env);
             if (!op_res.ok) return op_res;
             if (node.unary_op == UnaryOpKind::Negate) {
+                if (op_res.value.isUnset()) {
+                    return EvalResult::failure("cannot negate unset (null) parameter");
+                }
                 return checkedNumber(-op_res.value.asNumber());
             }
-            return EvalResult::success(EvalValue::boolean(!op_res.value.asBool()));
+            const bool b = !op_res.value.isUnset() && op_res.value.asBool();
+            return EvalResult::success(EvalValue::boolean(!b));
         }
         case AstKind::BinaryOp: {
             // Short-circuiting logical operators (§5.2)
             if (node.binary_op == BinaryOpKind::Or) {
                 EvalResult lr = evalNode(*node.left, env);
                 if (!lr.ok) return lr;
-                if (lr.value.asBool()) {
+                if (!lr.value.isUnset() && lr.value.asBool()) {
                     return EvalResult::success(EvalValue::boolean(true));
                 }
-                return evalNode(*node.right, env);
+                EvalResult rr = evalNode(*node.right, env);
+                if (!rr.ok) return rr;
+                return EvalResult::success(EvalValue::boolean(!rr.value.isUnset() && rr.value.asBool()));
             }
             if (node.binary_op == BinaryOpKind::And) {
                 EvalResult lr = evalNode(*node.left, env);
                 if (!lr.ok) return lr;
-                if (!lr.value.asBool()) {
+                if (lr.value.isUnset() || !lr.value.asBool()) {
                     return EvalResult::success(EvalValue::boolean(false));
                 }
-                return evalNode(*node.right, env);
+                EvalResult rr = evalNode(*node.right, env);
+                if (!rr.ok) return rr;
+                return EvalResult::success(EvalValue::boolean(!rr.value.isUnset() && rr.value.asBool()));
             }
 
             EvalResult lr = evalNode(*node.left, env);
@@ -680,24 +745,48 @@ EvalResult evalNode(const AstNode& node, const EvalEnv& env) {
                     return EvalResult::success(
                         EvalValue::boolean(!evalEquality(lr.value, rr.value)));
                 case BinaryOpKind::Lt:
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::success(EvalValue::boolean(false));
+                    }
                     return EvalResult::success(
                         EvalValue::boolean(lr.value.asNumber() < rr.value.asNumber()));
                 case BinaryOpKind::Le:
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::success(EvalValue::boolean(false));
+                    }
                     return EvalResult::success(
                         EvalValue::boolean(lr.value.asNumber() <= rr.value.asNumber()));
                 case BinaryOpKind::Gt:
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::success(EvalValue::boolean(false));
+                    }
                     return EvalResult::success(
                         EvalValue::boolean(lr.value.asNumber() > rr.value.asNumber()));
                 case BinaryOpKind::Ge:
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::success(EvalValue::boolean(false));
+                    }
                     return EvalResult::success(
                         EvalValue::boolean(lr.value.asNumber() >= rr.value.asNumber()));
                 case BinaryOpKind::Add:
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::failure("cannot add unset (null) parameter");
+                    }
                     return checkedNumber(lr.value.asNumber() + rr.value.asNumber());
                 case BinaryOpKind::Sub:
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::failure("cannot subtract unset (null) parameter");
+                    }
                     return checkedNumber(lr.value.asNumber() - rr.value.asNumber());
                 case BinaryOpKind::Mul:
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::failure("cannot multiply unset (null) parameter");
+                    }
                     return checkedNumber(lr.value.asNumber() * rr.value.asNumber());
                 case BinaryOpKind::Div: {
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::failure("cannot divide unset (null) parameter");
+                    }
                     double denom = rr.value.asNumber();
                     if (denom == 0.0) {
                         return EvalResult::failure("division by zero");
@@ -706,6 +795,9 @@ EvalResult evalNode(const AstNode& node, const EvalEnv& env) {
                         lr.value.asNumber() / denom, "division produced non-finite result");
                 }
                 case BinaryOpKind::Mod: {
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::failure("cannot compute modulo on unset (null) parameter");
+                    }
                     double denom = rr.value.asNumber();
                     if (denom == 0.0) {
                         return EvalResult::failure("modulo by zero");
@@ -714,6 +806,9 @@ EvalResult evalNode(const AstNode& node, const EvalEnv& env) {
                         std::fmod(lr.value.asNumber(), denom), "modulo produced non-finite result");
                 }
                 case BinaryOpKind::Pow: {
+                    if (lr.value.isUnset() || rr.value.isUnset()) {
+                        return EvalResult::failure("cannot exponentiate unset (null) parameter");
+                    }
                     double res = std::pow(lr.value.asNumber(), rr.value.asNumber());
                     return checkedNumber(res, "exponentiation '^' produced non-finite result");
                 }

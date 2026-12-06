@@ -220,6 +220,8 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/graph/FactoryGraph.cpp
         src/core/graph/GraphDiagnostics.h
         src/core/graph/GraphDiagnostics.cpp
+        src/core/graph/ScopedTotals.h
+        src/core/graph/ScopedTotals.cpp
 
         src/core/graph/FactorySolver.h
         src/core/graph/FactorySolver.cpp

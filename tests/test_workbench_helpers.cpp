@@ -4,6 +4,7 @@
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/FactorySolver.h"
 #include "core/graph/GraphDiagnostics.h"
+#include "core/graph/ScopedTotals.h"
 #include "services/BulkEdit.h"
 #include "services/UndoRedoSystem.h"
 
@@ -434,4 +435,361 @@ TEST(WorkbenchHelpersTest, FactoryGraph_TopologyGenAdvancesOnStructuralMutations
 
     graph.clear();
     EXPECT_GT(graph.getTopologyGen(), g6);
+}
+
+const char* kScopedTotalsManifest = R"JSON({
+  "schema_version": 4,
+  "game": { "id": "gtnh_totals_test", "name": "GTNH Totals Test", "data_version": "1.0" },
+  "units": { "recipe_time": "s", "default_rate": "s" },
+  "resource_kinds": {
+    "item": { "display_unit": "" },
+    "fluid": { "display_unit": "L", "color": "#4EA1FF" }
+  },
+  "attributes": {
+    "recipe": { "cleanroom": { "type": "bool", "default": false } }
+  },
+  "option_sets": {
+    "tiers": {
+      "attrs": { "v": { "type": "number", "default": 32 } },
+      "options": [
+        { "key": "lv", "label": "Low Voltage", "badge_label": "LV", "badge_color": "#DCDCDC", "attrs": { "v": 32 } },
+        { "key": "hv", "label": "High Voltage", "badge_label": "HV", "badge_color": "#FF9800", "attrs": { "v": 512 } }
+      ]
+    }
+  },
+  "parameters": {
+    "voltage_tier": { "type": "enum", "option_set": "tiers", "default": "lv" }
+  },
+  "metrics": {
+    "eut": { "label": "EU/t", "unit": "EU/t", "display": ["body", "totals"], "aggregate": "sum", "split_sign": true },
+    "pollution": { "label": "Pollution", "unit": "gibbl/s", "display": ["totals"], "aggregate": "sum" }
+  },
+  "profiles": {
+    "electric": {
+      "params": ["voltage_tier"],
+      "icon_param": "voltage_tier",
+      "metrics": {
+        "eut": { "per_machine": "param.voltage_tier.v" },
+        "pollution": { "per_machine": "10" }
+      }
+    },
+    "steam": {
+      "params": [],
+      "metrics": {
+        "eut": { "per_machine": "-20" },
+        "pollution": { "per_machine": "5" }
+      }
+    }
+  },
+  "resources": [
+    { "id": "iron_ore", "name": "Iron Ore", "kind": "item" },
+    { "id": "iron_ingot", "name": "Iron Ingot", "kind": "item" },
+    { "id": "steel_plate", "name": "Steel Plate", "kind": "item" },
+    { "id": "slag", "name": "Slag", "kind": "item" },
+    { "id": "water", "name": "Water", "kind": "fluid" }
+  ],
+  "machines": [
+    { "id": "macerator", "name": "Macerator", "profile": "electric", "categories": ["macerate"], "speed": 1.0 },
+    { "id": "press", "name": "Plate Press", "profile": "electric", "categories": ["press"], "speed": 1.0 },
+    { "id": "recycler", "name": "Slag Recycler", "profile": "electric", "categories": ["recycle"], "speed": 1.0 },
+    { "id": "boiler", "name": "Steam Boiler", "profile": "steam", "categories": ["steam"], "speed": 1.0 }
+  ],
+  "recipes": [
+    {
+      "id": "smelt_with_slag", "name": "Smelt + Slag", "category": "macerate", "time": 1,
+      "in": [["iron_ore", 10], ["water", 20]],
+      "out": [["iron_ingot", 10], ["slag", 5]],
+      "attrs": { "cleanroom": true }
+    },
+    {
+      "id": "press_steel", "name": "Press Steel", "category": "press", "time": 1,
+      "in": [["iron_ingot", 10]],
+      "out": [["steel_plate", 5]],
+      "attrs": { "cleanroom": false }
+    },
+    {
+      "id": "recycle_slag", "name": "Recycle Slag", "category": "recycle", "time": 1,
+      "in": [["slag", 2]],
+      "out": [["iron_ore", 1]],
+      "attrs": { "cleanroom": false }
+    },
+    {
+      "id": "steam_gen", "name": "Steam Gen", "category": "steam", "time": 1,
+      "in": [["water", 5]],
+      "out": [["iron_ingot", 1]],
+      "attrs": { "cleanroom": false }
+    }
+  ],
+  "totals_sections": [
+    { "kind": "metrics_summary", "title": "Metrics" },
+    { "kind": "resource_balance", "title": "All Balance" },
+    { "kind": "resource_balance", "title": "Fluids Only", "resource_kinds": ["fluid"] },
+    {
+      "kind": "group_breakdown",
+      "title": "Machines (sum_ceil)",
+      "group_by": ["machine.id", "param.voltage_tier"],
+      "count_rounding": "sum_ceil",
+      "row": {
+        "icon": "node_icon",
+        "label": "machine.name",
+        "badge": "param.voltage_tier",
+        "inline_metric": "eut"
+      },
+      "tooltip": { "metrics": "all", "show_nodes": true },
+      "sort": "rounded_desc"
+    },
+    {
+      "kind": "group_breakdown",
+      "title": "Machines (ceil_sum)",
+      "group_by": ["machine.id", "param.voltage_tier"],
+      "count_rounding": "ceil_sum",
+      "row": {
+        "icon": "node_icon",
+        "label": "machine.name",
+        "badge": "param.voltage_tier",
+        "inline_metric": "eut"
+      },
+      "tooltip": { "metrics": "all", "show_nodes": true },
+      "sort": "metric_desc"
+    },
+    {
+      "kind": "node_list",
+      "title": "HV or Cleanroom",
+      "filter": "param.voltage_tier == 'hv' || recipe.cleanroom",
+      "columns": ["machine_count", "eut"]
+    }
+  ],
+  "panels": [
+    {
+      "id": "cleanroom_panel",
+      "title": "Cleanroom Overview",
+      "default_open": true,
+      "sections": [
+        { "kind": "node_list", "title": "Cleanroom Only", "filter": "recipe.cleanroom", "columns": ["machine_count", "eut"] }
+      ]
+    }
+  ]
+})JSON";
+
+TEST(WorkbenchHelpersTest, ScopedTotals_ResourceIOBalance_ProjectSelectionExcessAndMuted) {
+    auto pkg = loadTestPackage(kScopedTotalsManifest);
+    FactoryGraph graph(pkg);
+    FactorySolver solver;
+
+    // Chain: Macerator (smelt_with_slag) -> Press (press_steel, target 5/s -> 1.0 press, 1.0 macerator)
+    // Slag (5/s) -> Recycler (capped at 2/s -> 3/s excess on Macerator's slag output!)
+    const uint64_t nMac = graph.addNode("Mac 1", "smelt_with_slag", "macerator");
+    const uint64_t nPress = graph.addNode("Press 1", "press_steel", "press");
+    const uint64_t nRec = graph.addNode("Recycle 1", "recycle_slag", "recycler");
+    const uint64_t nMuted = graph.addNode("Muted Mac", "smelt_with_slag", "macerator");
+
+    ASSERT_NE(graph.addConnection(graph.getPortBySlot(nMac, "out:0")->id,
+                                  graph.getPortBySlot(nPress, "in:0")->id),
+              static_cast<uint64_t>(-1));
+    ASSERT_NE(graph.addConnection(graph.getPortBySlot(nMac, "out:1")->id,
+                                  graph.getPortBySlot(nRec, "in:0")->id),
+              static_cast<uint64_t>(-1));
+
+    // Target 5 steel_plate/s on Press; Limit 2 slag/s on Recycler -> 3 slag/s excess on Mac
+    ASSERT_TRUE(graph.setPortConstraint(graph.getPortBySlot(nPress, "out:0")->id, 5.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(graph.setPortConstraint(graph.getPortBySlot(nRec, "in:0")->id, 2.0, ConstraintMode::LIMIT));
+
+    // Muted node with a huge target must NOT contribute to Project totals or I/O balance
+    ASSERT_TRUE(graph.setPortConstraint(graph.getPortBySlot(nMuted, "out:0")->id, 999.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(graph.setNodeMuted(nMuted, true));
+
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    auto findResRow = [](const std::vector<ResourceBalanceRow>& rows, std::string_view key)
+        -> const ResourceBalanceRow* {
+        for (const auto& r : rows) {
+            if (r.resource_key == key) return &r;
+        }
+        return nullptr;
+    };
+
+    // 1. Project Scope
+    const ScopedTotalsResult proj = computeScopedTotals(graph, solver, TotalsScope::Project);
+    EXPECT_EQ(proj.scoped_node_count, 3u); // nMuted excluded
+    ASSERT_GE(proj.sections.size(), 3u);
+
+    const ResourceBalanceResult& allBal = proj.sections[1].balance;
+    // Inputs: iron_ore (10/s from nMac) + water (20/s from nMac). Internal iron_ingot & slag consumed are cancelled!
+    ASSERT_NE(findResRow(allBal.inputs, "iron_ore"), nullptr);
+    EXPECT_NEAR(findResRow(allBal.inputs, "iron_ore")->rate_per_s, 10.0, 1e-6);
+    EXPECT_EQ(findResRow(allBal.inputs, "iron_ore")->contributing_node_ids, (std::vector<uint64_t>{nMac}));
+    ASSERT_NE(findResRow(allBal.inputs, "water"), nullptr);
+    EXPECT_NEAR(findResRow(allBal.inputs, "water")->rate_per_s, 20.0, 1e-6);
+    EXPECT_EQ(findResRow(allBal.inputs, "iron_ingot"), nullptr);
+
+    // Outputs: steel_plate (5/s from nPress) + iron_ore (1/s unwired output from nRec)
+    ASSERT_NE(findResRow(allBal.outputs, "steel_plate"), nullptr);
+    EXPECT_NEAR(findResRow(allBal.outputs, "steel_plate")->rate_per_s, 5.0, 1e-6);
+    ASSERT_NE(findResRow(allBal.outputs, "iron_ore"), nullptr);
+    EXPECT_NEAR(findResRow(allBal.outputs, "iron_ore")->rate_per_s, 1.0, 1e-6);
+    EXPECT_EQ(findResRow(allBal.outputs, "iron_ingot"), nullptr);
+
+    // Excess: slag (3/s unconsumed on wired output of nMac)
+    ASSERT_NE(findResRow(allBal.excess, "slag"), nullptr);
+    EXPECT_NEAR(findResRow(allBal.excess, "slag")->rate_per_s, 3.0, 1e-6);
+    EXPECT_EQ(findResRow(allBal.excess, "slag")->contributing_node_ids, (std::vector<uint64_t>{nMac}));
+
+    // Fluids-only resource_balance section filters out items
+    const ResourceBalanceResult& fluidBal = proj.sections[2].balance;
+    ASSERT_EQ(fluidBal.inputs.size(), 1u);
+    EXPECT_EQ(fluidBal.inputs[0].resource_key, "water");
+    EXPECT_TRUE(fluidBal.outputs.empty());
+    EXPECT_TRUE(fluidBal.excess.empty());
+
+    // 2. Selection Scope on just {nPress}: boundary wire iron_ingot (10/s) becomes an Input!
+    const std::vector<uint64_t> selPress = {nPress};
+    const ScopedTotalsResult selRes = computeScopedTotals(graph, solver, TotalsScope::Selection, selPress);
+    EXPECT_EQ(selRes.scoped_node_count, 1u);
+    const ResourceBalanceResult& pressBal = selRes.sections[1].balance;
+    ASSERT_EQ(pressBal.inputs.size(), 1u);
+    EXPECT_EQ(pressBal.inputs[0].resource_key, "iron_ingot");
+    EXPECT_NEAR(pressBal.inputs[0].rate_per_s, 10.0, 1e-6);
+    ASSERT_EQ(pressBal.outputs.size(), 1u);
+    EXPECT_EQ(pressBal.outputs[0].resource_key, "steel_plate");
+    EXPECT_NEAR(pressBal.outputs[0].rate_per_s, 5.0, 1e-6);
+    EXPECT_TRUE(pressBal.excess.empty());
+
+    // 3. Selection Scope on just {nMac}: boundary wires out (10 iron_ingot, 2 slag) are Outputs + 3 slag Excess!
+    const std::vector<uint64_t> selMac = {nMac};
+    const ScopedTotalsResult macRes = computeScopedTotals(graph, solver, TotalsScope::Selection, selMac);
+    const ResourceBalanceResult& macBal = macRes.sections[1].balance;
+    ASSERT_NE(findResRow(macBal.outputs, "iron_ingot"), nullptr);
+    EXPECT_NEAR(findResRow(macBal.outputs, "iron_ingot")->rate_per_s, 10.0, 1e-6);
+    ASSERT_NE(findResRow(macBal.outputs, "slag"), nullptr);
+    EXPECT_NEAR(findResRow(macBal.outputs, "slag")->rate_per_s, 2.0, 1e-6);
+    ASSERT_NE(findResRow(macBal.excess, "slag"), nullptr);
+    EXPECT_NEAR(findResRow(macBal.excess, "slag")->rate_per_s, 3.0, 1e-6);
+}
+
+TEST(WorkbenchHelpersTest, ScopedTotals_GroupBreakdownMultiKeyRoundingMetricsTooltipAndNodeList) {
+    auto pkg = loadTestPackage(kScopedTotalsManifest);
+    FactoryGraph graph(pkg);
+    FactorySolver solver;
+
+    // Two LV Macerators at 0.4 machines each (exact = 0.8 -> sum_ceil = 2, ceil_sum = 1)
+    const uint64_t nLv1 = graph.addNode("LV Mac 1", "smelt_with_slag", "macerator");
+    const uint64_t nLv2 = graph.addNode("LV Mac 2", "smelt_with_slag", "macerator");
+    ASSERT_TRUE(graph.setNodeMachineConstraint(nLv1, 0.4, ConstraintMode::TARGET));
+    ASSERT_TRUE(graph.setNodeMachineConstraint(nLv2, 0.4, ConstraintMode::TARGET));
+
+    // One HV Macerator at 1.0000001 machines -> LP epsilon guard rounds to 1 (not 2!)
+    const uint64_t nHv = graph.addNode("HV Mac", "smelt_with_slag", "macerator");
+    ASSERT_TRUE(graph.setNodeParam(nHv, "voltage_tier", gamedata::ParamValue::string("hv")));
+    ASSERT_TRUE(graph.setNodeMachineConstraint(nHv, 1.0000001, ConstraintMode::TARGET));
+
+    // One Steam Boiler (profile WITHOUT voltage_tier) at 2.0 machines -> -40 EU/t (tests split_sign + missing param)
+    const uint64_t nBoiler = graph.addNode("Boiler 1", "steam_gen", "boiler");
+    ASSERT_TRUE(graph.setNodeMachineConstraint(nBoiler, 2.0, ConstraintMode::TARGET));
+
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    const ScopedTotalsResult res = computeScopedTotals(graph, solver, TotalsScope::Project);
+    ASSERT_EQ(res.sections.size(), 6u);
+
+    // 1. Metrics Summary (split_sign EU/t: LV 0.8*32=25.6 + HV 1.0*512=512.0 = +537.6, Boiler = -40.0, Net = 497.6)
+    const auto& metricTotals = res.sections[0].metrics;
+    ASSERT_EQ(metricTotals.size(), 2u);
+    EXPECT_EQ(metricTotals[0].metric_id, "eut");
+    EXPECT_NEAR(metricTotals[0].positive_sum, 0.8 * 32.0 + 1.0000001 * 512.0, 1e-3);
+    EXPECT_NEAR(metricTotals[0].negative_sum, -40.0, 1e-3);
+    EXPECT_NEAR(metricTotals[0].net_sum, 0.8 * 32.0 + 1.0000001 * 512.0 - 40.0, 1e-3);
+
+    // 2. Group Breakdown with sum_ceil (section 3)
+    const auto& sumCeilGroups = res.sections[3].groups;
+    ASSERT_EQ(sumCeilGroups.size(), 3u); // Macerator LV, Macerator HV, Steam Boiler (empty tier)
+
+    auto findGroup = [](const std::vector<GroupBreakdownRow>& rows,
+                        std::string_view machKey,
+                        std::string_view badge) -> const GroupBreakdownRow* {
+        for (const auto& r : rows) {
+            if (r.machine_key == machKey && r.badge_text == badge) return &r;
+        }
+        return nullptr;
+    };
+
+    const GroupBreakdownRow* lvRow = findGroup(sumCeilGroups, "macerator", "LV");
+    const GroupBreakdownRow* hvRow = findGroup(sumCeilGroups, "macerator", "HV");
+    const GroupBreakdownRow* boilerRow = findGroup(sumCeilGroups, "boiler", "");
+    ASSERT_NE(lvRow, nullptr);
+    ASSERT_NE(hvRow, nullptr);
+    ASSERT_NE(boilerRow, nullptr);
+
+    // Dynamic icon_param + badge_color resolved on HV/LV buckets
+    EXPECT_EQ(lvRow->variant_icon_id, "macerator_lv");
+    EXPECT_EQ(lvRow->badge_color, "#DCDCDC");
+    EXPECT_NEAR(lvRow->exact_machines, 0.8, 1e-6);
+    EXPECT_DOUBLE_EQ(lvRow->rounded_machines, 2.0); // sum_ceil: ceil(0.4) + ceil(0.4) = 2
+    EXPECT_EQ(lvRow->node_ids, (std::vector<uint64_t>{nLv1, nLv2}));
+
+    EXPECT_EQ(hvRow->variant_icon_id, "macerator_hv");
+    EXPECT_EQ(hvRow->badge_color, "#FF9800");
+    EXPECT_NEAR(hvRow->exact_machines, 1.0000001, 1e-6);
+    EXPECT_DOUBLE_EQ(hvRow->rounded_machines, 1.0); // LP epsilon guard: 1.0000001 - 1e-6 < 1.0 -> ceil = 1
+    ASSERT_TRUE(hvRow->has_inline_metric);
+    EXPECT_NEAR(hvRow->inline_metric.net_sum, 1.0000001 * 512.0, 1e-3);
+
+    // Steam boiler has no voltage_tier -> empty badge, no error
+    EXPECT_EQ(boilerRow->variant_icon_id, "");
+    EXPECT_DOUBLE_EQ(boilerRow->rounded_machines, 2.0);
+
+    // 3. Group Breakdown with ceil_sum + metric_desc sort (section 4)
+    const auto& ceilSumGroups = res.sections[4].groups;
+    ASSERT_EQ(ceilSumGroups.size(), 3u);
+    // Sorted by inline_metric (eut) desc -> HV (~512) > LV (~25.6) > Boiler (-40)
+    EXPECT_EQ(ceilSumGroups[0].badge_text, "HV");
+    EXPECT_EQ(ceilSumGroups[1].badge_text, "LV");
+    EXPECT_DOUBLE_EQ(ceilSumGroups[1].rounded_machines, 1.0); // ceil_sum: ceil(0.8) = 1!
+    EXPECT_EQ(ceilSumGroups[2].machine_key, "boiler");
+
+    // 4. Group Hover Tooltip aggregates all group metrics via aggregateMetricTotals() + params + nodes
+    const GroupBreakdownTooltipData lvTip = computeGroupBreakdownTooltip(
+        graph, solver, pkg.totals_sections[3], *lvRow);
+    EXPECT_EQ(lvTip.total_node_count, 2u);
+    EXPECT_EQ(lvTip.overflow_node_count, 0u);
+    ASSERT_EQ(lvTip.metrics.size(), 2u);
+    EXPECT_EQ(lvTip.metrics[0].metric_id, "eut");
+    EXPECT_NEAR(lvTip.metrics[0].net_sum, 0.8 * 32.0, 1e-4);
+    EXPECT_EQ(lvTip.metrics[1].metric_id, "pollution");
+    EXPECT_NEAR(lvTip.metrics[1].value, 0.8 * 10.0, 1e-4);
+    ASSERT_EQ(lvTip.params.size(), 1u);
+    EXPECT_EQ(lvTip.params[0].param_id, "voltage_tier");
+    EXPECT_EQ(lvTip.params[0].value, "Low Voltage");
+    EXPECT_EQ(lvTip.top_nodes.size(), 2u);
+
+    // Verify top-10 overflow truncation when > 10 nodes share a bucket
+    for (int i = 0; i < 10; ++i) {
+        uint64_t extra = graph.addNode("Extra LV " + std::to_string(i), "smelt_with_slag", "macerator");
+        ASSERT_TRUE(graph.setNodeMachineConstraint(extra, 0.1, ConstraintMode::TARGET));
+    }
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+    const ScopedTotalsResult bigRes = computeScopedTotals(graph, solver, TotalsScope::Project);
+    const GroupBreakdownRow* bigLvRow = findGroup(bigRes.sections[3].groups, "macerator", "LV");
+    ASSERT_NE(bigLvRow, nullptr);
+    const GroupBreakdownTooltipData bigTip = computeGroupBreakdownTooltip(
+        graph, solver, pkg.totals_sections[3], *bigLvRow, /*maxListedNodes=*/10);
+    EXPECT_EQ(bigTip.total_node_count, 12u);
+    EXPECT_EQ(bigTip.top_nodes.size(), 10u);
+    EXPECT_EQ(bigTip.overflow_node_count, 2u);
+
+    // 5. Node List with cross-profile PanelNodeFilter (`param.voltage_tier == 'hv' || recipe.cleanroom`)
+    const auto& nodeListRows = res.sections[5].nodes;
+    ASSERT_EQ(nodeListRows.size(), 3u); // nHv + nLv1 + nLv2 (cleanroom==true); nBoiler excluded cleanly
+    for (const auto& nr : nodeListRows) {
+        EXPECT_NE(nr.node_id, nBoiler);
+        ASSERT_EQ(nr.cells.size(), 2u);
+        EXPECT_EQ(nr.cells[0].column_id, "machine_count");
+        EXPECT_EQ(nr.cells[1].column_id, "eut");
+        EXPECT_TRUE(nr.cells[1].has_value);
+    }
+
+    // 6. Stable pack custom panel key and ImGui window ID formatting
+    ASSERT_EQ(pkg.panels.size(), 1u);
+    EXPECT_EQ(formatPackPanelKey(pkg.game.id, pkg.panels[0].id), "gtnh_totals_test:cleanroom_panel");
+    EXPECT_EQ(formatPackPanelWindowName(pkg.game.id, pkg.panels[0]),
+              "Cleanroom Overview###pack_panel:gtnh_totals_test:cleanroom_panel");
 }

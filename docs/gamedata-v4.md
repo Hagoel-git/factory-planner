@@ -39,7 +39,7 @@ Factory Planner discovers packages at `<game_data_dir>/<game>/<package>/game.jso
     options/<set>/<key>.png
 ```
 
-- **Sharding (`"include"`):** Each entry in `"include"` is a relative file or directory path inside the package root (`V-INC-3` rejects paths escaping the package). Directories contribute every `*.json` recursively in deterministic byte-sorted relative path order (`game.json` is skipped; duplicate canonical paths are deduplicated). Shards may contain any manifest top-level key **except** `schema_version`, `game`, `units`, `include`, and `icon_root`. Maps merge by key (`/attributes` merges at `/attributes/<entity_kind>/<attr>`); `recipe_picker` merges `filters`, `row_meta`, and `sorts` across files (at most one `tabs` block); duplicate keys or entity IDs across files or inside a single JSON object are errors (`V-ID-2`).
+- **Sharding (`"include"`):** Each entry in `"include"` is a relative file or directory path inside the package root (`V-INC-3` rejects paths escaping the package). Directories contribute every `*.json` recursively in deterministic byte-sorted relative path order (`game.json` is skipped; duplicate canonical paths are deduplicated). Shards may contain any manifest top-level key **except** `schema_version`, `game`, `units`, `include`, and `icon_root`. Maps merge by key (`/attributes` merges at `/attributes/<entity_kind>/<attr>`); `recipe_picker` merges `filters`, `row_meta`, and `sorts` across files (at most one `tabs` block); `totals_sections` and `panels` append across files (panel `id`s must remain globally unique); duplicate keys or entity IDs across files or inside a single JSON object are errors (`V-ID-2` / `V-UI-5`).
 - **Icons & lookup order:** Icons must be **square PNGs of at most 64×64** (`V-ICON-1`, checked by `gamedata_tool`). Lookup order is:
   1. `<package_root>/icons.pak`
   2. `<icon_root>/icons.pak` (when `"icon_root"` points elsewhere inside `<game>/`, e.g. `"../icons"`)
@@ -72,6 +72,8 @@ Factory Planner discovers packages at `<game_data_dir>/<game>/<package>/game.jso
 | `metrics` | no | object | Post-solve metric registry (§2.5). |
 | `profiles` | no | object | Reusable formula sets attached to machines (§2.6). |
 | `recipe_picker` | no | object | Optional declarative recipe picker tabs, filters, row metadata, and custom sorts (§2.9). |
+| `totals_sections` | no | array | Optional declarative sections rendered inside the built-in **Totals & Balance** panel (§2.9). |
+| `panels` | no | array | Optional standalone dockable custom side panels registered in the `View` menu (§2.9). |
 | `resources`, `machines`, `recipes` | no | arrays | Entity lists (§2.7). |
 | `waive_warnings` | no | array | Scoped warning waivers; recommended in a separate `waivers.json` shard (§4.1). |
 | `include` | no | string[] | Shard files or directories (§1.2). |
@@ -235,7 +237,7 @@ For every node, `NodeEvaluator` runs before solving:
 
 Because every pre-solve formula depends only on fixed parameters, globals, and attributes (never solved flows), `craft_time` and port amounts are constants inside the LP, keeping `FactorySolver` strictly linear.
 
-### 2.9 UI extensions (`icon_param`, `icon_badge`, `node_view`, `recipe_picker`)
+### 2.9 UI extensions (`icon_param`, `icon_badge`, `node_view`, `recipe_picker`, `totals_sections`, `panels`)
 
 All UI extensions are optional declarative JSON; omitting any block falls back cleanly to built-in defaults.
 
@@ -290,6 +292,51 @@ All UI extensions are optional declarative JSON; omitting any block falls back c
   - `row_meta[]`: compact row badges (`expr` returning `number`/`bool`/`string`, optional `label`, `format`, `visible_if`), evaluated lazily only for visible rows.
   - `sorts[]`: custom numeric sort keys (`id`, optional `label`, numeric `expr`).
   - All `recipe_picker` expressions run in the **recipe picker** context (`game.*`, `global.*`, `recipe.*`, plus `option` of type `option<S>` inside `enum` filters; `machine.*`, `param.*`, `port.*`, `node.*`, `let`, and `craft_time` are rejected by `V-UI-4`).
+- **Flexible Totals sections & standalone custom panels (`totals_sections`, `panels`):** Optional top-level arrays in `game.json` or shards (`V-UI-5`). Omitting `totals_sections` uses the built-in 3-section default (`metrics_summary`, `resource_balance`, `group_breakdown` by `machine.id`). Every section automatically respects the active Totals scope (`Project` | `Current Subgraph` | `Selection`):
+  ```json
+  "totals_sections": [
+    { "kind": "metrics_summary", "title": "Power & Energy", "metrics": ["eut", "pollution"] },
+    { "kind": "resource_balance", "title": "Fluids Balance", "resource_kinds": ["fluid"],
+      "show_inputs": true, "show_outputs": true, "show_excess": true },
+    {
+      "kind": "group_breakdown",
+      "title": "Machines",
+      "group_by": ["machine.id", "param.voltage_tier"],
+      "filter": "true",
+      "count_rounding": "sum_ceil",
+      "row": {
+        "icon": "node_icon",
+        "label": "machine.name",
+        "badge": "param.voltage_tier",
+        "show_exact": true,
+        "show_rounded": true,
+        "inline_metric": "eut"
+      },
+      "tooltip": { "metrics": "all", "show_nodes": true },
+      "sort": "rounded_desc"
+    }
+  ],
+  "panels": [
+    {
+      "id": "cleanroom_overview",
+      "title": "Cleanroom & Progression",
+      "default_open": false,
+      "sections": [
+        { "kind": "globals_group", "title": "Progression Filters", "globals": ["max_tier_filter"] },
+        { "kind": "node_list", "title": "Cleanroom Machines", "filter": "recipe.cleanroom",
+          "columns": ["machine_count", "eut"] }
+      ]
+    }
+  ]
+  ```
+  - **Five section block kinds** (all accept optional `title`, `default_open` default `true`, and `notes`):
+    1. `metrics_summary`: optional `metrics[]` (valid aggregatable metric IDs; omitted = all `display: totals` metrics).
+    2. `group_breakdown`: `group_by[]` (non-empty array of `machine.id`, `machine.speed`, `machine.<attr>`, `recipe.category`, `recipe.id`, `recipe.<attr>`, or non-port-bound `param.<id>`; default `["machine.id"]`; missing params on non-matching profiles bucket cleanly as empty), optional bool `filter` (**panel node filter** context), `count_rounding` (`"sum_ceil"` default = `sum(ceil(max(0, node.machines - 1e-6)))`, or `"ceil_sum"` = `ceil(max(0, sum(node.machines) - 1e-6))`), `row` (`icon`: `"node_icon"` / `"machine"` / `"none"` / `"param.<id>"`; `label` / `badge` selectors including `machine.name` / `recipe.name`; `show_exact`; `show_rounded`; optional `inline_metric`), `tooltip` (`metrics`: `"all"` / `"none"` / metric ID array; `show_nodes`), and `sort` (`"rounded_desc"`, `"rounded_asc"`, `"exact_desc"`, `"exact_asc"`, `"label_asc"`, `"label_desc"`, `"metric_desc"`, `"metric_asc"`).
+    3. `resource_balance`: optional `resource_kinds[]` (empty/omitted = all kinds), `show_inputs`, `show_outputs`, `show_excess` (all default `true`).
+    4. `globals_group`: optional `globals[]` (valid global IDs; omitted = all visible project globals).
+    5. `node_list`: optional bool `filter` (**panel node filter** context), `columns[]` (`"machine_count"` or metric IDs; default `["machine_count"]`).
+  - **Standalone `panels[]`:** `{ "id": "<slug>", "title"?, "default_open"?: false, "sections": [ ... ], "notes"? }`. Registered in `View` menu with stable dockable window IDs `"<Title>###pack_panel:<game_id>:<panel_id>"`.
+  - **Panel node filter expressions:** Run in the **panel node filter** context (`game.*`, `global.*`, `machine.*`, `recipe.*`, `node.machines`, `node.crafts`, and **cross-profile safe `param.*`** — any non-port-bound declared parameter may be referenced; when evaluated against a node whose profile omits `param.x`, `param.x` evaluates safely as unset/`null` so `is_set(param.x)` returns `false` and `param.x == 'hv'` / `param.x > 100` return `false` without runtime `ERROR`). `port.*`, `let`, `option`, and `craft_time` are rejected by `V-UI-5`.
 
 ---
 
@@ -335,6 +382,7 @@ When an `allow_none` parameter/global is `null`: `param.x == 'k'` is `false` and
 | **static** | `parameters.*` (`min`, `max`, `count`, `visible_if`, `allowed_if`) | `game.*`, `global.*`, `machine.*`, `recipe.*`, earlier `param.*` in profile, `option` (`allowed_if`), `port.*` excl. `port.resource` (port-bound `resource_choice` only) |
 | **pre-solve** | `let`, `requires`, `craft_time`, port/extra-port formulas, metric `enabled`/`per_machine`/`per_craft` | static + all profile `param.*` + `let` names + `craft_time` (after step 4) + `port.*` (recipe port formulas only; `port.resource` only in `enabled`/`amount_expr`) |
 | **post-solve** | metric `value`, `node_view` (`expr`, `visible_if`) | pre-solve (without `port.*`) + `node.machines`, `node.crafts` |
+| **panel node filter** | `totals_sections` / `panels[]` (`group_breakdown.filter`, `node_list.filter`) | `game.*`, `global.*`, `machine.*`, `recipe.*`, `node.machines`, `node.crafts`, cross-profile safe `param.*` (all declared non-port-bound params; absent params evaluate safely as unset/`null`; `is_set(param.x)` accepts all parameter types) |
 
 ### 3.4 Built-in fields
 
@@ -424,6 +472,7 @@ Cascade order: broken shards → resource kinds/attributes → resources → opt
 | `V-UI-2` | E | Invalid `#RRGGBB` hex color on `option.badge_color` or `resource_kinds.<kind>.color` | Use a 6-digit hex color string starting with `#` (e.g. `"#3FB950"`). |
 | `V-UI-3` | E | Invalid `node_view` reference (unknown/unlisted param, unknown metric, bad entry kind/fields, or bad expression type) | Fix `param`/`metric` ids, specify valid `header_badges`/`rows` kinds, and return `number`/`bool`/`string` for display `expr` (`bool` for `visible_if`). |
 | `V-UI-4` | E | Invalid `recipe_picker` filter/tab/sort/meta reference, duplicate id, or non-recipe-context / wrong-type expression | Fix `tabs`/`filters`/`row_meta`/`sorts` fields, use valid `option_set`/`icon_machine` ids, and reference only `game.*`, `global.*`, `recipe.*` (plus `option` in `enum` filters). |
+| `V-UI-5` | E | Invalid `totals_sections` / `panels` block kind, duplicate panel `id`, unknown `group_by` / row selector, invalid `count_rounding` / `sort`, unknown metric / resource kind / global id, or invalid panel filter expression | Fix section `kind`, use unique panel slug `id`s, valid selectors (`machine.id`, `recipe.category`, `param.<id>`, `machine.<attr>`, `recipe.<attr>`), `sum_ceil`/`ceil_sum`, declared metric/global/resource-kind IDs, and bool `PanelNodeFilter` expressions. |
 | `V-ICON-1` | E | Icon not a valid PNG, not square, or > 64×64 (`gamedata_tool` only) | Convert/pad transparently and downscale to square PNG ≤ 64×64; re-run `check-icons --from`. |
 | `V-W-1` | W | Referenced icon missing (not emitted in "no icons" mode) | Add the missing `<kind>/<id>.png`, waive intentionally icon-less keys in `waivers.json` (§4.1), or omit icons entirely ("no icons" mode). |
 | `V-W-2` | W | Unused resource, machine, parameter, option set, table, or metric | Prune unreferenced entities in the converter so `--werror` passes cleanly (or waive in `waivers.json` if intentionally kept). |

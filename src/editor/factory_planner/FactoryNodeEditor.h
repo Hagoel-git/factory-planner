@@ -7,10 +7,12 @@
 #include "core/graph/FactorySolver.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/GraphDiagnostics.h"
+#include "core/graph/ScopedTotals.h"
 #include "editor/widgets/MathInput.h"
 #include "services/BulkEdit.h"
 #include <GLFW/glfw3.h>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -107,9 +109,20 @@ public:
     // Dockable workbench panel renderers (owned by Application shell, following m_activeEditor)
     void drawInspectorPanel();
     void drawTotalsPanel();
+    void drawCustomPanel(size_t panelIndex);
     void drawGlobalsPanel();
     void drawProblemsPanel(bool* requestFocusGlobalsOut = nullptr);
     void drawGraphExplorerPanel(bool focusSearch = false);
+
+    TotalsScope getTotalsScope() const { return m_totalsScope; }
+    void setTotalsScope(TotalsScope scope);
+    const ScopedTotalsResult& getCachedTotals() const;
+    const ScopedTotalsResult& getCachedCustomPanel(size_t panelIndex) const;
+    size_t getTotalsRecomputeCount() const { return m_totalsCache.recomputeCount; }
+    size_t getCustomPanelRecomputeCount(size_t panelIndex) const;
+    size_t getGroupTooltipRecomputeCount() const { return m_groupTooltipRecomputeCount; }
+    bool hasAnyGlobalsSectionInTotals() const;
+    bool customPanelHasGlobalsSection(size_t panelIndex) const;
 
     bool hasActiveAnimations() const {
         double now = glfwGetTime();
@@ -343,12 +356,54 @@ private:
     mutable uint64_t m_sharedCacheSelectionGen = 0;
     mutable SharedInspectorData m_cachedSharedInspector;
 
+    // Scoped Totals & Custom Panels generation-cached state (REV-3, ADD-3 §5, §7.1)
+    TotalsScope m_totalsScope = TotalsScope::Project;
+    std::vector<gamedata::PanelSectionDef> m_resolvedTotalsSectionDefs;
+
+    struct CachedScopedPanel {
+        uint64_t topologyGen = 0;
+        uint64_t solveGen = 0;
+        uint64_t globalsRevision = 0;
+        uint64_t selectionGen = 0;
+        TotalsScope scope = TotalsScope::Project;
+        bool valid = false;
+        ScopedTotalsResult data;
+        size_t recomputeCount = 0;
+    };
+    mutable CachedScopedPanel m_totalsCache;
+    mutable std::vector<CachedScopedPanel> m_customPanelCaches;
+
+    struct CachedGroupTooltip {
+        uint64_t topologyGen = 0;
+        uint64_t solveGen = 0;
+        uint64_t globalsRevision = 0;
+        uint64_t selectionGen = 0;
+        TotalsScope scope = TotalsScope::Project;
+        int panelSlot = -1; // -1 = Totals & Balance, >= 0 = pack custom panel index
+        size_t sectionIndex = 0;
+        std::string bucketKey;
+        bool valid = false;
+        GroupBreakdownTooltipData data;
+    };
+    mutable CachedGroupTooltip m_groupTooltipCache;
+    mutable size_t m_groupTooltipRecomputeCount = 0;
+
     void runSolve(bool updateDebugTiming = true);
     void syncSelectionCache();
     void pruneDeletedSelectionIds();
     void ensureProblemsCacheFresh() const;
     void ensureExplorerCacheFresh() const;
     void ensureSharedInspectorCacheFresh() const;
+    void ensureScopedPanelCacheFresh(
+        CachedScopedPanel& cache,
+        std::span<const gamedata::PanelSectionDef> sectionDefs) const;
+    void ensureTotalsCacheFresh() const;
+    void ensureCustomPanelCacheFresh(size_t panelIndex) const;
+    const GroupBreakdownTooltipData& getOrComputeGroupTooltip(
+        int panelSlot,
+        size_t sectionIndex,
+        const gamedata::PanelSectionDef& secDef,
+        const GroupBreakdownRow& row) const;
 
     bool hasPendingParamEdit() const;
     bool hasPendingPinConstraintEdit() const;
@@ -378,8 +433,33 @@ private:
                                    float itemWidth, std::string* hoveredTooltipOut);
     void drawDeferredBodyParamPopup();
     void drawMachineSelectorRow(const Node& node, float comboWidth, const char* starButtonId);
+    void drawTotalsScopeBar(const char* idPrefix);
+    void drawScopedPanelSections(
+        int panelSlot,
+        const std::vector<gamedata::PanelSectionDef>& sectionDefs,
+        const ScopedTotalsResult& evaluated);
+    void drawMetricsSummaryBlock(
+        const std::vector<gamedata::MetricTotal>& metrics,
+        const char* tableId);
+    void drawResourceBalanceBlock(
+        const gamedata::PanelSectionDef& secDef,
+        const ResourceBalanceResult& balance,
+        int panelSlot,
+        size_t sectionIdx);
+    void drawGroupBreakdownBlock(
+        const gamedata::PanelSectionDef& secDef,
+        const std::vector<GroupBreakdownRow>& groups,
+        int panelSlot,
+        size_t sectionIdx);
+    void drawNodeListBlock(
+        const gamedata::PanelSectionDef& secDef,
+        const std::vector<NodeListRow>& rows,
+        int panelSlot,
+        size_t sectionIdx);
     void drawGraphTotalsSection();
-    void drawProjectGlobalsSection();
+    void drawProjectGlobalsSection(
+        const std::vector<std::string>* filterGlobalIds = nullptr,
+        bool showResetButton = true);
     void drawNodePropertiesSection(uint64_t nodeId);
     void drawMultiNodeInspectorSection();
     std::string buildNodeTooltipText(const Node& node, const gamedata::NodeEval* nodeEval,

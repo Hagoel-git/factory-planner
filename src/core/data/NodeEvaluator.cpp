@@ -2675,4 +2675,52 @@ std::vector<EvaluatedRecipeRowMeta> evaluateRecipePickerRowMeta(
     return out;
 }
 
+bool evaluatePanelNodeFilter(
+    const GamePackage& pkg,
+    const BoolOrExpr& filter,
+    std::string_view machineId,
+    std::string_view recipeId,
+    const NodeEval* nodeEval,
+    double solvedMachines,
+    double solvedCraftsPerSec,
+    const ResolvedGlobals& globals) {
+    if (!filter.is_present) {
+        return true;
+    }
+    if (filter.is_literal) {
+        return filter.literal_value;
+    }
+    if (!filter.compiled_expr.isValid()) {
+        return false;
+    }
+
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+    for (const std::string& gid : filter.compiled_expr.referenced_globals) {
+        auto stIt = activeGlobals.status_by_global.find(gid);
+        if (stIt != activeGlobals.status_by_global.end() &&
+            (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+            return false;
+        }
+    }
+
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.cross_profile_safe_params = true;
+    env.globals = activeGlobals.eval_values;
+    if (const Machine* machine = pkg.findMachine(machineId)) {
+        populateMachineEnv(*machine, env);
+    }
+    if (const Recipe* recipe = pkg.findRecipe(recipeId)) {
+        populateRecipeEnv(*recipe, env);
+    }
+    if (nodeEval != nullptr) {
+        env.params = nodeEval->resolved_param_eval_values;
+    }
+    env.node.machines = expr::normalizeZero(solvedMachines);
+    env.node.crafts = expr::normalizeZero(solvedCraftsPerSec);
+
+    expr::EvalResult res = expr::evaluate(filter.compiled_expr, env);
+    return res.ok && res.value.isBool() && res.value.asBool();
+}
+
 } // namespace gamedata

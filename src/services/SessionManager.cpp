@@ -80,6 +80,14 @@ void SessionManager::loadSession() {
                 m_state.showProblems = panels["problems"].get<bool>();
             }
         }
+        if (j.contains("packPanels") && j["packPanels"].is_object()) {
+            m_state.packPanels.clear();
+            for (auto it = j["packPanels"].begin(); it != j["packPanels"].end(); ++it) {
+                if (it.value().is_boolean()) {
+                    m_state.packPanels[it.key()] = it.value().get<bool>();
+                }
+            }
+        }
     } catch (const std::exception &e) {
         LOG(ERROR) << "Failed to parse session file: " << e.what();
     }
@@ -108,6 +116,13 @@ void SessionManager::saveSession() const {
             {"explorer", m_state.showExplorer},
             {"problems", m_state.showProblems}
         };
+        if (!m_state.packPanels.empty()) {
+            nlohmann::json pp = nlohmann::json::object();
+            for (const auto& [k, v] : m_state.packPanels) {
+                pp[k] = v;
+            }
+            j["packPanels"] = std::move(pp);
+        }
         {
             std::ofstream ofs(tmp);
             if (!ofs) {

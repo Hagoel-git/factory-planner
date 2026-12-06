@@ -5578,6 +5578,216 @@ TEST_F(ApplicationLifecycleTest, WorkbenchShell_ThemePaletteDefaultFontAndHiDPIS
     EXPECT_NEAR(ImGui::GetStyle().ItemSpacing.x, spacing15x.x, 1e-3f);
 }
 
+TEST_F(ApplicationLifecycleTest, WorkbenchShell_ScopedTotalsCachingScopeSwitchingAndPackPanels) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "pack_panel_ui_test", "name": "Pack Panel UI Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "v": { "type": "number", "default": 32 } },
+          "options": [
+            { "key": "lv", "label": "LV", "badge_color": "#DCDCDC", "attrs": { "v": 32 } },
+            { "key": "hv", "label": "HV", "badge_color": "#FF9800", "attrs": { "v": 512 } }
+          ]
+        }
+      },
+      "globals": {
+        "allow_hv": { "type": "bool", "default": true, "label": "Allow HV" }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "option_set": "tiers", "default": "lv" }
+      },
+      "metrics": {
+        "eut": { "label": "EU/t", "unit": "EU/t", "display": ["totals"], "aggregate": "sum" }
+      },
+      "profiles": {
+        "elec": {
+          "params": ["tier"],
+          "icon_param": "tier",
+          "metrics": { "eut": { "per_machine": "param.tier.v" } }
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "plate", "name": "Plate" }
+      ],
+      "machines": [
+        { "id": "m1", "name": "Macerator", "profile": "elec", "categories": ["c"] }
+      ],
+      "recipes": [
+        { "id": "r1", "name": "Process Ore", "category": "c", "time": 1, "in": [["ore", 2]], "out": [["plate", 1]] }
+      ],
+      "totals_sections": [
+        { "kind": "metrics_summary", "title": "Power" },
+        { "kind": "resource_balance", "title": "Balance" },
+        {
+          "kind": "group_breakdown",
+          "title": "Machines by Tier",
+          "group_by": ["machine.id", "param.tier"],
+          "count_rounding": "sum_ceil",
+          "row": { "icon": "node_icon", "label": "machine.name", "badge": "param.tier", "inline_metric": "eut" }
+        }
+      ],
+      "panels": [
+        {
+          "id": "hv_tracker",
+          "title": "HV Tracker",
+          "default_open": true,
+          "sections": [
+            { "kind": "globals_group", "title": "Global Toggles", "globals": ["allow_hv"] },
+            { "kind": "node_list", "title": "HV Nodes", "filter": "param.tier == 'hv'", "columns": ["machine_count", "eut"] }
+          ]
+        },
+        {
+          "id": "hidden_panel",
+          "title": "Hidden By Default",
+          "default_open": false,
+          "sections": [
+            { "kind": "metrics_summary", "title": "All Metrics" }
+          ]
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    Application app;
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "pack_panels.fpp", "PackPanelsProj");
+    FactoryNodeEditor* editor = ed.get();
+    addEditorDirectly(app, std::move(ed));
+
+    executeEditorCommand(*editor, std::make_unique<AddNodeCommand>(
+        "LV Node", "r1", static_cast<uint64_t>(-1), Vec2{100.0f, 100.0f}));
+    executeEditorCommand(*editor, std::make_unique<AddNodeCommand>(
+        "HV Node", "r1", static_cast<uint64_t>(-1), Vec2{400.0f, 100.0f}));
+    const uint64_t nLv = editor->getGraph()->getNodes()[0].id;
+    const uint64_t nHv = editor->getGraph()->getNodes()[1].id;
+    executeEditorCommand(*editor, std::make_unique<ChangeNodeParamCommand>(
+        nHv, "tier", std::optional<gamedata::ParamValue>{std::nullopt},
+        gamedata::ParamValue::string("hv")));
+    executeEditorCommand(*editor, std::make_unique<SetNodeMachineConstraintCommand>(nLv, "", "2"));
+    executeEditorCommand(*editor, std::make_unique<SetNodeMachineConstraintCommand>(nHv, "", "1"));
+
+    app.setTotalsOpen(true);
+
+    // Render 5 idle frames: Totals computes only once (§7.1, §7.3)!
+    // Pack panel 0 (hv_tracker) starts docked behind Totals & Balance, so it isn't even
+    // evaluated until its tab becomes visible.
+    for (int f = 0; f < 5; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    EXPECT_EQ(editor->getTotalsRecomputeCount(), 1u);
+    EXPECT_EQ(editor->getCustomPanelRecomputeCount(1), 0u); // default_open == false -> not rendered/computed
+
+    // Verify stable namespaced ImGui window ID for open pack custom panel (Task 6.7)
+    ImGuiWindow* hvWin = findEditorWindowContaining("###pack_panel:pack_panel_ui_test:hv_tracker");
+    ASSERT_NE(hvWin, nullptr);
+    EXPECT_TRUE(hvWin->Active);
+    EXPECT_EQ(findEditorWindowContaining("###pack_panel:pack_panel_ui_test:hidden_panel"), nullptr);
+
+    // Focus pack panel 0 (mirrors clicking its tab or View menu) -> computes ONCE across 3 idle frames
+    app.setPackPanelOpen(pkg.game.id, "hv_tracker", true);
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    EXPECT_EQ(editor->getCustomPanelRecomputeCount(0), 1u);
+
+    // Toggle second panel open via Application API (mirrors View menu toggle -> focuses tab and renders!)
+    app.setPackPanelOpen(pkg.game.id, "hidden_panel", true);
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    ImGuiWindow* hiddenWin = findEditorWindowContaining("###pack_panel:pack_panel_ui_test:hidden_panel");
+    ASSERT_NE(hiddenWin, nullptr);
+    EXPECT_EQ(editor->getCustomPanelRecomputeCount(1), 1u);
+
+    // Re-focus Totals & Balance so its tab is actively drawn during scope-switching checks
+    ImGui::SetWindowFocus("Totals & Balance###panel_totals");
+    ImGui::NewFrame();
+    app.draw();
+    ImGui::Render();
+    EXPECT_EQ(editor->getTotalsRecomputeCount(), 1u);
+
+    // While in Project scope, changing selection must NOT cause redundant Project-scope recomputes!
+    editor->selectNodes({nHv}, /*append=*/false);
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    EXPECT_EQ(editor->getTotalsRecomputeCount(), 1u);
+    EXPECT_EQ(editor->getCachedTotals().scoped_node_count, 2u);
+
+    // Switching scope to Selection recomputes ONCE and slices metrics/I/O/breakdown to {nHv} only
+    editor->setTotalsScope(TotalsScope::Selection);
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    EXPECT_EQ(editor->getTotalsRecomputeCount(), 2u);
+    const ScopedTotalsResult& selTotals = editor->getCachedTotals();
+    EXPECT_EQ(selTotals.scoped_node_count, 1u);
+    ASSERT_EQ(selTotals.sections[0].metrics.size(), 1u);
+    EXPECT_NEAR(selTotals.sections[0].metrics[0].value, 512.0, 1e-4);
+    ASSERT_EQ(selTotals.sections[2].groups.size(), 1u);
+    EXPECT_EQ(selTotals.sections[2].groups[0].badge_text, "HV");
+
+    // Changing selection while in Selection scope recomputes ONCE -> {nLv} only (2 * 32 = 64 EU/t)
+    editor->selectNodes({nLv}, /*append=*/false);
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    }
+    EXPECT_EQ(editor->getTotalsRecomputeCount(), 3u);
+    EXPECT_NEAR(editor->getCachedTotals().sections[0].metrics[0].value, 64.0, 1e-4);
+
+    // Custom panel 0 ("HV Nodes") also follows Selection scope and shows 0 HV nodes when only nLv selected
+    EXPECT_TRUE(editor->getCachedCustomPanel(0).sections[1].nodes.empty());
+    editor->setTotalsScope(TotalsScope::Project);
+    ImGui::NewFrame();
+    app.draw();
+    ImGui::Render();
+    ASSERT_EQ(editor->getCachedCustomPanel(0).sections[1].nodes.size(), 1u);
+    EXPECT_EQ(editor->getCachedCustomPanel(0).sections[1].nodes[0].node_id, nHv);
+
+    // Stress sanity check (500-node Selection totals cache hit invariant + logged timing per §7.3)
+    {
+        FactoryGraph bigGraph(pkg);
+        FactorySolver bigSolver;
+        std::vector<uint64_t> allIds;
+        allIds.reserve(500);
+        for (int i = 0; i < 500; ++i) {
+            uint64_t nid = bigGraph.addNode("Node " + std::to_string(i), "r1", "m1");
+            if (i % 2 == 0) {
+                bigGraph.setNodeParam(nid, "tier", gamedata::ParamValue::string("hv"));
+            }
+            bigGraph.setNodeMachineConstraint(nid, 1.0, ConstraintMode::TARGET);
+            allIds.push_back(nid);
+        }
+        ASSERT_EQ(bigSolver.solve(bigGraph).status, FactorySolver::SolverResultStatus::SUCCESS);
+        const auto t0 = std::chrono::steady_clock::now();
+        const ScopedTotalsResult bigSel = computeScopedTotals(bigGraph, bigSolver, TotalsScope::Selection, allIds);
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        LOG(INFO) << "computeScopedTotals(500-node Selection) took " << ms << " ms.";
+        EXPECT_EQ(bigSel.scoped_node_count, 500u);
+        EXPECT_EQ(bigSel.sections[2].groups.size(), 2u); // 250 LV + 250 HV
+        EXPECT_LT(ms, 5000.0); // generous catastrophic regression bound only (§7.3)
+    }
+}
+
 
 
 

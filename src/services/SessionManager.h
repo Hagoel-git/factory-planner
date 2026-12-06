@@ -2,6 +2,8 @@
 #define SESSIONMANAGER_H
 #include <vector>
 #include <filesystem>
+#include <string>
+#include <unordered_map>
 
 struct SessionState {
     std::vector<std::filesystem::path> openProjectPaths;
@@ -11,6 +13,7 @@ struct SessionState {
     bool showGlobals = true;
     bool showExplorer = false;
     bool showProblems = false;
+    std::unordered_map<std::string, bool> packPanels; // "<game_id>:<panel_id>" -> open
 };
 
 class SessionManager {

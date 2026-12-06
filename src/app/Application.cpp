@@ -16,6 +16,7 @@
 #include "common/NumberFormat.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
+#include "core/graph/ScopedTotals.h"
 #include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include "services/NotificationManager.h"
@@ -197,8 +198,39 @@ void Application::buildDefaultDockLayout(unsigned int dockspaceId, float width, 
     ImGui::DockBuilderDockWindow("Graph Explorer###panel_explorer", m_dockLeftId);
     ImGui::DockBuilderDockWindow("Problems###panel_problems", m_dockBottomId);
 
+    if (FactoryNodeEditor* activeEd = getActiveEditor(); activeEd && activeEd->getGraph()) {
+        const auto& gd = activeEd->getGraph()->getGameData();
+        for (const auto& panel : gd.panels) {
+            if (isPackPanelOpen(gd.game.id, panel)) {
+                const std::string winName = formatPackPanelWindowName(gd.game.id, panel);
+                ImGui::DockBuilderDockWindow(winName.c_str(), m_dockRightBottomId);
+            }
+        }
+    }
+
     ImGui::DockBuilderFinish(dockspaceId);
     m_dockLayoutInitialized = true;
+}
+
+bool Application::isPackPanelOpen(
+    const std::string& gameId,
+    const gamedata::CustomPanelDef& panel) const {
+    const std::string key = formatPackPanelKey(gameId, panel.id);
+    if (auto it = m_packPanelOpen.find(key); it != m_packPanelOpen.end()) {
+        return it->second;
+    }
+    return panel.default_open;
+}
+
+void Application::setPackPanelOpen(
+    const std::string& gameId,
+    const std::string& panelId,
+    bool open) {
+    const std::string key = formatPackPanelKey(gameId, panelId);
+    m_packPanelOpen[key] = open;
+    if (open) {
+        m_focusPackPanelKeyNextFrame = key;
+    }
 }
 
 void Application::draw() {
@@ -501,12 +533,16 @@ void Application::drawWorkbenchPanels() {
     }
 
     // 2. Totals & Balance
+    bool anyGlobalsSectionVisible = false;
     if (m_showTotals) {
         if (dockingEnabled && m_dockRightBottomId != 0) {
             ImGui::SetNextWindowDockID(m_dockRightBottomId, dockCond);
         }
         if (ImGui::Begin("Totals & Balance###panel_totals", &m_showTotals, panelFlags)) {
             if (activeEd) {
+                if (activeEd->hasAnyGlobalsSectionInTotals()) {
+                    anyGlobalsSectionVisible = true;
+                }
                 activeEd->drawTotalsPanel();
             } else {
                 ImGui::TextDisabled("No active project.");
@@ -516,7 +552,6 @@ void Application::drawWorkbenchPanels() {
     }
 
     // 3. Project Globals
-    bool globalsVisible = false;
     if (m_showGlobals) {
         if (dockingEnabled && m_dockRightBottomId != 0) {
             ImGui::SetNextWindowDockID(m_dockRightBottomId, dockCond);
@@ -526,7 +561,7 @@ void Application::drawWorkbenchPanels() {
             m_focusGlobalsPanelNextFrame = false;
         }
         if (ImGui::Begin("Project Globals###panel_globals", &m_showGlobals, panelFlags)) {
-            globalsVisible = true;
+            anyGlobalsSectionVisible = true;
             if (activeEd) {
                 activeEd->drawGlobalsPanel();
             } else {
@@ -534,9 +569,6 @@ void Application::drawWorkbenchPanels() {
             }
         }
         ImGui::End();
-    }
-    if (!globalsVisible && activeEd) {
-        activeEd->commitActiveGlobalParamEdit();
     }
 
     // 4. Graph Explorer
@@ -585,6 +617,40 @@ void Application::drawWorkbenchPanels() {
         ImGui::End();
     } else {
         m_focusProblemsPanelNextFrame = false;
+    }
+
+    // 6. Standalone pack-defined dockable panels (ADD-3 §5)
+    if (activeEd && activeEd->getGraph()) {
+        const auto& gd = activeEd->getGraph()->getGameData();
+        for (size_t pi = 0; pi < gd.panels.size(); ++pi) {
+            const auto& panel = gd.panels[pi];
+            const std::string key = formatPackPanelKey(gd.game.id, panel.id);
+            auto [it, inserted] = m_packPanelOpen.emplace(key, panel.default_open);
+            bool& open = it->second;
+            if (!open) {
+                continue;
+            }
+            if (dockingEnabled && m_dockRightBottomId != 0) {
+                ImGui::SetNextWindowDockID(m_dockRightBottomId, dockCond);
+            }
+            if (m_focusPackPanelKeyNextFrame == key) {
+                ImGui::SetNextWindowFocus();
+                m_focusPackPanelKeyNextFrame.clear();
+            }
+            const std::string winName = formatPackPanelWindowName(gd.game.id, panel);
+            if (ImGui::Begin(winName.c_str(), &open, panelFlags)) {
+                if (activeEd->customPanelHasGlobalsSection(pi)) {
+                    anyGlobalsSectionVisible = true;
+                }
+                activeEd->drawCustomPanel(pi);
+            }
+            ImGui::End();
+        }
+    }
+    m_focusPackPanelKeyNextFrame.clear();
+
+    if (!anyGlobalsSectionVisible && activeEd) {
+        activeEd->commitActiveGlobalParamEdit();
     }
 }
 
@@ -1304,6 +1370,19 @@ void Application::drawMenuBar() {
             if (ImGui::MenuItem("Problems", nullptr, &m_showProblems)) {
                 if (m_showProblems) {
                     m_focusProblemsPanelNextFrame = true;
+                }
+            }
+            if (FactoryNodeEditor* activeEd = getActiveEditor();
+                activeEd && activeEd->getGraph() && !activeEd->getGraph()->getGameData().panels.empty()) {
+                const auto& gd = activeEd->getGraph()->getGameData();
+                ImGui::Separator();
+                for (const auto& panel : gd.panels) {
+                    bool open = isPackPanelOpen(gd.game.id, panel);
+                    const std::string menuLabel = (panel.title.empty() ? panel.id : panel.title) +
+                                                  "###view_pack_panel_" + panel.id;
+                    if (ImGui::MenuItem(menuLabel.c_str(), nullptr, &open)) {
+                        setPackPanelOpen(gd.game.id, panel.id, open);
+                    }
                 }
             }
             ImGui::Separator();
@@ -2189,6 +2268,7 @@ void Application::restoreSession() {
     m_showGlobals = session.showGlobals;
     m_showExplorer = session.showExplorer;
     m_showProblems = session.showProblems;
+    m_packPanelOpen = session.packPanels;
     for (const auto& path : session.openProjectPaths) {
         if (std::filesystem::exists(path)) {
             createNewEditor("", path, path.stem().string(), false);
@@ -2235,6 +2315,7 @@ void Application::saveSession() {
     state.showGlobals = m_showGlobals;
     state.showExplorer = m_showExplorer;
     state.showProblems = m_showProblems;
+    state.packPanels = m_packPanelOpen;
     SessionManager::instance().setSessionState(state);
     SessionManager::instance().save();
 }
@@ -2612,6 +2693,12 @@ void Application::resetWindowLayout() {
     m_showGlobals = true;
     m_showExplorer = false;
     m_showProblems = false;
+    if (FactoryNodeEditor* activeEd = getActiveEditor(); activeEd && activeEd->getGraph()) {
+        const auto& gd = activeEd->getGraph()->getGameData();
+        for (const auto& panel : gd.panels) {
+            m_packPanelOpen[formatPackPanelKey(gd.game.id, panel.id)] = panel.default_open;
+        }
+    }
     ImGui::ClearIniSettings();
     const std::filesystem::path iniPath = getExecutableDirectory().value_or(std::filesystem::current_path()) / "docking_layout.ini";
     std::error_code ec;

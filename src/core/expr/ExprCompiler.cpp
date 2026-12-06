@@ -863,6 +863,7 @@ private:
                m_env.context == ExprContext::RecipeVisibility ||
                m_env.context == ExprContext::RecipePickerFilter ||
                m_env.context == ExprContext::ParamStatic ||
+               m_env.context == ExprContext::PanelNodeFilter ||
                m_env.context == ExprContext::UserMath;
     }
 
@@ -1341,9 +1342,10 @@ private:
 
         // 7. node.<field>
         if (root == "node") {
-            if (m_env.context != ExprContext::PostSolveMetricValue) {
+            if (m_env.context != ExprContext::PostSolveMetricValue &&
+                m_env.context != ExprContext::PanelNodeFilter) {
                 fail("V-EXPR-3", node.line, node.column,
-                     "'node." + field + "' is only available in post-solve 'value' metrics");
+                     "'node." + field + "' is only available in post-solve 'value' metrics and panel filter expressions");
                 return ExprType::number();
             }
             if (field == "machines") {
@@ -2070,7 +2072,10 @@ private:
                      "argument of 'is_set()' must be a bare 'param.<id>' or 'global.<id>'");
                 return ExprType::boolean();
             }
-            if (arg_t.kind != ValueKind::Option &&
+            const bool allowAllParamTypes =
+                (m_env.context == ExprContext::PanelNodeFilter && ak == ResolvedAccessKind::ParamAccess);
+            if (!allowAllParamTypes &&
+                arg_t.kind != ValueKind::Option &&
                 arg_t.kind != ValueKind::Resource &&
                 arg_t.kind != ValueKind::Slots) {
                 fail("V-EXPR-4", node.args[0]->line, node.args[0]->column,

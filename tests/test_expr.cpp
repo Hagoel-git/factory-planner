@@ -1197,3 +1197,86 @@ TEST(UserMathExprTest, HelpersFormatAndRewriteScaledExpr) {
     EXPECT_EQ(rewriteScaledExpr("100", 60.0, 1.0), "100/60");
     EXPECT_EQ(rewriteScaledExpr("144*16", 60.0, 60.0), "144*16");
 }
+
+TEST(ExprPanelNodeFilterTest, CrossProfileSafeParamsAndContextRules) {
+    CompileEnv cenv = makeStandardCompileEnv();
+    cenv.context = ExprContext::PanelNodeFilter;
+    cenv.check_profile_params = false;
+    cenv.profile_params.clear();
+    cenv.allow_option = false;
+    cenv.allow_port_in_static = false;
+
+    // Allowed namespaces: game.*, global.*, machine.*, recipe.*, node.machines/crafts, and any param.*
+    EXPECT_TRUE(compile("node.machines > 0 && node.crafts >= 0", cenv, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("param.voltage_tier == 'hv' || param.clock > 100", cenv, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("is_set(param.voltage_tier) && is_set(param.clock) && is_set(param.hydrated)",
+                        cenv, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("is_set(param.prolif) || count(param.modules) > 0", cenv, ExpectedType::Bool).ok);
+
+    // Forbidden namespaces in PanelNodeFilter: port.*, craft_time, option, let vars
+    EXPECT_EQ(compile("port.amount > 0", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+    EXPECT_EQ(compile("craft_time > 1", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+    EXPECT_EQ(compile("option == 'hv'", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+    cenv.let_types["x"] = ExprType::number();
+    EXPECT_EQ(compile("x > 0", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+
+    // Non-PanelNodeFilter contexts still reject is_set() on scalar number/bool params
+    CompileEnv strictEnv = makeStandardCompileEnv();
+    strictEnv.context = ExprContext::PostSolveMetricValue;
+    EXPECT_EQ(compile("is_set(param.clock)", strictEnv, ExpectedType::Bool).error.rule_id, "V-EXPR-4");
+
+    // Evaluate with cross_profile_safe_params = true against a node whose profile omits all params
+    EvalEnv base = makeStandardEvalEnv();
+    EvalEnv emptyProfileEnv = EvalEnv::withBase(base);
+    emptyProfileEnv.cross_profile_safe_params = true;
+    emptyProfileEnv.globals["allow_hv"] = EvalValue::boolean(true);
+    emptyProfileEnv.machine.id = "boiler";
+    emptyProfileEnv.machine.speed = 1.0;
+    emptyProfileEnv.recipe.id = "boil";
+    emptyProfileEnv.node.machines = 2.5;
+    emptyProfileEnv.node.crafts = 1.25;
+
+    auto evalFilter = [&](const std::string& src, const EvalEnv& env) {
+        CompileResult cr = compile(src, cenv, ExpectedType::Bool);
+        EXPECT_TRUE(cr.ok) << src << " failed compile: " << cr.error.message;
+        return evaluate(cr.expr, env);
+    };
+
+    // Option param absent -> unset/null safely
+    EXPECT_FALSE(evalFilter("is_set(param.voltage_tier)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.voltage_tier == 'hv'", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("param.voltage_tier != 'hv'", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("is_set(param.voltage_tier) && param.voltage_tier.t >= 3", emptyProfileEnv).value.asBool());
+
+    // Number param absent -> never spuriously matches 0, comparisons safely return false
+    EXPECT_FALSE(evalFilter("is_set(param.clock)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock == 0", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock == 250", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("param.clock != 250", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock > 100", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock <= 100", emptyProfileEnv).value.asBool());
+    // Arithmetic on unset param returns clean error (never throws std::bad_variant_access)
+    EXPECT_FALSE(evalFilter("param.clock + 1 > 0", emptyProfileEnv).ok);
+
+    // Bool param absent -> safe falsy short-circuiting and equality
+    EXPECT_FALSE(evalFilter("is_set(param.hydrated)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.hydrated == true", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.hydrated == false", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("param.hydrated || node.machines > 2", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.hydrated && node.machines > 2", emptyProfileEnv).value.asBool());
+
+    // Slots & ResourceChoice params absent -> empty slots / unset resource
+    EXPECT_FALSE(evalFilter("is_set(param.prolif)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("is_set(param.modules)", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("count(param.modules) == 0", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("sum(param.modules.speed) == 0", emptyProfileEnv).value.asBool());
+
+    // Present params evaluate normally
+    EvalEnv populatedEnv = emptyProfileEnv;
+    populatedEnv.params["voltage_tier"] = EvalValue::option("gt_tiers", "hv");
+    populatedEnv.params["clock"] = EvalValue::number(200.0);
+    populatedEnv.params["hydrated"] = EvalValue::boolean(true);
+    EXPECT_TRUE(evalFilter("is_set(param.voltage_tier) && param.voltage_tier == 'hv'", populatedEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("is_set(param.clock) && param.clock > 150", populatedEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("is_set(param.hydrated) && param.hydrated", populatedEnv).value.asBool());
+}

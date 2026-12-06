@@ -64,6 +64,12 @@ enum class ExprContext {
     // allows PreSolveAfterCraftTime + node.machines, node.crafts (no port.*).
     PostSolveMetricValue,
 
+    // totals_sections / panels[] node filter expressions (ADD-3 §5):
+    // allows game.*, global.*, machine.*, recipe.*, node.machines, node.crafts,
+    // and cross-profile safe param.* (any declared parameter; missing params on a
+    // node's profile evaluate safely as unset/null without runtime ERROR).
+    PanelNodeFilter,
+
     // Pure scalar user math expression (ADD-4 / D-UI-8):
     // allows numeric literals, arithmetic (+ - * / % ^ unary -), parentheses, and scalar
     // math built-ins only (no entity roots, variables, strings, or booleans).
@@ -238,6 +244,9 @@ struct EvalEnv {
 
     double craft_time = 1.0;
     std::optional<EvalValue> option_value; // Bound during allowed_if evaluation
+    // When true (PanelNodeFilter), missing param.* entries evaluate safely as unset/null
+    // instead of returning an unbound-parameter runtime ERROR.
+    bool cross_profile_safe_params = false;
 
     std::unordered_map<std::string, ResourceEvalData> resources;
     std::unordered_map<std::string, OptionSetEvalData> option_sets;

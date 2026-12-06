@@ -6,6 +6,7 @@
 #include <absl/log/log.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -525,6 +526,8 @@ public:
         runStage8();
         // Stage 8b: recipe_picker UI config (ADD-3 §4, V-UI-4)
         runStage8bRecipePicker();
+        // Stage 8c: totals_sections & standalone panels UI config (ADD-3 §5, V-UI-5)
+        runStage8cTotalsAndPanels();
         // Stage 9: V-W-2 unused warnings & base EvalEnv assembly
         runStage9();
 
@@ -955,14 +958,14 @@ private:
         bool is_manifest) {
         static const std::vector<std::string> kManifestKeys = {
             "attributes", "game", "globals", "icon_root", "include", "machines",
-            "metrics", "notes", "option_sets", "parameters", "profiles",
+            "metrics", "notes", "option_sets", "panels", "parameters", "profiles",
             "recipe_picker", "recipes", "resource_kinds", "resources", "schema_version",
-            "tables", "units", "waive_warnings"
+            "tables", "totals_sections", "units", "waive_warnings"
         };
         static const std::vector<std::string> kShardKeys = {
             "attributes", "globals", "machines", "metrics", "notes",
-            "option_sets", "parameters", "profiles", "recipe_picker", "recipes",
-            "resource_kinds", "resources", "tables", "waive_warnings"
+            "option_sets", "panels", "parameters", "profiles", "recipe_picker", "recipes",
+            "resource_kinds", "resources", "tables", "totals_sections", "waive_warnings"
         };
         static const std::unordered_set<std::string> kManifestOnlyKeys = {
             "schema_version", "game", "units", "include", "icon_root"
@@ -1117,6 +1120,26 @@ private:
                 m_rawRecipePickers.push_back(RawEntry{file, "/recipe_picker", rp});
             }
         }
+
+        if (root.contains("totals_sections")) {
+            const json& ts = root["totals_sections"];
+            if (!ts.is_array()) {
+                addError("V-STRUCT-2", file, "/totals_sections",
+                         "expected array for 'totals_sections', got " + jsonTypeName(ts));
+            } else {
+                m_hasRawTotalsSections = true;
+                for (size_t i = 0; i < ts.size(); ++i) {
+                    m_rawTotalsSections.push_back(RawArrayItem{
+                        file,
+                        "/totals_sections/" + std::to_string(i),
+                        i,
+                        ts[i]
+                    });
+                }
+            }
+        }
+
+        appendArraySection("panels", m_rawPanels);
 
         return true;
     }
@@ -7799,6 +7822,944 @@ private:
     }
 
     // ========================================================================
+    // Stage 8c: totals_sections & panels UI Config (ADD-3 §5, V-UI-5)
+    // ========================================================================
+
+    void runStage8cTotalsAndPanels() {
+        if (!m_hasRawTotalsSections && m_rawPanels.empty()) {
+            return;
+        }
+
+        static const std::vector<std::string> kMetricsSummaryKeys = {
+            "default_open", "kind", "metrics", "notes", "title"
+        };
+        static const std::vector<std::string> kGroupBreakdownKeys = {
+            "count_rounding", "default_open", "filter", "group_by", "kind",
+            "notes", "row", "sort", "title", "tooltip"
+        };
+        static const std::vector<std::string> kGroupRowKeys = {
+            "badge", "icon", "inline_metric", "label", "notes", "show_exact", "show_rounded"
+        };
+        static const std::vector<std::string> kGroupTooltipKeys = {
+            "metrics", "notes", "show_nodes"
+        };
+        static const std::vector<std::string> kResourceBalanceKeys = {
+            "default_open", "kind", "notes", "resource_kinds",
+            "show_excess", "show_inputs", "show_outputs", "title"
+        };
+        static const std::vector<std::string> kGlobalsGroupKeys = {
+            "default_open", "globals", "kind", "notes", "title"
+        };
+        static const std::vector<std::string> kNodeListKeys = {
+            "columns", "default_open", "filter", "kind", "notes", "title"
+        };
+        static const std::vector<std::string> kPanelKeys = {
+            "default_open", "id", "notes", "sections", "title"
+        };
+
+        expr::CompileEnv panel_env = buildBaseCompileEnv();
+        panel_env.context = expr::ExprContext::PanelNodeFilter;
+        panel_env.check_profile_params = false;
+        panel_env.profile_params.clear();
+        panel_env.let_types.clear();
+        panel_env.allow_option = false;
+        panel_env.allow_port_in_static = false;
+        panel_env.port_has_base_resource = false;
+
+        auto collectMetricCandidates = [&]() {
+            std::vector<std::string> cands;
+            cands.reserve(m_pkg.metrics.size());
+            for (const auto& m : m_pkg.metrics) cands.push_back(m.id);
+            return cands;
+        };
+        auto collectGlobalCandidates = [&]() {
+            std::vector<std::string> cands;
+            cands.reserve(m_pkg.globals.size());
+            for (const auto& g : m_pkg.globals) cands.push_back(g.id);
+            return cands;
+        };
+        auto collectParamCandidates = [&]() {
+            std::vector<std::string> cands;
+            cands.reserve(m_pkg.parameters.size());
+            for (const auto& p : m_pkg.parameters) cands.push_back(p.id);
+            return cands;
+        };
+        auto collectResourceKindCandidates = [&]() {
+            std::vector<std::string> cands;
+            cands.reserve(m_pkg.resource_kinds.size());
+            for (const auto& rk : m_pkg.resource_kinds) cands.push_back(rk.id);
+            return cands;
+        };
+
+        auto validateAggregatableMetric = [&](const std::string& mid,
+                                              const std::string& file,
+                                              const std::string& ptr,
+                                              const char* contextLabel) -> bool {
+            if (m_failedMetrics.count(mid)) {
+                return false;
+            }
+            const MetricDef* mdef = m_pkg.findMetric(mid);
+            if (mdef == nullptr) {
+                auto cands = collectMetricCandidates();
+                std::string msg = "unknown metric '" + mid + "' in " + contextLabel;
+                if (auto sug = expr::findBestSuggestion(mid, cands, &m_suggestionBudget)) {
+                    msg += " (did you mean '" + *sug + "'?)";
+                }
+                addError("V-UI-5", file, ptr, std::move(msg), 0, 0, mid);
+                return false;
+            }
+            if (mdef->aggregate == MetricAggregate::None) {
+                addError("V-UI-5", file, ptr,
+                         "metric '" + mid + "' has aggregate 'none' and cannot be aggregated in " + contextLabel,
+                         0, 0, mid);
+                return false;
+            }
+            return true;
+        };
+
+        auto compilePanelFilter = [&](const json& obj,
+                                      const std::string& file,
+                                      const std::string& ptr,
+                                      BoolOrExpr& out_be) -> bool {
+            out_be = BoolOrExpr{};
+            if (!obj.contains("filter")) {
+                return true;
+            }
+            const json& fj = obj["filter"];
+            if (fj.is_boolean()) {
+                out_be.is_present = true;
+                out_be.is_literal = true;
+                out_be.literal_value = fj.get<bool>();
+                out_be.expr_src = out_be.literal_value ? "true" : "false";
+                return true;
+            }
+            if (!fj.is_string()) {
+                addError("V-STRUCT-2", file, ptr,
+                         "expected bool or expression string for 'filter', got " + jsonTypeName(fj));
+                return false;
+            }
+            out_be.is_present = true;
+            out_be.is_literal = false;
+            out_be.expr_src = fj.get<std::string>();
+
+            expr::CompileResult res = expr::compile(out_be.expr_src, panel_env, expr::ExpectedType::Bool);
+            if (!res.ok) {
+                if (findSecondaryCompileCause(res.error).has_value()) {
+                    return false;
+                }
+                std::string rule =
+                    (res.error.rule_id == "V-EXPR-3" || res.error.rule_id == "V-EXPR-4")
+                        ? "V-UI-5"
+                        : res.error.rule_id;
+                addCompileError(res.error, file, ptr, rule);
+                return false;
+            }
+            if (findFailedEntityCause(res.expr).has_value()) {
+                return false;
+            }
+            for (const std::string& rp : res.expr.referenced_params) {
+                const ParameterDef* pdef = m_pkg.findParameter(rp);
+                if (pdef != nullptr && pdef->uses_port_in_static) {
+                    addError("V-UI-5", file, ptr,
+                             "port-bound parameter '" + rp + "' cannot be used in panel filter expressions",
+                             0, 0, rp);
+                    return false;
+                }
+            }
+            recordExprUsage(res.expr);
+            out_be.compiled_expr = std::move(res.expr);
+            return true;
+        };
+
+        auto parseSelector = [&](const std::string& raw_str,
+                                 const std::string& file,
+                                 const std::string& ptr,
+                                 bool allow_display_name,
+                                 GroupKeySelector& out_sel) -> bool {
+            out_sel = GroupKeySelector{};
+            out_sel.raw = raw_str;
+
+            const size_t dot = raw_str.find('.');
+            if (dot == std::string::npos || dot == 0 || dot + 1 >= raw_str.size() ||
+                raw_str.find('.', dot + 1) != std::string::npos) {
+                addError("V-UI-5", file, ptr,
+                         "invalid selector '" + raw_str +
+                             "' (expected machine.id, recipe.category, param.<id>, machine.<attr>, or recipe.<attr>)",
+                         0, 0, raw_str);
+                return false;
+            }
+            const std::string ns = raw_str.substr(0, dot);
+            const std::string field = raw_str.substr(dot + 1);
+
+            if (ns == "machine") {
+                if (field == "id") {
+                    out_sel.kind = GroupKeyKind::MachineId;
+                    return true;
+                }
+                if (allow_display_name && field == "name") {
+                    out_sel.kind = GroupKeyKind::MachineName;
+                    return true;
+                }
+                if (field == "speed") {
+                    out_sel.kind = GroupKeyKind::MachineSpeed;
+                    return true;
+                }
+                auto ait = m_pkg.attributes.find("machine");
+                if (ait != m_pkg.attributes.end() && ait->second.count(field)) {
+                    out_sel.kind = GroupKeyKind::MachineAttr;
+                    out_sel.field = field;
+                    return true;
+                }
+                std::vector<std::string> cands = {"id", "speed"};
+                if (allow_display_name) cands.push_back("name");
+                if (ait != m_pkg.attributes.end()) {
+                    for (const auto& [k, _] : ait->second) cands.push_back(k);
+                }
+                std::string msg = "unknown machine selector '" + raw_str + "'";
+                if (auto sug = expr::findBestSuggestion(field, cands, &m_suggestionBudget)) {
+                    msg += " (did you mean 'machine." + *sug + "'?)";
+                }
+                addError("V-UI-5", file, ptr, std::move(msg), 0, 0, raw_str);
+                return false;
+            }
+
+            if (ns == "recipe") {
+                if (field == "category") {
+                    out_sel.kind = GroupKeyKind::RecipeCategory;
+                    return true;
+                }
+                if (field == "id") {
+                    out_sel.kind = GroupKeyKind::RecipeId;
+                    return true;
+                }
+                if (allow_display_name && field == "name") {
+                    out_sel.kind = GroupKeyKind::RecipeName;
+                    return true;
+                }
+                auto ait = m_pkg.attributes.find("recipe");
+                if (ait != m_pkg.attributes.end() && ait->second.count(field)) {
+                    out_sel.kind = GroupKeyKind::RecipeAttr;
+                    out_sel.field = field;
+                    return true;
+                }
+                std::vector<std::string> cands = {"category", "id"};
+                if (allow_display_name) cands.push_back("name");
+                if (ait != m_pkg.attributes.end()) {
+                    for (const auto& [k, _] : ait->second) cands.push_back(k);
+                }
+                std::string msg = "unknown recipe selector '" + raw_str + "'";
+                if (auto sug = expr::findBestSuggestion(field, cands, &m_suggestionBudget)) {
+                    msg += " (did you mean 'recipe." + *sug + "'?)";
+                }
+                addError("V-UI-5", file, ptr, std::move(msg), 0, 0, raw_str);
+                return false;
+            }
+
+            if (ns == "param") {
+                if (m_failedParameters.count(field)) {
+                    return false;
+                }
+                const ParameterDef* pdef = m_pkg.findParameter(field);
+                if (pdef == nullptr) {
+                    auto cands = collectParamCandidates();
+                    std::string msg = "unknown parameter '" + field + "' in selector '" + raw_str + "'";
+                    if (auto sug = expr::findBestSuggestion(field, cands, &m_suggestionBudget)) {
+                        msg += " (did you mean 'param." + *sug + "'?)";
+                    }
+                    addError("V-UI-5", file, ptr, std::move(msg), 0, 0, field);
+                    return false;
+                }
+                if (pdef->uses_port_in_static) {
+                    addError("V-UI-5", file, ptr,
+                             "port-bound parameter '" + field + "' cannot be used as a group/row selector",
+                             0, 0, field);
+                    return false;
+                }
+                out_sel.kind = GroupKeyKind::Param;
+                out_sel.field = field;
+                m_usedParameters.insert(field);
+                return true;
+            }
+
+            addError("V-UI-5", file, ptr,
+                     "invalid selector '" + raw_str +
+                         "' (expected machine.id, recipe.category, param.<id>, machine.<attr>, or recipe.<attr>)",
+                     0, 0, raw_str);
+            return false;
+        };
+
+        auto parseSection = [&](const json& sj,
+                                const std::string& file,
+                                const std::string& ptr,
+                                PanelSectionDef& out_sec) -> bool {
+            out_sec = PanelSectionDef{};
+            if (!sj.is_object()) {
+                addError("V-STRUCT-2", file, ptr,
+                         "expected object for panel section, got " + jsonTypeName(sj));
+                return false;
+            }
+            if (!sj.contains("kind")) {
+                addError("V-UI-5", file, ptr + "/kind", "panel section requires 'kind'");
+                return false;
+            }
+            if (!sj["kind"].is_string()) {
+                addError("V-STRUCT-2", file, ptr + "/kind",
+                         "expected string for 'kind', got " + jsonTypeName(sj["kind"]));
+                return false;
+            }
+            const std::string kindStr = sj["kind"].get<std::string>();
+            if (kindStr == "metrics_summary") {
+                out_sec.kind = PanelBlockKind::MetricsSummary;
+                out_sec.title = "Metrics";
+            } else if (kindStr == "group_breakdown") {
+                out_sec.kind = PanelBlockKind::GroupBreakdown;
+                out_sec.title = "Breakdown";
+            } else if (kindStr == "resource_balance") {
+                out_sec.kind = PanelBlockKind::ResourceBalance;
+                out_sec.title = "Resource I/O Balance";
+            } else if (kindStr == "globals_group") {
+                out_sec.kind = PanelBlockKind::GlobalsGroup;
+                out_sec.title = "Globals";
+            } else if (kindStr == "node_list") {
+                out_sec.kind = PanelBlockKind::NodeList;
+                out_sec.title = "Nodes";
+            } else {
+                addError("V-UI-5", file, ptr + "/kind",
+                         "invalid panel section kind '" + kindStr +
+                             "' (expected 'metrics_summary', 'group_breakdown', 'resource_balance', 'globals_group', or 'node_list')",
+                         0, 0, kindStr);
+                return false;
+            }
+
+            bool ok = true;
+            switch (out_sec.kind) {
+                case PanelBlockKind::MetricsSummary:
+                    ok = checkAllowedKeys(sj, file, ptr, kMetricsSummaryKeys) && ok;
+                    break;
+                case PanelBlockKind::GroupBreakdown:
+                    ok = checkAllowedKeys(sj, file, ptr, kGroupBreakdownKeys) && ok;
+                    break;
+                case PanelBlockKind::ResourceBalance:
+                    ok = checkAllowedKeys(sj, file, ptr, kResourceBalanceKeys) && ok;
+                    break;
+                case PanelBlockKind::GlobalsGroup:
+                    ok = checkAllowedKeys(sj, file, ptr, kGlobalsGroupKeys) && ok;
+                    break;
+                case PanelBlockKind::NodeList:
+                    ok = checkAllowedKeys(sj, file, ptr, kNodeListKeys) && ok;
+                    break;
+            }
+
+            if (sj.contains("title")) {
+                if (!sj["title"].is_string()) {
+                    addError("V-STRUCT-2", file, ptr + "/title",
+                             "expected string for 'title', got " + jsonTypeName(sj["title"]));
+                    ok = false;
+                } else {
+                    out_sec.title = sj["title"].get<std::string>();
+                }
+            }
+            if (sj.contains("default_open")) {
+                if (!sj["default_open"].is_boolean()) {
+                    addError("V-STRUCT-2", file, ptr + "/default_open",
+                             "expected bool for 'default_open', got " + jsonTypeName(sj["default_open"]));
+                    ok = false;
+                } else {
+                    out_sec.default_open = sj["default_open"].get<bool>();
+                }
+            }
+            if (sj.contains("notes")) {
+                if (!sj["notes"].is_string()) {
+                    addError("V-STRUCT-2", file, ptr + "/notes",
+                             "expected string for 'notes', got " + jsonTypeName(sj["notes"]));
+                    ok = false;
+                } else {
+                    out_sec.notes = sj["notes"].get<std::string>();
+                }
+            }
+
+            if (out_sec.kind == PanelBlockKind::MetricsSummary) {
+                if (sj.contains("metrics")) {
+                    const json& marr = sj["metrics"];
+                    const std::string mptr = ptr + "/metrics";
+                    if (!marr.is_array()) {
+                        addError("V-STRUCT-2", file, mptr,
+                                 "expected array for 'metrics', got " + jsonTypeName(marr));
+                        ok = false;
+                    } else {
+                        out_sec.has_explicit_metrics = true;
+                        for (size_t i = 0; i < marr.size(); ++i) {
+                            const std::string eptr = mptr + "/" + std::to_string(i);
+                            if (!marr[i].is_string()) {
+                                addError("V-STRUCT-2", file, eptr,
+                                         "expected metric id string, got " + jsonTypeName(marr[i]));
+                                ok = false;
+                                continue;
+                            }
+                            const std::string mid = marr[i].get<std::string>();
+                            if (!validateAggregatableMetric(mid, file, eptr, "metrics_summary")) {
+                                ok = false;
+                            } else {
+                                out_sec.metrics.push_back(mid);
+                            }
+                        }
+                    }
+                }
+            } else if (out_sec.kind == PanelBlockKind::GroupBreakdown) {
+                if (sj.contains("group_by")) {
+                    const json& garr = sj["group_by"];
+                    const std::string gptr = ptr + "/group_by";
+                    if (!garr.is_array()) {
+                        addError("V-STRUCT-2", file, gptr,
+                                 "expected array for 'group_by', got " + jsonTypeName(garr));
+                        ok = false;
+                    } else if (garr.empty()) {
+                        addError("V-UI-5", file, gptr,
+                                 "group_breakdown 'group_by' must contain at least one selector");
+                        ok = false;
+                    } else {
+                        for (size_t i = 0; i < garr.size(); ++i) {
+                            const std::string eptr = gptr + "/" + std::to_string(i);
+                            if (!garr[i].is_string()) {
+                                addError("V-STRUCT-2", file, eptr,
+                                         "expected selector string in 'group_by', got " + jsonTypeName(garr[i]));
+                                ok = false;
+                                continue;
+                            }
+                            GroupKeySelector sel;
+                            if (!parseSelector(garr[i].get<std::string>(), file, eptr,
+                                               /*allow_display_name=*/false, sel)) {
+                                ok = false;
+                            } else {
+                                out_sec.group_by.push_back(std::move(sel));
+                            }
+                        }
+                    }
+                } else {
+                    out_sec.group_by.push_back(GroupKeySelector{GroupKeyKind::MachineId, {}, "machine.id"});
+                }
+
+                if (!compilePanelFilter(sj, file, ptr + "/filter", out_sec.filter)) {
+                    ok = false;
+                }
+
+                if (sj.contains("count_rounding")) {
+                    const std::string crptr = ptr + "/count_rounding";
+                    if (!sj["count_rounding"].is_string()) {
+                        addError("V-STRUCT-2", file, crptr,
+                                 "expected string for 'count_rounding', got " + jsonTypeName(sj["count_rounding"]));
+                        ok = false;
+                    } else {
+                        const std::string cr = sj["count_rounding"].get<std::string>();
+                        if (cr == "sum_ceil") {
+                            out_sec.count_rounding = CountRoundingMode::SumCeil;
+                        } else if (cr == "ceil_sum") {
+                            out_sec.count_rounding = CountRoundingMode::CeilSum;
+                        } else {
+                            addError("V-UI-5", file, crptr,
+                                     "invalid count_rounding '" + cr + "' (expected 'sum_ceil' or 'ceil_sum')",
+                                     0, 0, cr);
+                            ok = false;
+                        }
+                    }
+                }
+
+                if (sj.contains("row")) {
+                    const json& rj = sj["row"];
+                    const std::string rptr = ptr + "/row";
+                    if (!rj.is_object()) {
+                        addError("V-STRUCT-2", file, rptr,
+                                 "expected object for 'row', got " + jsonTypeName(rj));
+                        ok = false;
+                    } else {
+                        ok = checkAllowedKeys(rj, file, rptr, kGroupRowKeys) && ok;
+                        if (rj.contains("notes") && rj["notes"].is_string()) {
+                            out_sec.row.notes = rj["notes"].get<std::string>();
+                        }
+                        if (rj.contains("icon")) {
+                            const std::string iptr = rptr + "/icon";
+                            if (!rj["icon"].is_string()) {
+                                addError("V-STRUCT-2", file, iptr,
+                                         "expected string for 'row.icon', got " + jsonTypeName(rj["icon"]));
+                                ok = false;
+                            } else {
+                                const std::string iconStr = rj["icon"].get<std::string>();
+                                if (iconStr == "node_icon") {
+                                    out_sec.row.icon_mode = GroupRowIconMode::NodeIcon;
+                                } else if (iconStr == "machine") {
+                                    out_sec.row.icon_mode = GroupRowIconMode::Machine;
+                                } else if (iconStr == "none") {
+                                    out_sec.row.icon_mode = GroupRowIconMode::None;
+                                } else if (iconStr.rfind("param.", 0) == 0 && iconStr.size() > 6) {
+                                    const std::string pid = iconStr.substr(6);
+                                    if (m_failedParameters.count(pid)) {
+                                        ok = false;
+                                    } else {
+                                        const ParameterDef* pdef = m_pkg.findParameter(pid);
+                                        if (pdef == nullptr) {
+                                            auto cands = collectParamCandidates();
+                                            std::string msg = "unknown parameter '" + pid + "' in row.icon";
+                                            if (auto sug = expr::findBestSuggestion(pid, cands, &m_suggestionBudget)) {
+                                                msg += " (did you mean 'param." + *sug + "'?)";
+                                            }
+                                            addError("V-UI-5", file, iptr, std::move(msg), 0, 0, pid);
+                                            ok = false;
+                                        } else if (pdef->uses_port_in_static ||
+                                                   (pdef->type != ParameterType::Enum &&
+                                                    pdef->type != ParameterType::ResourceChoice)) {
+                                            addError("V-UI-5", file, iptr,
+                                                     "row.icon parameter '" + pid +
+                                                         "' must be a non-port-bound 'enum' or 'resource_choice' parameter",
+                                                     0, 0, pid);
+                                            ok = false;
+                                        } else {
+                                            out_sec.row.icon_mode = GroupRowIconMode::Param;
+                                            out_sec.row.icon_param_id = pid;
+                                            m_usedParameters.insert(pid);
+                                        }
+                                    }
+                                } else {
+                                    addError("V-UI-5", file, iptr,
+                                             "invalid row.icon '" + iconStr +
+                                                 "' (expected 'node_icon', 'machine', 'none', or 'param.<id>')",
+                                             0, 0, iconStr);
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if (rj.contains("label")) {
+                            const std::string lptr = rptr + "/label";
+                            if (!rj["label"].is_string()) {
+                                addError("V-STRUCT-2", file, lptr,
+                                         "expected selector string for 'row.label', got " + jsonTypeName(rj["label"]));
+                                ok = false;
+                            } else {
+                                GroupKeySelector lsel;
+                                if (!parseSelector(rj["label"].get<std::string>(), file, lptr,
+                                                   /*allow_display_name=*/true, lsel)) {
+                                    ok = false;
+                                } else {
+                                    out_sec.row.label = std::move(lsel);
+                                }
+                            }
+                        }
+                        if (rj.contains("badge")) {
+                            const std::string bptr = rptr + "/badge";
+                            if (rj["badge"].is_null()) {
+                                out_sec.row.badge = std::nullopt;
+                                out_sec.row.badge_explicitly_null = true;
+                            } else if (!rj["badge"].is_string()) {
+                                addError("V-STRUCT-2", file, bptr,
+                                         "expected selector string or null for 'row.badge', got " +
+                                             jsonTypeName(rj["badge"]));
+                                ok = false;
+                            } else {
+                                GroupKeySelector bsel;
+                                if (!parseSelector(rj["badge"].get<std::string>(), file, bptr,
+                                                   /*allow_display_name=*/true, bsel)) {
+                                    ok = false;
+                                } else {
+                                    out_sec.row.badge = std::move(bsel);
+                                }
+                            }
+                        }
+                        if (rj.contains("show_exact")) {
+                            if (!rj["show_exact"].is_boolean()) {
+                                addError("V-STRUCT-2", file, rptr + "/show_exact",
+                                         "expected bool for 'row.show_exact', got " +
+                                             jsonTypeName(rj["show_exact"]));
+                                ok = false;
+                            } else {
+                                out_sec.row.show_exact = rj["show_exact"].get<bool>();
+                            }
+                        }
+                        if (rj.contains("show_rounded")) {
+                            if (!rj["show_rounded"].is_boolean()) {
+                                addError("V-STRUCT-2", file, rptr + "/show_rounded",
+                                         "expected bool for 'row.show_rounded', got " +
+                                             jsonTypeName(rj["show_rounded"]));
+                                ok = false;
+                            } else {
+                                out_sec.row.show_rounded = rj["show_rounded"].get<bool>();
+                            }
+                        }
+                        if (rj.contains("inline_metric") && !rj["inline_metric"].is_null()) {
+                            const std::string imptr = rptr + "/inline_metric";
+                            if (!rj["inline_metric"].is_string()) {
+                                addError("V-STRUCT-2", file, imptr,
+                                         "expected string or null for 'row.inline_metric', got " +
+                                             jsonTypeName(rj["inline_metric"]));
+                                ok = false;
+                            } else {
+                                const std::string mid = rj["inline_metric"].get<std::string>();
+                                if (!mid.empty()) {
+                                    if (!validateAggregatableMetric(mid, file, imptr, "group_breakdown.row.inline_metric")) {
+                                        ok = false;
+                                    } else {
+                                        out_sec.row.inline_metric = mid;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (sj.contains("tooltip")) {
+                    const json& tj = sj["tooltip"];
+                    const std::string tptr = ptr + "/tooltip";
+                    if (!tj.is_object()) {
+                        addError("V-STRUCT-2", file, tptr,
+                                 "expected object for 'tooltip', got " + jsonTypeName(tj));
+                        ok = false;
+                    } else {
+                        ok = checkAllowedKeys(tj, file, tptr, kGroupTooltipKeys) && ok;
+                        if (tj.contains("notes") && tj["notes"].is_string()) {
+                            out_sec.tooltip.notes = tj["notes"].get<std::string>();
+                        }
+                        if (tj.contains("metrics")) {
+                            const json& tm = tj["metrics"];
+                            const std::string tmptr = tptr + "/metrics";
+                            if (tm.is_string()) {
+                                const std::string s = tm.get<std::string>();
+                                if (s == "all") {
+                                    out_sec.tooltip.metrics_mode = GroupTooltipMetricsMode::All;
+                                } else if (s == "none") {
+                                    out_sec.tooltip.metrics_mode = GroupTooltipMetricsMode::None;
+                                } else {
+                                    addError("V-UI-5", file, tmptr,
+                                             "invalid tooltip.metrics '" + s +
+                                                 "' (expected 'all', 'none', or array of metric ids)",
+                                             0, 0, s);
+                                    ok = false;
+                                }
+                            } else if (tm.is_array()) {
+                                out_sec.tooltip.metrics_mode = GroupTooltipMetricsMode::Explicit;
+                                for (size_t i = 0; i < tm.size(); ++i) {
+                                    const std::string eptr = tmptr + "/" + std::to_string(i);
+                                    if (!tm[i].is_string()) {
+                                        addError("V-STRUCT-2", file, eptr,
+                                                 "expected metric id string, got " + jsonTypeName(tm[i]));
+                                        ok = false;
+                                        continue;
+                                    }
+                                    const std::string mid = tm[i].get<std::string>();
+                                    if (!validateAggregatableMetric(mid, file, eptr, "group_breakdown.tooltip.metrics")) {
+                                        ok = false;
+                                    } else {
+                                        out_sec.tooltip.metrics.push_back(mid);
+                                    }
+                                }
+                            } else {
+                                addError("V-STRUCT-2", file, tmptr,
+                                         "expected 'all', 'none', or array for 'tooltip.metrics', got " +
+                                             jsonTypeName(tm));
+                                ok = false;
+                            }
+                        }
+                        if (tj.contains("show_nodes")) {
+                            if (!tj["show_nodes"].is_boolean()) {
+                                addError("V-STRUCT-2", file, tptr + "/show_nodes",
+                                         "expected bool for 'tooltip.show_nodes', got " +
+                                             jsonTypeName(tj["show_nodes"]));
+                                ok = false;
+                            } else {
+                                out_sec.tooltip.show_nodes = tj["show_nodes"].get<bool>();
+                            }
+                        }
+                    }
+                }
+
+                if (sj.contains("sort")) {
+                    const std::string sptr = ptr + "/sort";
+                    if (!sj["sort"].is_string()) {
+                        addError("V-STRUCT-2", file, sptr,
+                                 "expected string for 'sort', got " + jsonTypeName(sj["sort"]));
+                        ok = false;
+                    } else {
+                        const std::string s = sj["sort"].get<std::string>();
+                        if (s == "rounded_desc") out_sec.sort = GroupBreakdownSort::RoundedDesc;
+                        else if (s == "rounded_asc") out_sec.sort = GroupBreakdownSort::RoundedAsc;
+                        else if (s == "exact_desc") out_sec.sort = GroupBreakdownSort::ExactDesc;
+                        else if (s == "exact_asc") out_sec.sort = GroupBreakdownSort::ExactAsc;
+                        else if (s == "label_asc" || s == "name_asc") out_sec.sort = GroupBreakdownSort::LabelAsc;
+                        else if (s == "label_desc" || s == "name_desc") out_sec.sort = GroupBreakdownSort::LabelDesc;
+                        else if (s == "metric_desc") {
+                            out_sec.sort = GroupBreakdownSort::MetricDesc;
+                            if (!out_sec.row.inline_metric.has_value()) {
+                                addError("V-UI-5", file, sptr,
+                                         "sort 'metric_desc' requires 'row.inline_metric' to be set",
+                                         0, 0, s);
+                                ok = false;
+                            }
+                        } else if (s == "metric_asc") {
+                            out_sec.sort = GroupBreakdownSort::MetricAsc;
+                            if (!out_sec.row.inline_metric.has_value()) {
+                                addError("V-UI-5", file, sptr,
+                                         "sort 'metric_asc' requires 'row.inline_metric' to be set",
+                                         0, 0, s);
+                                ok = false;
+                            }
+                        } else {
+                            addError("V-UI-5", file, sptr,
+                                     "invalid group_breakdown sort '" + s +
+                                         "' (expected 'rounded_desc', 'rounded_asc', 'exact_desc', 'exact_asc', 'label_asc', 'label_desc', 'metric_desc', or 'metric_asc')",
+                                     0, 0, s);
+                            ok = false;
+                        }
+                    }
+                }
+            } else if (out_sec.kind == PanelBlockKind::ResourceBalance) {
+                if (sj.contains("resource_kinds")) {
+                    const json& rks = sj["resource_kinds"];
+                    const std::string rkptr = ptr + "/resource_kinds";
+                    if (!rks.is_array()) {
+                        addError("V-STRUCT-2", file, rkptr,
+                                 "expected array for 'resource_kinds', got " + jsonTypeName(rks));
+                        ok = false;
+                    } else {
+                        for (size_t i = 0; i < rks.size(); ++i) {
+                            const std::string eptr = rkptr + "/" + std::to_string(i);
+                            if (!rks[i].is_string()) {
+                                addError("V-STRUCT-2", file, eptr,
+                                         "expected resource kind string, got " + jsonTypeName(rks[i]));
+                                ok = false;
+                                continue;
+                            }
+                            const std::string rkid = rks[i].get<std::string>();
+                            if (m_pkg.findResourceKind(rkid) == nullptr) {
+                                auto cands = collectResourceKindCandidates();
+                                std::string msg = "unknown resource_kind '" + rkid + "' in resource_balance";
+                                if (auto sug = expr::findBestSuggestion(rkid, cands, &m_suggestionBudget)) {
+                                    msg += " (did you mean '" + *sug + "'?)";
+                                }
+                                addError("V-UI-5", file, eptr, std::move(msg), 0, 0, rkid);
+                                ok = false;
+                            } else {
+                                out_sec.resource_kinds.push_back(rkid);
+                            }
+                        }
+                    }
+                }
+                for (auto [fieldName, targetBool] : std::array<std::pair<const char*, bool*>, 3>{
+                         std::pair{"show_inputs", &out_sec.show_inputs},
+                         std::pair{"show_outputs", &out_sec.show_outputs},
+                         std::pair{"show_excess", &out_sec.show_excess}}) {
+                    if (sj.contains(fieldName)) {
+                        if (!sj[fieldName].is_boolean()) {
+                            addError("V-STRUCT-2", file, ptr + "/" + fieldName,
+                                     std::string("expected bool for '") + fieldName + "', got " +
+                                         jsonTypeName(sj[fieldName]));
+                            ok = false;
+                        } else {
+                            *targetBool = sj[fieldName].get<bool>();
+                        }
+                    }
+                }
+            } else if (out_sec.kind == PanelBlockKind::GlobalsGroup) {
+                if (sj.contains("globals")) {
+                    const json& garr = sj["globals"];
+                    const std::string gptr = ptr + "/globals";
+                    if (!garr.is_array()) {
+                        addError("V-STRUCT-2", file, gptr,
+                                 "expected array for 'globals', got " + jsonTypeName(garr));
+                        ok = false;
+                    } else {
+                        out_sec.has_explicit_globals = true;
+                        for (size_t i = 0; i < garr.size(); ++i) {
+                            const std::string eptr = gptr + "/" + std::to_string(i);
+                            if (!garr[i].is_string()) {
+                                addError("V-STRUCT-2", file, eptr,
+                                         "expected global id string, got " + jsonTypeName(garr[i]));
+                                ok = false;
+                                continue;
+                            }
+                            const std::string gid = garr[i].get<std::string>();
+                            if (m_failedGlobals.count(gid)) {
+                                ok = false;
+                            } else if (m_pkg.findGlobal(gid) == nullptr) {
+                                auto cands = collectGlobalCandidates();
+                                std::string msg = "unknown global '" + gid + "' in globals_group";
+                                if (auto sug = expr::findBestSuggestion(gid, cands, &m_suggestionBudget)) {
+                                    msg += " (did you mean '" + *sug + "'?)";
+                                }
+                                addError("V-UI-5", file, eptr, std::move(msg), 0, 0, gid);
+                                ok = false;
+                            } else {
+                                out_sec.globals.push_back(gid);
+                            }
+                        }
+                    }
+                }
+            } else if (out_sec.kind == PanelBlockKind::NodeList) {
+                if (!compilePanelFilter(sj, file, ptr + "/filter", out_sec.filter)) {
+                    ok = false;
+                }
+                if (sj.contains("columns")) {
+                    const json& carr = sj["columns"];
+                    const std::string cptr = ptr + "/columns";
+                    if (!carr.is_array()) {
+                        addError("V-STRUCT-2", file, cptr,
+                                 "expected array for 'columns', got " + jsonTypeName(carr));
+                        ok = false;
+                    } else {
+                        for (size_t i = 0; i < carr.size(); ++i) {
+                            const std::string eptr = cptr + "/" + std::to_string(i);
+                            if (!carr[i].is_string()) {
+                                addError("V-STRUCT-2", file, eptr,
+                                         "expected column id string, got " + jsonTypeName(carr[i]));
+                                ok = false;
+                                continue;
+                            }
+                            const std::string col = carr[i].get<std::string>();
+                            if (col == "machine_count") {
+                                out_sec.columns.push_back(col);
+                            } else if (m_failedMetrics.count(col)) {
+                                ok = false;
+                            } else if (m_pkg.findMetric(col) == nullptr) {
+                                auto cands = collectMetricCandidates();
+                                cands.push_back("machine_count");
+                                std::string msg = "unknown column '" + col + "' in node_list";
+                                if (auto sug = expr::findBestSuggestion(col, cands, &m_suggestionBudget)) {
+                                    msg += " (did you mean '" + *sug + "'?)";
+                                }
+                                addError("V-UI-5", file, eptr, std::move(msg), 0, 0, col);
+                                ok = false;
+                            } else {
+                                out_sec.columns.push_back(col);
+                            }
+                        }
+                    }
+                } else {
+                    out_sec.columns.push_back("machine_count");
+                }
+            }
+
+            return ok;
+        };
+
+        // 1. Parse totals_sections
+        if (m_hasRawTotalsSections) {
+            m_pkg.has_totals_sections = true;
+            EntityScope entity_scope(m_currentEntity, "totals_sections");
+            for (const RawArrayItem& item : m_rawTotalsSections) {
+                PanelSectionDef sec;
+                if (parseSection(item.value, item.file, item.json_pointer, sec)) {
+                    m_pkg.totals_sections.push_back(std::move(sec));
+                } else {
+                    markDropped("totals_sections", "section:" + std::to_string(item.index_in_file));
+                }
+            }
+        }
+
+        // 2. Parse standalone panels[]
+        std::unordered_map<std::string, std::string> seen_panel_locs;
+        for (const RawArrayItem& item : m_rawPanels) {
+            const json& pj = item.value;
+            if (!pj.is_object()) {
+                addError("V-STRUCT-2", item.file, item.json_pointer,
+                         "expected object for panel, got " + jsonTypeName(pj));
+                markDropped("panels", "panel:" + std::to_string(item.index_in_file));
+                continue;
+            }
+
+            std::string panelId;
+            bool pok = checkAllowedKeys(pj, item.file, item.json_pointer, kPanelKeys);
+
+            if (!pj.contains("id")) {
+                addError("V-UI-5", item.file, item.json_pointer + "/id", "panel requires 'id'");
+                pok = false;
+            } else if (!pj["id"].is_string()) {
+                addError("V-STRUCT-2", item.file, item.json_pointer + "/id",
+                         "expected string for 'id', got " + jsonTypeName(pj["id"]));
+                pok = false;
+            } else {
+                panelId = pj["id"].get<std::string>();
+                if (!expr::isValidSlugId(panelId)) {
+                    addError("V-ID-1", item.file, item.json_pointer + "/id",
+                             "invalid panel id '" + panelId + "' (must match [a-z0-9_-]+)",
+                             0, 0, panelId);
+                    pok = false;
+                } else if (auto it = seen_panel_locs.find(panelId); it != seen_panel_locs.end()) {
+                    addError("V-UI-5", item.file, item.json_pointer + "/id",
+                             "duplicate panel id '" + panelId + "' (first defined at " + it->second + ")",
+                             0, 0, panelId);
+                    pok = false;
+                } else {
+                    seen_panel_locs.emplace(panelId, item.file + ": " + item.json_pointer);
+                }
+            }
+
+            EntityScope entity_scope(
+                m_currentEntity,
+                panelId.empty() ? ("panel:" + std::to_string(item.index_in_file)) : ("panel:" + panelId));
+
+            CustomPanelDef pdef;
+            pdef.id = panelId;
+            pdef.title = panelId;
+
+            if (pj.contains("title")) {
+                if (!pj["title"].is_string()) {
+                    addError("V-STRUCT-2", item.file, item.json_pointer + "/title",
+                             "expected string for 'title', got " + jsonTypeName(pj["title"]));
+                    pok = false;
+                } else {
+                    pdef.title = pj["title"].get<std::string>();
+                    if (pdef.title.empty()) {
+                        addError("V-UI-5", item.file, item.json_pointer + "/title",
+                                 "panel 'title' must not be empty");
+                        pok = false;
+                    }
+                }
+            }
+            if (pj.contains("default_open")) {
+                if (!pj["default_open"].is_boolean()) {
+                    addError("V-STRUCT-2", item.file, item.json_pointer + "/default_open",
+                             "expected bool for 'default_open', got " + jsonTypeName(pj["default_open"]));
+                    pok = false;
+                } else {
+                    pdef.default_open = pj["default_open"].get<bool>();
+                }
+            }
+            if (pj.contains("notes")) {
+                if (!pj["notes"].is_string()) {
+                    addError("V-STRUCT-2", item.file, item.json_pointer + "/notes",
+                             "expected string for 'notes', got " + jsonTypeName(pj["notes"]));
+                    pok = false;
+                } else {
+                    pdef.notes = pj["notes"].get<std::string>();
+                }
+            }
+
+            if (!pj.contains("sections")) {
+                addError("V-UI-5", item.file, item.json_pointer + "/sections",
+                         "panel '" + panelId + "' requires 'sections'");
+                pok = false;
+            } else if (!pj["sections"].is_array()) {
+                addError("V-STRUCT-2", item.file, item.json_pointer + "/sections",
+                         "expected array for 'sections', got " + jsonTypeName(pj["sections"]));
+                pok = false;
+            } else {
+                const json& sarr = pj["sections"];
+                for (size_t i = 0; i < sarr.size(); ++i) {
+                    PanelSectionDef sec;
+                    if (parseSection(sarr[i], item.file,
+                                     item.json_pointer + "/sections/" + std::to_string(i), sec)) {
+                        pdef.sections.push_back(std::move(sec));
+                    } else {
+                        pok = false;
+                    }
+                }
+            }
+
+            if (pok) {
+                m_pkg.panels.push_back(std::move(pdef));
+            } else {
+                markDropped("panels", panelId.empty() ? ("panel:" + std::to_string(item.index_in_file)) : panelId);
+            }
+        }
+    }
+
+    // ========================================================================
     // Stage 9: Unused Entity Warnings (V-W-2) & Base EvalEnv (§2.9 item 5)
     // ========================================================================
 
@@ -7999,6 +8960,9 @@ private:
     std::vector<RawArrayItem> m_rawRecipes;
     std::vector<RawArrayItem> m_rawWaivers;
     std::vector<RawEntry> m_rawRecipePickers;
+    bool m_hasRawTotalsSections = false;
+    std::vector<RawArrayItem> m_rawTotalsSections;
+    std::vector<RawArrayItem> m_rawPanels;
 
     // Failed entity sets for secondary error suppression (§9.1)
     std::unordered_set<std::string> m_failedResourceKinds;

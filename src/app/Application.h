@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include "common/CopyBuffer.h"
 #include "core/data/GameData.h"
 #include "core/data/GameDataScanner.h"
@@ -67,12 +68,14 @@ public:
     bool isExplorerOpen() const { return m_showExplorer; }
     bool isProblemsOpen() const { return m_showProblems; }
     bool isShortcutsModalOpen() const { return m_showShortcutsModal; }
+    bool isPackPanelOpen(const std::string& gameId, const gamedata::CustomPanelDef& panel) const;
     void setInspectorOpen(bool open) { m_showInspector = open; }
     void setTotalsOpen(bool open) { m_showTotals = open; }
     void setGlobalsOpen(bool open) { m_showGlobals = open; }
     void setExplorerOpen(bool open) { m_showExplorer = open; }
     void setProblemsOpen(bool open) { m_showProblems = open; }
     void setShortcutsModalOpen(bool open) { m_showShortcutsModal = open; }
+    void setPackPanelOpen(const std::string& gameId, const std::string& panelId, bool open);
     bool hasGameDataPackages() const { return !m_cachedGameDataPackages.empty(); }
     bool shouldShowNoGameDataNotice() const { return m_editors.empty() && m_cachedGameDataPackages.empty(); }
     bool hasActiveAnimations() const;
@@ -125,9 +128,11 @@ private:
     bool m_showExplorer = false;
     bool m_showProblems = false;
     bool m_showShortcutsModal = false;
+    std::unordered_map<std::string, bool> m_packPanelOpen; // "<game_id>:<panel_id>" -> open
     bool m_focusExplorerSearchNextFrame = false;
     bool m_focusProblemsPanelNextFrame = false;
     bool m_focusGlobalsPanelNextFrame = false;
+    std::string m_focusPackPanelKeyNextFrame;
 
     int m_activeEditor = -1; // No active editor initially
     int m_focusRequested = -1; // No focus request initially
