@@ -649,7 +649,7 @@ void buildRightAngleWirePath(
         } else {
             // Ahead of e1 on the entry side
             bool horizFirst = false;
-            if (waypoints.size() == 1 && arrivedHoriz) {
+            if (waypoints.size() == 1 && arrivedHoriz && (dx * prevSignX >= -0.5f)) {
                 // Single detour waypoint: keep horizontal rail running cleanly through W0
                 horizFirst = true;
             } else if (!arrivedHoriz && (dy * prevSignY < -0.5f)) {
@@ -669,14 +669,6 @@ void buildRightAngleWirePath(
     }
 
     buildRoundedPolyline(raw, kRightAngleCornerRadius, /*arcSubdivisions=*/5, outPath);
-}
-
-float minDistanceToWaypoints(Vec2 p, std::span<const Vec2> waypoints) {
-    float best = std::numeric_limits<float>::max();
-    for (const auto& wp : waypoints) {
-        best = std::min(best, length(p - wp));
-    }
-    return best;
 }
 
 } // namespace
@@ -875,6 +867,20 @@ FlowLabelAnchor computeFlowLabelAnchor(
     const float screenLen = path.totalLength * effectiveZoom;
     anchor.visible = (effectiveZoom >= minZoom) && (screenLen >= minScreenLengthPx);
 
+    // When waypoints exist, the flow label sits directly on the designated waypoint
+    // and acts as its interactive handle.
+    if (!waypoints.empty()) {
+        const size_t wpIdx = labelWaypointIndex(waypoints.size());
+        const Vec2 wpPos = waypoints[wpIdx];
+        const auto hit = hitTestWirePathPoint(path, wpPos, std::numeric_limits<float>::max());
+        Vec2 tangent{1.0f, 0.0f};
+        (void)sampleWirePathPoint(path, hit.arcDistance, &tangent);
+        anchor.position = wpPos;
+        anchor.tangent = tangent;
+        anchor.t = (path.totalLength > kEps) ? std::clamp(hit.arcDistance / path.totalLength, 0.0f, 1.0f) : 0.5f;
+        return anchor;
+    }
+
     float targetDist = anchor.t * path.totalLength;
 
     if (path.style != LinkStyle::Bezier && !path.straightRuns.empty()) {
@@ -905,32 +911,6 @@ FlowLabelAnchor computeFlowLabelAnchor(
 
     Vec2 tangent{1.0f, 0.0f};
     Vec2 pos = sampleWirePathPoint(path, targetDist, &tangent);
-
-    // Nudge away from any waypoint handle so flow pills do not obscure draggable handles.
-    if (!waypoints.empty() && minDistanceToWaypoints(pos, waypoints) < kWaypointLabelClearance) {
-        const float minClamp = path.totalLength * 0.14f;
-        const float maxClamp = path.totalLength * 0.86f;
-        float bestClearance = minDistanceToWaypoints(pos, waypoints);
-        float bestDist = targetDist;
-
-        constexpr float kOffsets[] = { 24.0f, -24.0f, 36.0f, -36.0f, 52.0f, -52.0f };
-        for (float off : kOffsets) {
-            const float candDist = std::clamp(targetDist + off, minClamp, maxClamp);
-            const Vec2 candPos = sampleWirePathPoint(path, candDist, nullptr);
-            const float clearance = minDistanceToWaypoints(candPos, waypoints);
-            if (clearance >= kWaypointLabelClearance) {
-                bestDist = candDist;
-                bestClearance = clearance;
-                break;
-            }
-            if (clearance > bestClearance) {
-                bestClearance = clearance;
-                bestDist = candDist;
-            }
-        }
-
-        pos = sampleWirePathPoint(path, bestDist, &tangent);
-    }
 
     anchor.position = pos;
     anchor.tangent = tangent;

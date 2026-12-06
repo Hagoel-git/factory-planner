@@ -1093,8 +1093,8 @@ void Application::drawShortcutsModal() {
             {"Alt + Click Link", "Delete Link Immediately"},
             {"Alt + Drag Canvas", "Link Selection Marquee"},
             {"Double-Click Link", "Insert Waypoint on Link"},
-            {"Double-Click Waypoint", "Delete Waypoint"},
-            {"Drag Waypoint", "Move Waypoint"},
+            {"Double-Click Label / Waypoint", "Delete Waypoint"},
+            {"Drag Link Label / Waypoint", "Route Wire / Move Waypoint"},
             {"Double-Click Pin", "Quick Pin Constraint Popover"},
             {"Click Machine Count", "Quick Machine-Count Constraint Popover"},
             {"Enter (Math Input)", "Evaluate Formula (e.g. 144*16) and Commit"}

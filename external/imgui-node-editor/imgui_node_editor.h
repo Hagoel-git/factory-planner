@@ -334,6 +334,7 @@ IMGUI_NODE_EDITOR_API int  QueryDraggedNodes(DraggedNode* outNodes, int maxCount
 IMGUI_NODE_EDITOR_API bool QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished = nullptr);
 IMGUI_NODE_EDITOR_API bool QueryDeletedWaypoint(LinkId* outLinkId, int* outIndex);
 IMGUI_NODE_EDITOR_API bool GetHoveredWaypoint(LinkId* outLinkId, int* outIndex);
+IMGUI_NODE_EDITOR_API bool GetHoveredLinkLabel(LinkId* outLinkId);
 IMGUI_NODE_EDITOR_API bool GetSelectedWaypoint(LinkId* outLinkId, int* outIndex);
 IMGUI_NODE_EDITOR_API void SelectWaypoint(LinkId linkId, int index);
 IMGUI_NODE_EDITOR_API void ClearSelectedWaypoint();
@@ -512,6 +513,7 @@ struct DraggedWaypoint
     int    Index = -1;
     ImVec2 StartPosition;
     ImVec2 CurrentPosition;
+    bool   IsNew = false;
 };
 
 

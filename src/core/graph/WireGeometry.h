@@ -77,9 +77,13 @@ inline constexpr float kRightAnglePinStub = 16.0f;
 inline constexpr float kRightAngleCornerRadius = 6.0f;
 inline constexpr float kDefaultMinLabelZoom = 0.45f;
 inline constexpr float kDefaultMinLabelScreenLength = 24.0f;
-inline constexpr float kWaypointLabelClearance = 18.0f;
 
 inline constexpr float kStaggerFractions[5] = { 0.50f, 0.36f, 0.64f, 0.28f, 0.72f };
+
+// Returns the waypoint index hosted by the connection flow label when waypoints exist.
+inline constexpr size_t labelWaypointIndex(size_t waypointCount) {
+    return (waypointCount > 0) ? ((waypointCount - 1) / 2) : 0;
+}
 
 // Computes render-ready, hit-test-ready multi-segment geometry for a wire
 // connecting `start` (exiting along `startDir`) through `waypoints` to `end`

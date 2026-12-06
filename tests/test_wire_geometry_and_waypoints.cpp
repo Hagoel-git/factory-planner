@@ -244,7 +244,7 @@ TEST(WireGeometryTest, PointAndRectHitTestingAcrossAllStyles) {
     }
 }
 
-TEST(WireGeometryTest, FlowLabelAnchorZoomLodShortWireAndWaypointNudge) {
+TEST(WireGeometryTest, FlowLabelAnchorZoomLodShortWireAndLabelWaypointAnchor) {
     // 1. Standard 200 px horizontal wire: zoom threshold at 0.45
     const WirePath wire200 = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {200.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Bezier);
@@ -268,15 +268,23 @@ TEST(WireGeometryTest, FlowLabelAnchorZoomLodShortWireAndWaypointNudge) {
         {0.0f, 0.0f}, {20.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Straight);
     EXPECT_FALSE(wire_geom::computeFlowLabelAnchor(wire20, {}, 0, 1.0f).visible);
 
-    // 3. Waypoint sitting right at the midpoint nudges the label away from the handle
-    const std::vector<Vec2> midWp{{100.0f, 0.0f}};
-    const WirePath nudgedWire = wire_geom::computeWirePath(
-        {0.0f, 0.0f}, {200.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, midWp, LinkStyle::Straight);
-    const FlowLabelAnchor nudged = wire_geom::computeFlowLabelAnchor(nudgedWire, midWp, 0, 1.0f);
-    EXPECT_TRUE(nudged.visible);
-    EXPECT_GE(vecLen(nudged.position - midWp[0]), wire_geom::kWaypointLabelClearance - 0.5f);
+    // 3. When waypoints exist, the flow label sits directly on labelWaypointIndex(waypoints.size())
+    const std::vector<Vec2> singleWp{{125.0f, 90.0f}};
+    const WirePath routed1 = wire_geom::computeWirePath(
+        {0.0f, 0.0f}, {300.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, singleWp, LinkStyle::Bezier);
+    const FlowLabelAnchor anchor1 = wire_geom::computeFlowLabelAnchor(routed1, singleWp, 0, 1.0f);
+    EXPECT_TRUE(anchor1.visible);
+    EXPECT_EQ(anchor1.position, singleWp[0]);
 
-    // 4. RightAngle places label along its longest clear run (here: long vertical spine at x=100)
+    const std::vector<Vec2> threeWps{{80.0f, 60.0f}, {160.0f, 120.0f}, {240.0f, 60.0f}};
+    EXPECT_EQ(wire_geom::labelWaypointIndex(threeWps.size()), 1u);
+    const WirePath routed3 = wire_geom::computeWirePath(
+        {0.0f, 0.0f}, {320.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, threeWps, LinkStyle::RightAngle);
+    const FlowLabelAnchor anchor3 = wire_geom::computeFlowLabelAnchor(routed3, threeWps, 0, 1.0f);
+    EXPECT_TRUE(anchor3.visible);
+    EXPECT_EQ(anchor3.position, threeWps[1]);
+
+    // 4. RightAngle (0 waypoints) places label along its longest clear run (vertical spine at x=100)
     const WirePath tallOrtho = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {200.0f, 400.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::RightAngle);
     const FlowLabelAnchor orthoAnchor = wire_geom::computeFlowLabelAnchor(tallOrtho, {}, 0, 1.0f);

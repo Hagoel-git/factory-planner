@@ -491,7 +491,7 @@ struct Link final: Object
     virtual void Draw(ImDrawList* drawList, DrawFlags flags = None) override final;
     void Draw(ImDrawList* drawList, ImU32 color, float extraThickness = 0.0f) const;
     void DrawWaypoints(ImDrawList* drawList, const WaypointRef& hoveredWp, const WaypointRef& selectedWp) const;
-    void DrawLabel(ImDrawList* drawList, bool hovered, bool selected) const;
+    void DrawLabel(ImDrawList* drawList, bool linkHovered, bool linkSelected, bool labelHovered, bool labelSelected) const;
 
     void UpdateEndpoints();
     void UpdateGeometry(bool forceRecompute = false);
@@ -530,6 +530,8 @@ struct Control
     WaypointRef ActiveWaypoint;
     WaypointRef ClickedWaypoint;
     WaypointRef DoubleClickedWaypoint;
+    Link*   HotLabelLink;
+    Link*   ActiveLabelLink;
     ImVec2  DoubleClickedLinkPos;
     int     DoubleClickedLinkInsertIndex;
     bool    BackgroundHot;
@@ -546,6 +548,7 @@ struct Control
         bool backgroundHot, bool backgroundActive, int backgroundClickButtonIndex, int backgroundDoubleClickButtonIndex,
         WaypointRef hotWaypoint = {}, WaypointRef activeWaypoint = {},
         WaypointRef clickedWaypoint = {}, WaypointRef doubleClickedWaypoint = {},
+        Link* hotLabelLink = nullptr, Link* activeLabelLink = nullptr,
         ImVec2 doubleClickedLinkPos = ImVec2(0, 0), int doubleClickedLinkInsertIndex = -1)
         : HotObject(hotObject)
         , ActiveObject(activeObject)
@@ -567,6 +570,8 @@ struct Control
         , ActiveWaypoint(activeWaypoint)
         , ClickedWaypoint(clickedWaypoint)
         , DoubleClickedWaypoint(doubleClickedWaypoint)
+        , HotLabelLink(hotLabelLink)
+        , ActiveLabelLink(activeLabelLink)
         , DoubleClickedLinkPos(doubleClickedLinkPos)
         , DoubleClickedLinkInsertIndex(doubleClickedLinkInsertIndex)
         , BackgroundHot(backgroundHot)
@@ -869,6 +874,7 @@ struct DragAction final: EditorAction
     bool                m_FrameDragFinished;
 
     bool                m_IsDraggingWaypoint;
+    bool                m_IsDraggingNewWaypoint;
     WaypointRef         m_DraggedWaypoint;
     ImVec2              m_WaypointDragStart;
     ImVec2              m_WaypointDragCurrent;
@@ -1251,6 +1257,7 @@ struct EditorContext
     bool QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished = nullptr) const;
     bool QueryDeletedWaypoint(LinkId* outLinkId, int* outIndex) const;
     bool GetHoveredWaypoint(LinkId* outLinkId, int* outIndex) const;
+    bool GetHoveredLinkLabel(LinkId* outLinkId) const;
     bool GetSelectedWaypoint(LinkId* outLinkId, int* outIndex) const;
     void SelectWaypoint(LinkId linkId, int index);
     void ClearSelectedWaypoint();
@@ -1318,6 +1325,7 @@ struct EditorContext
     Link*  GetLink(LinkId id);
 
     Link* FindLinkAt(const ImVec2& p);
+    Link* FindLinkLabelAt(const ImVec2& p) const;
     WaypointRef FindWaypointAt(const ImVec2& p) const;
 
     template <typename T>
@@ -1431,6 +1439,7 @@ private:
     uint64_t            m_SelectionId;
 
     Link*               m_LastActiveLink;
+    Link*               m_LastActiveLabelLink;
     WaypointRef         m_LastActiveWaypoint;
 
     vector<Animation*>  m_LiveAnimations;
@@ -1461,6 +1470,7 @@ private:
     ImVec2              m_DoubleClickedLinkPos;
     int                 m_DoubleClickedLinkInsertIndex;
     WaypointRef         m_HoveredWaypoint;
+    LinkId              m_HoveredLabelLink;
     WaypointRef         m_SelectedWaypoint;
     WaypointRef         m_DoubleClickedWaypoint;
     WaypointRef         m_DeletedWaypoint;

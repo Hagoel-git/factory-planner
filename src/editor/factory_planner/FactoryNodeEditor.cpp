@@ -981,7 +981,7 @@ void FactoryNodeEditor::draw() {
         }
     }
 
-    // Apply live & finished waypoint drags reported by DragAction
+    // Apply live & finished waypoint drags reported by DragAction (including drag-on-label to create waypoint)
     {
         ed::DraggedWaypoint draggedWp;
         bool wpDragFinished = false;
@@ -990,12 +990,39 @@ void FactoryNodeEditor::draw() {
             const size_t wpIdx = static_cast<size_t>(draggedWp.Index);
             const Vec2 startPos{draggedWp.StartPosition.x, draggedWp.StartPosition.y};
             const Vec2 curPos{draggedWp.CurrentPosition.x, draggedWp.CurrentPosition.y};
-            if (curPos.isFinite()) {
+            if (draggedWp.IsNew) {
+                if (curPos.isFinite()) {
+                    if (!wpDragFinished) {
+                        if (!m_liveCreatedWaypointConnId.has_value()) {
+                            m_graph->insertConnectionWaypoint(connId, 0, curPos);
+                            m_liveCreatedWaypointConnId = connId;
+                        } else if (*m_liveCreatedWaypointConnId == connId) {
+                            m_graph->moveConnectionWaypoint(connId, 0, curPos);
+                        }
+                    } else {
+                        if (m_liveCreatedWaypointConnId.has_value()) {
+                            m_graph->removeConnectionWaypoint(*m_liveCreatedWaypointConnId, 0);
+                            m_liveCreatedWaypointConnId.reset();
+                        }
+                        if (!startPos.isFinite() || startPos != curPos) {
+                            executeCommand(std::make_unique<AddWaypointCommand>(connId, 0, curPos));
+                            m_pendingSelectWaypoint = std::make_pair(connId, 0);
+                        }
+                    }
+                } else if (wpDragFinished && m_liveCreatedWaypointConnId.has_value()) {
+                    m_graph->removeConnectionWaypoint(*m_liveCreatedWaypointConnId, 0);
+                    m_liveCreatedWaypointConnId.reset();
+                }
+            } else if (curPos.isFinite()) {
                 m_graph->moveConnectionWaypoint(connId, wpIdx, curPos);
                 if (wpDragFinished && startPos.isFinite() && startPos != curPos) {
                     executeCommand(std::make_unique<MoveWaypointCommand>(connId, wpIdx, startPos, curPos));
                 }
             }
+        } else if (m_liveCreatedWaypointConnId.has_value()) {
+            // Live label-create drag aborted without dragFinished: roll back preview waypoint
+            m_graph->removeConnectionWaypoint(*m_liveCreatedWaypointConnId, 0);
+            m_liveCreatedWaypointConnId.reset();
         }
     }
 
@@ -1054,8 +1081,10 @@ void FactoryNodeEditor::draw() {
             ed::LinkId hoveredWpLink = ed::LinkId::Invalid;
             int hoveredWpIdx = -1;
             const bool hoveringWp = ed::GetHoveredWaypoint(&hoveredWpLink, &hoveredWpIdx);
+            ed::LinkId hoveredLblLink = ed::LinkId::Invalid;
+            const bool hoveringLabel = ed::GetHoveredLinkLabel(&hoveredLblLink);
             if (const Connection* conn = m_graph->getConnection(IdUtils::fromLinkId(hoveredLink))) {
-                const std::string tip = buildLinkTooltipText(*conn, hoveringWp);
+                const std::string tip = buildLinkTooltipText(*conn, hoveringWp, hoveringLabel);
                 if (!tip.empty()) {
                     const theme::ThemePalette& pal = theme::getActiveThemePalette();
                     ImGui::PushStyleColor(ImGuiCol_PopupBg, pal.panelBg);
@@ -3303,7 +3332,20 @@ void FactoryNodeEditor::handlePopups() {
         if (connection && m_contextWaypointIndex >= 0 &&
             static_cast<size_t>(m_contextWaypointIndex) < connection->waypoints.size()) {
             const size_t wpIdx = static_cast<size_t>(m_contextWaypointIndex);
-            ImGui::Text("Waypoint #%zu", wpIdx + 1);
+            if (const Resource* res = gameData.findResource(connection->resource_key)) {
+                ImGui::Image(
+                    IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                    ImVec2(24, 24));
+                ImGui::SameLine();
+                ImGui::Text("%s Flow", res->name.c_str());
+            } else {
+                ImGui::Text("%s Flow", connection->resource_key.c_str());
+            }
+            {
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                const std::string linkRateText = formatLinkRateText(*connection);
+                ImGui::TextUnformatted(linkRateText.c_str());
+            }
             ImGui::Separator();
 
             if (ImGui::MenuItem("Delete Waypoint")) {
@@ -3314,6 +3356,13 @@ void FactoryNodeEditor::handlePopups() {
             if (connection->waypoints.size() > 1 && ImGui::MenuItem("Clear All Waypoints")) {
                 executeCommand(std::make_unique<ClearWaypointsCommand>(
                     connection->id, connection->waypoints));
+                ed::ClearSelectedWaypoint();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete Link")) {
+                const uint64_t fromPort = connection->from_port;
+                const uint64_t toPort = connection->to_port;
+                executeCommand(std::make_unique<RemoveConnectionCommand>(fromPort, toPort));
                 ed::ClearSelectedWaypoint();
             }
         }
@@ -5976,7 +6025,8 @@ std::string FactoryNodeEditor::formatLinkPillText(const Connection& connection) 
     return formatResourceValueWithUnit(*m_graph, connection.resource_key, connection.rate);
 }
 
-std::string FactoryNodeEditor::buildLinkTooltipText(const Connection& connection, bool hoveringWaypoint) const {
+std::string FactoryNodeEditor::buildLinkTooltipText(
+    const Connection& connection, bool hoveringWaypoint, bool hoveringLinkLabel) const {
     const auto& gameData = m_graph->getGameData();
     const Resource* res = gameData.findResource(connection.resource_key);
     std::string tip = res ? res->name : connection.resource_key;
@@ -5991,6 +6041,8 @@ std::string FactoryNodeEditor::buildLinkTooltipText(const Connection& connection
     }
     if (hoveringWaypoint) {
         tip += "\nWaypoint: Drag to move · Double-click or Delete to remove";
+    } else if (hoveringLinkLabel) {
+        tip += "\nDrag label to route wire";
     }
     return tip;
 }

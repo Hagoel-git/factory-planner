@@ -284,6 +284,7 @@ private:
     ed::LinkId m_contextWaypointLinkId;
     int m_contextWaypointIndex = -1;
     std::optional<std::pair<uint64_t, int>> m_pendingSelectWaypoint;
+    std::optional<uint64_t> m_liveCreatedWaypointConnId;
 
     std::unordered_map<uint64_t, std::vector<Vec2>> m_dragInitialWaypoints;
     bool m_nodeDragTrackingActive = false;
@@ -480,7 +481,7 @@ private:
     std::string buildPinTooltipText(const Port& port, const Resource& res, bool hasExcess) const;
     std::string formatLinkRateText(const Connection& connection) const;
     std::string formatLinkPillText(const Connection& connection) const;
-    std::string buildLinkTooltipText(const Connection& connection, bool hoveringWaypoint) const;
+    std::string buildLinkTooltipText(const Connection& connection, bool hoveringWaypoint, bool hoveringLinkLabel) const;
     void ensureConnectionStaggerFresh() const;
 
     void drawNodes();

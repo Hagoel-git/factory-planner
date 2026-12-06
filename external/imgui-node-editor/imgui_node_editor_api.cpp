@@ -377,6 +377,11 @@ bool ax::NodeEditor::GetHoveredWaypoint(LinkId* outLinkId, int* outIndex)
     return s_Editor->GetHoveredWaypoint(outLinkId, outIndex);
 }
 
+bool ax::NodeEditor::GetHoveredLinkLabel(LinkId* outLinkId)
+{
+    return s_Editor->GetHoveredLinkLabel(outLinkId);
+}
+
 bool ax::NodeEditor::GetSelectedWaypoint(LinkId* outLinkId, int* outIndex)
 {
     return s_Editor->GetSelectedWaypoint(outLinkId, outIndex);
