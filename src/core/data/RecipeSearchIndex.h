@@ -76,6 +76,7 @@ struct RecipePickerRangeValue {
 
 enum class RecipePickerSortKind {
     Relevance,
+    Quantity,
     Name,
     CraftTime,
     Inputs,
@@ -94,6 +95,14 @@ std::string formatRecipePortAmount(const GamePackage& pkg, const RecipePort& por
 
 // Pure headless helper: Per-Craft recipe craft time string (e.g. "2.5s" or "2.5s (50t)").
 std::string formatRecipeCraftTime(const GamePackage& pkg, const Recipe& recipe);
+
+// Pure headless helper: computes expected per-craft quantity (sum of amount * chance)
+// of `resourceId` on the matching port side (outputs for ProducingResource, inputs for
+// ConsumingResource). Returns 0.0 when contextKind == All or no matching ports exist.
+double computeContextResourceQuantity(
+    const Recipe& recipe,
+    RecipeSearchContextKind contextKind,
+    std::string_view resourceId);
 
 // Pure headless helper: computes next highlighted row index for Up/Down/PageUp/PageDown navigation.
 int stepRecipePickerHighlight(int currentRow, int rowCount, int delta);

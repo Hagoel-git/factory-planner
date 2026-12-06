@@ -190,17 +190,19 @@ TEST(NodeCardsAndTerminalsTest, NodeLayout_DensityPresetsNodeViewAnd16PinDistill
     EXPECT_EQ(layMin.outputPinRects.size(), 2u);
     EXPECT_FLOAT_EQ(layMin.outsideLabelGutter, NodeLayoutMetrics::kOutsideLabelGutter);
 
-    // 2. Default density: header + 3 node_view rows, compact pin columns
+    // 2. Default density: header + full-width footer with 3 node_view rows, uniform machine icon
     const NodeLayout layDef = computeNodeLayout(*node, pkg, NodeDensity::Default, eval, &nv);
     EXPECT_TRUE(layDef.showHeader);
     EXPECT_TRUE(layDef.showBodyExtras);
     EXPECT_FALSE(layDef.showResourceNames);
     EXPECT_FALSE(layDef.showMachineSubtitle);
     EXPECT_EQ(layDef.bodyRowRects.size(), 3u);
-    EXPECT_GT(layDef.size.x, layMin.size.x);
+    EXPECT_GT(layDef.footerRect.height(), 0.0f);
+    EXPECT_FLOAT_EQ(layDef.machineIconRect.width(), NodeLayoutMetrics::kMachineIconSize);
+    EXPECT_GE(layDef.bodyRowRects[0].min.y, layDef.middleColumnRect.max.y);
     EXPECT_GT(layDef.size.y, layMin.size.y);
 
-    // 3. Detailed density: header + body rows + resource names + machine subtitle
+    // 3. Detailed density: header + footer rows + resource names + machine subtitle
     const NodeLayout layDet = computeNodeLayout(*node, pkg, NodeDensity::Detailed, eval, &nv);
     EXPECT_TRUE(layDet.showHeader);
     EXPECT_TRUE(layDet.showBodyExtras);
@@ -212,7 +214,7 @@ TEST(NodeCardsAndTerminalsTest, NodeLayout_DensityPresetsNodeViewAnd16PinDistill
     EXPECT_GT(layDet.machineSubtitleRect.height(), 0.0f);
 
     // Pin row geometry checks: sockets centered strictly on outer card edges,
-    // 2px accent strip outside 1.5px padded icon frame, zero overlaps
+    // 2px accent strip outside 1.5px padded icon frame, tight hitbox not intruding into labels
     const PinRowGeometry inGeom = computePinRowGeometry(layDet.inputPinRects[0], true, layDet.size.x, true);
     EXPECT_FLOAT_EQ(inGeom.socketCenter.x, 0.0f);
     EXPECT_FLOAT_EQ(inGeom.accentRect.width(), NodeLayoutMetrics::kPinAccentWidth);
@@ -221,6 +223,8 @@ TEST(NodeCardsAndTerminalsTest, NodeLayout_DensityPresetsNodeViewAnd16PinDistill
     EXPECT_FLOAT_EQ(inGeom.iconFrameRect.width(), NodeLayoutMetrics::kPinIconOuterSize);
     EXPECT_GT(inGeom.glyphCenter.x, inGeom.iconFrameRect.max.x);
     EXPECT_GT(inGeom.labelRect.min.x, inGeom.glyphCenter.x);
+    EXPECT_LE(inGeom.hitRect.max.x, inGeom.iconFrameRect.max.x + 2.5f);
+    EXPECT_LT(inGeom.hitRect.max.x, inGeom.labelRect.min.x);
 
     const PinRowGeometry outGeom = computePinRowGeometry(layDet.outputPinRects[0], false, layDet.size.x, true);
     EXPECT_FLOAT_EQ(outGeom.socketCenter.x, layDet.size.x);
@@ -228,13 +232,22 @@ TEST(NodeCardsAndTerminalsTest, NodeLayout_DensityPresetsNodeViewAnd16PinDistill
     EXPECT_GT(outGeom.accentRect.min.x, outGeom.iconFrameRect.max.x);
     EXPECT_LT(outGeom.glyphCenter.x, outGeom.iconFrameRect.min.x);
     EXPECT_LT(outGeom.labelRect.max.x, outGeom.glyphCenter.x);
+    EXPECT_GE(outGeom.hitRect.min.x, outGeom.iconFrameRect.min.x - 2.5f);
+    EXPECT_GT(outGeom.hitRect.min.x, outGeom.labelRect.max.x);
 
-    // 4. 16-pin GTNH Distillation Tower stacked rows: strictly non-overlapping rows and outside pills
+    // 4. 16-pin GTNH Distillation Tower stacked rows: uniform machine icon + strictly non-overlapping rows and outside pills
     const uint64_t nDist = graph.addNode("Distill Heavy Mix", "distill_16");
     ASSERT_NE(nDist, static_cast<uint64_t>(-1));
     const NodeLayout layDist = computeNodeLayout(
         *graph.getNode(nDist), pkg, NodeDensity::Default, graph.getNodeEval(nDist));
     ASSERT_EQ(layDist.outputPinRects.size(), 16u);
+    EXPECT_FLOAT_EQ(layDist.machineIconRect.width(), NodeLayoutMetrics::kMachineIconSize);
+    const NodeLayout layDistGlyph = computeNodeLayout(
+        *graph.getNode(nDist), pkg, NodeDensity::Default, graph.getNodeEval(nDist), nullptr, false, true);
+    EXPECT_GT(layDistGlyph.rightColumnRect.width(), layDist.rightColumnRect.width());
+    const NodeLayout layDistBothGlyphs = computeNodeLayout(
+        *graph.getNode(nDist), pkg, NodeDensity::Default, graph.getNodeEval(nDist), nullptr, true, true);
+    EXPECT_GT(layDistBothGlyphs.size.x, layDist.size.x);
     const float maxOutsidePillH = NodeLayoutMetrics::kPinRowHeight - 2.0f;
     for (size_t i = 1; i < layDist.outputPinRects.size(); ++i) {
         const float prevCenterY = (layDist.outputPinRects[i - 1].min.y + layDist.outputPinRects[i - 1].max.y) * 0.5f;

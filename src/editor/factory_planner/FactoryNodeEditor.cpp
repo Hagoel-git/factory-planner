@@ -162,6 +162,20 @@ std::string buildSetupChipTooltip(const GameData& gameData, const gamedata::Setu
            " (non-consumed)";
 }
 
+bool nodeSideHasConstraintGlyph(const FactoryGraph& graph, const Node& node, bool isInput) {
+    const auto& portIds = isInput ? node.input_ports : node.output_ports;
+    for (uint64_t pid : portIds) {
+        const Port* p = graph.getPort(pid);
+        if (!p || !p->active) continue;
+        if (!p->constraint_expr_error.empty() ||
+            p->user_constraint >= 0.0 ||
+            p->constraint_mode == ConstraintMode::PUSH) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ImVec2 resolveNodeSizeForBounds(const Node& node, const FactoryGraph& graph) {
     if (std::isfinite(node.size.x) && std::isfinite(node.size.y) &&
         node.size.x > 0.0f && node.size.y > 0.0f &&
@@ -170,7 +184,9 @@ ImVec2 resolveNodeSizeForBounds(const Node& node, const FactoryGraph& graph) {
     }
     const NodeLayout layout = computeNodeLayout(
         node, graph.getGameData(), SettingsManager::instance().getSettings().nodeDensity,
-        graph.getNodeEval(node.id));
+        graph.getNodeEval(node.id), nullptr,
+        nodeSideHasConstraintGlyph(graph, node, true),
+        nodeSideHasConstraintGlyph(graph, node, false));
     return ImVec2(std::max(1.0f, layout.size.x), std::max(1.0f, layout.size.y));
 }
 
@@ -1084,7 +1100,8 @@ void FactoryNodeEditor::draw() {
     }
 
     // Show link hover tooltip (always visible on hover, even when zoomed out or wire is short)
-    if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+    if (!m_recipePickerOpen &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
         ed::LinkId hoveredLink = ed::GetHoveredLink();
         if (hoveredLink != ed::LinkId::Invalid) {
             ed::LinkId hoveredWpLink = ed::LinkId::Invalid;
@@ -1556,11 +1573,9 @@ void FactoryNodeEditor::createConnectedVirtualTerminal(uint64_t fromPortId, cons
     AddVirtualNodeCommand* rawCmd = cmd.get();
     executeCommand(std::move(cmd));
 
-    const uint64_t createdPortId = rawCmd->getCreatedPortId();
-    if (createdPortId != static_cast<uint64_t>(-1)) {
-        const ImVec2 popupScreenPos = ed::CanvasToScreen(
-            ImVec2(nodePos.x, nodePos.y + cardH + 6.0f));
-        openPinConstraintPopover(createdPortId, popupScreenPos);
+    const uint64_t createdNodeId = rawCmd->getCreatedNodeId();
+    if (createdNodeId != static_cast<uint64_t>(-1)) {
+        selectNodes({createdNodeId}, /*append=*/false);
     }
 }
 
@@ -2334,6 +2349,10 @@ void FactoryNodeEditor::drawNodes() {
 
     const auto& gameDataRef = m_graph->getGameData();
     const bool isDraggingNode = detailContext && detailContext->GetDragAction().m_IsActive;
+    const bool canvasHoverAllowed =
+        !m_recipePickerOpen &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
+        ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
 
     std::string deferredTooltip;
     m_suppressNodeContextMenuThisFrame = false;
@@ -2366,8 +2385,12 @@ void FactoryNodeEditor::drawNodes() {
             hasNodeView = true;
         }
 
+        const bool hasInputGlyph = nodeSideHasConstraintGlyph(*m_graph, *node, true);
+        const bool hasOutputGlyph = nodeSideHasConstraintGlyph(*m_graph, *node, false);
+
         const NodeLayout layout = computeNodeLayout(
-            *node, gameDataRef, density, nodeEval, hasNodeView ? &nodeView : nullptr);
+            *node, gameDataRef, density, nodeEval, hasNodeView ? &nodeView : nullptr,
+            hasInputGlyph, hasOutputGlyph);
 
         // Keep Node::size synced with deterministic layout (never feed back measured ImGui size)
         if (std::abs(node->size.x - layout.size.x) > 0.5f ||
@@ -2452,7 +2475,8 @@ void FactoryNodeEditor::drawNodes() {
             const float pinAlpha = (node->muted ? 0.55f : 1.0f) *
                                    (dragHL == PinDragHighlight::Incompatible ? 0.25f : 1.0f);
 
-            const PinRowGeometry g = computePinRowGeometry(rowRect, isInput, layout.size.x, showLabel);
+            const bool sideHasGlyph = isInput ? hasInputGlyph : hasOutputGlyph;
+            const PinRowGeometry g = computePinRowGeometry(rowRect, isInput, layout.size.x, showLabel, sideHasGlyph);
             const ImVec2 socketPos(nodeOrigin.x + g.socketCenter.x, nodeOrigin.y + g.socketCenter.y);
             const ImVec2 hitMin(nodeOrigin.x + g.hitRect.min.x, nodeOrigin.y + g.hitRect.min.y);
             const ImVec2 hitMax(nodeOrigin.x + g.hitRect.max.x, nodeOrigin.y + g.hitRect.max.y);
@@ -2550,8 +2574,9 @@ void FactoryNodeEditor::drawNodes() {
             ed::EndPin();
 
             // Pin hover tooltip & bottleneck cause highlighting
-            const bool pinHovered = (ed::GetHoveredPin() == edPin) ||
-                                    (!isDraggingNode && ImGui::IsMouseHoveringRect(hitMin, hitMax));
+            const bool pinHovered = canvasHoverAllowed && (
+                (ed::GetHoveredPin() == edPin) ||
+                (!isDraggingNode && ImGui::IsMouseHoveringRect(hitMin, hitMax)));
             if (pinHovered) {
                 if (resPtr) {
                     deferredTooltip = buildPinTooltipText(port, *resPtr, vis.has_excess);
@@ -2636,7 +2661,7 @@ void FactoryNodeEditor::drawNodes() {
                         singlePort->id,
                         ed::CanvasToScreen(ImVec2(nodeOrigin.x, nodeOrigin.y + layout.size.y + 6.0f)));
                 }
-                if (ed::GetHoveredNode() == nodeId && m_solver->isGoalBottlenecked(singlePort->id)) {
+                if (canvasHoverAllowed && ed::GetHoveredNode() == nodeId && m_solver->isGoalBottlenecked(singlePort->id)) {
                     const auto& causes = m_solver->getPortBottleneckCauses(singlePort->id);
                     hoveredBottleneckCauses.insert(hoveredBottleneckCauses.end(), causes.begin(), causes.end());
                 }
@@ -2672,7 +2697,7 @@ void FactoryNodeEditor::drawNodes() {
                     dl->AddText(uiFont, kCanvasMicroFontSize,
                                 ImVec2(pMin.x + 4.0f, hdrMidY - tSz.y * 0.5f),
                                 toU32Alpha(fgCol, nodeBaseAlpha), label.c_str());
-                    if (!tipText.empty() && ImGui::IsMouseHoveringRect(pMin, pMax)) {
+                    if (canvasHoverAllowed && !tipText.empty() && ImGui::IsMouseHoveringRect(pMin, pMax)) {
                         nodeDeferredTip = std::string(tipText);
                     }
                     rightCursor = pMin.x - 4.0f;
@@ -2719,7 +2744,7 @@ void FactoryNodeEditor::drawNodes() {
                                     dl->AddText(mathFont, kCanvasMicroFontSize,
                                                 ImVec2(pMin.x + 3.0f + iconSz + 2.0f, hdrMidY - tSz.y * 0.5f),
                                                 toU32Alpha(pal.textPrimary, nodeBaseAlpha), amtText.c_str());
-                                    if (ImGui::IsMouseHoveringRect(pMin, pMax)) {
+                                    if (canvasHoverAllowed && ImGui::IsMouseHoveringRect(pMin, pMax)) {
                                         nodeDeferredTip = buildSetupChipTooltip(gameDataRef, *sit);
                                     }
                                     rightCursor = pMin.x - 4.0f;
@@ -2859,7 +2884,7 @@ void FactoryNodeEditor::drawNodes() {
                                 toU32Alpha(pal.statusError, nodeBaseAlpha), "?");
                 }
             }
-            if (deferredTooltip.empty() && nodeDeferredTip.empty() &&
+            if (canvasHoverAllowed && deferredTooltip.empty() && nodeDeferredTip.empty() &&
                 !isDraggingNode && ImGui::IsMouseHoveringRect(machMin, machMax)) {
                 nodeDeferredTip = buildNodeTooltipText(*node, nodeEval, nodeMetrics);
             }
@@ -2946,11 +2971,18 @@ void FactoryNodeEditor::drawNodes() {
                 }
 
                 // Right-click handling while inline edit is open:
-                // - Right-click on the inline input clears the constraint.
+                // - Right-click on the inline input clears the constraint & suppresses node context menu.
                 // - Right-click outside cancels the edit.
                 const bool hoveredInline = ImGui::IsMouseHoveringRect(mcMin, mcMax);
+                if (hoveredInline &&
+                    (ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                     ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                     ImGui::IsMouseReleased(ImGuiMouseButton_Right))) {
+                    m_suppressNodeContextMenuThisFrame = true;
+                }
                 if (!openedThisFrame && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                     if (hoveredInline) {
+                        m_rightClickStartedOnMachineCount = true;
                         m_suppressNodeContextMenuThisFrame = true;
                         const std::string origExpr = m_inlineMachineEditOriginalExpr;
                         const ConstraintMode origMode = node->machine_constraint_mode;
@@ -2960,6 +2992,8 @@ void FactoryNodeEditor::drawNodes() {
                         if (!origExpr.empty() || origMode != ConstraintMode::AUTO) {
                             executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
                                 node->id, origExpr, "", origMode, ConstraintMode::AUTO));
+                            m_machineClearFeedbackNodeId = node->id;
+                            m_machineClearFeedbackUntil = glfwGetTime() + 1.35;
                         }
                     } else {
                         cancelInlineMachineEdit();
@@ -3020,7 +3054,8 @@ void FactoryNodeEditor::drawNodes() {
                     }
                 }
 
-                const bool mcHovered = !isDraggingNode && !isDraggingWire && ImGui::IsMouseHoveringRect(mcMin, mcMax);
+                const bool mcHovered = canvasHoverAllowed && !isDraggingNode && !isDraggingWire &&
+                                       ImGui::IsMouseHoveringRect(mcMin, mcMax);
                 if (mcHovered) {
                     if (dl) {
                         dl->AddLine(ImVec2(startX, midY + countSz.y * 0.5f + 1.0f),
@@ -3032,22 +3067,34 @@ void FactoryNodeEditor::drawNodes() {
                         hoveredBottleneckCauses.insert(hoveredBottleneckCauses.end(), causes.begin(), causes.end());
                     }
                     if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                            m_rightClickStartedOnMachineCount = true;
+                            m_suppressNodeContextMenuThisFrame = true;
+                        }
+                        if (ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                            ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {
+                            m_suppressNodeContextMenuThisFrame = true;
+                        }
                         const bool cleanLeftClick =
                             ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
                             !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
-                        const bool rightClicked = ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+                        const bool cleanRightRelease =
+                            ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+                            !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Right);
                         if (cleanLeftClick) {
                             beginInlineMachineEdit(*node);
-                        } else if (rightClicked &&
-                                   (!node->machine_constraint_expr.empty() ||
-                                    node->machine_constraint_mode != ConstraintMode::AUTO)) {
-                            m_suppressNodeContextMenuThisFrame = true;
-                            executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
-                                node->id, node->machine_constraint_expr, "",
-                                node->machine_constraint_mode, ConstraintMode::AUTO));
-                            node = m_graph->getNode(nodeData);
-                            nodeEval = m_graph->getNodeEval(nodeData);
-                            nodeMetrics = m_solver->getNodeMetrics(nodeData);
+                        } else if (cleanRightRelease) {
+                            if (!node->machine_constraint_expr.empty() ||
+                                node->machine_constraint_mode != ConstraintMode::AUTO) {
+                                executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                                    node->id, node->machine_constraint_expr, "",
+                                    node->machine_constraint_mode, ConstraintMode::AUTO));
+                                m_machineClearFeedbackNodeId = node->id;
+                                m_machineClearFeedbackUntil = glfwGetTime() + 1.35;
+                                node = m_graph->getNode(nodeData);
+                                nodeEval = m_graph->getNodeEval(nodeData);
+                                nodeMetrics = m_solver->getNodeMetrics(nodeData);
+                            }
                         }
                     }
                     if (deferredTooltip.empty() && nodeDeferredTip.empty() && node) {
@@ -3069,8 +3116,16 @@ void FactoryNodeEditor::drawNodes() {
                             toU32Alpha(pal.textMuted, nodeBaseAlpha), subText.c_str());
             }
 
-            // 7. Declarative node_view.rows (Default / Detailed)
+            // 7. Declarative node_view.rows in full-width bottom footer band (Default / Detailed)
             if (layout.showBodyExtras && hasNodeView && !layout.bodyRowRects.empty()) {
+                if (dl && layout.footerRect.height() > 0.0f) {
+                    const ImVec2 fMin(nodeOrigin.x + layout.footerRect.min.x, nodeOrigin.y + layout.footerRect.min.y);
+                    const ImVec2 fMax(nodeOrigin.x + layout.footerRect.max.x, nodeOrigin.y + layout.footerRect.max.y);
+                    dl->AddRectFilled(fMin, fMax, toU32Alpha(pal.nodeHeaderBg, 0.45f * nodeBaseAlpha),
+                                      5.0f, ImDrawFlags_RoundCornersBottom);
+                    dl->AddLine(ImVec2(fMin.x, fMin.y), ImVec2(fMax.x, fMin.y),
+                                toU32Alpha(pal.border, nodeBaseAlpha), 1.0f);
+                }
                 char nidBuf[32];
                 snprintf(nidBuf, sizeof(nidBuf), "##nbody_%" PRIu64, node->id);
                 ImGui::PushID(nidBuf);
@@ -3096,8 +3151,8 @@ void FactoryNodeEditor::drawNodes() {
                                 const auto pui = resolveEffectiveParamUi(gameDataRef, nodeEval, *pdef);
                                 if (pui.visible) {
                                     ImGui::SetCursorScreenPos(rMin);
-                                    ScopedFont uiScope(uiFont, kCanvasUiFontSize);
-                                    std::string* tipTarget = (deferredTooltip.empty() && nodeDeferredTip.empty())
+                                    ScopedFont uiScope(uiFont, 12.5f);
+                                    std::string* tipTarget = (canvasHoverAllowed && deferredTooltip.empty() && nodeDeferredTip.empty())
                                         ? &nodeDeferredTip
                                         : nullptr;
                                     drawSingleParameterWidget(*node, *pdef, pui, /*inNodeBody=*/true, rW, tipTarget);
@@ -3136,7 +3191,7 @@ void FactoryNodeEditor::drawNodes() {
                                         ImVec2(rMax.x - valSz.x, rMidY - valSz.y * 0.5f),
                                         toU32Alpha(isMetricErr ? pal.statusError : pal.textPrimary, nodeBaseAlpha),
                                         valStr.c_str());
-                            if (deferredTooltip.empty() && nodeDeferredTip.empty() &&
+                            if (canvasHoverAllowed && deferredTooltip.empty() && nodeDeferredTip.empty() &&
                                 !isDraggingNode && ImGui::IsMouseHoveringRect(rMin, rMax)) {
                                 nodeDeferredTip = (isMetricErr && !nm->error_message.empty())
                                     ? nm->error_message
@@ -3167,7 +3222,7 @@ void FactoryNodeEditor::drawNodes() {
                                 dl->AddText(mathFont, kCanvasMicroFontSize,
                                             ImVec2(cMin.x + 2.0f + iconSz + 2.0f, rMidY - tSz.y * 0.5f),
                                             toU32Alpha(pal.textPrimary, nodeBaseAlpha), amtText.c_str());
-                                if (!isDraggingNode && ImGui::IsMouseHoveringRect(cMin, cMax)) {
+                                if (canvasHoverAllowed && !isDraggingNode && ImGui::IsMouseHoveringRect(cMin, cMax)) {
                                     nodeDeferredTip = buildSetupChipTooltip(gameDataRef, item);
                                 }
                                 curX = cMax.x + 4.0f;
@@ -3221,12 +3276,20 @@ void FactoryNodeEditor::drawNodes() {
 
         ed::PopStyleColor(2);
 
-        if (deferredTooltip.empty() && node) {
+        if (canvasHoverAllowed && deferredTooltip.empty() && node) {
             if (!nodeDeferredTip.empty()) {
                 deferredTooltip = std::move(nodeDeferredTip);
             } else if (ed::GetHoveredNode() == nodeId && !m_activeParamEdit.active && !ImGui::IsAnyItemActive()) {
                 deferredTooltip = buildNodeTooltipText(*node, nodeEval, nodeMetrics);
             }
+        }
+    }
+
+    // Keep suppressing node context menu on the release frame if a right-click started on machine count
+    if (m_rightClickStartedOnMachineCount) {
+        m_suppressNodeContextMenuThisFrame = true;
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            m_rightClickStartedOnMachineCount = false;
         }
     }
 
@@ -3236,12 +3299,14 @@ void FactoryNodeEditor::drawNodes() {
     // above all links and nodes without shifting any node card dimensions.
     // ------------------------------------------------------------------------
     if (ImDrawList* overlayDl = ed::GetCanvasOverlayDrawList()) {
-        const float zoom = ed::GetCurrentZoom();
+        // ed::GetCurrentZoom() returns InvScale (1.0f / ViewScale); invert to get actual zoom factor.
+        const float rawInvZoom = ed::GetCurrentZoom();
+        const float viewScale = (std::isfinite(rawInvZoom) && rawInvZoom > 1e-6f) ? (1.0f / rawInvZoom) : 1.0f;
 
-        // 1. Floating outside pin labels (auto-hidden below zoom < 0.45 per REV-5)
-        if (zoom >= 0.45f) {
+        // 1. Floating outside pin labels (auto-hidden when zoomed out below 45% per REV-5)
+        if (viewScale >= 0.45f) {
             constexpr float kPillGapFromSocket = 7.0f;
-            constexpr float kMaxPillH = NodeLayoutMetrics::kPinRowHeight - 2.0f; // <= 22px (zero vertical overlap)
+            constexpr float kMaxPillH = NodeLayoutMetrics::kPinRowHeight - 2.0f; // <= 20px (zero vertical overlap)
             for (const auto& pill : outsidePills) {
                 const ImVec2 tSz = calcTextSize(mathFont, kOutsidePillFontSize, pill.text);
                 const float padX = 5.0f;
@@ -3294,6 +3359,33 @@ void FactoryNodeEditor::drawNodes() {
                                toU32Alpha(textCol, 1.0f), inlinePreviewPill.text.c_str());
         }
 
+        // 2b. Brief floating confirmation badge when right-click clears a machine constraint
+        if (m_machineClearFeedbackNodeId != static_cast<uint64_t>(-1)) {
+            const double remaining = m_machineClearFeedbackUntil - glfwGetTime();
+            if (remaining > 0.0) {
+                if (auto it = renderedMachineRects.find(m_machineClearFeedbackNodeId);
+                    it != renderedMachineRects.end()) {
+                    const float fade = static_cast<float>(std::clamp(remaining / 0.35, 0.0, 1.0));
+                    const std::string clearMsg = "Cleared";
+                    const ImVec2 tSz = calcTextSize(uiFont, kCanvasMicroFontSize, clearMsg);
+                    const float padX = 5.0f;
+                    const float pillW = tSz.x + padX * 2.0f;
+                    const float pillH = tSz.y + 4.0f;
+                    const float cx = (it->second.Min.x + it->second.Max.x) * 0.5f;
+                    const ImVec2 pMin(cx - pillW * 0.5f, it->second.Max.y + 3.0f);
+                    const ImVec2 pMax(pMin.x + pillW, pMin.y + pillH);
+                    overlayDl->AddRectFilled(pMin, pMax, toU32Alpha(pal.linkLabelBg, 0.94f * fade), 3.0f);
+                    overlayDl->AddRect(pMin, pMax, toU32Alpha(pal.statusInfo, 0.90f * fade), 3.0f, 0, 1.0f);
+                    overlayDl->AddText(uiFont, kCanvasMicroFontSize,
+                                       ImVec2(pMin.x + padX, pMin.y + 2.0f),
+                                       toU32Alpha(pal.statusInfo, fade), clearMsg.c_str());
+                }
+            } else {
+                m_machineClearFeedbackNodeId = static_cast<uint64_t>(-1);
+                m_machineClearFeedbackUntil = 0.0;
+            }
+        }
+
         // 3. Hover bottleneck root-cause highlight halos (#E5A93C active cap highlight)
         if (!hoveredBottleneckCauses.empty()) {
             const ImU32 haloOuter = toU32Alpha(pal.glyphLimitActive, 0.95f);
@@ -3328,7 +3420,7 @@ void FactoryNodeEditor::drawNodes() {
     }
     drawDeferredBodyParamPopup();
 
-    if (!deferredTooltip.empty()) {
+    if (canvasHoverAllowed && !deferredTooltip.empty()) {
         ed::Suspend();
 
         ImGui::SetNextWindowPos(ImGui::GetMousePos() + ImVec2(15, 15));
@@ -4564,6 +4656,12 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
     if (!ImGui::BeginPopupEx(popupId, popupFlags)) {
         m_recipePickerOpen = false;
         m_recipePicker.contextDismissed = false;
+        if (m_recipePicker.savedSortForPinContext) {
+            m_recipePicker.sortKind = m_recipePicker.savedSortKind;
+            m_recipePicker.customSortIndex = m_recipePicker.savedCustomSortIndex;
+            m_recipePicker.sortDescending = m_recipePicker.savedSortDescending;
+            m_recipePicker.savedSortForPinContext = false;
+        }
 
         auto* detailContext = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(m_context);
         bool isCreatingItem = false;
@@ -4579,6 +4677,21 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
     m_recipePickerOpen = true;
     m_recipePicker.popupSize = ImGui::GetWindowSize();
 
+    // Resolve optional pin-drag context before initializing popup state on open.
+    std::string portResourceKey;
+    bool portIsInput = false;
+    bool hasActiveContext =
+        !m_recipePicker.contextDismissed &&
+        (m_selectedPortId != static_cast<uint64_t>(-1));
+    if (hasActiveContext) {
+        if (const Port* p = m_graph->getPort(m_selectedPortId)) {
+            portResourceKey = p->resource_key;
+            portIsInput = m_graph->isInputPort(m_selectedPortId);
+        } else {
+            hasActiveContext = false;
+        }
+    }
+
     if (ImGui::IsWindowAppearing()) {
         m_recipePicker.searchBuffer[0] = '\0';
         m_recipePicker.quickScope = gamedata::RecipeSearchScope::Any;
@@ -4591,6 +4704,28 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
         m_recipePicker.scrollToHighlight = false;
         m_recipePicker.scrollToActiveTab = false;
         m_recipePicker.focusSearchNextFrame = true;
+        if (hasActiveContext) {
+            if (!m_recipePicker.savedSortForPinContext) {
+                m_recipePicker.savedSortKind = m_recipePicker.sortKind;
+                m_recipePicker.savedCustomSortIndex = m_recipePicker.customSortIndex;
+                m_recipePicker.savedSortDescending = m_recipePicker.sortDescending;
+                m_recipePicker.savedSortForPinContext = true;
+            }
+            m_recipePicker.sortKind = gamedata::RecipePickerSortKind::Quantity;
+            m_recipePicker.customSortIndex = -1;
+            m_recipePicker.sortDescending = true;
+        } else {
+            if (m_recipePicker.savedSortForPinContext) {
+                m_recipePicker.sortKind = m_recipePicker.savedSortKind;
+                m_recipePicker.customSortIndex = m_recipePicker.savedCustomSortIndex;
+                m_recipePicker.sortDescending = m_recipePicker.savedSortDescending;
+                m_recipePicker.savedSortForPinContext = false;
+            }
+            if (m_recipePicker.sortKind == gamedata::RecipePickerSortKind::Quantity) {
+                m_recipePicker.sortKind = gamedata::RecipePickerSortKind::Relevance;
+                m_recipePicker.sortDescending = false;
+            }
+        }
         m_recipeSearchState.reset();
     }
 
@@ -4620,21 +4755,6 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
     const float fontSize = ImGui::GetFontSize();
     const float lineH = ImGui::GetTextLineHeight();
     const float frameH = ImGui::GetFrameHeight();
-
-    // Resolve optional pin-drag context
-    std::string portResourceKey;
-    bool portIsInput = false;
-    bool hasActiveContext =
-        !m_recipePicker.contextDismissed &&
-        (m_selectedPortId != static_cast<uint64_t>(-1));
-    if (hasActiveContext) {
-        if (const Port* p = m_graph->getPort(m_selectedPortId)) {
-            portResourceKey = p->resource_key;
-            portIsInput = m_graph->isInputPort(m_selectedPortId);
-        } else {
-            hasActiveContext = false;
-        }
-    }
 
     auto syncSearchState = [&]() -> bool {
         const gamedata::RecipeSearchContextKind kind = (!hasActiveContext || m_recipePicker.contextDismissed)
@@ -4769,6 +4889,19 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
             const float chipTotalW = contextChipW - ImGui::GetStyle().ItemSpacing.x;
             if (ImGui::Button("##context_chip", ImVec2(chipTotalW, frameH))) {
                 m_recipePicker.contextDismissed = true;
+                hasActiveContext = false;
+                if (m_recipePicker.sortKind == gamedata::RecipePickerSortKind::Quantity) {
+                    if (m_recipePicker.savedSortForPinContext) {
+                        m_recipePicker.sortKind = m_recipePicker.savedSortKind;
+                        m_recipePicker.customSortIndex = m_recipePicker.savedCustomSortIndex;
+                        m_recipePicker.sortDescending = m_recipePicker.savedSortDescending;
+                    } else {
+                        m_recipePicker.sortKind = gamedata::RecipePickerSortKind::Relevance;
+                        m_recipePicker.customSortIndex = -1;
+                        m_recipePicker.sortDescending = false;
+                    }
+                }
+                m_recipePicker.savedSortForPinContext = false;
                 m_recipePicker.focusSearchNextFrame = true;
             }
             const ImVec2 rMin = ImGui::GetItemRectMin();
@@ -4998,6 +5131,7 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
         std::string sortLabel = "Relevance";
         switch (m_recipePicker.sortKind) {
             case gamedata::RecipePickerSortKind::Relevance: sortLabel = "Relevance"; break;
+            case gamedata::RecipePickerSortKind::Quantity:  sortLabel = "Quantity"; break;
             case gamedata::RecipePickerSortKind::Name:      sortLabel = "Name"; break;
             case gamedata::RecipePickerSortKind::CraftTime: sortLabel = "Craft Time"; break;
             case gamedata::RecipePickerSortKind::Inputs:    sortLabel = "Inputs"; break;
@@ -5030,12 +5164,21 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                 const bool sel = (m_recipePicker.sortKind == kind) &&
                                  (kind != gamedata::RecipePickerSortKind::Custom || m_recipePicker.customSortIndex == customIdx);
                 if (ImGui::Selectable(lbl, sel)) {
+                    const bool switchingToQuantity =
+                        (kind == gamedata::RecipePickerSortKind::Quantity &&
+                         m_recipePicker.sortKind != gamedata::RecipePickerSortKind::Quantity);
                     m_recipePicker.sortKind = kind;
                     m_recipePicker.customSortIndex = customIdx;
+                    if (switchingToQuantity) {
+                        m_recipePicker.sortDescending = true;
+                    }
                     m_recipePicker.focusSearchNextFrame = true;
                 }
                 if (sel) ImGui::SetItemDefaultFocus();
             };
+            if (hasActiveContext) {
+                sortItem("Quantity", gamedata::RecipePickerSortKind::Quantity, -1);
+            }
             sortItem("Relevance", gamedata::RecipePickerSortKind::Relevance, -1);
             sortItem("Name", gamedata::RecipePickerSortKind::Name, -1);
             sortItem("Craft Time", gamedata::RecipePickerSortKind::CraftTime, -1);
@@ -6706,7 +6849,7 @@ void FactoryNodeEditor::drawParameterWidget(
         case gamedata::ParameterType::ResourceChoice: {
             float controlWidth = itemWidth;
             if (inNodeBody && !isGlobal) {
-                controlWidth = drawInlineRowLabel(itemWidth > 0.0f ? itemWidth : 148.0f, 0.38f);
+                controlWidth = drawInlineRowLabel(itemWidth > 0.0f ? itemWidth : 114.0f, 0.58f);
             } else {
                 ImGui::TextUnformatted(inNodeBody ? baseLabel.c_str() : fullLabel.c_str());
                 handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);

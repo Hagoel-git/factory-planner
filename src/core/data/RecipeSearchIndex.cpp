@@ -776,6 +776,31 @@ std::string formatRecipeCraftTime(const GamePackage& pkg, const Recipe& recipe) 
     return secStr;
 }
 
+double computeContextResourceQuantity(
+    const Recipe& recipe,
+    RecipeSearchContextKind contextKind,
+    std::string_view resourceId) {
+    if (contextKind == RecipeSearchContextKind::All || resourceId.empty()) {
+        return 0.0;
+    }
+    const auto& ports = (contextKind == RecipeSearchContextKind::ProducingResource)
+        ? recipe.out
+        : recipe.in;
+    double total = 0.0;
+    for (const auto& port : ports) {
+        if (!port.res.has_value() || *port.res != resourceId) {
+            continue;
+        }
+        if (std::isfinite(port.amount) && std::isfinite(port.chance)) {
+            const double contrib = port.amount * port.chance;
+            if (contrib > 0.0) {
+                total += contrib;
+            }
+        }
+    }
+    return expr::normalizeZero(total);
+}
+
 int stepRecipePickerHighlight(int currentRow, int rowCount, int delta) {
     if (rowCount <= 0) {
         return 0;
@@ -1379,12 +1404,18 @@ bool RecipeSearchState::update(
     }
 
     // Effective sort configuration
+    const bool hasPinContext =
+        (request.context_kind != RecipeSearchContextKind::All) &&
+        !request.context_resource_id.empty();
     RecipePickerSortKind effectiveSort = request.sort_kind;
     int effectiveCustomSort = request.custom_sort_index;
     if (effectiveSort == RecipePickerSortKind::Custom &&
         (effectiveCustomSort < 0 || static_cast<size_t>(effectiveCustomSort) >= pkg.recipe_picker.sorts.size())) {
         effectiveSort = RecipePickerSortKind::Relevance;
         effectiveCustomSort = -1;
+    }
+    if (effectiveSort == RecipePickerSortKind::Quantity && !hasPinContext) {
+        effectiveSort = RecipePickerSortKind::Relevance;
     }
 
     // Determine whether active filters / custom tabs / custom sort depend on globals
@@ -1656,7 +1687,55 @@ bool RecipeSearchState::update(
         if (m_results.size() > 1) {
             switch (effectiveSort) {
                 case RecipePickerSortKind::Relevance: {
-                    if (!query.empty()) {
+                    if (hasPinContext) {
+                        if (query.empty()) {
+                            std::vector<std::pair<double, uint32_t>> keyed;
+                            keyed.reserve(m_results.size());
+                            for (uint32_t idx : m_results) {
+                                keyed.emplace_back(
+                                    computeContextResourceQuantity(
+                                        pkg.recipes[idx], request.context_kind, request.context_resource_id),
+                                    idx);
+                            }
+                            std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
+                                if (a.first != b.first) {
+                                    return a.first > b.first;
+                                }
+                                return a.second < b.second;
+                            });
+                            for (size_t i = 0; i < keyed.size(); ++i) {
+                                m_results[i] = keyed[i].second;
+                            }
+                        } else {
+                            struct ContextRelevanceKey {
+                                uint32_t tier = 0;
+                                double qty = 0.0;
+                                uint32_t nameLen = 0;
+                                uint32_t idx = 0;
+                            };
+                            std::vector<ContextRelevanceKey> keyed;
+                            keyed.reserve(m_results.size());
+                            for (uint32_t idx : m_results) {
+                                ContextRelevanceKey k;
+                                k.tier = computeRelevanceTier(index, idx, query);
+                                k.qty = computeContextResourceQuantity(
+                                    pkg.recipes[idx], request.context_kind, request.context_resource_id);
+                                k.nameLen = static_cast<uint32_t>(
+                                    std::min<size_t>(index.nameOnlyField(idx).size(), 0xFFFFu));
+                                k.idx = idx;
+                                keyed.push_back(k);
+                            }
+                            std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
+                                if (a.tier != b.tier) return a.tier < b.tier;
+                                if (a.qty != b.qty) return a.qty > b.qty;
+                                if (a.nameLen != b.nameLen) return a.nameLen < b.nameLen;
+                                return a.idx < b.idx;
+                            });
+                            for (size_t i = 0; i < keyed.size(); ++i) {
+                                m_results[i] = keyed[i].idx;
+                            }
+                        }
+                    } else if (!query.empty()) {
                         std::vector<uint64_t> keyed;
                         keyed.reserve(m_results.size());
                         for (uint32_t idx : m_results) {
@@ -1670,6 +1749,27 @@ bool RecipeSearchState::update(
                         for (size_t i = 0; i < keyed.size(); ++i) {
                             m_results[i] = static_cast<uint32_t>(keyed[i] & 0xFFFFFFFFu);
                         }
+                    }
+                    break;
+                }
+                case RecipePickerSortKind::Quantity: {
+                    std::vector<std::pair<double, uint32_t>> keyed;
+                    keyed.reserve(m_results.size());
+                    for (uint32_t idx : m_results) {
+                        keyed.emplace_back(
+                            computeContextResourceQuantity(
+                                pkg.recipes[idx], request.context_kind, request.context_resource_id),
+                            idx);
+                    }
+                    const bool desc = request.sort_descending;
+                    std::sort(keyed.begin(), keyed.end(), [desc](const auto& a, const auto& b) {
+                        if (a.first != b.first) {
+                            return desc ? (a.first > b.first) : (a.first < b.first);
+                        }
+                        return a.second < b.second;
+                    });
+                    for (size_t i = 0; i < keyed.size(); ++i) {
+                        m_results[i] = keyed[i].second;
                     }
                     break;
                 }

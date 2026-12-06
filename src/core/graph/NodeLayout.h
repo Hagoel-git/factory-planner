@@ -20,35 +20,37 @@ enum class NodeDensity {
 struct NodeLayoutMetrics {
     static constexpr float kLayoutEm = 16.0f;
     static constexpr float kOutsideLabelGutter = 72.0f;
-    static constexpr float kPaddingX = 6.0f;
-    static constexpr float kPaddingY = 6.0f;
-    static constexpr float kHeaderHeight = 1.5f * kLayoutEm;         // 24
-    static constexpr float kHeaderGap = 6.0f;
-    static constexpr float kPinRowHeight = 1.5f * kLayoutEm;         // 24
+    static constexpr float kPaddingX = 5.0f;
+    static constexpr float kPaddingY = 4.0f;
+    static constexpr float kHeaderHeight = 22.0f;
+    static constexpr float kHeaderGap = 4.0f;
+    static constexpr float kPinRowHeight = 22.0f;
     static constexpr float kPinRowSpacing = 2.0f;
     static constexpr float kPinSocketRadius = 4.0f;
     static constexpr float kPinAccentWidth = 2.0f;
-    static constexpr float kPinAccentHeight = 20.0f;
-    static constexpr float kPinIconInnerSize = 18.0f;
+    static constexpr float kPinAccentHeight = 18.0f;
+    static constexpr float kPinIconInnerSize = 17.0f;
     static constexpr float kPinIconFramePad = 1.5f;
-    static constexpr float kPinIconOuterSize = kPinIconInnerSize + 2.0f * kPinIconFramePad; // 21
-    static constexpr float kPinGlyphSize = 0.85f * kLayoutEm;        // 13.6
-    static constexpr float kPinColWidthCompact = 3.0f * kLayoutEm;   // 48
-    static constexpr float kPinColWidthDetailed = 9.25f * kLayoutEm; // 148
-    static constexpr float kMachineIconSize = 2.0f * kLayoutEm;      // 32
-    static constexpr float kMachineCountHeight = 1.25f * kLayoutEm;  // 20
-    static constexpr float kMachineSubtitleHeight = 1.0f * kLayoutEm;// 16
-    static constexpr float kMiddleMinWidth = 5.25f * kLayoutEm;      // 84
-    static constexpr float kMiddleBodyWidth = 9.25f * kLayoutEm;     // 148
-    static constexpr float kMinHeaderWidth = 8.25f * kLayoutEm;      // 132
-    static constexpr float kColumnGap = 6.0f;
-    static constexpr float kBodyRowHeight = 1.25f * kLayoutEm;       // 20
-    static constexpr float kBodyRowSpacing = 3.0f;
+    static constexpr float kPinIconOuterSize = kPinIconInnerSize + 2.0f * kPinIconFramePad; // 20
+    static constexpr float kPinGlyphSize = 11.5f;
+    static constexpr float kPinColWidthCompact = 30.0f;      // Tight icon-only column (no pin constraints on side)
+    static constexpr float kPinColWidthCompactGlyph = 43.0f; // Expanded only when side has >=1 constraint glyph
+    static constexpr float kPinColWidthDetailed = 122.0f;
+    static constexpr float kMachineIconSize = 32.0f;         // Uniform across all nodes & densities (2:1 vs resource icons)
+    static constexpr float kMachineCountHeight = 19.0f;
+    static constexpr float kMachineSubtitleHeight = 15.0f;
+    static constexpr float kMiddleMinWidth = 54.0f;
+    static constexpr float kMinFooterWidth = 136.0f;         // Full-width bottom band for body params / metrics / setup
+    static constexpr float kMinHeaderWidth = 116.0f;
+    static constexpr float kColumnGap = 3.0f;
+    static constexpr float kBodyRowHeight = 20.0f;
+    static constexpr float kBodyRowSpacing = 2.0f;
+    static constexpr float kFooterPaddingY = 4.0f;
 
     // Compact virtual ResourceSource / ResourceSink terminal cards (ADD-10)
-    static constexpr float kTerminalHeight = 2.0f * kLayoutEm;       // 32
-    static constexpr float kTerminalWidthCompact = 5.0f * kLayoutEm; // 80 (Minimal)
-    static constexpr float kTerminalWidthDefault = 10.25f * kLayoutEm; // 164 (Default / Detailed)
+    static constexpr float kTerminalHeight = 30.0f;
+    static constexpr float kTerminalWidthCompact = 62.0f;   // Minimal (unconstrained)
+    static constexpr float kTerminalWidthDefault = 136.0f;  // Default / Detailed (unconstrained)
 };
 
 // Local coordinates of every visual element inside a single pin row (relative to node origin).
@@ -69,6 +71,7 @@ struct NodeLayout {
     Rect leftColumnRect;
     Rect middleColumnRect;
     Rect rightColumnRect;
+    Rect footerRect;         // Full-width bottom band for node_view.rows (empty when no body rows)
     Rect machineIconRect;
     Rect machineCountRect;
     Rect machineSubtitleRect;
@@ -91,18 +94,23 @@ struct NodeLayout {
 
 // Pure headless deterministic node layout (D-UI-14, REV-5, ADD-10).
 // Computes card dimensions and every zone/pin-row rectangle strictly in DPI-independent canvas units.
+// `hasInputGlyph` / `hasOutputGlyph` reserve horizontal space for pin constraint glyphs only on sides
+// that actually carry a constraint or formula error, avoiding empty gaps on unconstrained pin columns.
 NodeLayout computeNodeLayout(const Node& node,
                              const gamedata::GamePackage& pkg,
                              NodeDensity density = NodeDensity::Default,
                              const gamedata::NodeEval* eval = nullptr,
-                             const gamedata::EvaluatedNodeView* precomputedNodeView = nullptr);
+                             const gamedata::EvaluatedNodeView* precomputedNodeView = nullptr,
+                             bool hasInputGlyph = false,
+                             bool hasOutputGlyph = false);
 
 // Pure headless per-pin sub-element geometry (socket center, 2px accent strip, 1.5px framed icon,
 // vector constraint glyph center, detailed label rect, and pin hit rect) in node-local canvas units.
 PinRowGeometry computePinRowGeometry(const Rect& rowRect,
                                      bool isInput,
                                      float cardWidth,
-                                     bool showLabel);
+                                     bool showLabel,
+                                     bool hasGlyphSpace = true);
 
 // ============================================================================
 // Pure Headless Pin Visual State & Compatible-Pin Dimming (REV-5, ADD-6, §7.4)

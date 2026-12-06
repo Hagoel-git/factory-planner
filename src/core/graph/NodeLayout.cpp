@@ -98,7 +98,9 @@ NodeLayout computeNodeLayout(const Node& node,
                              const gamedata::GamePackage& pkg,
                              NodeDensity density,
                              const gamedata::NodeEval* eval,
-                             const gamedata::EvaluatedNodeView* precomputedNodeView) {
+                             const gamedata::EvaluatedNodeView* precomputedNodeView,
+                             bool hasInputGlyph,
+                             bool hasOutputGlyph) {
     using M = NodeLayoutMetrics;
 
     NodeLayout layout;
@@ -113,9 +115,12 @@ NodeLayout computeNodeLayout(const Node& node,
         layout.showResourceNames = (density != NodeDensity::Minimal);
         layout.showMachineSubtitle = false;
 
-        const float width = (density == NodeDensity::Minimal)
+        const bool termHasGlyph = layout.isTerminalSource ? hasOutputGlyph : hasInputGlyph;
+        const float pinColW = termHasGlyph ? M::kPinColWidthCompactGlyph : M::kPinColWidthCompact;
+        const float extraGlyphW = pinColW - M::kPinColWidthCompact;
+        const float width = ((density == NodeDensity::Minimal)
             ? M::kTerminalWidthCompact
-            : M::kTerminalWidthDefault;
+            : M::kTerminalWidthDefault) + extraGlyphW;
         const float height = M::kTerminalHeight;
         layout.size = Vec2{std::ceil(width), std::ceil(height)};
 
@@ -124,9 +129,9 @@ NodeLayout computeNodeLayout(const Node& node,
         const float dirTop = (height - dirBoxSize) * 0.5f;
 
         if (layout.isTerminalSource) {
-            // [DirGlyph] [ResourceName?] [ConstraintGlyph] [FramedIcon] [2pxAccent] [OuterSocket(right)]
+            // [DirGlyph] [ResourceName?] [ConstraintGlyph?] [FramedIcon] [2pxAccent] [OuterSocket(right)]
             layout.terminalDirGlyphRect = Rect{6.0f, dirTop, 6.0f + dirBoxSize, dirTop + dirBoxSize};
-            const float pinColStart = width - M::kPinColWidthCompact;
+            const float pinColStart = width - pinColW;
             layout.rightColumnRect = Rect{pinColStart, pinTop, width, pinTop + M::kPinRowHeight};
             layout.outputPinRects.emplace_back(pinColStart, pinTop, width, pinTop + M::kPinRowHeight);
             if (layout.showResourceNames) {
@@ -138,8 +143,8 @@ NodeLayout computeNodeLayout(const Node& node,
                 };
             }
         } else {
-            // [OuterSocket(left)] [2pxAccent] [FramedIcon] [ConstraintGlyph] [ResourceName?] [DirGlyph]
-            const float pinColEnd = M::kPinColWidthCompact;
+            // [OuterSocket(left)] [2pxAccent] [FramedIcon] [ConstraintGlyph?] [ResourceName?] [DirGlyph]
+            const float pinColEnd = pinColW;
             layout.leftColumnRect = Rect{0.0f, pinTop, pinColEnd, pinTop + M::kPinRowHeight};
             layout.inputPinRects.emplace_back(0.0f, pinTop, pinColEnd, pinTop + M::kPinRowHeight);
             layout.terminalDirGlyphRect = Rect{
@@ -192,12 +197,16 @@ NodeLayout computeNodeLayout(const Node& node,
         ? countVisibleNodeViewRows(node, pkg, eval, precomputedNodeView)
         : 0u;
 
-    const float pinColWidth = layout.showResourceNames ? M::kPinColWidthDetailed : M::kPinColWidthCompact;
-    const float leftWidth = (visibleInputs > 0) ? pinColWidth : 0.0f;
-    const float rightWidth = (visibleOutputs > 0) ? pinColWidth : 0.0f;
-    float middleWidth = (bodyRowCount > 0 || layout.showMachineSubtitle)
-        ? M::kMiddleBodyWidth
-        : M::kMiddleMinWidth;
+    const float leftPinW = layout.showResourceNames
+        ? (M::kPinColWidthDetailed + (hasInputGlyph ? (M::kPinColWidthCompactGlyph - M::kPinColWidthCompact) : 0.0f))
+        : (hasInputGlyph ? M::kPinColWidthCompactGlyph : M::kPinColWidthCompact);
+    const float rightPinW = layout.showResourceNames
+        ? (M::kPinColWidthDetailed + (hasOutputGlyph ? (M::kPinColWidthCompactGlyph - M::kPinColWidthCompact) : 0.0f))
+        : (hasOutputGlyph ? M::kPinColWidthCompactGlyph : M::kPinColWidthCompact);
+    const float leftWidth = (visibleInputs > 0) ? leftPinW : 0.0f;
+    const float rightWidth = (visibleOutputs > 0) ? rightPinW : 0.0f;
+
+    float middleWidth = layout.showMachineSubtitle ? 76.0f : M::kMiddleMinWidth;
 
     auto columnHeightForRows = [](size_t count, float rowH, float spacing) -> float {
         if (count == 0) return 0.0f;
@@ -210,9 +219,6 @@ NodeLayout computeNodeLayout(const Node& node,
     float middleHeight = M::kMachineIconSize + M::kBodyRowSpacing + M::kMachineCountHeight;
     if (layout.showMachineSubtitle) {
         middleHeight += 2.0f + M::kMachineSubtitleHeight;
-    }
-    if (bodyRowCount > 0) {
-        middleHeight += M::kBodyRowSpacing + columnHeightForRows(bodyRowCount, M::kBodyRowHeight, M::kBodyRowSpacing);
     }
 
     const float bodyHeight = std::max({inputsHeight, middleHeight, outputsHeight, M::kMachineIconSize});
@@ -231,15 +237,24 @@ NodeLayout computeNodeLayout(const Node& node,
     }
 
     float totalWidth = std::ceil(contentWidth);
-    if (layout.showHeader && totalWidth < M::kMinHeaderWidth) {
-        const float extra = M::kMinHeaderWidth - totalWidth;
-        middleWidth += extra;
-        totalWidth = M::kMinHeaderWidth;
+    float minCardWidth = layout.showHeader ? M::kMinHeaderWidth : 0.0f;
+    if (bodyRowCount > 0) {
+        minCardWidth = std::max(minCardWidth, M::kMinFooterWidth);
     }
+    if (totalWidth < minCardWidth) {
+        const float extra = minCardWidth - totalWidth;
+        middleWidth += extra;
+        totalWidth = minCardWidth;
+    }
+
+    const float footerRowsHeight = columnHeightForRows(bodyRowCount, M::kBodyRowHeight, M::kBodyRowSpacing);
+    const float footerHeight = (bodyRowCount > 0)
+        ? (M::kFooterPaddingY + footerRowsHeight + M::kFooterPaddingY)
+        : 0.0f;
 
     const float topPad = layout.showHeader ? 0.0f : M::kPaddingY;
     const float headerBand = layout.showHeader ? (M::kHeaderHeight + M::kHeaderGap) : 0.0f;
-    const float totalHeight = std::ceil(topPad + headerBand + bodyHeight + M::kPaddingY);
+    const float totalHeight = std::ceil(topPad + headerBand + bodyHeight + M::kPaddingY + footerHeight);
 
     layout.size = Vec2{totalWidth, totalHeight};
 
@@ -279,15 +294,6 @@ NodeLayout computeNodeLayout(const Node& node,
             layout.machineSubtitleRect = Rect{cursorX, midY, cursorX + middleWidth, midY + M::kMachineSubtitleHeight};
             midY += M::kMachineSubtitleHeight;
         }
-
-        if (bodyRowCount > 0) {
-            midY += M::kBodyRowSpacing;
-            layout.bodyRowRects.reserve(bodyRowCount);
-            for (size_t i = 0; i < bodyRowCount; ++i) {
-                layout.bodyRowRects.emplace_back(cursorX, midY, cursorX + middleWidth, midY + M::kBodyRowHeight);
-                midY += M::kBodyRowHeight + M::kBodyRowSpacing;
-            }
-        }
     }
     cursorX += middleWidth;
 
@@ -302,13 +308,28 @@ NodeLayout computeNodeLayout(const Node& node,
         }
     }
 
+    // Full-width bottom footer band for node_view.rows (keeps pin/machine columns compact & void-free)
+    if (bodyRowCount > 0) {
+        const float footerTop = bodyBottom + M::kPaddingY;
+        layout.footerRect = Rect{0.0f, footerTop, layout.size.x, layout.size.y};
+        float rowY = footerTop + M::kFooterPaddingY;
+        const float rowLeft = M::kPaddingX + 1.0f;
+        const float rowRight = layout.size.x - M::kPaddingX - 1.0f;
+        layout.bodyRowRects.reserve(bodyRowCount);
+        for (size_t i = 0; i < bodyRowCount; ++i) {
+            layout.bodyRowRects.emplace_back(rowLeft, rowY, rowRight, rowY + M::kBodyRowHeight);
+            rowY += M::kBodyRowHeight + M::kBodyRowSpacing;
+        }
+    }
+
     return layout;
 }
 
 PinRowGeometry computePinRowGeometry(const Rect& rowRect,
                                      bool isInput,
                                      float cardWidth,
-                                     bool showLabel) {
+                                     bool showLabel,
+                                     bool hasGlyphSpace) {
     using M = NodeLayoutMetrics;
 
     PinRowGeometry g;
@@ -320,52 +341,58 @@ PinRowGeometry computePinRowGeometry(const Rect& rowRect,
     const float innerHalf = M::kPinIconInnerSize * 0.5f;
 
     if (isInput) {
-        // Left edge socket -> 2px accent -> framed icon -> constraint glyph -> optional detailed name
+        // Left edge socket -> 2px accent -> framed icon -> optional constraint glyph -> optional detailed name
         g.socketCenter = Vec2{0.0f, midY};
-        const float accentLeft = 5.5f;
-        const float accentRight = accentLeft + M::kPinAccentWidth; // 7.5
+        const float accentLeft = 4.5f;
+        const float accentRight = accentLeft + M::kPinAccentWidth; // 6.5
         g.accentRect = Rect{accentLeft, midY - accentHalfH, accentRight, midY + accentHalfH};
 
-        const float frameLeft = 9.5f;
-        const float frameRight = frameLeft + M::kPinIconOuterSize; // 30.5
+        const float frameLeft = 8.0f;
+        const float frameRight = frameLeft + M::kPinIconOuterSize; // 28.0
         g.iconFrameRect = Rect{frameLeft, midY - frameHalf, frameRight, midY + frameHalf};
         g.iconInnerRect = Rect{frameLeft + M::kPinIconFramePad, midY - innerHalf,
                                frameRight - M::kPinIconFramePad, midY + innerHalf};
 
-        g.glyphCenter = Vec2{39.0f, midY};
+        g.glyphCenter = Vec2{frameRight + 2.0f + M::kPinGlyphSize * 0.5f, midY}; // 35.75
 
-        if (showLabel && rowRect.max.x > 50.0f) {
-            g.labelRect = Rect{48.0f, rowRect.min.y + 1.0f, rowRect.max.x - 4.0f, rowRect.max.y - 1.0f};
+        const float labelLeft = hasGlyphSpace
+            ? (M::kPinColWidthCompactGlyph + 1.0f)
+            : (M::kPinColWidthCompact + 2.0f);
+        if (showLabel && rowRect.max.x > labelLeft + 8.0f) {
+            g.labelRect = Rect{labelLeft, rowRect.min.y + 1.0f, rowRect.max.x - 4.0f, rowRect.max.y - 1.0f};
         }
 
-        // Generous hit box covering socket overhang through icon/glyph (or full row in Detailed)
+        // Tight hit box covering outer socket through icon frame (never intruding into body or labels)
         g.hitRect = Rect{
             -M::kPinSocketRadius - 2.0f,
             rowRect.min.y,
-            rowRect.max.x,
+            frameRight + 2.0f,
             rowRect.max.y
         };
     } else {
         // Exact mirror on right edge
         g.socketCenter = Vec2{cardWidth, midY};
-        const float accentRight = cardWidth - 5.5f;
+        const float accentRight = cardWidth - 4.5f;
         const float accentLeft = accentRight - M::kPinAccentWidth;
         g.accentRect = Rect{accentLeft, midY - accentHalfH, accentRight, midY + accentHalfH};
 
-        const float frameRight = cardWidth - 9.5f;
+        const float frameRight = cardWidth - 8.0f;
         const float frameLeft = frameRight - M::kPinIconOuterSize;
         g.iconFrameRect = Rect{frameLeft, midY - frameHalf, frameRight, midY + frameHalf};
         g.iconInnerRect = Rect{frameLeft + M::kPinIconFramePad, midY - innerHalf,
                                frameRight - M::kPinIconFramePad, midY + innerHalf};
 
-        g.glyphCenter = Vec2{cardWidth - 39.0f, midY};
+        g.glyphCenter = Vec2{frameLeft - 2.0f - M::kPinGlyphSize * 0.5f, midY};
 
-        if (showLabel && (cardWidth - 48.0f) > rowRect.min.x + 2.0f) {
-            g.labelRect = Rect{rowRect.min.x + 4.0f, rowRect.min.y + 1.0f, cardWidth - 48.0f, rowRect.max.y - 1.0f};
+        const float labelRight = cardWidth - (hasGlyphSpace
+            ? (M::kPinColWidthCompactGlyph + 1.0f)
+            : (M::kPinColWidthCompact + 2.0f));
+        if (showLabel && labelRight > rowRect.min.x + 8.0f) {
+            g.labelRect = Rect{rowRect.min.x + 4.0f, rowRect.min.y + 1.0f, labelRight, rowRect.max.y - 1.0f};
         }
 
         g.hitRect = Rect{
-            rowRect.min.x,
+            frameLeft - 2.0f,
             rowRect.min.y,
             cardWidth + M::kPinSocketRadius + 2.0f,
             rowRect.max.y

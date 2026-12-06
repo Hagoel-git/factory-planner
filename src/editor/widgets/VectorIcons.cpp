@@ -204,44 +204,63 @@ void drawConstraintGlyph(ImDrawList* dl, ImVec2 center, float size, ConstraintGl
 
     if (bottlenecked && bottleneckRingColor != 0 && kind != ConstraintGlyphKind::Error) {
         // Outer high-contrast double-ring indicating an unmet bottlenecked goal (REV-5)
-        dl->AddCircle(center, r * 1.28f, bottleneckRingColor, 18, std::max(1.3f, stroke));
+        dl->AddCircle(center, r * 1.32f, bottleneckRingColor, 24, std::max(1.25f, stroke));
     }
 
     switch (kind) {
         case ConstraintGlyphKind::Target: {
-            // Bullseye / crosshair circle
-            dl->AddCircle(center, r * 0.88f, color, 16, stroke);
-            dl->AddCircleFilled(center, std::max(1.4f, r * 0.34f), color, 12);
-            const float tickIn = r * 0.65f;
-            const float tickOut = r * 1.12f;
-            dl->AddLine(ImVec2(center.x - tickOut, center.y), ImVec2(center.x - tickIn, center.y), color, stroke * 0.9f);
-            dl->AddLine(ImVec2(center.x + tickIn, center.y), ImVec2(center.x + tickOut, center.y), color, stroke * 0.9f);
-            dl->AddLine(ImVec2(center.x, center.y - tickOut), ImVec2(center.x, center.y - tickIn), color, stroke * 0.9f);
-            dl->AddLine(ImVec2(center.x, center.y + tickIn), ImVec2(center.x, center.y + tickOut), color, stroke * 0.9f);
+            // Bullseye / crosshair circle: use AddRectFilled for cardinal ticks so they share exact
+            // floating-point center alignment with AddCircle (avoiding ImDrawList::AddLine's +0.5px offset).
+            dl->AddCircle(center, r * 0.86f, color, 24, stroke);
+            dl->AddCircleFilled(center, std::max(1.35f, r * 0.34f), color, 16);
+            const float tickIn = r * 0.66f;
+            const float tickOut = r * 1.16f;
+            const float halfT = std::max(0.55f, stroke * 0.45f);
+            dl->AddRectFilled(ImVec2(center.x - tickOut, center.y - halfT),
+                              ImVec2(center.x - tickIn, center.y + halfT), color);
+            dl->AddRectFilled(ImVec2(center.x + tickIn, center.y - halfT),
+                              ImVec2(center.x + tickOut, center.y + halfT), color);
+            dl->AddRectFilled(ImVec2(center.x - halfT, center.y - tickOut),
+                              ImVec2(center.x + halfT, center.y - tickIn), color);
+            dl->AddRectFilled(ImVec2(center.x - halfT, center.y + tickIn),
+                              ImVec2(center.x + halfT, center.y + tickOut), color);
             break;
         }
         case ConstraintGlyphKind::Limit: {
-            // Horizontal ceiling bar with upward arrow pointing to cap
-            const float barY = center.y - r * 0.62f;
-            dl->AddLine(ImVec2(center.x - r * 0.82f, barY), ImVec2(center.x + r * 0.82f, barY), color, stroke * 1.15f);
-            const float arrowTop = barY + stroke * 0.8f;
-            const float arrowBot = center.y + r * 0.82f;
-            dl->AddLine(ImVec2(center.x, arrowTop), ImVec2(center.x, arrowBot), color, stroke);
+            // Horizontal ceiling bar with upward arrow pointing to cap (AddRectFilled for exact alignment)
+            const float halfBarT = std::max(0.65f, stroke * 0.55f);
+            const float halfShaftT = std::max(0.55f, stroke * 0.45f);
+            const float barY = center.y - r * 0.64f;
+            dl->AddRectFilled(ImVec2(center.x - r * 0.84f, barY - halfBarT),
+                              ImVec2(center.x + r * 0.84f, barY + halfBarT), color);
+            const float arrowTop = barY + halfBarT + 1.0f;
+            const float arrowBot = center.y + r * 0.84f;
+            dl->AddRectFilled(ImVec2(center.x - halfShaftT, arrowTop),
+                              ImVec2(center.x + halfShaftT, arrowBot), color);
             const float headW = r * 0.48f;
-            const float headY = arrowTop + r * 0.50f;
-            dl->AddLine(ImVec2(center.x - headW, headY), ImVec2(center.x, arrowTop), color, stroke);
-            dl->AddLine(ImVec2(center.x + headW, headY), ImVec2(center.x, arrowTop), color, stroke);
+            const float headY = arrowTop + r * 0.48f;
+            const ImVec2 tip(center.x, arrowTop);
+            const ImVec2 headPts[3] = {
+                ImVec2(center.x - headW, headY),
+                tip,
+                ImVec2(center.x + headW, headY)
+            };
+            dl->AddPolyline(headPts, 3, color, ImDrawFlags_None, stroke);
             break;
         }
         case ConstraintGlyphKind::Push: {
-            // Double forward chevron (>>)
+            // Double forward chevron (>>) using AddPolyline (no +0.5px AddLine offset)
             const float dx = r * 0.42f;
             const float h = r * 0.64f;
             const float w = r * 0.46f;
             for (int i = 0; i < 2; ++i) {
                 const float cx = center.x + (i == 0 ? -dx : dx);
-                dl->AddLine(ImVec2(cx - w * 0.5f, center.y - h), ImVec2(cx + w * 0.5f, center.y), color, stroke);
-                dl->AddLine(ImVec2(cx + w * 0.5f, center.y), ImVec2(cx - w * 0.5f, center.y + h), color, stroke);
+                const ImVec2 pts[3] = {
+                    ImVec2(cx - w * 0.5f, center.y - h),
+                    ImVec2(cx + w * 0.5f, center.y),
+                    ImVec2(cx - w * 0.5f, center.y + h)
+                };
+                dl->AddPolyline(pts, 3, color, ImDrawFlags_None, stroke);
             }
             break;
         }

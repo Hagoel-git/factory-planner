@@ -127,7 +127,8 @@ public:
 
     bool hasActiveAnimations() const {
         double now = glfwGetTime();
-        return now < m_flowAnimationUntil || now < m_navigationAnimationUntil;
+        return now < m_flowAnimationUntil || now < m_navigationAnimationUntil ||
+               now < m_machineClearFeedbackUntil;
     }
     double getFlowAnimationUntil() const { return m_flowAnimationUntil; }
     double getNavigationAnimationUntil() const { return m_navigationAnimationUntil; }
@@ -256,6 +257,9 @@ private:
     bool m_inlineMachineEditEdited = false;
     bool m_inlineMachineEditCurrentValid = true;
     MathEditSession m_inlineMachineMathSession;
+    bool m_rightClickStartedOnMachineCount = false;
+    uint64_t m_machineClearFeedbackNodeId = static_cast<uint64_t>(-1);
+    double m_machineClearFeedbackUntil = 0.0;
 
     // Deferred pin constraint popover open (e.g. after Shift+Drag virtual terminal creation)
     bool m_openPinContextMenuDeferred = false;
@@ -280,6 +284,12 @@ private:
         gamedata::RecipePickerSortKind sortKind = gamedata::RecipePickerSortKind::Relevance;
         int customSortIndex = -1;
         bool sortDescending = false;
+
+        // Saved non-context sort restored when closing or dismissing a pin-drag context.
+        bool savedSortForPinContext = false;
+        gamedata::RecipePickerSortKind savedSortKind = gamedata::RecipePickerSortKind::Relevance;
+        int savedCustomSortIndex = -1;
+        bool savedSortDescending = false;
 
         int highlightRow = 0;
         bool scrollToHighlight = false;

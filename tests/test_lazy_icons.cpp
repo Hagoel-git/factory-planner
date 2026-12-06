@@ -2151,4 +2151,136 @@ TEST(RecipeSearchIndexTest, PurePerCraftFormattingAndHighlightNavigation) {
     EXPECT_EQ(gamedata::stepRecipePickerHighlight(4, 5, -10), 0);
 }
 
+TEST(RecipeSearchIndexTest, PinContextQuantitySortingAndTieBreaking) {
+    gamedata::GamePackage pkg;
+    auto addRes = [&](const std::string& id, const std::string& name) {
+        gamedata::Resource r;
+        r.id = id;
+        r.name = name;
+        pkg.resource_index[id] = pkg.resources.size();
+        pkg.resources.push_back(std::move(r));
+    };
+    addRes("naphtha", "Naphtha");
+    addRes("oil", "Crude Oil");
+    addRes("gas", "Refinery Gas");
+
+    auto addRecipe = [&](const std::string& id,
+                         const std::string& name,
+                         std::vector<std::tuple<std::string, double, double>> ins,
+                         std::vector<std::tuple<std::string, double, double>> outs) {
+        gamedata::Recipe rec;
+        rec.id = id;
+        rec.name = name;
+        rec.time_seconds = 2.0;
+        for (size_t i = 0; i < ins.size(); ++i) {
+            gamedata::RecipePort p;
+            p.dir = "in";
+            p.index = i;
+            p.res = std::get<0>(ins[i]);
+            p.amount = std::get<1>(ins[i]);
+            p.chance = std::get<2>(ins[i]);
+            rec.in.push_back(std::move(p));
+        }
+        for (size_t i = 0; i < outs.size(); ++i) {
+            gamedata::RecipePort p;
+            p.dir = "out";
+            p.index = i;
+            p.res = std::get<0>(outs[i]);
+            p.amount = std::get<1>(outs[i]);
+            p.chance = std::get<2>(outs[i]);
+            rec.out.push_back(std::move(p));
+        }
+        pkg.recipe_index[id] = pkg.recipes.size();
+        pkg.recipes.push_back(std::move(rec));
+    };
+
+    // 0: small guaranteed yield (500)
+    addRecipe("r_small", "Small Naphtha", {{"oil", 1000.0, 1.0}}, {{"naphtha", 500.0, 1.0}});
+    // 1: highest yield via distillation (4000)
+    addRecipe("r_distill", "Distillation Oil", {{"oil", 2000.0, 1.0}}, {{"naphtha", 4000.0, 1.0}, {"gas", 200.0, 1.0}});
+    // 2: split multi-port output (1200 + 800 = 2000)
+    addRecipe("r_split", "Split Cracking", {{"oil", 1500.0, 1.0}}, {{"naphtha", 1200.0, 1.0}, {"naphtha", 800.0, 1.0}});
+    // 3: probabilistic byproduct (2000 * 0.1 = 200)
+    addRecipe("r_chance", "Byproduct Oil", {{"oil", 500.0, 1.0}}, {{"naphtha", 2000.0, 0.1}});
+    // 4: equal yield tie with r_small (500)
+    addRecipe("r_small_alt", "Alt Naphtha", {{"oil", 1000.0, 1.0}}, {{"naphtha", 500.0, 1.0}});
+    // 5: consumer small (250)
+    addRecipe("r_use_small", "Burn Small", {{"naphtha", 250.0, 1.0}}, {{"gas", 100.0, 1.0}});
+    // 6: consumer large (3000)
+    addRecipe("r_use_large", "Crack Large", {{"naphtha", 3000.0, 1.0}}, {{"gas", 1200.0, 1.0}});
+
+    // Direct helper checks
+    EXPECT_DOUBLE_EQ(
+        gamedata::computeContextResourceQuantity(pkg.recipes[2], gamedata::RecipeSearchContextKind::ProducingResource, "naphtha"),
+        2000.0);
+    EXPECT_DOUBLE_EQ(
+        gamedata::computeContextResourceQuantity(pkg.recipes[3], gamedata::RecipeSearchContextKind::ProducingResource, "naphtha"),
+        200.0);
+    EXPECT_DOUBLE_EQ(
+        gamedata::computeContextResourceQuantity(pkg.recipes[6], gamedata::RecipeSearchContextKind::ConsumingResource, "naphtha"),
+        3000.0);
+    EXPECT_DOUBLE_EQ(
+        gamedata::computeContextResourceQuantity(pkg.recipes[1], gamedata::RecipeSearchContextKind::All, "naphtha"),
+        0.0);
+
+    const gamedata::RecipeSearchIndex index = gamedata::RecipeSearchIndex::build(pkg);
+    gamedata::RecipeSearchState state;
+
+    // 1. ProducingResource + Quantity descending -> highest Naphtha yield first (4000, 2000, 500, 500, 200)
+    gamedata::RecipePickerRequest req;
+    req.context_kind = gamedata::RecipeSearchContextKind::ProducingResource;
+    req.context_resource_id = "naphtha";
+    req.sort_kind = gamedata::RecipePickerSortKind::Quantity;
+    req.sort_descending = true;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 2, 0, 4, 3}));
+
+    // 2. Quantity ascending -> reverses order (200, 500, 500, 2000, 4000) with stable index tie-break
+    req.sort_descending = false;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{3, 0, 4, 2, 1}));
+
+    // 3. Quantity descending with a text filter still prioritizes highest yield first
+    req.sort_descending = true;
+    req.raw_query = "oil";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 2, 0, 4, 3}));
+
+    // 4. Relevance with pin-context and empty query also ranks highest yield first
+    req.raw_query = "";
+    req.sort_kind = gamedata::RecipePickerSortKind::Relevance;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 2, 0, 4, 3}));
+
+    // 5. Relevance with pin-context and non-empty query ranks text relevance tier first,
+    //    breaking ties within the same tier by higher context quantity, then shorter name.
+    //    Query "oil" matches name of r_distill (1, qty 4000) and r_chance (3, qty 200) in tier 3,
+    //    while r_split (2, qty 2000), r_small_alt (4, qty 500, "Alt Naphtha"), and r_small (0, qty 500, "Small Naphtha")
+    //    match input "Crude Oil" (tier 5).
+    req.raw_query = "oil";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 3, 2, 4, 0}));
+
+    // 6. Explicit Name sort still overrides quantity order
+    req.raw_query = "";
+    req.sort_kind = gamedata::RecipePickerSortKind::Name;
+    req.sort_descending = false;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{4, 3, 1, 0, 2}));
+
+    // 7. ConsumingResource + Quantity descending -> highest Naphtha consumer first (3000, 250)
+    req.context_kind = gamedata::RecipeSearchContextKind::ConsumingResource;
+    req.sort_kind = gamedata::RecipePickerSortKind::Quantity;
+    req.sort_descending = true;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{6, 5}));
+
+    // 8. Context dismissed (All) with Quantity requested -> falls back gracefully to Relevance (pack order)
+    req.context_kind = gamedata::RecipeSearchContextKind::All;
+    req.context_resource_id = "";
+    req.sort_kind = gamedata::RecipePickerSortKind::Quantity;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6}));
+}
+
 } // namespace

@@ -175,6 +175,23 @@ protected:
         return editor.m_recipePicker.highlightRow;
     }
 
+    gamedata::RecipePickerSortKind getRecipePickerSortKind(const FactoryNodeEditor& editor) const {
+        return editor.m_recipePicker.sortKind;
+    }
+
+    bool getRecipePickerSortDescending(const FactoryNodeEditor& editor) const {
+        return editor.m_recipePicker.sortDescending;
+    }
+
+    void setRecipePickerSort(FactoryNodeEditor& editor, gamedata::RecipePickerSortKind kind, bool desc) {
+        editor.m_recipePicker.sortKind = kind;
+        editor.m_recipePicker.sortDescending = desc;
+    }
+
+    void setSelectedPortId(FactoryNodeEditor& editor, uint64_t portId) {
+        editor.m_selectedPortId = portId;
+    }
+
     void handleApplicationShortcuts(Application& app) {
         app.handleShortcuts();
     }
@@ -5046,6 +5063,80 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_RecipePicker_KeyboardNavSelec
     drawRecipePickerPopupFrame(editor, false);
     EXPECT_FALSE(editor.isRecipePickerOpen());
     EXPECT_EQ(editor.getGraph()->getNodes().size(), 3u);
+}
+
+TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_PinDragRecipePicker_DefaultsToQuantityDescendingAndRestoresSort) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "pin_qty_pack", "name": "Pin Qty Pack" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "oil", "name": "Crude Oil" },
+        { "id": "naphtha", "name": "Naphtha" },
+        { "id": "plastic", "name": "Plastic" }
+      ],
+      "machines": [ { "id": "chem", "name": "Chemical Reactor", "categories": ["chem"] } ],
+      "recipes": [
+        { "id": "r_naphtha_low",  "name": "Naphtha Low",          "category": "chem", "time": 2, "in": [["oil", 500]],      "out": [["naphtha", 250]] },
+        { "id": "r_naphtha_high", "name": "Distillation Naphtha", "category": "chem", "time": 4, "in": [["oil", 2000]],     "out": [["naphtha", 4000]] },
+        { "id": "r_naphtha_mid",  "name": "Cracked Naphtha",      "category": "chem", "time": 3, "in": [["oil", 1000]],     "out": [["naphtha", 1200]] },
+        { "id": "r_make_plastic", "name": "Make Plastic",         "category": "chem", "time": 2, "in": [["naphtha", 1000]], "out": [["plastic", 500]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage gd;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, gd, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryNodeEditor editor(gd, dirA / "pin_qty.fpp", "PinQtyTest");
+    ASSERT_TRUE(editor.isLoadedSuccessfully());
+
+    // Place a consumer node that needs Naphtha on its input port.
+    auto* graph = editor.getGraph();
+    const uint64_t consumerId = graph->addNode("Plastic Consumer", "r_make_plastic");
+    ASSERT_NE(consumerId, static_cast<uint64_t>(-1));
+    const Node* consumer = graph->getNode(consumerId);
+    ASSERT_NE(consumer, nullptr);
+    ASSERT_EQ(consumer->input_ports.size(), 1u);
+    const uint64_t naphthaInPort = consumer->input_ports[0];
+
+    // User previously chose Name ascending for normal browsing.
+    setRecipePickerSort(editor, gamedata::RecipePickerSortKind::Name, false);
+
+    // Simulate dragging from the Naphtha input pin -> opens picker with pin context.
+    setSelectedPortId(editor, naphthaInPort);
+    drawRecipePickerPopupFrame(editor, true);
+    drawRecipePickerPopupFrame(editor, false);
+    ASSERT_TRUE(editor.isRecipePickerOpen());
+
+    // Picker must auto-select Quantity descending so highest Naphtha producer is row 0!
+    EXPECT_EQ(getRecipePickerSortKind(editor), gamedata::RecipePickerSortKind::Quantity);
+    EXPECT_TRUE(getRecipePickerSortDescending(editor));
+    EXPECT_EQ(getRecipePickerHighlightRow(editor), 0);
+
+    // Press Enter -> places the highest-yield recipe ("r_naphtha_high", 4000L) and connects it!
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    drawRecipePickerPopupFrame(editor, false);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    drawRecipePickerPopupFrame(editor, false);
+
+    EXPECT_FALSE(editor.isRecipePickerOpen());
+    ASSERT_EQ(graph->getNodes().size(), 2u);
+    EXPECT_EQ(graph->getNodes()[1].selected_recipe_key, "r_naphtha_high");
+    EXPECT_EQ(graph->getConnections().size(), 1u);
+
+    // Closing the pin-context picker restores the user's previous non-context sort (Name ascending).
+    EXPECT_EQ(getRecipePickerSortKind(editor), gamedata::RecipePickerSortKind::Name);
+    EXPECT_FALSE(getRecipePickerSortDescending(editor));
+
+    // Re-opening without pin context keeps Name ascending (never stuck in Quantity).
+    drawRecipePickerPopupFrame(editor, true);
+    drawRecipePickerPopupFrame(editor, false);
+    ASSERT_TRUE(editor.isRecipePickerOpen());
+    EXPECT_EQ(getRecipePickerSortKind(editor), gamedata::RecipePickerSortKind::Name);
+    EXPECT_FALSE(getRecipePickerSortDescending(editor));
 }
 
 TEST_F(ApplicationLifecycleTest, FontRegistry_LoadsBundledJetBrainsMonoAndExcludesFromUiFonts) {
