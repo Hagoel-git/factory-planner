@@ -76,6 +76,7 @@ FactorySolver::FactorySolver(const std::string& solver_name) {
 
 void FactorySolver::clearComponentSolverState() {
     m_portVariables.clear();
+    m_portCapMeta.clear();
     m_connectionVariables.clear();
     m_excessVariables.clear();
     m_nonSinkBalanceVariables.clear();
@@ -118,7 +119,7 @@ bool FactorySolver::findReferencePort(const FactoryGraph& factory_graph, const N
 
 bool FactorySolver::findNodeRefConstraintRate(const FactoryGraph& factory_graph, const Node& node,
                                               uint64_t& out_ref_port_id, double& out_g_ref) {
-    if (!std::isfinite(node.machine_constraint) || node.machine_constraint < 0.0) {
+    if (node.isVirtualTerminal() || !std::isfinite(node.machine_constraint) || node.machine_constraint < 0.0) {
         return false;
     }
     const gamedata::NodeEval* eval = factory_graph.getNodeEval(node.id);
@@ -375,12 +376,19 @@ void FactorySolver::analyzeComponent(const FactoryGraph& factory_graph, Componen
         }
     }
 
-    // Step 1 of AUTO Resolution: Non-boundary ports, explicit modes, and non-raw AUTO node constraints
+    // Step 1 of AUTO Resolution: Non-boundary ports, ResourceSink terminals, explicit modes, and non-raw AUTO node constraints
     for (uint64_t pid : comp.ports) {
         const Port* p = factory_graph.getPort(pid);
         if (!p) continue;
+        const Node* owner = factory_graph.getNode(p->node_id);
         if (p->constraint_mode != ConstraintMode::AUTO) {
             comp.resolved_modes[pid] = p->constraint_mode;
+        } else if (owner && owner->kind == NodeKind::ResourceSink) {
+            // Virtual ResourceSink (Export) mirrors an export port X_K:
+            // positively constrained AUTO pulls as TARGET; zero/unconstrained stays LIMIT (passive sink).
+            comp.resolved_modes[pid] = (p->user_constraint > 0.0)
+                ? ConstraintMode::TARGET
+                : ConstraintMode::LIMIT;
         } else if (comp.input_ports.count(pid) && !comp.imp_ports.count(pid)) {
             comp.resolved_modes[pid] = ConstraintMode::LIMIT;
         } else if (comp.output_ports.count(pid) && !comp.raw_ports.count(pid)) {
@@ -405,26 +413,27 @@ void FactorySolver::analyzeComponent(const FactoryGraph& factory_graph, Componen
     }
 
     // Step 1c: Intermediate / export AUTO node machine constraints (has active inputs and active outputs)
-    bool has_preresolved_effective_target = false;
+    // Resolves to LIMIT if g_n == 0, if node has a positive TARGET on one of its own ports,
+    // if another pre-resolved effective TARGET exists strictly downstream of n, or if another
+    // positive AUTO intermediate/export node exists strictly downstream of n; otherwise TARGET.
+    std::unordered_set<uint64_t> nodes_with_port_target;
+    std::unordered_set<uint64_t> pre_target_nodes;
     for (uint64_t pid : comp.ports) {
         const Port* p = factory_graph.getPort(pid);
         if (!p || p->user_constraint <= 0.0) continue;
         auto mode_it = comp.resolved_modes.find(pid);
         if (mode_it != comp.resolved_modes.end() && mode_it->second == ConstraintMode::TARGET) {
-            has_preresolved_effective_target = true;
-            break;
+            nodes_with_port_target.insert(p->node_id);
+            pre_target_nodes.insert(p->node_id);
         }
     }
-    if (!has_preresolved_effective_target) {
-        for (const auto& [nid, ref_info] : node_ref_constraints) {
-            const Node* node = factory_graph.getNode(nid);
-            auto mode_it = comp.resolved_node_modes.find(nid);
-            if (node && node->machine_constraint > 0.0 &&
-                mode_it != comp.resolved_node_modes.end() &&
-                mode_it->second == ConstraintMode::TARGET) {
-                has_preresolved_effective_target = true;
-                break;
-            }
+    for (const auto& [nid, ref_info] : node_ref_constraints) {
+        const Node* node = factory_graph.getNode(nid);
+        auto mode_it = comp.resolved_node_modes.find(nid);
+        if (node && node->machine_constraint > 0.0 &&
+            mode_it != comp.resolved_node_modes.end() &&
+            mode_it->second == ConstraintMode::TARGET) {
+            pre_target_nodes.insert(nid);
         }
     }
 
@@ -442,29 +451,41 @@ void FactorySolver::analyzeComponent(const FactoryGraph& factory_graph, Componen
     }
 
     if (!positive_auto_intermediate_nodes.empty()) {
-        if (has_preresolved_effective_target) {
-            for (uint64_t nid : positive_auto_intermediate_nodes) {
-                comp.resolved_node_modes[nid] = ConstraintMode::LIMIT;
+        std::unordered_map<uint64_t, std::unordered_set<uint64_t>> fwd_reach;
+        for (uint64_t nid : positive_auto_intermediate_nodes) {
+            fwd_reach[nid] = forwardNodeBFS(nid);
+        }
+        for (uint64_t tid : pre_target_nodes) {
+            if (!fwd_reach.count(tid)) {
+                fwd_reach[tid] = forwardNodeBFS(tid);
             }
-        } else {
-            std::unordered_map<uint64_t, std::unordered_set<uint64_t>> fwd_reach;
-            for (uint64_t nid : positive_auto_intermediate_nodes) {
-                fwd_reach[nid] = forwardNodeBFS(nid);
+        }
+        for (uint64_t nid : positive_auto_intermediate_nodes) {
+            bool resolves_to_limit = nodes_with_port_target.count(nid) > 0;
+            if (!resolves_to_limit) {
+                for (uint64_t tid : pre_target_nodes) {
+                    if (tid == nid) continue;
+                    const bool tid_downstream = fwd_reach[nid].count(tid) > 0;
+                    const bool nid_downstream_of_tid = fwd_reach[tid].count(nid) > 0;
+                    if (tid_downstream && !nid_downstream_of_tid) {
+                        resolves_to_limit = true;
+                        break;
+                    }
+                }
             }
-            for (uint64_t nid : positive_auto_intermediate_nodes) {
-                bool has_strict_downstream_target = false;
+            if (!resolves_to_limit) {
                 for (uint64_t other : positive_auto_intermediate_nodes) {
                     if (other == nid) continue;
                     const bool other_downstream = fwd_reach[nid].count(other) > 0;
                     const bool nid_downstream_of_other = fwd_reach[other].count(nid) > 0;
                     if (other_downstream && !nid_downstream_of_other) {
-                        has_strict_downstream_target = true;
+                        resolves_to_limit = true;
                         break;
                     }
                 }
-                comp.resolved_node_modes[nid] =
-                    has_strict_downstream_target ? ConstraintMode::LIMIT : ConstraintMode::TARGET;
             }
+            comp.resolved_node_modes[nid] =
+                resolves_to_limit ? ConstraintMode::LIMIT : ConstraintMode::TARGET;
         }
     }
 
@@ -622,6 +643,7 @@ void FactorySolver::analyzeComponent(const FactoryGraph& factory_graph, Componen
 
     if (has_effective_targets) {
         for (uint64_t pid : comp.ports) {
+            if (comp.resolved_modes.count(pid)) continue;
             const Port* p = factory_graph.getPort(pid);
             if (!p || p->constraint_mode != ConstraintMode::AUTO) continue;
             if (comp.raw_ports.count(pid) || comp.imp_ports.count(pid)) {
@@ -700,6 +722,7 @@ void FactorySolver::analyzeComponent(const FactoryGraph& factory_graph, Componen
         };
 
         for (uint64_t pid : comp.ports) {
+            if (comp.resolved_modes.count(pid)) continue;
             const Port* p = factory_graph.getPort(pid);
             if (!p || p->constraint_mode != ConstraintMode::AUTO) continue;
             if (!comp.raw_ports.count(pid) && !comp.imp_ports.count(pid)) continue;
@@ -954,6 +977,28 @@ bool FactorySolver::isNodeGoalBottlenecked(const uint64_t node_id) const {
     return it != m_nodeGoalSaturations.end() && it->second < 1.0 - 1e-6;
 }
 
+const std::vector<FactorySolver::BottleneckCause>& FactorySolver::getPortBottleneckCauses(
+    const uint64_t port_id) const {
+    static const std::vector<BottleneckCause> kEmpty;
+    auto it = m_portBottleneckCauses.find(port_id);
+    return it != m_portBottleneckCauses.end() ? it->second : kEmpty;
+}
+
+const std::vector<FactorySolver::BottleneckCause>& FactorySolver::getNodeBottleneckCauses(
+    const uint64_t node_id) const {
+    static const std::vector<BottleneckCause> kEmpty;
+    auto it = m_nodeBottleneckCauses.find(node_id);
+    return it != m_nodeBottleneckCauses.end() ? it->second : kEmpty;
+}
+
+bool FactorySolver::isPortBindingCap(const uint64_t port_id) const {
+    return m_bindingCapPorts.count(port_id) > 0;
+}
+
+bool FactorySolver::isNodeMachineBindingCap(const uint64_t node_id) const {
+    return m_bindingCapNodes.count(node_id) > 0;
+}
+
 const gamedata::NodeMetricsResult* FactorySolver::getNodeMetrics(const uint64_t node_id) const {
     auto it = m_nodeMetrics.find(node_id);
     return it != m_nodeMetrics.end() ? &it->second : nullptr;
@@ -973,6 +1018,7 @@ void FactorySolver::evaluatePostSolveMetrics(
 
     for (const auto& node : factory_graph.getNodes()) {
         if (failed_nodes.count(node.id) > 0) continue;
+        if (node.isVirtualTerminal()) continue;
         if (!isNodeActiveInSolver(factory_graph, node)) continue;
         const gamedata::NodeEval* eval = factory_graph.getNodeEval(node.id);
         if (!eval) continue;
@@ -995,6 +1041,10 @@ FactorySolver::SolverResult FactorySolver::solve(FactoryGraph& factory_graph) {
     m_resolvedNodeModes.clear();
     m_goalSaturations.clear();
     m_nodeGoalSaturations.clear();
+    m_portBottleneckCauses.clear();
+    m_nodeBottleneckCauses.clear();
+    m_bindingCapPorts.clear();
+    m_bindingCapNodes.clear();
     m_nodeMetrics.clear();
     m_totals.clear();
 
@@ -1223,7 +1273,13 @@ void FactorySolver::addComponentConstraints(const FactoryGraph& factory_graph, C
             continue;
         }
         if (auto var_it = m_portVariables.find(pid); var_it != m_portVariables.end()) {
-            var_it->second->SetUB(std::min(var_it->second->ub(), port->user_constraint / m_rateScale));
+            const double scaled_ub = port->user_constraint / m_rateScale;
+            var_it->second->SetUB(std::min(var_it->second->ub(), scaled_ub));
+            auto& meta = m_portCapMeta[pid];
+            meta.has_port_cap = true;
+            meta.port_ub = scaled_ub;
+            auto mode_it = comp.resolved_modes.find(pid);
+            meta.port_mode = (mode_it != comp.resolved_modes.end()) ? mode_it->second : port->constraint_mode;
         }
     }
 
@@ -1239,7 +1295,14 @@ void FactorySolver::addComponentConstraints(const FactoryGraph& factory_graph, C
             continue;
         }
         if (auto var_it = m_portVariables.find(ref_pid); var_it != m_portVariables.end()) {
-            var_it->second->SetUB(std::min(var_it->second->ub(), g_ref / m_rateScale));
+            const double scaled_ub = g_ref / m_rateScale;
+            var_it->second->SetUB(std::min(var_it->second->ub(), scaled_ub));
+            auto& meta = m_portCapMeta[ref_pid];
+            meta.has_machine_cap = true;
+            meta.machine_ub = scaled_ub;
+            meta.machine_node_id = nid;
+            auto mode_it = comp.resolved_node_modes.find(nid);
+            meta.machine_mode = (mode_it != comp.resolved_node_modes.end()) ? mode_it->second : node->machine_constraint_mode;
         }
     }
 
@@ -1373,7 +1436,7 @@ FactorySolver::Terms FactorySolver::buildMachineActivityTerms(
 
     for (uint64_t nid : candidate_nodes) {
         const Node* node = factory_graph.getNode(nid);
-        if (!node) continue;
+        if (!node || node->isVirtualTerminal()) continue;
         const gamedata::NodeEval* eval = factory_graph.getNodeEval(nid);
         if (!eval || eval->status == gamedata::EvalStatus::ERROR ||
             !std::isfinite(eval->craft_time_s) || eval->craft_time_s <= 0.0) {
@@ -1510,6 +1573,9 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
             }
             if (active_goal_indices.size() == 1) {
                 const ActiveGoal& g = comp.active_goals[active_goal_indices[0]];
+                if (s_val < 1.0 - 1e-6) {
+                    recordGoalBottleneckCauses(factory_graph, comp, g);
+                }
                 if (auto var_it = m_portVariables.find(g.var_port_id); var_it != m_portVariables.end()) {
                     const double target_val = (g.goal_rate / m_rateScale) * s_val;
                     const double locked_val = target_val - stage1LockTolerance(target_val);
@@ -1580,6 +1646,9 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 }
 
                 if (!can_grow) {
+                    if (s_val < 1.0 - 1e-6) {
+                        recordGoalBottleneckCauses(factory_graph, comp, g);
+                    }
                     const double locked_val = goal * s_val;
                     R_i->SetLB(std::max(R_i->lb(), std::max(0.0, locked_val - stage1LockTolerance(locked_val))));
 
@@ -1597,6 +1666,9 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
             if (next_active.size() == active_goal_indices.size()) {
                 for (size_t idx : active_goal_indices) {
                     const ActiveGoal& g = comp.active_goals[idx];
+                    if (s_val < 1.0 - 1e-6) {
+                        recordGoalBottleneckCauses(factory_graph, comp, g);
+                    }
                     auto var_it = m_portVariables.find(g.var_port_id);
                     if (var_it == m_portVariables.end()) continue;
                     const double locked_val = (g.goal_rate / m_rateScale) * s_val;
@@ -1861,6 +1933,130 @@ void FactorySolver::lockStage(const Terms& terms, const bool maximize, const dou
     m_constraints.push_back(constraint);
 }
 
+void FactorySolver::recordGoalBottleneckCauses(
+    const FactoryGraph& factory_graph,
+    const ComponentData& comp,
+    const ActiveGoal& goal) {
+    // Extract exact binding causes directly from GLOP's current Stage 1 optimal basis reduced costs
+    // (maximizing S or maximizing R_i individually). Under maximization, a variable hitting its upper
+    // bound or fixed at 0 has strictly positive reduced cost iff relaxing that bound increases the goal.
+    auto isAtUpperBoundWithPositiveRc = [](const MPVariable* var) -> double {
+        if (!var) return 0.0;
+        const double ub = var->ub();
+        if (!std::isfinite(ub) || ub >= MPSolver::infinity() * 0.5) return 0.0;
+        const auto bs = var->basis_status();
+        const bool fixedOrUb =
+            (bs == MPSolver::AT_UPPER_BOUND) ||
+            (bs == MPSolver::FIXED_VALUE) ||
+            (bs == MPSolver::AT_LOWER_BOUND && var->lb() >= ub - 1e-12);
+        if (!fixedOrUb) return 0.0;
+        const double rc = var->reduced_cost();
+        return (std::isfinite(rc) && rc > 0.0) ? rc : 0.0;
+    };
+
+    double max_rc = 0.0;
+    for (uint64_t pid : comp.ports) {
+        if (m_portCapMeta.count(pid)) {
+            if (auto it = m_portVariables.find(pid); it != m_portVariables.end()) {
+                max_rc = std::max(max_rc, isAtUpperBoundWithPositiveRc(it->second));
+            }
+        }
+        if (comp.no_overflow_ports.count(pid)) {
+            if (auto it = m_excessVariables.find(pid); it != m_excessVariables.end()) {
+                if (it->second && it->second->ub() <= 0.0) {
+                    max_rc = std::max(max_rc, isAtUpperBoundWithPositiveRc(it->second));
+                }
+            }
+        }
+    }
+
+    const double rc_tol = (max_rc > 1e-11) ? std::max(1e-12, 1e-6 * max_rc) : 1e-11;
+
+    std::vector<BottleneckCause> cap_causes;
+    std::vector<BottleneckCause> no_overflow_causes;
+
+    for (uint64_t pid : comp.ports) {
+        auto meta_it = m_portCapMeta.find(pid);
+        if (meta_it != m_portCapMeta.end()) {
+            auto var_it = m_portVariables.find(pid);
+            if (var_it != m_portVariables.end()) {
+                const double rc = isAtUpperBoundWithPositiveRc(var_it->second);
+                if (rc > rc_tol) {
+                    const double ub = var_it->second->ub();
+                    const double ub_tol = std::max(1e-12, 1e-7 * std::abs(ub));
+                    const PortCapMeta& meta = meta_it->second;
+                    const Port* p = factory_graph.getPort(pid);
+                    const uint64_t owner_nid = p ? p->node_id : static_cast<uint64_t>(-1);
+
+                    if (meta.has_port_cap && std::abs(meta.port_ub - ub) <= ub_tol) {
+                        if (goal.is_node || goal.entity_id != pid) {
+                            cap_causes.push_back(BottleneckCause{
+                                BottleneckCauseKind::PortCap, owner_nid, pid, meta.port_mode});
+                        }
+                    }
+                    if (meta.has_machine_cap && std::abs(meta.machine_ub - ub) <= ub_tol) {
+                        if (!goal.is_node || goal.entity_id != meta.machine_node_id) {
+                            cap_causes.push_back(BottleneckCause{
+                                BottleneckCauseKind::MachineCap, meta.machine_node_id,
+                                static_cast<uint64_t>(-1), meta.machine_mode});
+                        }
+                    }
+                }
+            }
+        }
+
+        if (comp.no_overflow_ports.count(pid)) {
+            if (auto ex_it = m_excessVariables.find(pid); ex_it != m_excessVariables.end()) {
+                if (ex_it->second && ex_it->second->ub() <= 0.0) {
+                    const double rc = isAtUpperBoundWithPositiveRc(ex_it->second);
+                    if (rc > rc_tol) {
+                        const Port* p = factory_graph.getPort(pid);
+                        const uint64_t owner_nid = p ? p->node_id : static_cast<uint64_t>(-1);
+                        no_overflow_causes.push_back(BottleneckCause{
+                            BottleneckCauseKind::NoOverflow, owner_nid, pid, ConstraintMode::PUSH});
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<BottleneckCause> causes = std::move(cap_causes);
+    if (causes.empty()) {
+        causes = std::move(no_overflow_causes);
+    } else {
+        // When explicit caps bind, also include any explicit PUSH no-overflow lock distinct from the goal itself
+        // (e.g. a byproduct port with explicit PUSH preventing excess shedding), without spamming every wire in a PUSH chain.
+        for (const BottleneckCause& nc : no_overflow_causes) {
+            if (nc.port_id == goal.var_port_id) continue;
+            const Port* p = factory_graph.getPort(nc.port_id);
+            if (p && p->constraint_mode == ConstraintMode::PUSH) {
+                causes.push_back(nc);
+            }
+        }
+    }
+
+    if (causes.empty()) {
+        uint64_t goal_node_id = goal.is_node ? goal.entity_id : static_cast<uint64_t>(-1);
+        if (!goal.is_node) {
+            if (const Port* gp = factory_graph.getPort(goal.entity_id)) {
+                goal_node_id = gp->node_id;
+            }
+        }
+        causes.push_back(BottleneckCause{
+            BottleneckCauseKind::ClosedCycleStarvation,
+            goal_node_id,
+            goal.is_node ? static_cast<uint64_t>(-1) : goal.entity_id,
+            goal.mode
+        });
+    }
+
+    if (goal.is_node) {
+        m_nodeBottleneckCauses[goal.entity_id] = std::move(causes);
+    } else {
+        m_portBottleneckCauses[goal.entity_id] = std::move(causes);
+    }
+}
+
 void FactorySolver::storeSolution() {
     const auto& variables = m_solver->variables();
     m_solution.assign(variables.size(), 0.0);
@@ -1912,6 +2108,12 @@ void FactorySolver::updateComponentGraph(FactoryGraph& factory_graph, const Comp
         Node* node = factory_graph.getNode(nid);
         if (!node) continue;
 
+        if (node->isVirtualTerminal()) {
+            node->crafts = 0.0;
+            node->machine_count = 0.0;
+            continue;
+        }
+
         const gamedata::NodeEval* eval = factory_graph.getNodeEval(nid);
         uint64_t ref_port_id = 0;
         double a_ref = 0.0;
@@ -1936,6 +2138,14 @@ void FactorySolver::updateComponentGraph(FactoryGraph& factory_graph, const Comp
                 const double ratio =
                     std::clamp(graph_node->machine_count / graph_node->machine_constraint, 0.0, 1.0);
                 m_nodeGoalSaturations[goal.entity_id] = ratio;
+                if (ratio >= 1.0 - 1e-6) {
+                    m_nodeBottleneckCauses.erase(goal.entity_id);
+                } else if (auto cit = m_nodeBottleneckCauses.find(goal.entity_id); cit != m_nodeBottleneckCauses.end()) {
+                    for (const BottleneckCause& c : cit->second) {
+                        if (c.kind == BottleneckCauseKind::PortCap) m_bindingCapPorts.insert(c.port_id);
+                        else if (c.kind == BottleneckCauseKind::MachineCap) m_bindingCapNodes.insert(c.node_id);
+                    }
+                }
             }
         } else {
             const Port* graph_port = factory_graph.getPort(goal.entity_id);
@@ -1943,6 +2153,14 @@ void FactorySolver::updateComponentGraph(FactoryGraph& factory_graph, const Comp
                 const double ratio =
                     std::clamp(graph_port->rate / graph_port->user_constraint, 0.0, 1.0);
                 m_goalSaturations[goal.entity_id] = ratio;
+                if (ratio >= 1.0 - 1e-6) {
+                    m_portBottleneckCauses.erase(goal.entity_id);
+                } else if (auto cit = m_portBottleneckCauses.find(goal.entity_id); cit != m_portBottleneckCauses.end()) {
+                    for (const BottleneckCause& c : cit->second) {
+                        if (c.kind == BottleneckCauseKind::PortCap) m_bindingCapPorts.insert(c.port_id);
+                        else if (c.kind == BottleneckCauseKind::MachineCap) m_bindingCapNodes.insert(c.node_id);
+                    }
+                }
             }
         }
     }

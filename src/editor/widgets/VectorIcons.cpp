@@ -161,6 +161,151 @@ void drawStatusDot(ImDrawList* dl, ImVec2 center, float radius, ImU32 color) {
     dl->AddCircleFilled(center, radius, color, 12);
 }
 
+void drawPinSocket(ImDrawList* dl, ImVec2 center, float radius, PinSocketShape shape,
+                   ImU32 color, ImU32 bgFill, float thickness) {
+    if (!dl || radius <= 0.0f) return;
+    switch (shape) {
+        case PinSocketShape::HollowDiamond: {
+            const float d = radius * 1.15f;
+            const ImVec2 pts[4] = {
+                ImVec2(center.x, center.y - d),
+                ImVec2(center.x + d, center.y),
+                ImVec2(center.x, center.y + d),
+                ImVec2(center.x - d, center.y)
+            };
+            dl->AddConvexPolyFilled(pts, 4, bgFill);
+            dl->AddPolyline(pts, 4, color, ImDrawFlags_Closed, thickness);
+            break;
+        }
+        case PinSocketShape::HollowCircle: {
+            dl->AddCircleFilled(center, radius, bgFill, 16);
+            dl->AddCircle(center, radius, color, 16, thickness);
+            break;
+        }
+        case PinSocketShape::DoubleRingCircle: {
+            dl->AddCircleFilled(center, radius * 1.25f, bgFill, 16);
+            dl->AddCircle(center, radius * 1.25f, color, 16, std::max(1.2f, thickness * 0.85f));
+            dl->AddCircleFilled(center, radius * 0.62f, color, 14);
+            break;
+        }
+        case PinSocketShape::FilledCircle:
+        default: {
+            dl->AddCircleFilled(center, radius, color, 16);
+            break;
+        }
+    }
+}
+
+void drawConstraintGlyph(ImDrawList* dl, ImVec2 center, float size, ConstraintGlyphKind kind,
+                         ImU32 color, bool bottlenecked, ImU32 bottleneckRingColor) {
+    if (!dl || size <= 0.0f || kind == ConstraintGlyphKind::None) return;
+    const float r = size * 0.42f;
+    const float stroke = std::max(1.25f, size * 0.11f);
+
+    if (bottlenecked && bottleneckRingColor != 0 && kind != ConstraintGlyphKind::Error) {
+        // Outer high-contrast double-ring indicating an unmet bottlenecked goal (REV-5)
+        dl->AddCircle(center, r * 1.28f, bottleneckRingColor, 18, std::max(1.3f, stroke));
+    }
+
+    switch (kind) {
+        case ConstraintGlyphKind::Target: {
+            // Bullseye / crosshair circle
+            dl->AddCircle(center, r * 0.88f, color, 16, stroke);
+            dl->AddCircleFilled(center, std::max(1.4f, r * 0.34f), color, 12);
+            const float tickIn = r * 0.65f;
+            const float tickOut = r * 1.12f;
+            dl->AddLine(ImVec2(center.x - tickOut, center.y), ImVec2(center.x - tickIn, center.y), color, stroke * 0.9f);
+            dl->AddLine(ImVec2(center.x + tickIn, center.y), ImVec2(center.x + tickOut, center.y), color, stroke * 0.9f);
+            dl->AddLine(ImVec2(center.x, center.y - tickOut), ImVec2(center.x, center.y - tickIn), color, stroke * 0.9f);
+            dl->AddLine(ImVec2(center.x, center.y + tickIn), ImVec2(center.x, center.y + tickOut), color, stroke * 0.9f);
+            break;
+        }
+        case ConstraintGlyphKind::Limit: {
+            // Horizontal ceiling bar with upward arrow pointing to cap
+            const float barY = center.y - r * 0.62f;
+            dl->AddLine(ImVec2(center.x - r * 0.82f, barY), ImVec2(center.x + r * 0.82f, barY), color, stroke * 1.15f);
+            const float arrowTop = barY + stroke * 0.8f;
+            const float arrowBot = center.y + r * 0.82f;
+            dl->AddLine(ImVec2(center.x, arrowTop), ImVec2(center.x, arrowBot), color, stroke);
+            const float headW = r * 0.48f;
+            const float headY = arrowTop + r * 0.50f;
+            dl->AddLine(ImVec2(center.x - headW, headY), ImVec2(center.x, arrowTop), color, stroke);
+            dl->AddLine(ImVec2(center.x + headW, headY), ImVec2(center.x, arrowTop), color, stroke);
+            break;
+        }
+        case ConstraintGlyphKind::Push: {
+            // Double forward chevron (>>)
+            const float dx = r * 0.42f;
+            const float h = r * 0.64f;
+            const float w = r * 0.46f;
+            for (int i = 0; i < 2; ++i) {
+                const float cx = center.x + (i == 0 ? -dx : dx);
+                dl->AddLine(ImVec2(cx - w * 0.5f, center.y - h), ImVec2(cx + w * 0.5f, center.y), color, stroke);
+                dl->AddLine(ImVec2(cx + w * 0.5f, center.y), ImVec2(cx - w * 0.5f, center.y + h), color, stroke);
+            }
+            break;
+        }
+        case ConstraintGlyphKind::Error: {
+            drawErrorCircle(dl, center, size * 0.96f, color);
+            break;
+        }
+        case ConstraintGlyphKind::None:
+            break;
+    }
+}
+
+void drawTerminalDirectionGlyph(ImDrawList* dl, ImVec2 center, float size, bool isSource,
+                                ImU32 color, float thickness) {
+    if (!dl || size <= 0.0f) return;
+    const float r = size * 0.42f;
+    const float barX = isSource ? (center.x - r * 0.78f) : (center.x + r * 0.78f);
+    // Vertical boundary bar
+    dl->AddLine(ImVec2(barX, center.y - r * 0.72f), ImVec2(barX, center.y + r * 0.72f), color, thickness * 1.1f);
+    // Horizontal shaft + right-pointing arrow head (left-to-right flow: |-> for Import, ->| for Export)
+    const float shaftStart = isSource ? (barX + thickness * 1.4f) : (center.x - r * 0.85f);
+    const float shaftEnd   = isSource ? (center.x + r * 0.85f) : (barX - thickness * 1.4f);
+    dl->AddLine(ImVec2(shaftStart, center.y), ImVec2(shaftEnd, center.y), color, thickness);
+    const float headLen = r * 0.48f;
+    const float headH = r * 0.48f;
+    dl->AddLine(ImVec2(shaftEnd - headLen, center.y - headH), ImVec2(shaftEnd, center.y), color, thickness);
+    dl->AddLine(ImVec2(shaftEnd - headLen, center.y + headH), ImVec2(shaftEnd, center.y), color, thickness);
+}
+
+bool parseHexColor(std::string_view hex, ImVec4& outColor) {
+    if (hex.empty()) return false;
+    if (hex.front() == '#') hex.remove_prefix(1);
+    if (hex.size() != 6 && hex.size() != 8) return false;
+    auto hexDigit = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    auto byteAt = [&](size_t idx) -> int {
+        const int hi = hexDigit(hex[idx]);
+        const int lo = hexDigit(hex[idx + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        return (hi << 4) | lo;
+    };
+    const int r = byteAt(0);
+    const int g = byteAt(2);
+    const int b = byteAt(4);
+    const int a = (hex.size() == 8) ? byteAt(6) : 255;
+    if (r < 0 || g < 0 || b < 0 || a < 0) return false;
+    outColor = ImVec4(
+        static_cast<float>(r) / 255.0f,
+        static_cast<float>(g) / 255.0f,
+        static_cast<float>(b) / 255.0f,
+        static_cast<float>(a) / 255.0f);
+    return true;
+}
+
+ImVec4 contrastingTextColor(const ImVec4& bgColor) {
+    // ITU-R BT.709 relative luma approximation for pill foreground legibility
+    const float luma = 0.2126f * bgColor.x + 0.7152f * bgColor.y + 0.0722f * bgColor.z;
+    return (luma > 0.52f) ? ImVec4(0.10f, 0.10f, 0.12f, 1.0f) : ImVec4(0.96f, 0.96f, 0.98f, 1.0f);
+}
+
 namespace {
 
 bool drawChromeIconButtonBase(const char* id, float buttonSize, ImVec2& outCenter) {

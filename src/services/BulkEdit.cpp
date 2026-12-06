@@ -135,9 +135,9 @@ SharedInspectorData computeSharedInspectorData(
         }
     }
 
-    // If any selected node is unresolved, we cannot safely compute shared recipes/machines/params.
+    // If any selected node is unresolved or a virtual terminal, we cannot safely compute shared recipes/machines/params.
     for (const Node* n : nodes) {
-        if (n->is_unresolved) {
+        if (n->is_unresolved || n->isVirtualTerminal()) {
             return data;
         }
     }
@@ -337,7 +337,7 @@ std::unique_ptr<CompositeCommand> buildBulkChangeMachineCommand(
     for (uint64_t nid : nodeIds) {
         if (!seen.insert(nid).second) continue;
         const Node* n = graph.getNode(nid);
-        if (!n || n->is_unresolved) continue;
+        if (!n || n->is_unresolved || n->isVirtualTerminal()) continue;
         if (n->machine_key == newMachineKey) continue;
         if (!gameData.canMachineRunRecipe(newMachineKey, n->selected_recipe_key)) continue;
         if (!graph.isMachineVisibleForRecipe(newMachineKey, n->selected_recipe_key)) continue;
@@ -373,7 +373,7 @@ std::unique_ptr<CompositeCommand> buildBulkChangeParamCommand(
     for (uint64_t nid : nodeIds) {
         if (!seen.insert(nid).second) continue;
         const Node* n = graph.getNode(nid);
-        if (!n || n->is_unresolved) continue;
+        if (!n || n->is_unresolved || n->isVirtualTerminal()) continue;
         if (!profileContainsParam(resolveNodeProfile(gameData, *n), paramId)) continue;
 
         const gamedata::NodeEval* eval = graph.getNodeEval(nid);
@@ -417,7 +417,7 @@ std::unique_ptr<CompositeCommand> buildBulkChangeParamFormulaCommand(
     for (uint64_t nid : nodeIds) {
         if (!seen.insert(nid).second) continue;
         const Node* n = graph.getNode(nid);
-        if (!n || n->is_unresolved) continue;
+        if (!n || n->is_unresolved || n->isVirtualTerminal()) continue;
         if (!profileContainsParam(resolveNodeProfile(gameData, *n), paramId)) continue;
 
         std::optional<std::string> oldFormula;
@@ -460,7 +460,7 @@ std::unique_ptr<CompositeCommand> buildBulkChangeSlotCommand(
     for (uint64_t nid : nodeIds) {
         if (!seen.insert(nid).second) continue;
         const Node* n = graph.getNode(nid);
-        if (!n || n->is_unresolved) continue;
+        if (!n || n->is_unresolved || n->isVirtualTerminal()) continue;
         if (!profileContainsParam(resolveNodeProfile(gameData, *n), paramId)) continue;
 
         const gamedata::NodeEval* eval = graph.getNodeEval(nid);

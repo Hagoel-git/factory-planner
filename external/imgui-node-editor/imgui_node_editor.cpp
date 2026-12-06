@@ -92,7 +92,7 @@ namespace ed = ax::NodeEditor::Detail;
 //------------------------------------------------------------------------------
 static const int c_BackgroundChannelCount = 1;
 static const int c_LinkChannelCount       = 6;
-static const int c_UserLayersCount        = 3;
+static const int c_UserLayersCount        = 4;
 
 static const int c_UserLayerChannelStart  = 0;
 static const int c_BackgroundChannelStart = c_UserLayerChannelStart  + c_UserLayersCount;
@@ -103,6 +103,7 @@ static const int c_BackgroundChannel_SelectionRect = c_BackgroundChannelStart + 
 
 static const int c_UserChannel_Content         = c_UserLayerChannelStart + 1;
 static const int c_UserChannel_Grid            = c_UserLayerChannelStart + 2;
+static const int c_UserChannel_CanvasOverlay   = c_UserLayerChannelStart + 3;
 
 static const int c_LinkChannel_Selection  = c_LinkStartChannel + 0;
 static const int c_LinkChannel_Links      = c_LinkStartChannel + 1;
@@ -1288,9 +1289,9 @@ void ed::EditorContext::End()
     {
         auto liveNodeCount = static_cast<int>(std::count_if(m_Nodes.begin(), m_Nodes.end(), [](Node* node) { return node->m_IsLive; }));
 
-        // Reserve additional channels for sorted list of channels
+        // Reserve additional channels for sorted list of channels (+1 for canvas overlay)
         auto nodeChannelCount = m_DrawList->_Splitter._Count;
-        ImDrawList_ChannelsGrow(m_DrawList, m_DrawList->_Splitter._Count + c_ChannelsPerNode * liveNodeCount + c_LinkChannelCount);
+        ImDrawList_ChannelsGrow(m_DrawList, m_DrawList->_Splitter._Count + c_ChannelsPerNode * liveNodeCount + c_LinkChannelCount + 1);
 
         int targetChannel = nodeChannelCount;
 
@@ -1312,6 +1313,9 @@ void ed::EditorContext::End()
 
         // Copy nodes
         std::for_each(m_Nodes.begin(), m_Nodes.end(), copyNode);
+
+        // Copy canvas-space overlay above all links and nodes
+        ImDrawList_SwapChannels(m_DrawList, c_UserChannel_CanvasOverlay, targetChannel++);
     }
 # endif
 
@@ -2249,6 +2253,27 @@ void ed::EditorContext::EnableShortcuts(bool enable)
 bool ed::EditorContext::AreShortcutsEnabled()
 {
     return m_ShortcutsEnabled;
+}
+
+ImDrawList* ed::EditorContext::GetCanvasOverlayDrawList()
+{
+    if (!m_DrawList || IsSuspended())
+        return nullptr;
+    if (m_DrawList->_Splitter._Count <= c_UserChannel_CanvasOverlay)
+        return nullptr;
+    m_DrawList->ChannelsSetCurrent(c_UserChannel_CanvasOverlay);
+    return m_DrawList;
+}
+
+ax::NodeEditor::PinId ed::EditorContext::GetActiveCreatePin() const
+{
+    if (!m_CreateItemAction.m_IsActive)
+        return PinId::Invalid;
+    if (m_CreateItemAction.m_DraggedPin)
+        return m_CreateItemAction.m_DraggedPin->m_ID;
+    if (m_CreateItemAction.m_LinkStart)
+        return m_CreateItemAction.m_LinkStart->m_ID;
+    return PinId::Invalid;
 }
 
 ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)

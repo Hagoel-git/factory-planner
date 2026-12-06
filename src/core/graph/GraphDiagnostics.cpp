@@ -73,6 +73,65 @@ int targetKindRank(ProblemTargetKind kind) {
 
 } // namespace
 
+std::string formatBottleneckCausesSummary(
+    const FactoryGraph& graph,
+    const std::vector<FactorySolver::BottleneckCause>& causes,
+    size_t maxListed) {
+    if (causes.empty()) {
+        return {};
+    }
+    const GameData& gameData = graph.getGameData();
+    std::vector<std::string> parts;
+    parts.reserve(std::min(causes.size(), maxListed));
+    for (const auto& c : causes) {
+        if (parts.size() >= maxListed) {
+            break;
+        }
+        const Node* n = (c.node_id != static_cast<uint64_t>(-1)) ? graph.getNode(c.node_id) : nullptr;
+        const std::string nodeLabel = (n && !n->name.empty())
+            ? n->name
+            : ("Node #" + std::to_string(c.node_id));
+        switch (c.kind) {
+            case FactorySolver::BottleneckCauseKind::PortCap: {
+                const Port* p = (c.port_id != static_cast<uint64_t>(-1)) ? graph.getPort(c.port_id) : nullptr;
+                const std::string resName = (p && !p->resource_key.empty())
+                    ? resourceDisplayName(gameData, p->resource_key)
+                    : (p ? p->slot_key : "Port");
+                parts.push_back(nodeLabel + " (" + resName + ")");
+                break;
+            }
+            case FactorySolver::BottleneckCauseKind::MachineCap: {
+                parts.push_back(nodeLabel + " (Machines)");
+                break;
+            }
+            case FactorySolver::BottleneckCauseKind::NoOverflow: {
+                const Port* p = (c.port_id != static_cast<uint64_t>(-1)) ? graph.getPort(c.port_id) : nullptr;
+                const std::string resName = (p && !p->resource_key.empty())
+                    ? resourceDisplayName(gameData, p->resource_key)
+                    : (p ? p->slot_key : "Output");
+                parts.push_back("no-overflow on " + nodeLabel + " (" + resName + ")");
+                break;
+            }
+            case FactorySolver::BottleneckCauseKind::ClosedCycleStarvation: {
+                parts.push_back("closed cycle (no external supply)");
+                break;
+            }
+        }
+    }
+    if (parts.empty()) {
+        return {};
+    }
+    std::string out = "Limited by ";
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += parts[i];
+    }
+    if (causes.size() > parts.size()) {
+        out += " (+" + std::to_string(causes.size() - parts.size()) + " more)";
+    }
+    return out;
+}
+
 std::string resolveNodeMachineVariantIconId(const FactoryGraph& graph, const Node& node) {
     if (node.is_unresolved || node.machine_key.empty()) {
         return {};
@@ -250,8 +309,13 @@ std::vector<GraphProblem> collectProblems(const FactoryGraph& graph, const Facto
             gp.tag = "UNRESOLVED";
             gp.node_id = node->id;
             gp.subject = nodeLabel;
-            gp.message = "Unresolved recipe '" + node->selected_recipe_key + "' or machine '" +
-                         node->machine_key + "' not found in active game pack.";
+            if (node->isVirtualTerminal()) {
+                gp.message = "Unresolved resource '" + node->virtual_resource_key +
+                             "' on virtual terminal not found in active game pack.";
+            } else {
+                gp.message = "Unresolved recipe '" + node->selected_recipe_key + "' or machine '" +
+                             node->machine_key + "' not found in active game pack.";
+            }
             problems.push_back(std::move(gp));
             continue;
         }
@@ -359,7 +423,13 @@ std::vector<GraphProblem> collectProblems(const FactoryGraph& graph, const Facto
             gp.node_id = node->id;
             gp.subject = nodeLabel;
             gp.saturation = sat;
-            gp.message = "Machine count goal saturated at " + formatPercent(sat) + ".";
+            gp.causes = solver.getNodeBottleneckCauses(node->id);
+            gp.message = "Machine count goal saturated at " + formatPercent(sat);
+            const std::string causeStr = formatBottleneckCausesSummary(graph, gp.causes);
+            if (!causeStr.empty()) {
+                gp.message += " — " + causeStr;
+            }
+            gp.message += ".";
             problems.push_back(std::move(gp));
         }
 
@@ -390,7 +460,13 @@ std::vector<GraphProblem> collectProblems(const FactoryGraph& graph, const Facto
                     gp.port_id = port->id;
                     gp.subject = nodeLabel + " (" + resName + ")";
                     gp.saturation = sat;
-                    gp.message = "Goal on " + resName + " saturated at " + formatPercent(sat) + ".";
+                    gp.causes = solver.getPortBottleneckCauses(port->id);
+                    gp.message = "Goal on " + resName + " saturated at " + formatPercent(sat);
+                    const std::string causeStr = formatBottleneckCausesSummary(graph, gp.causes);
+                    if (!causeStr.empty()) {
+                        gp.message += " — " + causeStr;
+                    }
+                    gp.message += ".";
                     problems.push_back(std::move(gp));
                 }
             }
@@ -485,29 +561,46 @@ std::vector<ExplorerNodeEntry> filterExplorerNodes(
 
     for (const Node* node : sortedNodes) {
         if (!node) continue;
-        const Recipe* rec = gameData.findRecipe(node->selected_recipe_key);
-        const Machine* mach = gameData.findMachine(node->machine_key);
+        const Recipe* rec = node->isVirtualTerminal() ? nullptr : gameData.findRecipe(node->selected_recipe_key);
+        const Machine* mach = node->isVirtualTerminal() ? nullptr : gameData.findMachine(node->machine_key);
 
-        const std::string displayName = !node->name.empty()
-            ? node->name
-            : (rec && !rec->name.empty() ? rec->name : node->selected_recipe_key);
-        const std::string machineName = mach
-            ? mach->name
-            : node->machine_key;
+        std::string displayName;
+        std::string machineName;
+        if (node->isVirtualTerminal()) {
+            const std::string resName = resourceDisplayName(gameData, node->virtual_resource_key);
+            const bool isSource = (node->kind == NodeKind::ResourceSource);
+            displayName = !node->name.empty()
+                ? node->name
+                : (isSource ? (resName + " Import") : (resName + " Export"));
+            machineName = isSource ? "Import" : "Export";
+        } else {
+            displayName = !node->name.empty()
+                ? node->name
+                : (rec && !rec->name.empty() ? rec->name : node->selected_recipe_key);
+            machineName = mach ? mach->name : node->machine_key;
+        }
 
         if (!tokens.empty()) {
-            // Build combined lowercase search haystack for this node (recipe, machine, port resources).
+            // Build combined lowercase search haystack for this node (recipe, machine, virtual terminal, port resources).
             std::string haystack = toLowerAscii(displayName);
-            haystack.push_back(' ');
-            haystack += toLowerAscii(node->selected_recipe_key);
-            if (rec && !rec->name.empty()) {
+            if (node->isVirtualTerminal()) {
                 haystack.push_back(' ');
-                haystack += toLowerAscii(rec->name);
+                haystack += toLowerAscii(node->virtual_resource_key);
+                haystack.push_back(' ');
+                haystack += toLowerAscii(resourceDisplayName(gameData, node->virtual_resource_key));
+                haystack += (node->kind == NodeKind::ResourceSource) ? " import source" : " export sink";
+            } else {
+                haystack.push_back(' ');
+                haystack += toLowerAscii(node->selected_recipe_key);
+                if (rec && !rec->name.empty()) {
+                    haystack.push_back(' ');
+                    haystack += toLowerAscii(rec->name);
+                }
+                haystack.push_back(' ');
+                haystack += toLowerAscii(machineName);
+                haystack.push_back(' ');
+                haystack += toLowerAscii(node->machine_key);
             }
-            haystack.push_back(' ');
-            haystack += toLowerAscii(machineName);
-            haystack.push_back(' ');
-            haystack += toLowerAscii(node->machine_key);
 
             auto appendPorts = [&](const std::vector<uint64_t>& portIds) {
                 for (uint64_t pid : portIds) {
@@ -538,10 +631,12 @@ std::vector<ExplorerNodeEntry> filterExplorerNodes(
 
         ExplorerNodeEntry entry;
         entry.node_id = node->id;
+        entry.kind = node->kind;
+        entry.virtual_resource_key = node->virtual_resource_key;
         entry.display_name = displayName;
         entry.machine_name = machineName;
         entry.machine_key = node->machine_key;
-        entry.variant_icon_id = resolveNodeMachineVariantIconId(graph, *node);
+        entry.variant_icon_id = node->isVirtualTerminal() ? std::string{} : resolveNodeMachineVariantIconId(graph, *node);
         entry.machine_count = node->machine_count;
         entry.muted = node->muted;
 

@@ -40,6 +40,7 @@ struct FormulaProblem {
 class FactoryGraph {
 public:
     uint64_t addNode(const std::string& name, std::string recipe_key, std::string machine_key = {});
+    uint64_t addVirtualNode(NodeKind kind, const std::string& resource_key, std::string name = {});
     void restoreNode(const Node& node, const std::vector<Port>& ports);
     bool removeNode(uint64_t node_id);
     bool setNodeRecipe(uint64_t node_id, const std::string& recipe_key,

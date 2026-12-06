@@ -72,6 +72,22 @@ struct ThemePalette {
     ImVec4 formulaPreview;
     ImVec4 formulaBadge;
 
+    // Pin sockets, constraint glyphs & virtual terminals (REV-5, ADD-6, ADD-10)
+    ImVec4 pinUnconnectedInput;
+    ImVec4 pinUnconnectedOutput;
+    ImVec4 pinExcess;
+    ImVec4 pinWiredNeutral;
+    ImVec4 pinIconFrameNeutral;
+    ImVec4 glyphTarget;
+    ImVec4 glyphLimit;
+    ImVec4 glyphLimitActive;
+    ImVec4 glyphPush;
+    ImVec4 pinCompatGlow;
+    ImVec4 terminalSourceBg;
+    ImVec4 terminalSourceAccent;
+    ImVec4 terminalSinkBg;
+    ImVec4 terminalSinkAccent;
+
     // Base geometry tokens (unscaled, 1.0x DPI)
     float windowRounding = 0.0f;
     float frameRounding = 3.0f;

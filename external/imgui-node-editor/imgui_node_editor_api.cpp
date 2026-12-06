@@ -196,6 +196,11 @@ ImDrawList* ax::NodeEditor::GetNodeBackgroundDrawList(NodeId nodeId)
         return nullptr;
 }
 
+ImDrawList* ax::NodeEditor::GetCanvasOverlayDrawList()
+{
+    return s_Editor ? s_Editor->GetCanvasOverlayDrawList() : nullptr;
+}
+
 bool ax::NodeEditor::Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color/* = ImVec4(1, 1, 1, 1)*/, float thickness/* = 1.0f*/, std::span<const ImVec2> waypoints/* = {}*/)
 {
     return s_Editor->DoLink(id, startPinId, endPinId, ImColor(color), thickness, waypoints);
@@ -223,6 +228,11 @@ bool ax::NodeEditor::BeginCreate(const ImVec4& color, float thickness)
     }
     else
         return false;
+}
+
+ax::NodeEditor::PinId ax::NodeEditor::GetActiveCreatePin()
+{
+    return s_Editor ? s_Editor->GetActiveCreatePin() : PinId::Invalid;
 }
 
 bool ax::NodeEditor::QueryNewLink(PinId* startId, PinId* endId)

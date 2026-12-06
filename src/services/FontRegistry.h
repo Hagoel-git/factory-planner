@@ -60,9 +60,9 @@ private:
 
 class ScopedFont {
 public:
-    explicit ScopedFont(ImFont* font) {
+    explicit ScopedFont(ImFont* font, float fontSizeBase = 0.0f) {
         if (font != nullptr && ImGui::GetCurrentContext() != nullptr) {
-            ImGui::PushFont(font, 0.0f);
+            ImGui::PushFont(font, fontSizeBase);
             m_pushed = true;
         }
     }

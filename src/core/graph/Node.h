@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -11,12 +12,39 @@
 #include "core/graph/GraphMath.h"
 #include "core/graph/Port.h"
 
+enum class NodeKind {
+    Recipe,
+    ResourceSource, // Virtual import terminal (0 inputs, 1 output out:0)
+    ResourceSink    // Virtual export terminal (1 input in:0, 0 outputs)
+};
+
+inline const char* nodeKindToString(NodeKind kind) {
+    switch (kind) {
+        case NodeKind::ResourceSource: return "resource_source";
+        case NodeKind::ResourceSink:   return "resource_sink";
+        case NodeKind::Recipe:
+        default:                       return "recipe";
+    }
+}
+
+inline NodeKind nodeKindFromString(std::string_view s) {
+    if (s == "resource_source") return NodeKind::ResourceSource;
+    if (s == "resource_sink")   return NodeKind::ResourceSink;
+    return NodeKind::Recipe;
+}
+
 struct Node {
     std::string name;
 
     uint64_t id = 0;
+    NodeKind kind = NodeKind::Recipe;
+    std::string virtual_resource_key; // Populated for ResourceSource / ResourceSink
     std::string machine_key;
     std::string selected_recipe_key;
+
+    bool isVirtualTerminal() const {
+        return kind != NodeKind::Recipe;
+    }
 
     Vec2 position{0.0f, 0.0f};
     Vec2 size{0.0f, 0.0f};

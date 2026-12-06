@@ -18,6 +18,7 @@ add_executable(
         test_lazy_icons.cpp
         test_workbench_helpers.cpp
         test_wire_geometry_and_waypoints.cpp
+        test_node_cards_and_terminals.cpp
 )
 
 target_link_libraries(

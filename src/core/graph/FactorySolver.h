@@ -54,6 +54,22 @@ public:
         PUSH    // Supply push goal:      rate -> value (pushes into downstream)
     };
 
+    enum class BottleneckCauseKind {
+        PortCap,               // Binding LIMIT/TARGET/PUSH cap on a port
+        MachineCap,            // Binding LIMIT/TARGET/PUSH machine-count cap on a node
+        NoOverflow,            // Binding E_p = 0 lock on a wired output port
+        ClosedCycleStarvation  // No finite caps bind; starved by a closed net-consuming cycle
+    };
+
+    struct BottleneckCause {
+        BottleneckCauseKind kind = BottleneckCauseKind::PortCap;
+        uint64_t node_id = static_cast<uint64_t>(-1);
+        uint64_t port_id = static_cast<uint64_t>(-1); // Valid for PortCap and NoOverflow
+        ConstraintMode mode = ConstraintMode::LIMIT;  // Resolved mode for PortCap / MachineCap
+
+        bool operator==(const BottleneckCause&) const = default;
+    };
+
     static std::string toString(SolverResultStatus status) {
         switch (status) {
             case SolverResultStatus::SUCCESS: return "SUCCESS";
@@ -124,6 +140,21 @@ public:
     /// True if node_id had an active machine-count goal in the last solve() and achieved < 100% of its goal.
     bool isNodeGoalBottlenecked(uint64_t node_id) const;
 
+    /// Exact binding causes extracted from GLOP's Stage 1 optimal basis reduced costs for a bottlenecked port goal.
+    const std::vector<BottleneckCause>& getPortBottleneckCauses(uint64_t port_id) const;
+
+    /// Exact binding causes extracted from GLOP's Stage 1 optimal basis reduced costs for a bottlenecked machine goal.
+    const std::vector<BottleneckCause>& getNodeBottleneckCauses(uint64_t node_id) const;
+
+    /// True if port_id is a binding PortCap cause for at least one bottlenecked goal in the last solve().
+    bool isPortBindingCap(uint64_t port_id) const;
+
+    /// True if node_id's machine constraint is a binding MachineCap cause for at least one bottlenecked goal.
+    bool isNodeMachineBindingCap(uint64_t node_id) const;
+
+    const std::unordered_set<uint64_t>& getBindingCapPorts() const { return m_bindingCapPorts; }
+    const std::unordered_set<uint64_t>& getBindingCapNodes() const { return m_bindingCapNodes; }
+
     /// Post-solve evaluated metrics for a node from the most recent solve() call, or nullptr if not available.
     const gamedata::NodeMetricsResult* getNodeMetrics(uint64_t node_id) const;
     const std::unordered_map<uint64_t, gamedata::NodeMetricsResult>& getAllNodeMetrics() const {
@@ -188,10 +219,25 @@ private:
     std::unordered_map<uint64_t, ConstraintMode> m_resolvedNodeModes;
     std::unordered_map<uint64_t, double> m_goalSaturations;
     std::unordered_map<uint64_t, double> m_nodeGoalSaturations;
+    std::unordered_map<uint64_t, std::vector<BottleneckCause>> m_portBottleneckCauses;
+    std::unordered_map<uint64_t, std::vector<BottleneckCause>> m_nodeBottleneckCauses;
+    std::unordered_set<uint64_t> m_bindingCapPorts;
+    std::unordered_set<uint64_t> m_bindingCapNodes;
     std::unordered_map<uint64_t, gamedata::NodeMetricsResult> m_nodeMetrics;
     std::vector<gamedata::MetricTotal> m_totals;
 
+    struct PortCapMeta {
+        bool has_port_cap = false;
+        double port_ub = 0.0;
+        ConstraintMode port_mode = ConstraintMode::LIMIT;
+        bool has_machine_cap = false;
+        double machine_ub = 0.0;
+        uint64_t machine_node_id = static_cast<uint64_t>(-1);
+        ConstraintMode machine_mode = ConstraintMode::LIMIT;
+    };
+
     std::unordered_map<uint64_t, operations_research::MPVariable*> m_portVariables;
+    std::unordered_map<uint64_t, PortCapMeta> m_portCapMeta;
     std::unordered_map<uint64_t, operations_research::MPVariable*> m_connectionVariables;
     std::unordered_map<uint64_t, operations_research::MPVariable*> m_excessVariables;
     std::vector<std::pair<operations_research::MPVariable*, operations_research::MPVariable*>> m_nonSinkBalanceVariables;
@@ -223,6 +269,9 @@ private:
         const FactoryGraph& factory_graph, const ComponentData& comp);
     operations_research::MPSolver::ResultStatus solveStage(const Terms& terms, bool maximize, double& objective_value);
     void lockStage(const Terms& terms, bool maximize, double objective_value, int stage_step = 1);
+    void recordGoalBottleneckCauses(const FactoryGraph& factory_graph,
+                                    const ComponentData& comp,
+                                    const ActiveGoal& goal);
     void storeSolution();
     double solutionValue(const operations_research::MPVariable* var) const;
 

@@ -1419,6 +1419,8 @@ struct EditorContext
     }
 
     ImDrawList* GetDrawList() { return m_DrawList; }
+    ImDrawList* GetCanvasOverlayDrawList();
+    PinId       GetActiveCreatePin() const;
 
 
 private:

@@ -110,6 +110,67 @@ void AddNodeCommand::undo(FactoryGraph& graph) {
     graph.removeNode(nodeData.id);
 }
 
+void AddVirtualNodeCommand::execute(FactoryGraph& graph) {
+    if (!executed) {
+        const uint64_t newNodeId = graph.addVirtualNode(kind, resourceKey, nodeName);
+        if (newNodeId == static_cast<uint64_t>(-1)) {
+            return;
+        }
+        graph.setNodePosition(newNodeId, position);
+
+        connectionData = Connection(-1, -1, -1, "");
+        if (fromPort != static_cast<uint64_t>(-1)) {
+            Port* fromPortPtr = graph.getPort(fromPort);
+            Node* newNodePtr = graph.getNode(newNodeId);
+            if (fromPortPtr && newNodePtr) {
+                const bool fromInput = graph.isInputPort(fromPortPtr->id);
+                const auto& portsOnNewNode = (kind == NodeKind::ResourceSource)
+                                                 ? newNodePtr->output_ports
+                                                 : newNodePtr->input_ports;
+                if (!portsOnNewNode.empty()) {
+                    const uint64_t newPortId = portsOnNewNode.front();
+                    const uint64_t sourceId = fromInput ? newPortId : fromPort;
+                    const uint64_t targetId = fromInput ? fromPort : newPortId;
+                    const uint64_t newConnId = graph.addConnection(sourceId, targetId);
+                    if (newConnId != static_cast<uint64_t>(-1)) {
+                        if (Connection* conn = graph.getConnection(newConnId)) {
+                            connectionData = *conn;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (Node* node = graph.getNode(newNodeId)) {
+            nodeData = *node;
+            nodeName = node->name;
+        }
+        ports_data.clear();
+        for (uint64_t portId : nodeData.input_ports) {
+            if (Port* port = graph.getPort(portId)) {
+                ports_data.push_back(*port);
+            }
+        }
+        for (uint64_t portId : nodeData.output_ports) {
+            if (Port* port = graph.getPort(portId)) {
+                ports_data.push_back(*port);
+            }
+        }
+        executed = true;
+    } else {
+        graph.restoreNode(nodeData, ports_data);
+        if (connectionData.from_port != static_cast<uint64_t>(-1) &&
+            connectionData.to_port != static_cast<uint64_t>(-1)) {
+            graph.restoreConnection(connectionData);
+        }
+    }
+}
+
+void AddVirtualNodeCommand::undo(FactoryGraph& graph) {
+    if (!executed) return;
+    graph.removeNode(nodeData.id);
+}
+
 void RemoveNodeCommand::execute(FactoryGraph& graph) {
     if (!executed) {
         Node* node = graph.getNode(id);
@@ -456,29 +517,37 @@ void PasteCommand::execute(FactoryGraph& graph) {
         for (const auto& pair : copy_buffer.nodes) {
             uint64_t oldId = pair.first;
             const auto& node = pair.second;
-            uint64_t newId = graph.addNode(node.name, node.selected_recipe_key);
             const Vec2 oldPos = node.position.isFinite() ? node.position : Vec2{0.0f, 0.0f};
             const Vec2 newPos{oldPos.x + offset.x, oldPos.y + offset.y};
 
+            uint64_t newId = static_cast<uint64_t>(-1);
+            if (node.isVirtualTerminal()) {
+                newId = graph.addVirtualNode(node.kind, node.virtual_resource_key, node.name);
+            } else {
+                newId = graph.addNode(node.name, node.selected_recipe_key);
+            }
+
             auto newNodePtr = graph.getNode(newId);
             if (newNodePtr) {
-                if (!node.machine_key.empty()) {
-                    graph.changeMachine(newId, node.machine_key);
-                }
-                for (const auto& [paramId, paramVal] : node.params) {
-                    if (node.param_exprs.find(paramId) == node.param_exprs.end()) {
-                        graph.setNodeParam(newId, paramId, paramVal);
+                if (!node.isVirtualTerminal()) {
+                    if (!node.machine_key.empty()) {
+                        graph.changeMachine(newId, node.machine_key);
                     }
-                }
-                for (const auto& [paramId, paramExpr] : node.param_exprs) {
-                    graph.setNodeParamExpr(newId, paramId, paramExpr);
-                }
-                if (!node.machine_constraint_expr.empty()) {
-                    graph.setNodeMachineConstraintExpr(newId, node.machine_constraint_expr, node.machine_constraint_mode);
-                } else if (node.machine_constraint >= 0.0 && std::isfinite(node.machine_constraint)) {
-                    graph.setNodeMachineConstraint(newId, node.machine_constraint, node.machine_constraint_mode);
-                } else if (node.machine_constraint_mode != ConstraintMode::AUTO) {
-                    graph.setNodeMachineConstraintMode(newId, node.machine_constraint_mode);
+                    for (const auto& [paramId, paramVal] : node.params) {
+                        if (node.param_exprs.find(paramId) == node.param_exprs.end()) {
+                            graph.setNodeParam(newId, paramId, paramVal);
+                        }
+                    }
+                    for (const auto& [paramId, paramExpr] : node.param_exprs) {
+                        graph.setNodeParamExpr(newId, paramId, paramExpr);
+                    }
+                    if (!node.machine_constraint_expr.empty()) {
+                        graph.setNodeMachineConstraintExpr(newId, node.machine_constraint_expr, node.machine_constraint_mode);
+                    } else if (node.machine_constraint >= 0.0 && std::isfinite(node.machine_constraint)) {
+                        graph.setNodeMachineConstraint(newId, node.machine_constraint, node.machine_constraint_mode);
+                    } else if (node.machine_constraint_mode != ConstraintMode::AUTO) {
+                        graph.setNodeMachineConstraintMode(newId, node.machine_constraint_mode);
+                    }
                 }
                 if (node.muted) {
                     graph.setNodeMuted(newId, true);

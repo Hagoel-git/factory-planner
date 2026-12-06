@@ -7,9 +7,10 @@
 #include <string_view>
 #include <vector>
 
+#include "core/graph/FactorySolver.h"
+#include "core/graph/Node.h"
+
 class FactoryGraph;
-class FactorySolver;
-struct Node;
 
 enum class ProblemSeverity {
     Error,
@@ -35,6 +36,7 @@ struct GraphProblem {
     std::string subject;  // Human-readable target name (node name, global label, wire description)
     std::string message;
     double saturation = -1.0; // [0, 1] for Bottleneck problems; -1 otherwise
+    std::vector<FactorySolver::BottleneckCause> causes; // Non-empty for Bottleneck problems
 };
 
 struct ProblemCounts {
@@ -55,6 +57,8 @@ enum class ExplorerNodeHealth {
 
 struct ExplorerNodeEntry {
     uint64_t node_id = 0;
+    NodeKind kind = NodeKind::Recipe;
+    std::string virtual_resource_key;
     std::string display_name;
     std::string machine_name;
     std::string machine_key;
@@ -63,6 +67,13 @@ struct ExplorerNodeEntry {
     ExplorerNodeHealth health = ExplorerNodeHealth::Ok;
     bool muted = false;
 };
+
+// Formats solver bottleneck causes into a concise human-readable attribution string
+// such as "Limited by Mine Iron (Iron Ore)" or "Limited by Smelter (Machines)".
+std::string formatBottleneckCausesSummary(
+    const FactoryGraph& graph,
+    const std::vector<FactorySolver::BottleneckCause>& causes,
+    size_t maxListed = 3);
 
 // Pure headless diagnostic collector (`ADD-2`, §7.4).
 // Aggregates invalid formulas, global diagnostics, unresolved/blocked/error/warning nodes,

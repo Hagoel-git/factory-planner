@@ -306,6 +306,7 @@ IMGUI_NODE_EDITOR_API void EndNode(ImVec2* outMeasured = nullptr);
 
 // TODO: Add a way to manage node background channels
 IMGUI_NODE_EDITOR_API ImDrawList* GetNodeBackgroundDrawList(NodeId nodeId);
+IMGUI_NODE_EDITOR_API ImDrawList* GetCanvasOverlayDrawList();
 
 IMGUI_NODE_EDITOR_API bool Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color = ImVec4(1, 1, 1, 1), float thickness = 1.0f, std::span<const ImVec2> waypoints = {});
 IMGUI_NODE_EDITOR_API void SetLinkLabel(LinkId id, const char* text, int staggerIndex = 0, float alpha = 1.0f, const ImVec4* borderOverride = nullptr, int labelWaypointIndex = -1);
@@ -313,6 +314,7 @@ IMGUI_NODE_EDITOR_API void SetLinkLabel(LinkId id, const char* text, int stagger
 IMGUI_NODE_EDITOR_API void Flow(LinkId linkId, FlowDirection direction = FlowDirection::Forward);
 
 IMGUI_NODE_EDITOR_API bool BeginCreate(const ImVec4& color = ImVec4(1, 1, 1, 1), float thickness = 1.0f);
+IMGUI_NODE_EDITOR_API PinId GetActiveCreatePin();
 IMGUI_NODE_EDITOR_API bool QueryNewLink(PinId* startId, PinId* endId);
 IMGUI_NODE_EDITOR_API bool QueryNewLink(PinId* startId, PinId* endId, const ImVec4& color, float thickness = 1.0f);
 IMGUI_NODE_EDITOR_API bool QueryNewNode(PinId* pinId);

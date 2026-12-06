@@ -89,6 +89,49 @@ public:
     std::string getDescription() const override { return "Add Node: " + nodeName; }
 };
 
+class AddVirtualNodeCommand : public Command {
+private:
+    NodeKind kind;
+    std::string resourceKey;
+    std::string nodeName;
+    uint64_t fromPort;
+    Vec2 position;
+
+    Node nodeData;
+    std::vector<Port> ports_data;
+    Connection connectionData;
+    bool executed;
+public:
+    AddVirtualNodeCommand(NodeKind kind, std::string resourceKey, uint64_t fromPort, const Vec2& pos,
+                          std::string name = {})
+        : kind(kind),
+          resourceKey(std::move(resourceKey)),
+          nodeName(std::move(name)),
+          fromPort(fromPort),
+          position(pos),
+          nodeData(),
+          connectionData(-1, -1, -1, ""),
+          executed(false) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, true}; }
+    std::string getDescription() const override {
+        return std::string(kind == NodeKind::ResourceSource ? "Add Import: " : "Add Export: ") +
+               (!nodeName.empty() ? nodeName : resourceKey);
+    }
+    uint64_t getCreatedNodeId() const { return executed ? nodeData.id : static_cast<uint64_t>(-1); }
+    uint64_t getCreatedPortId() const {
+        if (!executed || ports_data.empty()) return static_cast<uint64_t>(-1);
+        return ports_data.front().id;
+    }
+    uint64_t getCreatedConnectionId() const {
+        return (executed && connectionData.from_port != static_cast<uint64_t>(-1))
+            ? connectionData.id
+            : static_cast<uint64_t>(-1);
+    }
+};
+
 class RemoveNodeCommand : public Command {
 private:
     uint64_t id;

@@ -1090,13 +1090,14 @@ void Application::drawShortcutsModal() {
         drawCategory("Canvas & Mouse Interactions", {
             {"Right-Click Canvas", "Open Recipe Picker"},
             {"Drag Pin -> Canvas", "Open Filtered Recipe Picker"},
+            {"Shift + Drag Pin -> Canvas", "Create Connected Resource Import / Export"},
             {"Alt + Click Link", "Delete Link Immediately"},
             {"Alt + Drag Canvas", "Link Selection Marquee"},
             {"Double-Click Link", "Insert Waypoint on Link"},
             {"Double-Click Label / Waypoint", "Delete Waypoint"},
             {"Drag Link Label / Waypoint", "Route Wire / Move Waypoint"},
             {"Double-Click Pin", "Quick Pin Constraint Popover"},
-            {"Click Machine Count", "Quick Machine-Count Constraint Popover"},
+            {"Click Machine Count", "Inline Edit Machine Count (Right-Click to Clear)"},
             {"Enter (Math Input)", "Evaluate Formula (e.g. 144*16) and Commit"}
         });
         drawCategory("Recipe Picker", {

@@ -20,6 +20,47 @@ uint64_t FactoryGraph::addNode(const std::string& name, std::string recipe_key, 
     return id;
 }
 
+uint64_t FactoryGraph::addVirtualNode(NodeKind kind, const std::string& resource_key, std::string name) {
+    if (kind == NodeKind::Recipe || resource_key.empty()) {
+        return static_cast<uint64_t>(-1);
+    }
+    const std::string resolvedRes = m_gameData->resolveResourceId(resource_key);
+    const std::string effectiveRes = resolvedRes.empty() ? resource_key : resolvedRes;
+    const Resource* res = m_gameData->findResource(effectiveRes);
+
+    if (name.empty()) {
+        const std::string resLabel = (res && !res->name.empty()) ? res->name : effectiveRes;
+        name = (kind == NodeKind::ResourceSource) ? (resLabel + " Import") : (resLabel + " Export");
+    }
+
+    const uint64_t id = m_nextNodeId++;
+    const size_t index = m_nodes.size();
+    m_nodes.emplace_back(name, id);
+    addNodeToIndex(id, index);
+
+    Node& node = m_nodes[index];
+    node.kind = kind;
+    node.virtual_resource_key = effectiveRes;
+    node.is_unresolved = (res == nullptr);
+
+    if (kind == NodeKind::ResourceSource) {
+        const uint64_t pid = addPort(effectiveRes, id, "out:0");
+        if (Node* n = getNode(id)) {
+            n->output_ports.push_back(pid);
+        }
+    } else {
+        const uint64_t pid = addPort(effectiveRes, id, "in:0");
+        if (Node* n = getNode(id)) {
+            n->input_ports.push_back(pid);
+        }
+    }
+
+    evaluateNode(id);
+    ++m_topologyGen;
+    VLOG(3) << "Added virtual node (" << nodeKindToString(kind) << "): " << name << " (ID: " << id << ")";
+    return id;
+}
+
 void FactoryGraph::restoreNode(const Node& node, const std::vector<Port>& ports) {
     if (node.id >= m_nextNodeId) {
         m_nextNodeId = node.id + 1;
@@ -440,6 +481,94 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
     Node* node = getNode(node_id);
     if (!node) return;
 
+    if (node->isVirtualTerminal()) {
+        const Resource* res = m_gameData->findResource(node->virtual_resource_key);
+        if (node->is_unresolved || res == nullptr) {
+            node->is_unresolved = true;
+            gamedata::NodeEval unresolvedEval;
+            unresolvedEval.status = gamedata::EvalStatus::ERROR;
+            unresolvedEval.messages.push_back(gamedata::EvalMessage{
+                gamedata::EvalStatus::ERROR,
+                "Unresolved resource '" + node->virtual_resource_key + "' on virtual terminal.",
+                "resource"
+            });
+            for (uint64_t pid : node->input_ports) {
+                if (Port* p = getPort(pid)) {
+                    p->active = false;
+                    p->amount_per_craft = 0.0;
+                    if (!p->constraint_expr.empty()) {
+                        recomputePortConstraintCache(*p);
+                    }
+                }
+            }
+            for (uint64_t pid : node->output_ports) {
+                if (Port* p = getPort(pid)) {
+                    p->active = false;
+                    p->amount_per_craft = 0.0;
+                    if (!p->constraint_expr.empty()) {
+                        recomputePortConstraintCache(*p);
+                    }
+                }
+            }
+            m_nodeEvals[node_id] = std::move(unresolvedEval);
+            node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
+            updateWireStates();
+            return;
+        }
+
+        gamedata::NodeEval eval;
+        eval.status = gamedata::EvalStatus::OK;
+        eval.craft_time_s = 1.0;
+
+        const bool isSource = (node->kind == NodeKind::ResourceSource);
+        const std::string expectedSlot = isSource ? "out:0" : "in:0";
+        const std::string expectedDir = isSource ? "out" : "in";
+        auto processTerminalPorts = [&](const std::vector<uint64_t>& portIds, bool isExpectedDir) {
+            for (uint64_t pid : portIds) {
+                Port* p = getPort(pid);
+                if (!p) continue;
+                if (isExpectedDir && !p->is_unresolved && (p->slot_key == expectedSlot || p->slot_key.empty())) {
+                    p->slot_key = expectedSlot;
+                    p->resource_key = node->virtual_resource_key;
+                    p->amount_per_craft = 1.0;
+                    p->active = true;
+
+                    gamedata::EvaluatedPort ep;
+                    ep.slot_key = expectedSlot;
+                    ep.dir = expectedDir;
+                    ep.resource = node->virtual_resource_key;
+                    ep.amount_per_craft = 1.0;
+                    ep.active = true;
+                    eval.ports.push_back(std::move(ep));
+                } else {
+                    p->active = false;
+                    p->amount_per_craft = 0.0;
+                }
+                if (!p->constraint_expr.empty()) {
+                    recomputePortConstraintCache(*p);
+                }
+                if (!p->constraint_expr_error.empty()) {
+                    if (eval.status == gamedata::EvalStatus::OK) {
+                        eval.status = gamedata::EvalStatus::WARNING;
+                    }
+                    eval.messages.push_back(gamedata::EvalMessage{
+                        gamedata::EvalStatus::WARNING,
+                        "INVALID FORMULA on port '" + p->slot_key + "' constraint ('" +
+                            p->constraint_expr + "'): " + p->constraint_expr_error,
+                        "ports/" + p->slot_key
+                    });
+                }
+            }
+        };
+        processTerminalPorts(node->input_ports, !isSource);
+        processTerminalPorts(node->output_ports, isSource);
+
+        m_nodeEvals[node_id] = std::move(eval);
+        node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
+        updateWireStates();
+        return;
+    }
+
     if (node->is_unresolved) {
         gamedata::NodeEval unresolvedEval;
         unresolvedEval.status = gamedata::EvalStatus::ERROR;
@@ -616,7 +745,7 @@ const gamedata::NodeEval* FactoryGraph::getNodeEval(uint64_t node_id) const {
 
 bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, const gamedata::ParamValue& value) {
     Node* node = getNode(node_id);
-    if (!node || node->is_unresolved) {
+    if (!node || node->is_unresolved || node->isVirtualTerminal()) {
         return false;
     }
 
@@ -651,7 +780,7 @@ bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, c
 bool FactoryGraph::setNodeParamExpr(uint64_t node_id, const std::string& param_id,
                                     const std::optional<std::string>& exprOpt) {
     Node* node = getNode(node_id);
-    if (!node || node->is_unresolved) {
+    if (!node || node->is_unresolved || node->isVirtualTerminal()) {
         return false;
     }
 
@@ -991,7 +1120,7 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
                                  const std::unordered_map<std::string, uint64_t>& preassigned_port_ids,
                                  std::string preferred_machine_key) {
     Node* node = getNode(node_id);
-    if (!node) {
+    if (!node || node->isVirtualTerminal()) {
         return false;
     }
     const gamedata::Recipe* recipe = m_gameData->findRecipe(recipe_key);
@@ -1100,7 +1229,7 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
 bool FactoryGraph::changeMachine(uint64_t node_id, const std::string& machine_key,
                                  const std::unordered_map<std::string, uint64_t>& preassigned_port_ids) {
     Node* node = getNode(node_id);
-    if (!node || node->is_unresolved) {
+    if (!node || node->is_unresolved || node->isVirtualTerminal()) {
         return false;
     }
 
@@ -1368,7 +1497,7 @@ std::string FactoryGraph::getPortConstraintEditExpr(uint64_t port_id) const {
 
 bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines) {
     Node* node = getNode(node_id);
-    if (!node) {
+    if (!node || node->isVirtualTerminal()) {
         return false;
     }
     if (!std::isfinite(machines)) {
@@ -1401,7 +1530,7 @@ bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines, C
 
 bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string exprStr) {
     Node* node = getNode(node_id);
-    if (!node) {
+    if (!node || node->isVirtualTerminal()) {
         return false;
     }
     node->machine_constraint_expr = expr::trimMathExpr(exprStr);
@@ -1412,7 +1541,7 @@ bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string ex
 
 bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string exprStr, ConstraintMode mode) {
     Node* node = getNode(node_id);
-    if (!node) {
+    if (!node || node->isVirtualTerminal()) {
         return false;
     }
     node->machine_constraint_expr = expr::trimMathExpr(exprStr);
@@ -1424,7 +1553,7 @@ bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string ex
 
 bool FactoryGraph::setNodeMachineConstraintMode(uint64_t node_id, ConstraintMode mode) {
     Node* node = getNode(node_id);
-    if (!node) {
+    if (!node || node->isVirtualTerminal()) {
         return false;
     }
     node->machine_constraint_mode = mode;
@@ -1644,6 +1773,41 @@ nlohmann::json FactoryGraph::serialize() const {
                 node_json["port_constraint_modes"] = std::move(portModes);
             } else {
                 node_json.erase("port_constraint_modes");
+            }
+            j["nodes"].push_back(std::move(node_json));
+            continue;
+        }
+
+        if (node.isVirtualTerminal()) {
+            nlohmann::json node_json;
+            node_json["id"] = node.id;
+            node_json["kind"] = nodeKindToString(node.kind);
+            node_json["resource"] = node.virtual_resource_key;
+            node_json["name"] = node.name;
+            node_json["pos"] = nlohmann::json::array({node.position.x, node.position.y});
+            if (node.muted) {
+                node_json["muted"] = true;
+            }
+            nlohmann::json portsJson = nlohmann::json::object();
+            for (uint64_t pid : node.input_ports) {
+                if (const Port* p = getPort(pid)) {
+                    if (!p->slot_key.empty()) {
+                        portsJson[p->slot_key] = p->id;
+                    }
+                }
+            }
+            for (uint64_t pid : node.output_ports) {
+                if (const Port* p = getPort(pid)) {
+                    if (!p->slot_key.empty()) {
+                        portsJson[p->slot_key] = p->id;
+                    }
+                }
+            }
+            node_json["ports"] = std::move(portsJson);
+            node_json["port_constraints"] = serializePortConstraints(node);
+            nlohmann::json portModes = serializePortConstraintModes(node);
+            if (!portModes.empty()) {
+                node_json["port_constraint_modes"] = std::move(portModes);
             }
             j["nodes"].push_back(std::move(node_json));
             continue;
@@ -2117,6 +2281,123 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
             }
         }
     };
+
+    // Virtual ResourceSource / ResourceSink terminals (ADD-10, .fpp v2 non-breaking)
+    const NodeKind parsedKind = (node_json.contains("kind") && node_json["kind"].is_string())
+        ? nodeKindFromString(node_json["kind"].get<std::string>())
+        : NodeKind::Recipe;
+    if (parsedKind != NodeKind::Recipe) {
+        const std::string rawResKey = node_json.value("resource", "");
+        const std::string resolvedRes = rawResKey.empty() ? std::string{} : game_data.resolveResourceId(rawResKey);
+        const Resource* res = resolvedRes.empty() ? nullptr : game_data.findResource(resolvedRes);
+
+        Node node;
+        node.id = nodeId;
+        node.kind = parsedKind;
+        node.position = parseNodePosition(node_json);
+        if (node_json.contains("muted") && node_json["muted"].is_boolean()) {
+            node.muted = node_json["muted"].get<bool>();
+        }
+
+        std::unordered_map<std::string, uint64_t> storedSlotToId;
+        if (node_json.contains("ports") && node_json["ports"].is_object()) {
+            for (auto it = node_json["ports"].begin(); it != node_json["ports"].end(); ++it) {
+                if (it.value().is_number()) {
+                    storedSlotToId[it.key()] = it.value().get<uint64_t>();
+                }
+            }
+        }
+
+        const bool isSource = (parsedKind == NodeKind::ResourceSource);
+        const std::string expectedSlot = isSource ? "out:0" : "in:0";
+
+        if (res == nullptr) {
+            std::string warnMsg = "Virtual terminal node " + std::to_string(nodeId) +
+                                  " references unresolved resource '" + rawResKey + "'; preserved in ERROR state.";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+
+            node.is_unresolved = true;
+            node.unresolved_json = node_json;
+            node.virtual_resource_key = rawResKey;
+            const std::string fallbackLabel = rawResKey.empty() ? "Unresolved" : rawResKey;
+            node.name = node_json.value("name", isSource ? (fallbackLabel + " Import") : (fallbackLabel + " Export"));
+
+            if (storedSlotToId.empty()) {
+                std::string origIdStr;
+                const uint64_t pid = allocateStoredOrNewPortId(std::nullopt, origIdStr);
+                Port p(pid, nodeId, "", expectedSlot, 0.0, false, true);
+                if (isSource) node.output_ports.push_back(p.id);
+                else node.input_ports.push_back(p.id);
+                m_ports.push_back(p);
+                addPortToIndex(p.id, m_ports.size() - 1);
+            } else {
+                for (const auto& [slotKey, rawPid] : storedSlotToId) {
+                    std::string origIdStr;
+                    const uint64_t pid = allocateStoredOrNewPortId(rawPid, origIdStr);
+                    Port p(pid, nodeId, "", slotKey, 0.0, false, true);
+                    if (!origIdStr.empty()) {
+                        applyStoredPortConstraints(p, origIdStr, portConstraints, portConstraintModes);
+                    }
+                    if (slotKey.rfind("in:", 0) == 0 || slotKey.rfind("xin:", 0) == 0) {
+                        node.input_ports.push_back(p.id);
+                    } else {
+                        node.output_ports.push_back(p.id);
+                    }
+                    m_ports.push_back(p);
+                    addPortToIndex(p.id, m_ports.size() - 1);
+                }
+            }
+
+            m_nodes.push_back(std::move(node));
+            addNodeToIndex(nodeId, m_nodes.size() - 1);
+            return;
+        }
+
+        node.virtual_resource_key = resolvedRes;
+        const std::string resLabel = !res->name.empty() ? res->name : resolvedRes;
+        node.name = node_json.value("name", isSource ? (resLabel + " Import") : (resLabel + " Export"));
+
+        std::optional<uint64_t> storedId;
+        if (auto it = storedSlotToId.find(expectedSlot); it != storedSlotToId.end()) {
+            storedId = it->second;
+        }
+        std::string origIdStr;
+        const uint64_t pid = allocateStoredOrNewPortId(storedId, origIdStr);
+        Port p(pid, nodeId, resolvedRes, expectedSlot, 1.0, true, false);
+        if (!origIdStr.empty()) {
+            applyStoredPortConstraints(p, origIdStr, portConstraints, portConstraintModes);
+        }
+        if (isSource) {
+            node.output_ports.push_back(p.id);
+        } else {
+            node.input_ports.push_back(p.id);
+        }
+        m_ports.push_back(p);
+        addPortToIndex(p.id, m_ports.size() - 1);
+
+        // Preserve any unexpected stored port slots as unresolved ports
+        for (const auto& [slotKey, rawPid] : storedSlotToId) {
+            if (slotKey == expectedSlot) continue;
+            std::string extraOrig;
+            const uint64_t extraPid = allocateStoredOrNewPortId(rawPid, extraOrig);
+            Port ep(extraPid, nodeId, "", slotKey, 0.0, false, true);
+            if (!extraOrig.empty()) {
+                applyStoredPortConstraints(ep, extraOrig, portConstraints, portConstraintModes);
+            }
+            if (slotKey.rfind("in:", 0) == 0 || slotKey.rfind("xin:", 0) == 0) {
+                node.input_ports.push_back(ep.id);
+            } else {
+                node.output_ports.push_back(ep.id);
+            }
+            m_ports.push_back(ep);
+            addPortToIndex(ep.id, m_ports.size() - 1);
+        }
+
+        m_nodes.push_back(std::move(node));
+        addNodeToIndex(nodeId, m_nodes.size() - 1);
+        return;
+    }
 
     // Unresolved recipe or (in v4 format) explicitly stored machine not found in GamePackage
     bool machineUnresolvedInV4 = isV4Format && !rawMachineKey.empty() && machKey.empty();

@@ -421,6 +421,55 @@ ResourceBalanceResult computeResourceBalance(
     std::unordered_map<std::string, Bucket> excessBuckets;
 
     for (const Node* node : scopedNodes) {
+        // Virtual ResourceSource (Import) contributes its active output flow directly to Net Inputs (Imports)
+        // and never to Net Outputs (Exports), per ADD-10.
+        if (node->kind == NodeKind::ResourceSource) {
+            for (uint64_t pid : node->output_ports) {
+                const Port* p = graph.getPort(pid);
+                if (p == nullptr || !p->active || p->resource_key.empty()) {
+                    continue;
+                }
+                if (!resourceMatchesKind(p->resource_key)) {
+                    continue;
+                }
+                const double excess = (p->excess_rate > kFlowEpsilon) ? p->excess_rate : 0.0;
+                if (sec.show_excess && excess > kFlowEpsilon) {
+                    auto& eb = excessBuckets[p->resource_key];
+                    eb.rate += excess;
+                    eb.nodes.insert(node->id);
+                }
+                if (sec.show_inputs && p->rate > kFlowEpsilon) {
+                    const double netImport = std::max(0.0, p->rate - excess);
+                    if (netImport > kFlowEpsilon) {
+                        auto& ib = inputBuckets[p->resource_key];
+                        ib.rate += netImport;
+                        ib.nodes.insert(node->id);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Virtual ResourceSink (Export) contributes its active input flow directly to Net Outputs (Exports)
+        // and never to Net Inputs (Imports), per ADD-10.
+        if (node->kind == NodeKind::ResourceSink) {
+            if (sec.show_outputs) {
+                for (uint64_t pid : node->input_ports) {
+                    const Port* p = graph.getPort(pid);
+                    if (p == nullptr || !p->active || p->resource_key.empty() || p->rate <= kFlowEpsilon) {
+                        continue;
+                    }
+                    if (!resourceMatchesKind(p->resource_key)) {
+                        continue;
+                    }
+                    auto& ob = outputBuckets[p->resource_key];
+                    ob.rate += p->rate;
+                    ob.nodes.insert(node->id);
+                }
+            }
+            continue;
+        }
+
         if (sec.show_inputs) {
             for (uint64_t pid : node->input_ports) {
                 const Port* p = graph.getPort(pid);
@@ -541,6 +590,9 @@ std::vector<GroupBreakdownRow> computeGroupBreakdown(
     const bool needInlineMetric = sec.row.inline_metric.has_value() && !sec.row.inline_metric->empty();
 
     for (const Node* node : scopedNodes) {
+        if (node->isVirtualTerminal()) {
+            continue;
+        }
         const gamedata::NodeEval* eval = graph.getNodeEval(node->id);
         if (!gamedata::evaluatePanelNodeFilter(
                 pkg, sec.filter, node->machine_key, node->selected_recipe_key,
@@ -758,6 +810,9 @@ std::vector<NodeListRow> computeNodeList(
     const std::vector<std::string>& cols = sec.columns;
 
     for (const Node* node : scopedNodes) {
+        if (node->isVirtualTerminal()) {
+            continue;
+        }
         const gamedata::NodeEval* eval = graph.getNodeEval(node->id);
         if (!gamedata::evaluatePanelNodeFilter(
                 pkg, sec.filter, node->machine_key, node->selected_recipe_key,

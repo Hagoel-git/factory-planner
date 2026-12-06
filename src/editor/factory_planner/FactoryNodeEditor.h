@@ -7,6 +7,7 @@
 #include "core/graph/FactorySolver.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/GraphDiagnostics.h"
+#include "core/graph/NodeLayout.h"
 #include "core/graph/ScopedTotals.h"
 #include "editor/widgets/MathInput.h"
 #include "services/BulkEdit.h"
@@ -246,6 +247,23 @@ private:
     MathEditSession m_paramMathSession;
     MathEditSession m_bulkParamMathSession;
 
+    // Inline node-body machine count editing state (REV-5, Task 6.9)
+    uint64_t m_inlineMachineEditNodeId = static_cast<uint64_t>(-1);
+    bool m_inlineMachineEditJustOpened = false;
+    char m_inlineMachineEditBuf[256] = {0};
+    std::string m_inlineMachineEditOriginalExpr;
+    std::string m_inlineMachineEditCurrentExpr;
+    bool m_inlineMachineEditEdited = false;
+    bool m_inlineMachineEditCurrentValid = true;
+    MathEditSession m_inlineMachineMathSession;
+
+    // Deferred pin constraint popover open (e.g. after Shift+Drag virtual terminal creation)
+    bool m_openPinContextMenuDeferred = false;
+    uint64_t m_deferredPinContextPortId = static_cast<uint64_t>(-1);
+    ImVec2 m_deferredPinContextPos = ImVec2(0.0f, 0.0f);
+
+    NodeDensity m_lastRenderedDensity = NodeDensity::Default;
+
     struct RecipePickerUiState {
         bool contextDismissed = false;
         bool railCollapsed = false;
@@ -436,6 +454,11 @@ private:
     void resetProjectGlobals();
     std::string formatNodeMachineCountText(const Node& node) const;
     void openMachineConstraintPopover(uint64_t nodeId, const ImVec2& anchorScreenPos);
+    void beginInlineMachineEdit(const Node& node);
+    void commitInlineMachineEdit();
+    void cancelInlineMachineEdit();
+    void openPinConstraintPopover(uint64_t portId, const ImVec2& screenPos);
+    void createConnectedVirtualTerminal(uint64_t fromPortId, const Vec2& canvasPos);
 
     void drawNodeParameters(uint64_t nodeId, bool onlyBodyPlacement, bool inNodeBody, float itemWidth, std::string* hoveredTooltipOut);
     void drawParameterWidget(bool isGlobal, uint64_t nodeId, const gamedata::ParameterDef& pdef,

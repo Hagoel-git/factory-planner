@@ -81,6 +81,21 @@ ThemePalette makeDarkPalette() {
     p.formulaPreview      = rgbaHex(0x6CB6FF, 1.00f);
     p.formulaBadge        = rgbaHex(0x6CB6FF, 0.85f);
 
+    p.pinUnconnectedInput  = rgbaHex(0xE05A5A, 1.00f);
+    p.pinUnconnectedOutput = rgbaHex(0x3FB950, 1.00f);
+    p.pinExcess            = rgbaHex(0xE5A93C, 1.00f);
+    p.pinWiredNeutral      = rgbaHex(0x7D828E, 1.00f);
+    p.pinIconFrameNeutral  = rgbaHex(0x3E4047, 1.00f);
+    p.glyphTarget          = rgbaHex(0x3794FF, 1.00f);
+    p.glyphLimit           = rgbaHex(0x9A9CA4, 1.00f);
+    p.glyphLimitActive     = rgbaHex(0xE5A93C, 1.00f);
+    p.glyphPush            = rgbaHex(0x3FB950, 1.00f);
+    p.pinCompatGlow        = rgbaHex(0x3794FF, 1.00f);
+    p.terminalSourceBg     = rgbaHex(0x222A2E, 0.94f);
+    p.terminalSourceAccent = rgbaHex(0x38BDF8, 1.00f);
+    p.terminalSinkBg       = rgbaHex(0x222D25, 0.94f);
+    p.terminalSinkAccent   = rgbaHex(0x3FB950, 1.00f);
+
     return p;
 }
 
@@ -146,6 +161,21 @@ ThemePalette makeLightPalette() {
     p.formulaBorder       = rgbaHex(0x0066B8, 0.92f);
     p.formulaPreview      = rgbaHex(0x005A9E, 1.00f);
     p.formulaBadge        = rgbaHex(0x0066B8, 0.85f);
+
+    p.pinUnconnectedInput  = rgbaHex(0xD13438, 1.00f);
+    p.pinUnconnectedOutput = rgbaHex(0x107C10, 1.00f);
+    p.pinExcess            = rgbaHex(0xC87A00, 1.00f);
+    p.pinWiredNeutral      = rgbaHex(0x767C89, 1.00f);
+    p.pinIconFrameNeutral  = rgbaHex(0xC8CCD4, 1.00f);
+    p.glyphTarget          = rgbaHex(0x0066B8, 1.00f);
+    p.glyphLimit           = rgbaHex(0x6E737E, 1.00f);
+    p.glyphLimitActive     = rgbaHex(0xC87A00, 1.00f);
+    p.glyphPush            = rgbaHex(0x107C10, 1.00f);
+    p.pinCompatGlow        = rgbaHex(0x0066B8, 1.00f);
+    p.terminalSourceBg     = rgbaHex(0xEDF7FC, 0.97f);
+    p.terminalSourceAccent = rgbaHex(0x0284C7, 1.00f);
+    p.terminalSinkBg       = rgbaHex(0xEEF8F0, 0.97f);
+    p.terminalSinkAccent   = rgbaHex(0x107C10, 1.00f);
 
     return p;
 }

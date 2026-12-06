@@ -1,7 +1,10 @@
 #ifndef VECTORICONS_H
 #define VECTORICONS_H
 
+#include <string_view>
+
 #include "imgui.h"
+#include "core/graph/NodeLayout.h"
 
 namespace ui_icons {
 
@@ -23,6 +26,19 @@ void drawChevron(ImDrawList* dl, ImVec2 center, float size, ImU32 color, Chevron
 void drawSearchMagnifier(ImDrawList* dl, ImVec2 center, float size, ImU32 color, float thickness = 1.5f);
 void drawMuteGlyph(ImDrawList* dl, ImVec2 center, float size, ImU32 color, bool muted, float thickness = 1.5f);
 void drawStatusDot(ImDrawList* dl, ImVec2 center, float radius, ImU32 color);
+
+// Node-card pin socket shapes, vector constraint glyphs, and virtual terminal direction glyphs (REV-5, ADD-10).
+void drawPinSocket(ImDrawList* dl, ImVec2 center, float radius, PinSocketShape shape,
+                   ImU32 color, ImU32 bgFill, float thickness = 1.6f);
+void drawConstraintGlyph(ImDrawList* dl, ImVec2 center, float size, ConstraintGlyphKind kind,
+                         ImU32 color, bool bottlenecked = false, ImU32 bottleneckRingColor = 0);
+void drawTerminalDirectionGlyph(ImDrawList* dl, ImVec2 center, float size, bool isSource,
+                                ImU32 color, float thickness = 1.6f);
+
+// Parses "#RRGGBB" or "#RRGGBBAA" CSS hex colors into ImVec4 [0..1]. Returns false on invalid syntax.
+bool parseHexColor(std::string_view hex, ImVec4& outColor);
+// Returns high-contrast foreground text color (dark or light) for a given badge background color.
+ImVec4 contrastingTextColor(const ImVec4& bgColor);
 
 // Inline ImGui icon button helpers with proper hover/active chrome.
 bool starToggleButton(const char* id, bool active, float buttonSize, ImU32 activeColor, ImU32 inactiveColor);
