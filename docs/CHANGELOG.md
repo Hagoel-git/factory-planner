@@ -31,6 +31,9 @@ This document holds the user-facing changelog that is also used in release notes
 ### Removed
 - Removed the hardcoded per-tab `Summary & Inspector` side panel in favor of the dockable workbench panels.
 
+### Fixed
+- Fixed middle-clicking on a node, link, or waypoint unintentionally selecting it (or deleting a link when holding `Alt`) instead of restricting selection clicks to the configured select mouse button.
+
 ## v0.12.1-alpha 2026-Nov-30
 
 ### Fixed

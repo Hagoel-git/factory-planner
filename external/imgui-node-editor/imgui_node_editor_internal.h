@@ -549,6 +549,7 @@ struct Control
     bool    BackgroundActive;
     int     BackgroundClickButtonIndex;
     int     BackgroundDoubleClickButtonIndex;
+    int     ClickedButtonIndex;
 
     Control()
         : Control(nullptr, nullptr, nullptr, nullptr, false, false, -1, -1)
@@ -560,7 +561,8 @@ struct Control
         WaypointRef hotWaypoint = {}, WaypointRef activeWaypoint = {},
         WaypointRef clickedWaypoint = {}, WaypointRef doubleClickedWaypoint = {},
         Link* hotLabelLink = nullptr, Link* activeLabelLink = nullptr,
-        ImVec2 doubleClickedLinkPos = ImVec2(0, 0), int doubleClickedLinkInsertIndex = -1)
+        ImVec2 doubleClickedLinkPos = ImVec2(0, 0), int doubleClickedLinkInsertIndex = -1,
+        int clickedButtonIndex = -1)
         : HotObject(hotObject)
         , ActiveObject(activeObject)
         , ClickedObject(clickedObject)
@@ -589,6 +591,7 @@ struct Control
         , BackgroundActive(backgroundActive)
         , BackgroundClickButtonIndex(backgroundClickButtonIndex)
         , BackgroundDoubleClickButtonIndex(backgroundDoubleClickButtonIndex)
+        , ClickedButtonIndex(clickedButtonIndex)
     {
         if (hotObject)
         {

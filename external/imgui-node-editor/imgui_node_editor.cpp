@@ -1269,7 +1269,8 @@ void ed::EditorContext::End()
     // Draw selection rectangle
     m_SelectAction.Draw(m_DrawList);
 
-    if (control.ActiveNode)
+    if (control.ActiveNode &&
+        (ImGui::IsMouseDown(m_Config.DragButtonIndex) || ImGui::IsMouseDown(m_Config.SelectButtonIndex)))
     {
         // Bring active node to front
         auto activeNodeIt = std::find(m_Nodes.begin(), m_Nodes.end(), control.ActiveNode);
@@ -2305,6 +2306,7 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
     Object* hotObject           = nullptr;
     Object* activeObject        = nullptr;
     Object* clickedObject       = nullptr;
+    int     clickedButtonIndex  = -1;
     Object* doubleClickedObject = nullptr;
 
     ImGuiButtonFlags extraFlags = ImGuiButtonFlags_None;
@@ -2365,10 +2367,14 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
     };
 
     // Check input interactions over area.
-    auto checkInteractionsInArea = [this, &emitInteractiveArea, &hotObject, &activeObject, &clickedObject, &doubleClickedObject](ObjectId id, const ImRect& rect, Object* object)
+    auto checkInteractionsInArea = [this, &emitInteractiveArea, &hotObject, &activeObject, &clickedObject, &clickedButtonIndex, &doubleClickedObject](ObjectId id, const ImRect& rect, Object* object)
     {
-        if (emitInteractiveArea(id, rect) >= 0)
-            clickedObject = object;
+        const int buttonIndex = emitInteractiveArea(id, rect);
+        if (buttonIndex >= 0)
+        {
+            clickedObject      = object;
+            clickedButtonIndex = buttonIndex;
+        }
         if (!doubleClickedObject && ImGui::IsMouseDoubleClicked(m_Config.DragButtonIndex) && ImGui::IsItemHovered())
             doubleClickedObject = object;
 
@@ -2541,11 +2547,13 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
     {
         clickedWaypoint           = hotWaypoint;
         clickedObject             = hotLink;
+        clickedButtonIndex        = backgroundClickButonIndex;
         backgroundClickButonIndex = -1;
     }
     else if (!isDragging && backgroundClickButonIndex >= 0 && hotLink)
     {
         clickedObject             = hotLink;
+        clickedButtonIndex        = backgroundClickButonIndex;
         backgroundClickButonIndex = -1;
     }
 
@@ -2595,7 +2603,7 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
         isBackgroundHot, isBackgroundActive, backgroundClickButonIndex, backgroundDoubleClickButtonIndex,
         hotWaypoint, activeWaypoint, clickedWaypoint, doubleClickedWaypoint,
         hotLabelLink, activeLabelLink,
-        doubleClickedLinkPos, doubleClickedLinkInsertIndex);
+        doubleClickedLinkPos, doubleClickedLinkInsertIndex, clickedButtonIndex);
 }
 
 void ed::EditorContext::ShowMetrics(const Control& control)
@@ -3860,7 +3868,8 @@ ed::EditorAction::AcceptResult ed::SelectAction::Accept(const Control& control)
     {
         Editor->ClearSelection();
     }
-    else if (control.ClickedWaypoint.IsValid())
+    else if (control.ClickedWaypoint.IsValid() &&
+             control.ClickedButtonIndex == Editor->GetConfig().SelectButtonIndex)
     {
         if (auto* link = Editor->FindLink(control.ClickedWaypoint.Link))
         {
@@ -3873,7 +3882,7 @@ ed::EditorAction::AcceptResult ed::SelectAction::Accept(const Control& control)
             Editor->SelectWaypoint(control.ClickedWaypoint.Link, control.ClickedWaypoint.Index);
         }
     }
-    else
+    else if (control.ClickedButtonIndex == Editor->GetConfig().SelectButtonIndex)
     {
         Object* clickedObject = control.ClickedNode ? static_cast<Object*>(control.ClickedNode) : static_cast<Object*>(control.ClickedLink);
 
@@ -4582,7 +4591,8 @@ ed::EditorAction::AcceptResult ed::DeleteItemsAction::Accept(const Control& cont
             return True;
         }
     }
-    else if (control.ClickedLink && !control.ClickedWaypoint.IsValid() && io.KeyAlt)
+    else if (control.ClickedLink && !control.ClickedWaypoint.IsValid() &&
+             control.ClickedButtonIndex == Editor->GetConfig().SelectButtonIndex && io.KeyAlt)
     {
         m_CandidateObjects.clear();
         m_CandidateObjects.push_back(control.ClickedLink);

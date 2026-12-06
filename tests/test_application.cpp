@@ -5139,6 +5139,91 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_PinDragRecipePicker_DefaultsT
     EXPECT_FALSE(getRecipePickerSortDescending(editor));
 }
 
+TEST_F(ApplicationLifecycleTest, NodeEditor_MiddleClickOnNodeDoesNotSelectNode) {
+    ax::NodeEditor::Config cfg;
+    cfg.DragButtonIndex = 0;
+    cfg.SelectButtonIndex = 0;
+    cfg.NavigateButtonIndex = 2;
+    cfg.ContextMenuButtonIndex = 1;
+
+    ax::NodeEditor::EditorContext* ctx = ax::NodeEditor::CreateEditor(&cfg);
+    ASSERT_NE(ctx, nullptr);
+
+    const ax::NodeEditor::NodeId nodeA(101);
+    const ax::NodeEditor::NodeId nodeB(102);
+    const ImVec2 posA(100.0f, 100.0f);
+    const ImVec2 sizeA(120.0f, 60.0f);
+    const ImVec2 posB(400.0f, 100.0f);
+    const ImVec2 sizeB(120.0f, 60.0f);
+    ImVec2 nodeACenterScreen(0.0f, 0.0f);
+    ImVec2 nodeBCenterScreen(0.0f, 0.0f);
+
+    auto renderFrame = [&]() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f));
+        ImGui::Begin("MiddleClickTestHost", nullptr, ImGuiWindowFlags_NoDecoration);
+        ax::NodeEditor::SetCurrentEditor(ctx);
+        ax::NodeEditor::Begin("MiddleClickCanvas");
+
+        ax::NodeEditor::BeginNode(nodeA, posA, sizeA);
+        ImGui::Dummy(sizeA);
+        ax::NodeEditor::EndNode();
+
+        ax::NodeEditor::BeginNode(nodeB, posB, sizeB);
+        ImGui::Dummy(sizeB);
+        ax::NodeEditor::EndNode();
+
+        nodeACenterScreen = ax::NodeEditor::CanvasToScreen(
+            ImVec2(posA.x + sizeA.x * 0.5f, posA.y + sizeA.y * 0.5f));
+        nodeBCenterScreen = ax::NodeEditor::CanvasToScreen(
+            ImVec2(posB.x + sizeB.x * 0.5f, posB.y + sizeB.y * 0.5f));
+
+        ax::NodeEditor::End();
+        ax::NodeEditor::SetCurrentEditor(nullptr);
+        ImGui::End();
+        ImGui::Render();
+    };
+
+    // Warm up layout so node bounds and screen coordinates are established.
+    renderFrame();
+    renderFrame();
+
+    ImGuiIO& io = ImGui::GetIO();
+    auto clickAt = [&](ImVec2 pos, int button) {
+        io.AddMousePosEvent(pos.x, pos.y);
+        renderFrame();
+        io.AddMouseButtonEvent(button, true);
+        renderFrame();
+        io.AddMouseButtonEvent(button, false);
+        renderFrame();
+    };
+
+    // 1. Middle-clicking on unselected nodeA must NOT select it.
+    clickAt(nodeACenterScreen, ImGuiMouseButton_Middle);
+    ax::NodeEditor::SetCurrentEditor(ctx);
+    EXPECT_FALSE(ax::NodeEditor::IsNodeSelected(nodeA));
+    EXPECT_EQ(ax::NodeEditor::GetSelectedObjectCount(), 0);
+    ax::NodeEditor::SetCurrentEditor(nullptr);
+
+    // 2. Left-clicking on nodeA DOES select it.
+    clickAt(nodeACenterScreen, ImGuiMouseButton_Left);
+    ax::NodeEditor::SetCurrentEditor(ctx);
+    EXPECT_TRUE(ax::NodeEditor::IsNodeSelected(nodeA));
+    EXPECT_EQ(ax::NodeEditor::GetSelectedObjectCount(), 1);
+    ax::NodeEditor::SetCurrentEditor(nullptr);
+
+    // 3. Middle-clicking on nodeB must neither select nodeB nor replace nodeA's selection.
+    clickAt(nodeBCenterScreen, ImGuiMouseButton_Middle);
+    ax::NodeEditor::SetCurrentEditor(ctx);
+    EXPECT_TRUE(ax::NodeEditor::IsNodeSelected(nodeA));
+    EXPECT_FALSE(ax::NodeEditor::IsNodeSelected(nodeB));
+    EXPECT_EQ(ax::NodeEditor::GetSelectedObjectCount(), 1);
+    ax::NodeEditor::SetCurrentEditor(nullptr);
+
+    ax::NodeEditor::DestroyEditor(ctx);
+}
+
 TEST_F(ApplicationLifecycleTest, FontRegistry_LoadsBundledJetBrainsMonoAndExcludesFromUiFonts) {
     const fs::path fontsDir = fs::path(FP_TEST_DATA_DIR).parent_path().parent_path() / "data" / "assets" / "fonts";
     ASSERT_TRUE(fs::exists(fontsDir / "mono" / "JetBrainsMono-Regular.ttf"));
