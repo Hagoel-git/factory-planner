@@ -436,6 +436,7 @@ struct Link final: Object
 
     string          m_LabelText;
     int             m_LabelStaggerIndex;
+    int             m_LabelWaypointIndex;
     float           m_LabelAlpha;
     bool            m_HasLabelBorderOverride;
     ImU32           m_LabelBorderOverride;
@@ -462,6 +463,7 @@ struct Link final: Object
         , m_CachedStrength(0.0f)
         , m_HasCachedPath(false)
         , m_LabelStaggerIndex(0)
+        , m_LabelWaypointIndex(-1)
         , m_LabelAlpha(1.0f)
         , m_HasLabelBorderOverride(false)
         , m_LabelBorderOverride(0)
@@ -477,6 +479,7 @@ struct Link final: Object
     {
         m_LabelText.clear();
         m_LabelStaggerIndex = 0;
+        m_LabelWaypointIndex = -1;
         m_LabelAlpha = 1.0f;
         m_HasLabelBorderOverride = false;
         m_LabelBorderOverride = 0;
@@ -484,6 +487,14 @@ struct Link final: Object
         m_LabelVisible = false;
 
         Object::Reset();
+    }
+
+    int GetValidLabelWaypointIndex() const
+    {
+        return (m_LabelWaypointIndex >= 0 &&
+                static_cast<size_t>(m_LabelWaypointIndex) < m_Waypoints.size())
+            ? m_LabelWaypointIndex
+            : -1;
     }
 
     virtual bool IsSelectable() override { return true; }
@@ -875,6 +886,7 @@ struct DragAction final: EditorAction
 
     bool                m_IsDraggingWaypoint;
     bool                m_IsDraggingNewWaypoint;
+    size_t              m_NewWaypointOriginalCount;
     WaypointRef         m_DraggedWaypoint;
     ImVec2              m_WaypointDragStart;
     ImVec2              m_WaypointDragCurrent;
@@ -1198,7 +1210,7 @@ struct EditorContext
     void End();
 
     bool DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU32 color, float thickness, std::span<const ImVec2> waypoints = {});
-    void SetLinkLabel(LinkId id, const char* text, int staggerIndex = 0, float alpha = 1.0f, const ImVec4* borderOverride = nullptr);
+    void SetLinkLabel(LinkId id, const char* text, int staggerIndex = 0, float alpha = 1.0f, const ImVec4* borderOverride = nullptr, int labelWaypointIndex = -1);
 
 
     NodeBuilder& GetNodeBuilder() { return m_NodeBuilder; }

@@ -145,7 +145,8 @@ public:
     [[nodiscard]] const std::vector<Connection>& getConnections() const;
 
     bool setConnectionWaypoints(uint64_t conn_id, std::vector<Vec2> waypoints);
-    bool insertConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos);
+    bool setConnectionLabelWaypoint(uint64_t conn_id, std::optional<size_t> label_waypoint_index);
+    bool insertConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos, bool as_label_waypoint = false);
     bool moveConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos);
     bool removeConnectionWaypoint(uint64_t conn_id, size_t index);
     bool clearConnectionWaypoints(uint64_t conn_id);

@@ -268,21 +268,39 @@ TEST(WireGeometryTest, FlowLabelAnchorZoomLodShortWireAndLabelWaypointAnchor) {
         {0.0f, 0.0f}, {20.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Straight);
     EXPECT_FALSE(wire_geom::computeFlowLabelAnchor(wire20, {}, 0, 1.0f).visible);
 
-    // 3. When waypoints exist, the flow label sits directly on labelWaypointIndex(waypoints.size())
-    const std::vector<Vec2> singleWp{{125.0f, 90.0f}};
-    const WirePath routed1 = wire_geom::computeWirePath(
-        {0.0f, 0.0f}, {300.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, singleWp, LinkStyle::Bezier);
-    const FlowLabelAnchor anchor1 = wire_geom::computeFlowLabelAnchor(routed1, singleWp, 0, 1.0f);
-    EXPECT_TRUE(anchor1.visible);
-    EXPECT_EQ(anchor1.position, singleWp[0]);
+    // 3. Explicit labelWaypointIndex anchors directly on that waypoint without relocating;
+    //    nullopt keeps the label floating and nudges clear of existing waypoint handles.
+    const std::vector<Vec2> midWp{{100.0f, 0.0f}};
+    const WirePath floatingRouted = wire_geom::computeWirePath(
+        {0.0f, 0.0f}, {200.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, midWp, LinkStyle::Straight);
+    const FlowLabelAnchor floatingNudged = wire_geom::computeFlowLabelAnchor(
+        floatingRouted, midWp, 0, 1.0f,
+        wire_geom::kDefaultMinLabelZoom, wire_geom::kDefaultMinLabelScreenLength, std::nullopt);
+    EXPECT_TRUE(floatingNudged.visible);
+    EXPECT_FALSE(floatingNudged.anchoredOnWaypoint);
+    EXPECT_GE(vecLen(floatingNudged.position - midWp[0]), wire_geom::kWaypointLabelClearance - 0.5f);
+
+    const std::vector<Vec2> twoWps{{80.0f, 0.0f}, {240.0f, 0.0f}};
+    const WirePath twoWpPath = wire_geom::computeWirePath(
+        {0.0f, 0.0f}, {320.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, twoWps, LinkStyle::Straight);
+    const FlowLabelAnchor midFloat = wire_geom::computeFlowLabelAnchor(
+        twoWpPath, twoWps, 0, 1.0f,
+        wire_geom::kDefaultMinLabelZoom, wire_geom::kDefaultMinLabelScreenLength, std::nullopt);
+    EXPECT_TRUE(midFloat.visible);
+    EXPECT_FALSE(midFloat.anchoredOnWaypoint);
+    EXPECT_EQ(midFloat.waypointSpan, 1u); // Between wp0 and wp1
 
     const std::vector<Vec2> threeWps{{80.0f, 60.0f}, {160.0f, 120.0f}, {240.0f, 60.0f}};
-    EXPECT_EQ(wire_geom::labelWaypointIndex(threeWps.size()), 1u);
     const WirePath routed3 = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {320.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, threeWps, LinkStyle::RightAngle);
-    const FlowLabelAnchor anchor3 = wire_geom::computeFlowLabelAnchor(routed3, threeWps, 0, 1.0f);
-    EXPECT_TRUE(anchor3.visible);
-    EXPECT_EQ(anchor3.position, threeWps[1]);
+    for (size_t idx = 0; idx < threeWps.size(); ++idx) {
+        const FlowLabelAnchor anchored = wire_geom::computeFlowLabelAnchor(
+            routed3, threeWps, 0, 1.0f,
+            wire_geom::kDefaultMinLabelZoom, wire_geom::kDefaultMinLabelScreenLength, idx);
+        EXPECT_TRUE(anchored.visible);
+        EXPECT_TRUE(anchored.anchoredOnWaypoint);
+        EXPECT_EQ(anchored.position, threeWps[idx]);
+    }
 
     // 4. RightAngle (0 waypoints) places label along its longest clear run (vertical spine at x=100)
     const WirePath tallOrtho = wire_geom::computeWirePath(
@@ -372,9 +390,10 @@ TEST(WaypointsGraphTest, SerializationRoundTripAndMalformedHandling) {
     ASSERT_NE(c2, static_cast<uint64_t>(-1));
 
     ASSERT_TRUE(graph.setConnectionWaypoints(c1, {{120.5f, 80.25f}, {210.0f, -40.5f}}));
+    ASSERT_TRUE(graph.setConnectionLabelWaypoint(c1, 1u));
     // Leave c2 without waypoints
 
-    // Check serialized JSON omits "waypoints" when empty and writes [[x,y],...] when non-empty
+    // Check serialized JSON omits "waypoints"/"label_waypoint" when empty and writes both when present
     const nlohmann::json j = graph.serialize();
     ASSERT_TRUE(j.contains("connections"));
     ASSERT_EQ(j["connections"].size(), 2u);
@@ -388,9 +407,12 @@ TEST(WaypointsGraphTest, SerializationRoundTripAndMalformedHandling) {
             EXPECT_FLOAT_EQ(cj["waypoints"][0][1].get<float>(), 80.25f);
             EXPECT_FLOAT_EQ(cj["waypoints"][1][0].get<float>(), 210.0f);
             EXPECT_FLOAT_EQ(cj["waypoints"][1][1].get<float>(), -40.5f);
+            ASSERT_TRUE(cj.contains("label_waypoint"));
+            EXPECT_EQ(cj["label_waypoint"].get<size_t>(), 1u);
         } else if (cj["id"].get<uint64_t>() == c2) {
             sawC2 = true;
             EXPECT_FALSE(cj.contains("waypoints"));
+            EXPECT_FALSE(cj.contains("label_waypoint"));
         }
     }
     EXPECT_TRUE(sawC1 && sawC2);
@@ -412,20 +434,25 @@ TEST(WaypointsGraphTest, SerializationRoundTripAndMalformedHandling) {
     ASSERT_EQ(lc1->waypoints.size(), 2u);
     EXPECT_EQ(lc1->waypoints[0], (Vec2{120.5f, 80.25f}));
     EXPECT_EQ(lc1->waypoints[1], (Vec2{210.0f, -40.5f}));
+    ASSERT_TRUE(lc1->label_waypoint_index.has_value());
+    EXPECT_EQ(*lc1->label_waypoint_index, 1u);
     EXPECT_TRUE(lc2->waypoints.empty());
+    EXPECT_FALSE(lc2->label_waypoint_index.has_value());
 
-    // Malformed waypoint entries are skipped safely without breaking load
+    // Malformed waypoint entries and out-of-range label_waypoint are handled safely
     nlohmann::json corrupted = j;
     for (auto& cj : corrupted["connections"]) {
         if (cj["id"].get<uint64_t>() == c1) {
             cj["waypoints"].push_back("bad");
             cj["waypoints"].push_back(nlohmann::json::array({42.0}));
+            cj["label_waypoint"] = 99;
         }
     }
     FactoryGraph loadedCorrupt(pkg);
     ASSERT_TRUE(loadedCorrupt.deserialize(corrupted, pkg));
     ASSERT_NE(loadedCorrupt.getConnection(c1), nullptr);
     EXPECT_EQ(loadedCorrupt.getConnection(c1)->waypoints.size(), 2u);
+    EXPECT_FALSE(loadedCorrupt.getConnection(c1)->label_waypoint_index.has_value());
 }
 
 // =============================================================================
@@ -489,6 +516,105 @@ TEST(WaypointsUndoRedoTest, AddMoveRemoveClearAndLinkDeletionPreservesWaypoints)
     EXPECT_EQ(graph.getConnection(cid)->waypoints, beforeClear);
 }
 
+TEST(WaypointsUndoRedoTest, LabelWaypointStaysPinnedAcrossLeftRightInsertionsAndRemovals) {
+    const auto pkg = makeSimpleTestPackage();
+    FactoryGraph graph(pkg);
+    UndoRedoManager undo(50);
+
+    const uint64_t n1 = graph.addNode("Miner", "mine_iron");
+    const uint64_t n2 = graph.addNode("Smelter", "smelt_iron");
+    const uint64_t cid = graph.addConnection(graph.getNode(n1)->output_ports[0], graph.getNode(n2)->input_ports[0]);
+    ASSERT_NE(cid, static_cast<uint64_t>(-1));
+
+    const Vec2 labelPos{200.0f, 100.0f};
+    const Vec2 left1{150.0f, 90.0f};
+    const Vec2 left2{100.0f, 80.0f};
+    const Vec2 left3{50.0f, 70.0f};
+    const Vec2 right1{260.0f, 90.0f};
+
+    // 1. Drag floating label -> inserts waypoint 0 as the label waypoint
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 0, labelPos, /*asLabelWaypoint=*/true), graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 0u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[0], labelPos);
+
+    // 2. Insert 3 waypoints on the left of the label: label must stay pinned to labelPos every time
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 0, left1, false), graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 1u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[*graph.getConnection(cid)->label_waypoint_index], labelPos);
+
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 0, left2, false), graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 2u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[*graph.getConnection(cid)->label_waypoint_index], labelPos);
+
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 0, left3, false), graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 3u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[*graph.getConnection(cid)->label_waypoint_index], labelPos);
+
+    // 3. Insert waypoint on the right of the label: label stays pinned at index 3
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 4, right1, false), graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 3u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[3], labelPos);
+
+    // 4. Undo right + left3 -> index returns cleanly to 2; redo brings it back to 3
+    undo.undo(graph);
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 3u);
+    undo.undo(graph);
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 2u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[2], labelPos);
+    undo.redo(graph);
+    undo.redo(graph);
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 3u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[3], labelPos);
+
+    // 5. Remove a waypoint on the left (index 1) -> label shifts down to index 2 and stays on labelPos
+    undo.executeCommand(std::make_unique<RemoveWaypointCommand>(cid, 1, left2), graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 2u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[2], labelPos);
+    undo.undo(graph);
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 3u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[3], labelPos);
+
+    // 6. Remove the label waypoint itself -> label becomes unpinned (floating); undo restores pin
+    undo.executeCommand(std::make_unique<RemoveWaypointCommand>(cid, 3, labelPos), graph);
+    EXPECT_FALSE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(graph.getConnection(cid)->waypoints.size(), 4u);
+    undo.undo(graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 3u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[3], labelPos);
+
+    // 7. Clear all waypoints -> undo restores both waypoints and label_waypoint_index
+    const auto savedWps = graph.getConnection(cid)->waypoints;
+    undo.executeCommand(std::make_unique<ClearWaypointsCommand>(cid, savedWps), graph);
+    EXPECT_TRUE(graph.getConnection(cid)->waypoints.empty());
+    EXPECT_FALSE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    undo.undo(graph);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints, savedWps);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 3u);
+
+    // 8. Adding regular waypoints from scratch never hijacks the floating label;
+    //    dragging the floating label later pins it at its exact topological span.
+    ASSERT_TRUE(graph.clearConnectionWaypoints(cid));
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 0, left1, false), graph);
+    EXPECT_FALSE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 1, right1, false), graph);
+    EXPECT_FALSE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    undo.executeCommand(std::make_unique<AddWaypointCommand>(cid, 1, labelPos, /*asLabelWaypoint=*/true), graph);
+    ASSERT_TRUE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(*graph.getConnection(cid)->label_waypoint_index, 1u);
+    EXPECT_EQ(graph.getConnection(cid)->waypoints[1], labelPos);
+    undo.undo(graph);
+    EXPECT_FALSE(graph.getConnection(cid)->label_waypoint_index.has_value());
+    EXPECT_EQ(graph.getConnection(cid)->waypoints.size(), 2u);
+}
+
 TEST(WaypointsUndoRedoTest, PasteTranslatesInternalWaypointsOnly) {
     const auto pkg = makeSimpleTestPackage();
     FactoryGraph graph(pkg);
@@ -505,6 +631,7 @@ TEST(WaypointsUndoRedoTest, PasteTranslatesInternalWaypointsOnly) {
     const uint64_t cInt = graph.addConnection(graph.getNode(n2)->output_ports[0], graph.getNode(n3)->input_ports[0]);
     ASSERT_TRUE(graph.setConnectionWaypoints(cExt, {{100.0f, 40.0f}}));
     ASSERT_TRUE(graph.setConnectionWaypoints(cInt, {{300.0f, 80.0f}, {350.0f, -20.0f}}));
+    ASSERT_TRUE(graph.setConnectionLabelWaypoint(cInt, 1u));
 
     // Build CopyBuffer containing {n2, n3} (so cInt is internal and cExt is external)
     CopyBuffer buf;
@@ -543,6 +670,8 @@ TEST(WaypointsUndoRedoTest, PasteTranslatesInternalWaypointsOnly) {
             ASSERT_EQ(c.waypoints.size(), 2u);
             EXPECT_EQ(c.waypoints[0], (Vec2{300.0f, 280.0f}));
             EXPECT_EQ(c.waypoints[1], (Vec2{350.0f, 180.0f}));
+            ASSERT_TRUE(c.label_waypoint_index.has_value());
+            EXPECT_EQ(*c.label_waypoint_index, 1u);
         }
     }
     EXPECT_TRUE(foundInternalPasted);
@@ -562,6 +691,8 @@ TEST(WaypointsUndoRedoTest, PasteTranslatesInternalWaypointsOnly) {
             ASSERT_EQ(c.waypoints.size(), 2u);
             EXPECT_EQ(c.waypoints[0], (Vec2{300.0f, 280.0f}));
             EXPECT_EQ(c.waypoints[1], (Vec2{350.0f, 180.0f}));
+            ASSERT_TRUE(c.label_waypoint_index.has_value());
+            EXPECT_EQ(*c.label_waypoint_index, 1u);
         }
     }
     EXPECT_TRUE(foundAfterRedo);

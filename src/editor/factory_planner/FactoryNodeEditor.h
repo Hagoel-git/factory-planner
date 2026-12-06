@@ -284,7 +284,7 @@ private:
     ed::LinkId m_contextWaypointLinkId;
     int m_contextWaypointIndex = -1;
     std::optional<std::pair<uint64_t, int>> m_pendingSelectWaypoint;
-    std::optional<uint64_t> m_liveCreatedWaypointConnId;
+    std::optional<std::pair<uint64_t, size_t>> m_liveCreatedWaypoint;
 
     std::unordered_map<uint64_t, std::vector<Vec2>> m_dragInitialWaypoints;
     bool m_nodeDragTrackingActive = false;

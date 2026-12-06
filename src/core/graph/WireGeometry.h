@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -54,6 +55,8 @@ struct FlowLabelAnchor {
     Vec2 tangent{1.0f, 0.0f};
     float t = 0.5f;
     float totalLength = 0.0f;
+    size_t waypointSpan = 0;
+    bool anchoredOnWaypoint = false;
     bool visible = false;
 };
 
@@ -77,13 +80,9 @@ inline constexpr float kRightAnglePinStub = 16.0f;
 inline constexpr float kRightAngleCornerRadius = 6.0f;
 inline constexpr float kDefaultMinLabelZoom = 0.45f;
 inline constexpr float kDefaultMinLabelScreenLength = 24.0f;
+inline constexpr float kWaypointLabelClearance = 18.0f;
 
 inline constexpr float kStaggerFractions[5] = { 0.50f, 0.36f, 0.64f, 0.28f, 0.72f };
-
-// Returns the waypoint index hosted by the connection flow label when waypoints exist.
-inline constexpr size_t labelWaypointIndex(size_t waypointCount) {
-    return (waypointCount > 0) ? ((waypointCount - 1) / 2) : 0;
-}
 
 // Computes render-ready, hit-test-ready multi-segment geometry for a wire
 // connecting `start` (exiting along `startDir`) through `waypoints` to `end`
@@ -97,8 +96,12 @@ WirePath computeWirePath(
     LinkStyle style,
     float linkStrength = 100.0f);
 
-// Samples a point and unit tangent along a WirePath at arc-length distance `dist`.
-Vec2 sampleWirePathPoint(const WirePath& path, float dist, Vec2* outTangent = nullptr);
+// Samples a point, optional unit tangent, and optional waypoint span along a WirePath at arc-length `dist`.
+Vec2 sampleWirePathPoint(
+    const WirePath& path,
+    float dist,
+    Vec2* outTangent = nullptr,
+    size_t* outWaypointSpan = nullptr);
 
 // Tests distance from `point` to `path` and returns the closest point and waypoint insertion span.
 WirePointHitResult hitTestWirePathPoint(const WirePath& path, Vec2 point, float maxDistance);
@@ -109,14 +112,17 @@ bool hitTestWirePathRect(const WirePath& path, const Rect& rect, bool allowInter
 // Tests whether a line segment intersects an axis-aligned rectangle.
 bool segmentIntersectsRect(Vec2 a, Vec2 b, const Rect& rect);
 
-// Computes the connection flow-label anchor position, tangent, and zoom/length visibility.
+// Computes the connection flow-label anchor position, tangent, waypoint span, and visibility.
+// When `labelWaypointIndex` is set and in range, the label sits directly on that waypoint.
+// Otherwise it floats automatically along the wire and nudges clear of existing waypoint handles.
 FlowLabelAnchor computeFlowLabelAnchor(
     const WirePath& path,
     std::span<const Vec2> waypoints,
     size_t staggerIndex = 0,
     float zoom = 1.0f,
     float minZoom = kDefaultMinLabelZoom,
-    float minScreenLengthPx = kDefaultMinLabelScreenLength);
+    float minScreenLengthPx = kDefaultMinLabelScreenLength,
+    std::optional<size_t> labelWaypointIndex = std::nullopt);
 
 // Computes deterministic per-connection stagger indices for fan-out splitters
 // (>= 2 outgoing links on the same output port) and parallel multi-wires

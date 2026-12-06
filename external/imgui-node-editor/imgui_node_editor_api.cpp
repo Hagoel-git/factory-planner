@@ -201,9 +201,9 @@ bool ax::NodeEditor::Link(LinkId id, PinId startPinId, PinId endPinId, const ImV
     return s_Editor->DoLink(id, startPinId, endPinId, ImColor(color), thickness, waypoints);
 }
 
-void ax::NodeEditor::SetLinkLabel(LinkId id, const char* text, int staggerIndex, float alpha, const ImVec4* borderOverride)
+void ax::NodeEditor::SetLinkLabel(LinkId id, const char* text, int staggerIndex, float alpha, const ImVec4* borderOverride, int labelWaypointIndex)
 {
-    s_Editor->SetLinkLabel(id, text, staggerIndex, alpha, borderOverride);
+    s_Editor->SetLinkLabel(id, text, staggerIndex, alpha, borderOverride, labelWaypointIndex);
 }
 
 void ax::NodeEditor::Flow(LinkId linkId, FlowDirection direction)

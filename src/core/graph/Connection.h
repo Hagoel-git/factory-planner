@@ -2,6 +2,7 @@
 #define CONNECTION_H
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@ struct Connection {
     std::string resource_key;
     WireState state = WireState::OK;
     std::vector<Vec2> waypoints; // Canvas-space intermediate points ordered from_port -> to_port
+    std::optional<size_t> label_waypoint_index; // If set (< waypoints.size()), flow label is anchored on waypoints[*label_waypoint_index]
 
     Connection() = default;
 

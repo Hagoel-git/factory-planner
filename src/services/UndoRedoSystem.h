@@ -384,9 +384,12 @@ private:
     uint64_t connId;
     size_t insertIndex;
     Vec2 position;
+    bool asLabelWaypoint = false;
+    std::optional<size_t> oldLabelWaypointIndex;
+    bool capturedOldLabel = false;
 public:
-    AddWaypointCommand(uint64_t connId, size_t insertIndex, const Vec2& position)
-        : connId(connId), insertIndex(insertIndex), position(position) {
+    AddWaypointCommand(uint64_t connId, size_t insertIndex, const Vec2& position, bool asLabelWaypoint = false)
+        : connId(connId), insertIndex(insertIndex), position(position), asLabelWaypoint(asLabelWaypoint) {
     }
     void execute(FactoryGraph& graph) override;
     void undo(FactoryGraph& graph) override;
@@ -419,6 +422,8 @@ private:
     uint64_t connId;
     size_t index;
     Vec2 oldPosition;
+    std::optional<size_t> oldLabelWaypointIndex;
+    bool capturedOldLabel = false;
 public:
     RemoveWaypointCommand(uint64_t connId, size_t index, const Vec2& oldPosition)
         : connId(connId), index(index), oldPosition(oldPosition) {
@@ -435,6 +440,8 @@ class ClearWaypointsCommand : public Command {
 private:
     uint64_t connId;
     std::vector<Vec2> oldWaypoints;
+    std::optional<size_t> oldLabelWaypointIndex;
+    bool capturedOldLabel = false;
 public:
     ClearWaypointsCommand(uint64_t connId, std::vector<Vec2> oldWaypoints)
         : connId(connId), oldWaypoints(std::move(oldWaypoints)) {

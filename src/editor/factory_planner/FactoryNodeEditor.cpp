@@ -993,25 +993,32 @@ void FactoryNodeEditor::draw() {
             if (draggedWp.IsNew) {
                 if (curPos.isFinite()) {
                     if (!wpDragFinished) {
-                        if (!m_liveCreatedWaypointConnId.has_value()) {
-                            m_graph->insertConnectionWaypoint(connId, 0, curPos);
-                            m_liveCreatedWaypointConnId = connId;
-                        } else if (*m_liveCreatedWaypointConnId == connId) {
-                            m_graph->moveConnectionWaypoint(connId, 0, curPos);
+                        if (!m_liveCreatedWaypoint.has_value()) {
+                            m_graph->insertConnectionWaypoint(connId, wpIdx, curPos, /*as_label_waypoint=*/true);
+                            m_liveCreatedWaypoint = std::make_pair(connId, wpIdx);
+                        } else if (m_liveCreatedWaypoint->first == connId) {
+                            m_graph->moveConnectionWaypoint(connId, m_liveCreatedWaypoint->second, curPos);
                         }
                     } else {
-                        if (m_liveCreatedWaypointConnId.has_value()) {
-                            m_graph->removeConnectionWaypoint(*m_liveCreatedWaypointConnId, 0);
-                            m_liveCreatedWaypointConnId.reset();
+                        size_t commitIdx = wpIdx;
+                        if (m_liveCreatedWaypoint.has_value()) {
+                            if (m_liveCreatedWaypoint->first == connId) {
+                                commitIdx = m_liveCreatedWaypoint->second;
+                            }
+                            m_graph->removeConnectionWaypoint(
+                                m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
+                            m_liveCreatedWaypoint.reset();
                         }
                         if (!startPos.isFinite() || startPos != curPos) {
-                            executeCommand(std::make_unique<AddWaypointCommand>(connId, 0, curPos));
-                            m_pendingSelectWaypoint = std::make_pair(connId, 0);
+                            executeCommand(std::make_unique<AddWaypointCommand>(
+                                connId, commitIdx, curPos, /*asLabelWaypoint=*/true));
+                            m_pendingSelectWaypoint = std::make_pair(connId, static_cast<int>(commitIdx));
                         }
                     }
-                } else if (wpDragFinished && m_liveCreatedWaypointConnId.has_value()) {
-                    m_graph->removeConnectionWaypoint(*m_liveCreatedWaypointConnId, 0);
-                    m_liveCreatedWaypointConnId.reset();
+                } else if (wpDragFinished && m_liveCreatedWaypoint.has_value()) {
+                    m_graph->removeConnectionWaypoint(
+                        m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
+                    m_liveCreatedWaypoint.reset();
                 }
             } else if (curPos.isFinite()) {
                 m_graph->moveConnectionWaypoint(connId, wpIdx, curPos);
@@ -1019,10 +1026,11 @@ void FactoryNodeEditor::draw() {
                     executeCommand(std::make_unique<MoveWaypointCommand>(connId, wpIdx, startPos, curPos));
                 }
             }
-        } else if (m_liveCreatedWaypointConnId.has_value()) {
+        } else if (m_liveCreatedWaypoint.has_value()) {
             // Live label-create drag aborted without dragFinished: roll back preview waypoint
-            m_graph->removeConnectionWaypoint(*m_liveCreatedWaypointConnId, 0);
-            m_liveCreatedWaypointConnId.reset();
+            m_graph->removeConnectionWaypoint(
+                m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
+            m_liveCreatedWaypoint.reset();
         }
     }
 
@@ -2636,7 +2644,11 @@ void FactoryNodeEditor::drawConnections() {
             const int staggerIdx = (stIt != m_cachedConnectionStagger.end())
                 ? static_cast<int>(stIt->second)
                 : 0;
-            ed::SetLinkLabel(linkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride);
+            const int labelWpIdx = (c.label_waypoint_index.has_value() &&
+                                    *c.label_waypoint_index < c.waypoints.size())
+                ? static_cast<int>(*c.label_waypoint_index)
+                : -1;
+            ed::SetLinkLabel(linkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride, labelWpIdx);
             if (m_pendingSelectWaypoint.has_value() && m_pendingSelectWaypoint->first == c.id) {
                 ed::SelectLink(linkId, /*append=*/false);
                 ed::SelectWaypoint(linkId, m_pendingSelectWaypoint->second);

@@ -296,11 +296,18 @@ void MoveNodeCommand::undo(FactoryGraph& graph) {
 }
 
 void AddWaypointCommand::execute(FactoryGraph& graph) {
-    graph.insertConnectionWaypoint(connId, insertIndex, position);
+    if (!capturedOldLabel) {
+        if (const Connection* conn = graph.getConnection(connId)) {
+            oldLabelWaypointIndex = conn->label_waypoint_index;
+        }
+        capturedOldLabel = true;
+    }
+    graph.insertConnectionWaypoint(connId, insertIndex, position, asLabelWaypoint);
 }
 
 void AddWaypointCommand::undo(FactoryGraph& graph) {
     graph.removeConnectionWaypoint(connId, insertIndex);
+    graph.setConnectionLabelWaypoint(connId, oldLabelWaypointIndex);
 }
 
 void MoveWaypointCommand::execute(FactoryGraph& graph) {
@@ -312,19 +319,33 @@ void MoveWaypointCommand::undo(FactoryGraph& graph) {
 }
 
 void RemoveWaypointCommand::execute(FactoryGraph& graph) {
+    if (!capturedOldLabel) {
+        if (const Connection* conn = graph.getConnection(connId)) {
+            oldLabelWaypointIndex = conn->label_waypoint_index;
+        }
+        capturedOldLabel = true;
+    }
     graph.removeConnectionWaypoint(connId, index);
 }
 
 void RemoveWaypointCommand::undo(FactoryGraph& graph) {
-    graph.insertConnectionWaypoint(connId, index, oldPosition);
+    graph.insertConnectionWaypoint(connId, index, oldPosition, false);
+    graph.setConnectionLabelWaypoint(connId, oldLabelWaypointIndex);
 }
 
 void ClearWaypointsCommand::execute(FactoryGraph& graph) {
+    if (!capturedOldLabel) {
+        if (const Connection* conn = graph.getConnection(connId)) {
+            oldLabelWaypointIndex = conn->label_waypoint_index;
+        }
+        capturedOldLabel = true;
+    }
     graph.clearConnectionWaypoints(connId);
 }
 
 void ClearWaypointsCommand::undo(FactoryGraph& graph) {
     graph.setConnectionWaypoints(connId, oldWaypoints);
+    graph.setConnectionLabelWaypoint(connId, oldLabelWaypointIndex);
 }
 
 std::unique_ptr<Command> buildMoveNodesWithWaypointsCommand(
@@ -539,13 +560,22 @@ void PasteCommand::execute(FactoryGraph& graph) {
                     if (!conn.waypoints.empty()) {
                         std::vector<Vec2> translated;
                         translated.reserve(conn.waypoints.size());
-                        for (const Vec2& wp : conn.waypoints) {
+                        std::optional<size_t> translatedLabelIdx;
+                        for (size_t i = 0; i < conn.waypoints.size(); ++i) {
+                            const Vec2& wp = conn.waypoints[i];
                             if (wp.isFinite()) {
+                                if (conn.label_waypoint_index.has_value() &&
+                                    *conn.label_waypoint_index == i) {
+                                    translatedLabelIdx = translated.size();
+                                }
                                 translated.push_back(Vec2{wp.x + offset.x, wp.y + offset.y});
                             }
                         }
                         if (!translated.empty()) {
                             graph.setConnectionWaypoints(newConnId, std::move(translated));
+                            if (translatedLabelIdx.has_value()) {
+                                graph.setConnectionLabelWaypoint(newConnId, translatedLabelIdx);
+                            }
                         }
                     }
                     if (auto conn_ptr = graph.getConnection(newConnId)) {

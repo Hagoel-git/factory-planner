@@ -346,15 +346,34 @@ bool FactoryGraph::setConnectionWaypoints(uint64_t conn_id, std::vector<Vec2> wa
         }
     }
     conn->waypoints = std::move(sanitized);
+    if (conn->label_waypoint_index.has_value() && *conn->label_waypoint_index >= conn->waypoints.size()) {
+        conn->label_waypoint_index.reset();
+    }
     return true;
 }
 
-bool FactoryGraph::insertConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos) {
+bool FactoryGraph::setConnectionLabelWaypoint(uint64_t conn_id, std::optional<size_t> label_waypoint_index) {
+    Connection* conn = getConnection(conn_id);
+    if (!conn) return false;
+    if (label_waypoint_index.has_value() && *label_waypoint_index >= conn->waypoints.size()) {
+        conn->label_waypoint_index.reset();
+        return false;
+    }
+    conn->label_waypoint_index = label_waypoint_index;
+    return true;
+}
+
+bool FactoryGraph::insertConnectionWaypoint(uint64_t conn_id, size_t index, const Vec2& pos, bool as_label_waypoint) {
     if (!pos.isFinite()) return false;
     Connection* conn = getConnection(conn_id);
     if (!conn) return false;
     const size_t clamped = std::min(index, conn->waypoints.size());
     conn->waypoints.insert(conn->waypoints.begin() + static_cast<std::ptrdiff_t>(clamped), pos);
+    if (as_label_waypoint) {
+        conn->label_waypoint_index = clamped;
+    } else if (conn->label_waypoint_index.has_value() && clamped <= *conn->label_waypoint_index) {
+        ++(*conn->label_waypoint_index);
+    }
     return true;
 }
 
@@ -370,6 +389,13 @@ bool FactoryGraph::removeConnectionWaypoint(uint64_t conn_id, size_t index) {
     Connection* conn = getConnection(conn_id);
     if (!conn || index >= conn->waypoints.size()) return false;
     conn->waypoints.erase(conn->waypoints.begin() + static_cast<std::ptrdiff_t>(index));
+    if (conn->label_waypoint_index.has_value()) {
+        if (*conn->label_waypoint_index == index) {
+            conn->label_waypoint_index.reset();
+        } else if (index < *conn->label_waypoint_index) {
+            --(*conn->label_waypoint_index);
+        }
+    }
     return true;
 }
 
@@ -377,6 +403,7 @@ bool FactoryGraph::clearConnectionWaypoints(uint64_t conn_id) {
     Connection* conn = getConnection(conn_id);
     if (!conn) return false;
     conn->waypoints.clear();
+    conn->label_waypoint_index.reset();
     return true;
 }
 
@@ -1708,13 +1735,22 @@ nlohmann::json FactoryGraph::serialize() const {
         conn_json["to_port"] = connection.to_port;
         if (!connection.waypoints.empty()) {
             nlohmann::json wps = nlohmann::json::array();
-            for (const Vec2& wp : connection.waypoints) {
+            std::optional<size_t> serializedLabelIdx;
+            for (size_t i = 0; i < connection.waypoints.size(); ++i) {
+                const Vec2& wp = connection.waypoints[i];
                 if (wp.isFinite()) {
+                    if (connection.label_waypoint_index.has_value() &&
+                        *connection.label_waypoint_index == i) {
+                        serializedLabelIdx = wps.size();
+                    }
                     wps.push_back(nlohmann::json::array({wp.x, wp.y}));
                 }
             }
             if (!wps.empty()) {
                 conn_json["waypoints"] = std::move(wps);
+                if (serializedLabelIdx.has_value()) {
+                    conn_json["label_waypoint"] = *serializedLabelIdx;
+                }
             }
         }
         j["connections"].push_back(std::move(conn_json));
@@ -2396,6 +2432,20 @@ void FactoryGraph::deserializeConnection(const nlohmann::json& conn_json) {
             } else {
                 LOG(WARNING) << "Skipping malformed waypoint entry on connection " << conn.id;
             }
+        }
+    }
+    if (conn_json.contains("label_waypoint")) {
+        const auto& lw = conn_json["label_waypoint"];
+        if (lw.is_number_integer()) {
+            const int64_t rawIdx = lw.get<int64_t>();
+            if (rawIdx >= 0 && static_cast<size_t>(rawIdx) < conn.waypoints.size()) {
+                conn.label_waypoint_index = static_cast<size_t>(rawIdx);
+            } else {
+                LOG(WARNING) << "Ignoring out-of-range label_waypoint " << rawIdx
+                             << " on connection " << conn.id;
+            }
+        } else {
+            LOG(WARNING) << "Ignoring malformed label_waypoint on connection " << conn.id;
         }
     }
 

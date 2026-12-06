@@ -599,15 +599,15 @@ void ed::Link::DrawWaypoints(ImDrawList* drawList, const WaypointRef& hoveredWp,
     const ImU32 borderNormal = Editor->GetColor(StyleColor_WaypointHandleBorder);
     const ImU32 fillHover    = Editor->GetColor(StyleColor_WaypointHandleHover);
     const ImU32 fillSelected = Editor->GetColor(StyleColor_WaypointHandleSelected);
-    const size_t labelWpIdx  = wire_geom::labelWaypointIndex(m_Waypoints.size());
+    const int labelWpIdx     = GetValidLabelWaypointIndex();
 
     for (size_t i = 0; i < m_Waypoints.size(); ++i)
     {
-        // When the flow label is visible, the label pill itself acts as this waypoint's handle.
-        if (m_LabelVisible && i == labelWpIdx)
+        const int idx = static_cast<int>(i);
+        // When the flow label is visible and anchored on this waypoint, the label pill acts as its handle.
+        if (m_LabelVisible && idx == labelWpIdx)
             continue;
 
-        const int idx = static_cast<int>(i);
         const bool isHovered  = (hoveredWp.Link == m_ID && hoveredWp.Index == idx);
         const bool isSelected = (selectedWp.Link == m_ID && selectedWp.Index == idx);
 
@@ -735,13 +735,18 @@ void ed::Link::UpdateLabelGeometry()
 
     const auto& style = Editor->GetStyle();
     const float viewScale = Editor->GetCanvas().ViewScale();
+    const int validLabelWp = GetValidLabelWaypointIndex();
+    const std::optional<size_t> optLabelWp = (validLabelWp >= 0)
+        ? std::optional<size_t>(static_cast<size_t>(validLabelWp))
+        : std::nullopt;
     m_LabelAnchor = wire_geom::computeFlowLabelAnchor(
         m_Path,
         m_Waypoints,
         static_cast<size_t>(ImMax(0, m_LabelStaggerIndex)),
         viewScale,
         style.LinkLabelMinZoom,
-        style.LinkLabelMinScreenLength);
+        style.LinkLabelMinScreenLength,
+        optLabelWp);
 
     if (!m_LabelAnchor.visible)
     {
@@ -1197,11 +1202,10 @@ void ed::EditorContext::End()
 
             if (link->m_LabelVisible && !link->m_LabelText.empty())
             {
-                const int labelWpIdx = link->m_Waypoints.empty()
-                    ? -1
-                    : static_cast<int>(wire_geom::labelWaypointIndex(link->m_Waypoints.size()));
+                const int labelWpIdx = link->GetValidLabelWaypointIndex();
                 const bool labelHovered = !isSelecting && (
                     (control.HotLabelLink == link) ||
+                    (m_DragAction.IsDraggingWaypoint(link->m_ID) && m_DragAction.m_IsDraggingNewWaypoint) ||
                     (labelWpIdx >= 0 && activeHoverWp.Link == link->m_ID && activeHoverWp.Index == labelWpIdx));
                 const bool labelSelected = (
                     labelWpIdx >= 0 &&
@@ -1479,7 +1483,7 @@ bool ed::EditorContext::DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU3
     return true;
 }
 
-void ed::EditorContext::SetLinkLabel(LinkId id, const char* text, int staggerIndex, float alpha, const ImVec4* borderOverride)
+void ed::EditorContext::SetLinkLabel(LinkId id, const char* text, int staggerIndex, float alpha, const ImVec4* borderOverride, int labelWaypointIndex)
 {
     auto link = FindLink(id);
     if (!link || !link->m_IsLive)
@@ -1487,6 +1491,7 @@ void ed::EditorContext::SetLinkLabel(LinkId id, const char* text, int staggerInd
 
     link->m_LabelText = (text != nullptr) ? text : "";
     link->m_LabelStaggerIndex = staggerIndex;
+    link->m_LabelWaypointIndex = labelWaypointIndex;
     link->m_LabelAlpha = alpha;
     if (borderOverride != nullptr)
     {
@@ -2080,7 +2085,8 @@ ed::Link* ed::EditorContext::FindLinkLabelAt(const ImVec2& p) const
         for (const auto& wrapper : m_Links)
         {
             Link* link = wrapper.m_Object;
-            if (!link || !link->m_IsLive || !link->m_LabelVisible || !link->m_Waypoints.empty())
+            // Only floating labels (not already anchored to an existing waypoint) use FindLinkLabelAt
+            if (!link || !link->m_IsLive || !link->m_LabelVisible || link->GetValidLabelWaypointIndex() >= 0)
                 continue;
             if (onlySelected && !link->m_IsSelected)
                 continue;
@@ -2108,8 +2114,9 @@ ed::WaypointRef ed::EditorContext::FindWaypointAt(const ImVec2& p) const
 
     auto searchLinks = [&](bool onlySelected) -> WaypointRef
     {
-        WaypointRef best;
+        WaypointRef bestDot;
         float bestDistSq = hitRadiusSq;
+        WaypointRef bestLabel;
         for (const auto& wrapper : m_Links)
         {
             const Link* link = wrapper.m_Object;
@@ -2120,27 +2127,29 @@ ed::WaypointRef ed::EditorContext::FindWaypointAt(const ImVec2& p) const
             if (!onlySelected && link->m_IsSelected)
                 continue;
 
-            const size_t labelWpIdx = wire_geom::labelWaypointIndex(link->m_Waypoints.size());
-            if (link->m_LabelVisible)
-            {
-                ImRect labelRect = link->m_LabelRect;
-                labelRect.Expand(1.0f);
-                if (labelRect.Contains(p))
-                    return WaypointRef{ link->m_ID, static_cast<int>(labelWpIdx) };
-            }
-
+            const int labelWpIdx = link->GetValidLabelWaypointIndex();
             for (size_t i = 0; i < link->m_Waypoints.size(); ++i)
             {
+                if (link->m_LabelVisible && static_cast<int>(i) == labelWpIdx)
+                    continue;
                 const ImVec2 wp(link->m_Waypoints[i].x, link->m_Waypoints[i].y);
                 const float dSq = ImLengthSqr(p - wp);
                 if (dSq <= bestDistSq)
                 {
                     bestDistSq = dSq;
-                    best = WaypointRef{ link->m_ID, static_cast<int>(i) };
+                    bestDot = WaypointRef{ link->m_ID, static_cast<int>(i) };
                 }
             }
+
+            if (!bestLabel.IsValid() && link->m_LabelVisible && labelWpIdx >= 0)
+            {
+                ImRect labelRect = link->m_LabelRect;
+                labelRect.Expand(1.0f);
+                if (labelRect.Contains(p))
+                    bestLabel = WaypointRef{ link->m_ID, labelWpIdx };
+            }
         }
-        return best;
+        return bestDot.IsValid() ? bestDot : bestLabel;
     };
 
     WaypointRef hit = searchLinks(true);
@@ -2522,6 +2531,11 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
         if (hotWaypoint.IsValid())
         {
             doubleClickedWaypoint            = hotWaypoint;
+            backgroundDoubleClickButtonIndex = -1;
+        }
+        else if (hotLabelLink)
+        {
+            // Floating label is not yet pinned to a waypoint; consume double-click so it doesn't spawn a dot underneath it.
             backgroundDoubleClickButtonIndex = -1;
         }
         else if (hotLink)
@@ -3428,6 +3442,7 @@ ed::DragAction::DragAction(EditorContext* editor):
     m_FrameDragFinished(false),
     m_IsDraggingWaypoint(false),
     m_IsDraggingNewWaypoint(false),
+    m_NewWaypointOriginalCount(0),
     m_DraggedWaypoint(),
     m_WaypointDragStart(0, 0),
     m_WaypointDragCurrent(0, 0),
@@ -3456,6 +3471,7 @@ void ed::DragAction::Reset()
     m_FrameDragFinished = false;
     m_IsDraggingWaypoint = false;
     m_IsDraggingNewWaypoint = false;
+    m_NewWaypointOriginalCount = 0;
     m_DraggedWaypoint = WaypointRef{};
     m_WaypointDragStart = ImVec2(0, 0);
     m_WaypointDragCurrent = ImVec2(0, 0);
@@ -3526,17 +3542,22 @@ ed::EditorAction::AcceptResult ed::DragAction::Accept(const Control& control)
 
     if (Editor->CanAcceptUserInput() && control.ActiveLabelLink &&
         control.ActiveLabelLink->m_IsLive &&
-        control.ActiveLabelLink->m_Waypoints.empty() &&
+        control.ActiveLabelLink->GetValidLabelWaypointIndex() < 0 &&
         ImGui::IsMouseDragging(Editor->GetConfig().DragButtonIndex, 1))
     {
         auto* link = control.ActiveLabelLink;
-        m_IsDraggingWaypoint    = true;
-        m_IsDraggingNewWaypoint = true;
-        m_DraggedWaypoint       = WaypointRef{ link->m_ID, 0 };
-        m_DraggedObject         = link;
-        m_WaypointDragStart     = ImVec2(link->m_LabelAnchor.position.x, link->m_LabelAnchor.position.y);
-        auto initOffset         = Editor->GetMouseDragDelta(Editor->GetConfig().DragButtonIndex, 0.0f);
-        m_WaypointDragCurrent   = m_WaypointDragStart + initOffset;
+        const size_t origCount     = link->m_Waypoints.size();
+        const size_t insertIdx     = (link->m_LabelAnchor.waypointSpan <= origCount)
+            ? link->m_LabelAnchor.waypointSpan
+            : origCount;
+        m_IsDraggingWaypoint       = true;
+        m_IsDraggingNewWaypoint    = true;
+        m_NewWaypointOriginalCount = origCount;
+        m_DraggedWaypoint          = WaypointRef{ link->m_ID, static_cast<int>(insertIdx) };
+        m_DraggedObject            = link;
+        m_WaypointDragStart        = ImVec2(link->m_LabelAnchor.position.x, link->m_LabelAnchor.position.y);
+        auto initOffset            = Editor->GetMouseDragDelta(Editor->GetConfig().DragButtonIndex, 0.0f);
+        m_WaypointDragCurrent      = m_WaypointDragStart + initOffset;
         if (!ImGui::GetIO().KeyAlt)
             m_WaypointDragCurrent = Editor->AlignPointToGrid(m_WaypointDragCurrent);
         m_Objects.resize(0);
@@ -3553,6 +3574,7 @@ ed::EditorAction::AcceptResult ed::DragAction::Accept(const Control& control)
 
         m_IsDraggingWaypoint = false;
         m_IsDraggingNewWaypoint = false;
+        m_NewWaypointOriginalCount = 0;
         m_DraggedWaypoint = WaypointRef{};
         m_DraggedObject = control.ActiveObject;
 
@@ -3602,10 +3624,20 @@ bool ed::DragAction::Process(const Control& control)
             {
                 if (m_IsDraggingNewWaypoint)
                 {
-                    if (link->m_Waypoints.empty())
-                        link->m_Waypoints.push_back(Vec2{targetPos.x, targetPos.y});
-                    else
-                        link->m_Waypoints[0] = Vec2{targetPos.x, targetPos.y};
+                    const size_t idx = (m_DraggedWaypoint.Index >= 0)
+                        ? static_cast<size_t>(m_DraggedWaypoint.Index)
+                        : 0;
+                    if (link->m_Waypoints.size() == m_NewWaypointOriginalCount && idx <= link->m_Waypoints.size())
+                    {
+                        link->m_Waypoints.insert(
+                            link->m_Waypoints.begin() + static_cast<std::ptrdiff_t>(idx),
+                            Vec2{targetPos.x, targetPos.y});
+                    }
+                    else if (idx < link->m_Waypoints.size())
+                    {
+                        link->m_Waypoints[idx] = Vec2{targetPos.x, targetPos.y};
+                    }
+                    link->m_LabelWaypointIndex = static_cast<int>(idx);
                     link->UpdateEndpoints();
                     link->UpdateGeometry(true);
                     link->UpdateLabelGeometry();
@@ -3642,9 +3674,10 @@ bool ed::DragAction::Process(const Control& control)
                 m_IsDraggingNewWaypoint
             };
 
-            m_IsDraggingWaypoint    = false;
-            m_IsDraggingNewWaypoint = false;
-            m_DraggedWaypoint       = WaypointRef{};
+            m_IsDraggingWaypoint       = false;
+            m_IsDraggingNewWaypoint    = false;
+            m_NewWaypointOriginalCount = 0;
+            m_DraggedWaypoint          = WaypointRef{};
             m_DraggedObject         = nullptr;
             m_Clear                 = true;
             m_IsActive              = false;

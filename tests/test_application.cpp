@@ -5828,6 +5828,7 @@ TEST_F(ApplicationLifecycleTest, LinkStylesWaypointsAndFlowLabelZoomLodIntegrati
     const uint64_t cid = graph->addConnection(graph->getNode(n1)->output_ports[0], graph->getNode(n2)->input_ports[0]);
     ASSERT_NE(cid, static_cast<uint64_t>(-1));
     ASSERT_TRUE(graph->setConnectionWaypoints(cid, {{150.0f, 160.0f}, {240.0f, 160.0f}}));
+    ASSERT_TRUE(graph->setConnectionLabelWaypoint(cid, 1u));
     graph->setPortConstraint(graph->getNode(n2)->output_ports[0], 1.0, ConstraintMode::TARGET);
     ASSERT_EQ(editor->getSolver()->solve(*graph).status, FactorySolver::SolverResultStatus::SUCCESS);
 
@@ -5858,17 +5859,50 @@ TEST_F(ApplicationLifecycleTest, LinkStylesWaypointsAndFlowLabelZoomLodIntegrati
         EXPECT_TRUE(link->m_LabelVisible);
         EXPECT_FALSE(link->m_LabelText.empty());
 
-        // Label pill sits on labelWaypointIndex(2) == 0 and acts as its hit-test handle
+        // Label pill sits on explicitly pinned waypoint 1 (240, 160) and acts as its hit-test handle
         const ImVec2 labelCenter = link->m_LabelRect.GetCenter();
-        EXPECT_NEAR(labelCenter.x, 150.0f, 1.5f);
+        EXPECT_NEAR(labelCenter.x, 240.0f, 1.5f);
         EXPECT_NEAR(labelCenter.y, 160.0f, 1.5f);
         const auto wpHit = detailCtx->FindWaypointAt(labelCenter);
         EXPECT_TRUE(wpHit.IsValid());
         EXPECT_EQ(wpHit.Link, IdUtils::toLinkId(cid));
-        EXPECT_EQ(wpHit.Index, 0);
+        EXPECT_EQ(wpHit.Index, 1);
     }
 
-    // With 0 waypoints, FindLinkLabelAt detects the flow label pill for drag-to-route
+    // Inserting a waypoint on the left shifts label_waypoint_index from 1 -> 2 without moving the label
+    ASSERT_TRUE(graph->insertConnectionWaypoint(cid, 0, {90.0f, 160.0f}, /*as_label_waypoint=*/false));
+    drawFrames(2);
+    {
+        auto* detailCtx = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(editor->getContext());
+        auto* link = detailCtx->FindLink(IdUtils::toLinkId(cid));
+        ASSERT_NE(link, nullptr);
+        EXPECT_EQ(link->m_Waypoints.size(), 3u);
+        const ImVec2 labelCenter = link->m_LabelRect.GetCenter();
+        EXPECT_NEAR(labelCenter.x, 240.0f, 1.5f);
+        EXPECT_NEAR(labelCenter.y, 160.0f, 1.5f);
+        const auto wpHit = detailCtx->FindWaypointAt(labelCenter);
+        EXPECT_TRUE(wpHit.IsValid());
+        EXPECT_EQ(wpHit.Index, 2);
+        const auto leftDotHit = detailCtx->FindWaypointAt(ImVec2(90.0f, 160.0f));
+        EXPECT_TRUE(leftDotHit.IsValid());
+        EXPECT_EQ(leftDotHit.Index, 0);
+    }
+
+    // Unpinned (floating) label is detected by FindLinkLabelAt both with waypoints and with 0 waypoints
+    ASSERT_TRUE(graph->setConnectionLabelWaypoint(cid, std::nullopt));
+    drawFrames(2);
+    {
+        auto* detailCtx = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(editor->getContext());
+        auto* link = detailCtx->FindLink(IdUtils::toLinkId(cid));
+        ASSERT_NE(link, nullptr);
+        EXPECT_TRUE(link->m_LabelVisible);
+        const ImVec2 labelCenter = link->m_LabelRect.GetCenter();
+        EXPECT_EQ(detailCtx->FindLinkLabelAt(labelCenter), link);
+        const auto leftDotHit = detailCtx->FindWaypointAt(ImVec2(90.0f, 160.0f));
+        EXPECT_TRUE(leftDotHit.IsValid());
+        EXPECT_EQ(leftDotHit.Index, 0);
+    }
+
     ASSERT_TRUE(graph->clearConnectionWaypoints(cid));
     drawFrames(2);
     {
@@ -5880,6 +5914,7 @@ TEST_F(ApplicationLifecycleTest, LinkStylesWaypointsAndFlowLabelZoomLodIntegrati
         EXPECT_EQ(detailCtx->FindLinkLabelAt(labelCenter), link);
     }
     ASSERT_TRUE(graph->setConnectionWaypoints(cid, {{150.0f, 160.0f}, {240.0f, 160.0f}}));
+    ASSERT_TRUE(graph->setConnectionLabelWaypoint(cid, 1u));
     drawFrames(2);
 
     // Waypoint selection + ResetTransientState clearing
