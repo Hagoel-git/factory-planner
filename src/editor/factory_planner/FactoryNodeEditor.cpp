@@ -176,6 +176,107 @@ bool nodeSideHasConstraintGlyph(const FactoryGraph& graph, const Node& node, boo
     return false;
 }
 
+bool subgraphSideHasConstraintGlyph(const SubgraphCardView& card, bool isInput) {
+    const auto& pins = isInput ? card.input_pins : card.output_pins;
+    for (const auto& pin : pins) {
+        if (pin.has_formula_error || pin.has_constraint) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CrossingWaypointData insertCrossingWaypointData(
+    const std::optional<CrossingWaypointData>& base,
+    size_t index,
+    const Vec2& pos,
+    bool asLabelWaypoint) {
+    CrossingWaypointData out = base.value_or(CrossingWaypointData{});
+    const size_t clamped = std::min(index, out.waypoints.size());
+    out.waypoints.insert(out.waypoints.begin() + static_cast<std::ptrdiff_t>(clamped), pos);
+    if (asLabelWaypoint) {
+        out.label_waypoint_index = clamped;
+    } else if (out.label_waypoint_index.has_value() && clamped <= *out.label_waypoint_index) {
+        ++(*out.label_waypoint_index);
+    }
+    return out;
+}
+
+std::optional<CrossingWaypointData> moveCrossingWaypointData(
+    const std::optional<CrossingWaypointData>& base,
+    size_t index,
+    const Vec2& pos) {
+    if (!base.has_value() || index >= base->waypoints.size() || !pos.isFinite()) {
+        return std::nullopt;
+    }
+    CrossingWaypointData out = *base;
+    out.waypoints[index] = pos;
+    return out;
+}
+
+std::optional<CrossingWaypointData> removeCrossingWaypointData(
+    const std::optional<CrossingWaypointData>& base,
+    size_t index) {
+    if (!base.has_value() || index >= base->waypoints.size()) {
+        return std::nullopt;
+    }
+    CrossingWaypointData out = *base;
+    out.waypoints.erase(out.waypoints.begin() + static_cast<std::ptrdiff_t>(index));
+    if (out.label_waypoint_index.has_value()) {
+        if (*out.label_waypoint_index == index) {
+            out.label_waypoint_index.reset();
+        } else if (index < *out.label_waypoint_index) {
+            --(*out.label_waypoint_index);
+        }
+    }
+    if (out.waypoints.empty()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+const char* subgraphHealthLabel(SubgraphHealth health) {
+    switch (health) {
+        case SubgraphHealth::Ok:         return "OK";
+        case SubgraphHealth::Muted:      return "Muted";
+        case SubgraphHealth::Warning:    return "Warning";
+        case SubgraphHealth::Bottleneck: return "Bottleneck";
+        case SubgraphHealth::Error:      return "Error";
+    }
+    return "OK";
+}
+
+ImVec4 subgraphHealthColor(const theme::ThemePalette& pal, SubgraphHealth health) {
+    switch (health) {
+        case SubgraphHealth::Ok:         return pal.statusOk;
+        case SubgraphHealth::Muted:      return pal.statusMuted;
+        case SubgraphHealth::Warning:    return pal.statusWarning;
+        case SubgraphHealth::Bottleneck: return pal.statusBottleneck;
+        case SubgraphHealth::Error:      return pal.statusError;
+    }
+    return pal.statusOk;
+}
+
+std::string formatFullSubgraphBreadcrumbPath(
+    const FactoryGraph& graph,
+    uint64_t subgraphId,
+    std::string_view leafName = {}) {
+    std::string path = "Root";
+    const std::vector<uint64_t> chain = graph.getSubgraphPath(subgraphId);
+    for (uint64_t id : chain) {
+        if (id == kRootSubgraphId) continue;
+        if (const Subgraph* sg = graph.getSubgraph(id)) {
+            path += " > ";
+            path += sg->name.empty() ? ("Subgraph " + std::to_string(sg->id)) : sg->name;
+        }
+    }
+    if (!leafName.empty()) {
+        path += " > ";
+        path.append(leafName.data(), leafName.size());
+    }
+    return path;
+}
+
 ImVec2 resolveNodeSizeForBounds(const Node& node, const FactoryGraph& graph) {
     if (std::isfinite(node.size.x) && std::isfinite(node.size.y) &&
         node.size.x > 0.0f && node.size.y > 0.0f &&
@@ -525,6 +626,13 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
             }
         }
 
+        // Sync active subgraph scope with loaded graph metadata
+        m_activeSubgraphId = m_graph->getActiveSubgraphId();
+        if (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr) {
+            m_activeSubgraphId = kRootSubgraphId;
+            m_graph->setActiveSubgraphId(kRootSubgraphId);
+        }
+
         // Register package with IconCache and build RecipeSearchIndex after final GameData is loaded.
         m_iconPackageId = IconCache::instance().registerPackage(m_graph->getGameData());
         m_resolvedTotalsSectionDefs = resolveTotalsSections(m_graph->getGameData());
@@ -596,40 +704,263 @@ void FactoryNodeEditor::runSolve(bool updateDebugTiming) {
     ++m_solveGen;
 }
 
+bool FactoryNodeEditor::setActiveSubgraphId(uint64_t subgraphId) {
+    if (!m_graph) return false;
+    if (subgraphId != kRootSubgraphId && m_graph->getSubgraph(subgraphId) == nullptr) {
+        return false;
+    }
+    if (m_activeSubgraphId == subgraphId) {
+        return true;
+    }
+    commitPendingEdits();
+    m_activeSubgraphId = subgraphId;
+    m_graph->setActiveSubgraphId(subgraphId);
+
+    m_selectedNodeIds.clear();
+    m_selectedSubgraphIds.clear();
+    m_selectedPortalIds.clear();
+    m_selectedLinkIds.clear();
+    m_selectedVisualLinkIds.clear();
+    ++m_selectionGen;
+
+    m_liveCreatedWaypoint.reset();
+    m_liveCrossingWaypointDrag.reset();
+    m_pendingSelectWaypoint.reset();
+    m_dragInitialWaypoints.clear();
+    m_dragInitialCrossingWaypoints.clear();
+    m_dragInitialPortalSavedPositions.clear();
+    m_dragInitialPortalEffectivePositions.clear();
+    m_nodeDragTrackingActive = false;
+
+    if (m_context) {
+        ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+        ed::SetCurrentEditor(m_context);
+        ed::ClearSelection();
+        ed::ResetTransientState();
+        ed::SetCurrentEditor(prevCtx);
+    }
+
+    m_canvasViewValid = false;
+    m_quadtreeNeedsRebuild = true;
+    m_staggerDirty = true;
+    m_connectionBoundsDirty = true;
+    return true;
+}
+
+void FactoryNodeEditor::ensureCanvasViewFresh() const {
+    if (!m_graph) {
+        m_cachedCanvasView = SubgraphCanvasView{};
+        m_cardViewIndexBySubgraphId.clear();
+        m_portalViewIndexByPeerPortId.clear();
+        m_visualLinkIndexByKey.clear();
+        m_canvasViewValid = true;
+        return;
+    }
+
+    const uint64_t effectiveActive =
+        (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr)
+            ? kRootSubgraphId
+            : m_activeSubgraphId;
+    const uint64_t topoGen = m_graph->getTopologyGen();
+    const uint64_t geomGen = m_graph->getGeometryGen();
+    const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
+
+    if (m_canvasViewValid &&
+        m_canvasViewTopologyGen == topoGen &&
+        m_canvasViewGeometryGen == geomGen &&
+        m_canvasViewSolveGen == m_solveGen &&
+        m_canvasViewActiveSubgraphId == effectiveActive &&
+        m_canvasViewDensity == density) {
+        return;
+    }
+
+    const float portalWidthHint = (density == NodeDensity::Minimal)
+        ? NodeLayoutMetrics::kTerminalWidthCompact
+        : NodeLayoutMetrics::kTerminalWidthDefault;
+
+    m_cachedCanvasView = buildSubgraphCanvasView(*m_graph, m_solver.get(), effectiveActive, portalWidthHint);
+
+    m_cardViewIndexBySubgraphId.clear();
+    m_cardViewIndexBySubgraphId.reserve(m_cachedCanvasView.subgraph_cards.size());
+    for (size_t i = 0; i < m_cachedCanvasView.subgraph_cards.size(); ++i) {
+        m_cardViewIndexBySubgraphId[m_cachedCanvasView.subgraph_cards[i].subgraph_id] = i;
+    }
+
+    m_portalViewIndexByPeerPortId.clear();
+    m_portalViewIndexByPeerPortId.reserve(m_cachedCanvasView.portals.size());
+    for (size_t i = 0; i < m_cachedCanvasView.portals.size(); ++i) {
+        m_portalViewIndexByPeerPortId[m_cachedCanvasView.portals[i].peer_port_id] = i;
+    }
+
+    m_visualLinkIndexByKey.clear();
+    m_visualLinkIndexByKey.reserve(m_cachedCanvasView.visual_links.size());
+    for (size_t i = 0; i < m_cachedCanvasView.visual_links.size(); ++i) {
+        m_visualLinkIndexByKey[m_cachedCanvasView.visual_links[i].key] = i;
+    }
+
+    m_canvasViewTopologyGen = topoGen;
+    m_canvasViewGeometryGen = geomGen;
+    m_canvasViewSolveGen = m_solveGen;
+    m_canvasViewActiveSubgraphId = effectiveActive;
+    m_canvasViewDensity = density;
+    m_canvasViewValid = true;
+    ++m_canvasViewRebuildCount;
+}
+
+const SubgraphCardView* FactoryNodeEditor::findCachedSubgraphCardView(uint64_t subgraphId) const {
+    auto it = m_cardViewIndexBySubgraphId.find(subgraphId);
+    if (it == m_cardViewIndexBySubgraphId.end() || it->second >= m_cachedCanvasView.subgraph_cards.size()) {
+        return nullptr;
+    }
+    return &m_cachedCanvasView.subgraph_cards[it->second];
+}
+
+const BoundaryPortalView* FactoryNodeEditor::findCachedPortalView(uint64_t peerPortId) const {
+    auto it = m_portalViewIndexByPeerPortId.find(peerPortId);
+    if (it == m_portalViewIndexByPeerPortId.end() || it->second >= m_cachedCanvasView.portals.size()) {
+        return nullptr;
+    }
+    return &m_cachedCanvasView.portals[it->second];
+}
+
+const VisualLinkView* FactoryNodeEditor::findCachedVisualLinkView(const CrossingWaypointKey& key) const {
+    auto it = m_visualLinkIndexByKey.find(key);
+    if (it == m_visualLinkIndexByKey.end() || it->second >= m_cachedCanvasView.visual_links.size()) {
+        return nullptr;
+    }
+    return &m_cachedCanvasView.visual_links[it->second];
+}
+
+ed::PinId FactoryNodeEditor::resolveVisualEndpointPinId(const VisualEndpointKey& ep) const {
+    switch (ep.kind) {
+        case VisualEndpointKind::RealPort:
+            return IdUtils::toPinId(ep.id);
+        case VisualEndpointKind::SubgraphProxyPin: {
+            const uint64_t internId = m_subgraphHandles.internProxyPin(
+                ProxyPinHandleKey{ep.id, ep.is_output, ep.resource_key});
+            return IdUtils::toProxyPinId(internId);
+        }
+        case VisualEndpointKind::BoundaryPortal:
+            return IdUtils::toPortalPinId(ep.id);
+    }
+    return ed::PinId::Invalid;
+}
+
+std::optional<Rect> FactoryNodeEditor::resolveVisualEndpointPinEdge(
+    const VisualEndpointKey& ep,
+    NodeDensity density) const {
+    if (!m_graph) return std::nullopt;
+    switch (ep.kind) {
+        case VisualEndpointKind::RealPort: {
+            const Port* p = m_graph->getPort(ep.id);
+            if (!p) return std::nullopt;
+            const Node* n = m_graph->getNode(p->node_id);
+            if (!n || !n->position.isFinite()) return std::nullopt;
+            const ImVec2 sz = resolveNodeSizeForBounds(*n, *m_graph);
+            const float edgeX = ep.is_output ? (n->position.x + sz.x) : n->position.x;
+            return Rect(edgeX, n->position.y, edgeX, n->position.y + sz.y);
+        }
+        case VisualEndpointKind::SubgraphProxyPin: {
+            const Subgraph* sg = m_graph->getSubgraph(ep.id);
+            const SubgraphCardView* card = findCachedSubgraphCardView(ep.id);
+            if (!sg || !card || !sg->position.isFinite()) return std::nullopt;
+            const NodeLayout layout = computeSubgraphCardLayout(*card, density);
+            const float edgeX = ep.is_output ? (sg->position.x + layout.size.x) : sg->position.x;
+            return Rect(edgeX, sg->position.y, edgeX, sg->position.y + layout.size.y);
+        }
+        case VisualEndpointKind::BoundaryPortal: {
+            const BoundaryPortalView* portal = findCachedPortalView(ep.id);
+            if (!portal || !portal->position.isFinite()) return std::nullopt;
+            const NodeLayout layout = computePortalCardLayout(*portal, density);
+            const float edgeX = ep.is_output ? (portal->position.x + layout.size.x) : portal->position.x;
+            return Rect(edgeX, portal->position.y, edgeX, portal->position.y + layout.size.y);
+        }
+    }
+    return std::nullopt;
+}
+
 void FactoryNodeEditor::syncSelectionCache() {
     if (!m_context) return;
     std::vector<uint64_t> nextNodes;
+    std::vector<uint64_t> nextSubgraphs;
+    std::vector<uint64_t> nextPortals;
     std::vector<uint64_t> nextLinks;
+    std::vector<uint64_t> nextVisualLinks;
     const int selCount = ed::GetSelectedObjectCount();
     if (selCount > 0) {
         std::vector<ed::NodeId> selEdNodes(static_cast<size_t>(selCount));
         const int numNodes = ed::GetSelectedNodes(selEdNodes.data(), selCount);
-        nextNodes.reserve(static_cast<size_t>(std::max(0, numNodes)));
         for (int i = 0; i < numNodes; ++i) {
-            const uint64_t nid = IdUtils::fromNodeId(selEdNodes[i]);
-            if (m_graph && m_graph->getNode(nid) != nullptr) {
-                nextNodes.push_back(nid);
+            switch (IdUtils::classifyNodeId(selEdNodes[i])) {
+                case IdUtils::NodeIdKind::RealNode: {
+                    const uint64_t nid = IdUtils::fromNodeId(selEdNodes[i]);
+                    if (m_graph && m_graph->getNode(nid) != nullptr) {
+                        nextNodes.push_back(nid);
+                    }
+                    break;
+                }
+                case IdUtils::NodeIdKind::SubgraphCard: {
+                    const uint64_t sgId = IdUtils::fromSubgraphNodeId(selEdNodes[i]);
+                    if (m_graph && m_graph->getSubgraph(sgId) != nullptr) {
+                        nextSubgraphs.push_back(sgId);
+                    }
+                    break;
+                }
+                case IdUtils::NodeIdKind::BoundaryPortal: {
+                    const uint64_t peerPortId = IdUtils::fromPortalNodeId(selEdNodes[i]);
+                    if (m_graph && m_graph->getPort(peerPortId) != nullptr) {
+                        nextPortals.push_back(peerPortId);
+                    }
+                    break;
+                }
+                case IdUtils::NodeIdKind::Unknown:
+                    break;
             }
         }
-        std::sort(nextNodes.begin(), nextNodes.end());
-        nextNodes.erase(std::unique(nextNodes.begin(), nextNodes.end()), nextNodes.end());
+        auto sortDedup = [](std::vector<uint64_t>& v) {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        };
+        sortDedup(nextNodes);
+        sortDedup(nextSubgraphs);
+        sortDedup(nextPortals);
 
         std::vector<ed::LinkId> selEdLinks(static_cast<size_t>(selCount));
         const int numLinks = ed::GetSelectedLinks(selEdLinks.data(), selCount);
-        nextLinks.reserve(static_cast<size_t>(std::max(0, numLinks)));
         for (int i = 0; i < numLinks; ++i) {
-            const uint64_t lid = IdUtils::fromLinkId(selEdLinks[i]);
-            if (m_graph && m_graph->getConnection(lid) != nullptr) {
-                nextLinks.push_back(lid);
+            switch (IdUtils::classifyLinkId(selEdLinks[i])) {
+                case IdUtils::LinkIdKind::RealLink: {
+                    const uint64_t lid = IdUtils::fromLinkId(selEdLinks[i]);
+                    if (m_graph && m_graph->getConnection(lid) != nullptr) {
+                        nextLinks.push_back(lid);
+                    }
+                    break;
+                }
+                case IdUtils::LinkIdKind::VisualLink: {
+                    const uint64_t internId = IdUtils::fromVisualLinkId(selEdLinks[i]);
+                    if (m_subgraphHandles.findVisualLink(internId) != nullptr) {
+                        nextVisualLinks.push_back(internId);
+                    }
+                    break;
+                }
+                case IdUtils::LinkIdKind::Unknown:
+                    break;
             }
         }
-        std::sort(nextLinks.begin(), nextLinks.end());
-        nextLinks.erase(std::unique(nextLinks.begin(), nextLinks.end()), nextLinks.end());
+        sortDedup(nextLinks);
+        sortDedup(nextVisualLinks);
     }
 
-    if (nextNodes != m_selectedNodeIds || nextLinks != m_selectedLinkIds) {
+    if (nextNodes != m_selectedNodeIds ||
+        nextSubgraphs != m_selectedSubgraphIds ||
+        nextPortals != m_selectedPortalIds ||
+        nextLinks != m_selectedLinkIds ||
+        nextVisualLinks != m_selectedVisualLinkIds) {
         m_selectedNodeIds = std::move(nextNodes);
+        m_selectedSubgraphIds = std::move(nextSubgraphs);
+        m_selectedPortalIds = std::move(nextPortals);
         m_selectedLinkIds = std::move(nextLinks);
+        m_selectedVisualLinkIds = std::move(nextVisualLinks);
         ++m_selectionGen;
     }
 }
@@ -641,6 +972,18 @@ void FactoryNodeEditor::pruneDeletedSelectionIds() {
                                   [this](uint64_t nid) { return m_graph->getNode(nid) == nullptr; });
     if (nodeEnd != m_selectedNodeIds.end()) {
         m_selectedNodeIds.erase(nodeEnd, m_selectedNodeIds.end());
+        changed = true;
+    }
+    auto sgEnd = std::remove_if(m_selectedSubgraphIds.begin(), m_selectedSubgraphIds.end(),
+                                [this](uint64_t sgId) { return m_graph->getSubgraph(sgId) == nullptr; });
+    if (sgEnd != m_selectedSubgraphIds.end()) {
+        m_selectedSubgraphIds.erase(sgEnd, m_selectedSubgraphIds.end());
+        changed = true;
+    }
+    auto portalEnd = std::remove_if(m_selectedPortalIds.begin(), m_selectedPortalIds.end(),
+                                    [this](uint64_t pid) { return m_graph->getPort(pid) == nullptr; });
+    if (portalEnd != m_selectedPortalIds.end()) {
+        m_selectedPortalIds.erase(portalEnd, m_selectedPortalIds.end());
         changed = true;
     }
     auto linkEnd = std::remove_if(m_selectedLinkIds.begin(), m_selectedLinkIds.end(),
@@ -861,22 +1204,55 @@ void FactoryNodeEditor::draw() {
 
     ed::Begin(m_editorName.c_str(), canvasSize);
 
-    // Check if any node is placed or dragged outside current quadtree bounds
+    // Ensure cached headless canvas view is current before quadtree / draw passes
+    if (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr) {
+        m_activeSubgraphId = kRootSubgraphId;
+        m_graph->setActiveSubgraphId(kRootSubgraphId);
+    }
+    ensureCanvasViewFresh();
+    if (m_quadtreeBuiltForViewCount != m_canvasViewRebuildCount) {
+        m_quadtreeNeedsRebuild = true;
+    }
+
+    // Check if any visible canvas item (node, subgraph card, or portal) is outside current quadtree bounds
     if (!m_quadtreeNeedsRebuild && m_nodeQuadtree) {
         auto bounds = m_nodeQuadtree->getBox();
-        for (const auto &node : m_graph->getNodes()) {
-            const ImVec2 nodePos(node.position.x, node.position.y);
-            if (!std::isfinite(nodePos.x) || !std::isfinite(nodePos.y) ||
-                std::abs(nodePos.x) >= kMaxCanvasCoord || std::abs(nodePos.y) >= kMaxCanvasCoord) {
+        const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
+        auto checkBox = [&](const ImVec2& pos, const ImVec2& sz) -> bool {
+            if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+                std::abs(pos.x) >= kMaxCanvasCoord || std::abs(pos.y) >= kMaxCanvasCoord) {
+                return false;
+            }
+            quadtree::Box<float> itemBox(quadtree::Vector2<float>(pos.x, pos.y),
+                                         quadtree::Vector2<float>(sz.x, sz.y));
+            return bounds.contains(itemBox);
+        };
+        for (uint64_t nid : m_cachedCanvasView.direct_node_ids) {
+            const Node* node = m_graph->getNode(nid);
+            if (!node) continue;
+            if (!checkBox(ImVec2(node->position.x, node->position.y), resolveNodeSizeForBounds(*node, *m_graph))) {
                 m_quadtreeNeedsRebuild = true;
                 break;
             }
-            const ImVec2 nodeSize = resolveNodeSizeForBounds(node, *m_graph);
-            quadtree::Box<float> nodeBox(quadtree::Vector2<float>(nodePos.x, nodePos.y),
-                                         quadtree::Vector2<float>(nodeSize.x, nodeSize.y));
-            if (!bounds.contains(nodeBox)) {
-                m_quadtreeNeedsRebuild = true;
-                break;
+        }
+        if (!m_quadtreeNeedsRebuild) {
+            for (const auto& card : m_cachedCanvasView.subgraph_cards) {
+                const Subgraph* sg = m_graph->getSubgraph(card.subgraph_id);
+                if (!sg) continue;
+                const NodeLayout layout = computeSubgraphCardLayout(card, density);
+                if (!checkBox(ImVec2(sg->position.x, sg->position.y), ImVec2(layout.size.x, layout.size.y))) {
+                    m_quadtreeNeedsRebuild = true;
+                    break;
+                }
+            }
+        }
+        if (!m_quadtreeNeedsRebuild) {
+            for (const auto& portal : m_cachedCanvasView.portals) {
+                const NodeLayout layout = computePortalCardLayout(portal, density);
+                if (!checkBox(ImVec2(portal.position.x, portal.position.y), ImVec2(layout.size.x, layout.size.y))) {
+                    m_quadtreeNeedsRebuild = true;
+                    break;
+                }
             }
         }
     }
@@ -906,6 +1282,8 @@ void FactoryNodeEditor::draw() {
     ed::End(); // End node editor
 
     // Apply live drag updates and commit finished drags reported by DragAction
+    // Supports direct Nodes, Subgraph Cards, and Boundary Portals with co-translation of
+    // both same-subgraph Connection::waypoints and per-canvas CrossingWaypointData (§6.3).
     {
         bool dragFinished = false;
         int draggedCount = ed::QueryDraggedNodes(nullptr, 0, &dragFinished);
@@ -914,26 +1292,116 @@ void FactoryNodeEditor::draw() {
             draggedCount = ed::QueryDraggedNodes(dragged.data(), draggedCount, &dragFinished);
             dragged.resize(static_cast<size_t>(std::max(0, draggedCount)));
 
-            std::unordered_map<uint64_t, Vec2> draggedNodeDeltas;
-            draggedNodeDeltas.reserve(dragged.size());
-
-            bool anyPosChanged = false;
-            for (const auto& dn : dragged) {
-                const uint64_t nid = IdUtils::fromNodeId(dn.Id);
-                if (Node* n = m_graph->getNode(nid)) {
-                    const Vec2 startPos{dn.StartPosition.x, dn.StartPosition.y};
-                    const Vec2 newPos{dn.CurrentPosition.x, dn.CurrentPosition.y};
-                    if (startPos.isFinite() && newPos.isFinite()) {
-                        draggedNodeDeltas[nid] = newPos - startPos;
-                        if (n->position != newPos) {
-                            m_graph->setNodePosition(nid, newPos);
-                            anyPosChanged = true;
+            // Capture initial portal saved positions BEFORE applying any live portal position updates
+            if (!m_nodeDragTrackingActive) {
+                m_dragInitialPortalSavedPositions.clear();
+                m_dragInitialPortalEffectivePositions.clear();
+                const Subgraph* activeSg = (m_activeSubgraphId != kRootSubgraphId)
+                    ? m_graph->getSubgraph(m_activeSubgraphId)
+                    : nullptr;
+                for (const auto& dn : dragged) {
+                    if (IdUtils::classifyNodeId(dn.Id) != IdUtils::NodeIdKind::BoundaryPortal) continue;
+                    const uint64_t peerPortId = IdUtils::fromPortalNodeId(dn.Id);
+                    std::optional<Vec2> savedPos;
+                    if (activeSg) {
+                        if (auto it = activeSg->portal_positions.find(peerPortId);
+                            it != activeSg->portal_positions.end()) {
+                            savedPos = it->second;
                         }
+                    }
+                    m_dragInitialPortalSavedPositions[peerPortId] = savedPos;
+                    if (const BoundaryPortalView* pv = findCachedPortalView(peerPortId)) {
+                        m_dragInitialPortalEffectivePositions[peerPortId] = pv->position;
+                    } else if (savedPos.has_value()) {
+                        m_dragInitialPortalEffectivePositions[peerPortId] = *savedPos;
+                    } else {
+                        m_dragInitialPortalEffectivePositions[peerPortId] = Vec2{dn.StartPosition.x, dn.StartPosition.y};
                     }
                 }
             }
 
-            // Capture initial waypoints on first frame of a node drag for live co-translation
+            std::unordered_map<uint64_t, Vec2> draggedNodeDeltas;
+            std::unordered_map<uint64_t, Vec2> draggedSubgraphDeltas;
+            std::unordered_map<uint64_t, Vec2> draggedPortalDeltas;
+            draggedNodeDeltas.reserve(dragged.size());
+
+            bool anyPosChanged = false;
+            for (const auto& dn : dragged) {
+                const Vec2 startPos{dn.StartPosition.x, dn.StartPosition.y};
+                const Vec2 newPos{dn.CurrentPosition.x, dn.CurrentPosition.y};
+                if (!startPos.isFinite() || !newPos.isFinite()) continue;
+
+                switch (IdUtils::classifyNodeId(dn.Id)) {
+                    case IdUtils::NodeIdKind::RealNode: {
+                        const uint64_t nid = IdUtils::fromNodeId(dn.Id);
+                        if (Node* n = m_graph->getNode(nid)) {
+                            draggedNodeDeltas[nid] = newPos - startPos;
+                            if (n->position != newPos) {
+                                m_graph->setNodePosition(nid, newPos);
+                                anyPosChanged = true;
+                            }
+                        }
+                        break;
+                    }
+                    case IdUtils::NodeIdKind::SubgraphCard: {
+                        const uint64_t sgId = IdUtils::fromSubgraphNodeId(dn.Id);
+                        if (Subgraph* sg = m_graph->getSubgraph(sgId)) {
+                            draggedSubgraphDeltas[sgId] = newPos - startPos;
+                            if (sg->position != newPos) {
+                                m_graph->setSubgraphPosition(sgId, newPos);
+                                anyPosChanged = true;
+                            }
+                        }
+                        break;
+                    }
+                    case IdUtils::NodeIdKind::BoundaryPortal: {
+                        if (m_activeSubgraphId != kRootSubgraphId) {
+                            const uint64_t peerPortId = IdUtils::fromPortalNodeId(dn.Id);
+                            const Vec2 effStart = m_dragInitialPortalEffectivePositions.contains(peerPortId)
+                                ? m_dragInitialPortalEffectivePositions[peerPortId]
+                                : startPos;
+                            draggedPortalDeltas[peerPortId] = newPos - effStart;
+                            const Subgraph* activeSg = m_graph->getSubgraph(m_activeSubgraphId);
+                            bool changed = true;
+                            if (activeSg) {
+                                if (auto it = activeSg->portal_positions.find(peerPortId);
+                                    it != activeSg->portal_positions.end() && it->second == newPos) {
+                                    changed = false;
+                                }
+                            }
+                            if (changed) {
+                                m_graph->setSubgraphPortalPosition(m_activeSubgraphId, peerPortId, newPos);
+                                anyPosChanged = true;
+                            }
+                        }
+                        break;
+                    }
+                    case IdUtils::NodeIdKind::Unknown:
+                        break;
+                }
+            }
+
+            auto findVisualEndpointDelta = [&](const VisualEndpointKey& ep) -> std::optional<Vec2> {
+                switch (ep.kind) {
+                    case VisualEndpointKind::RealPort: {
+                        const Port* p = m_graph->getPort(ep.id);
+                        if (!p) return std::nullopt;
+                        auto it = draggedNodeDeltas.find(p->node_id);
+                        return (it != draggedNodeDeltas.end()) ? std::optional<Vec2>(it->second) : std::nullopt;
+                    }
+                    case VisualEndpointKind::SubgraphProxyPin: {
+                        auto it = draggedSubgraphDeltas.find(ep.id);
+                        return (it != draggedSubgraphDeltas.end()) ? std::optional<Vec2>(it->second) : std::nullopt;
+                    }
+                    case VisualEndpointKind::BoundaryPortal: {
+                        auto it = draggedPortalDeltas.find(ep.id);
+                        return (it != draggedPortalDeltas.end()) ? std::optional<Vec2>(it->second) : std::nullopt;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            // Capture initial waypoints on first frame of a drag for live co-translation
             if (!m_nodeDragTrackingActive) {
                 m_dragInitialWaypoints.clear();
                 for (const auto& conn : m_graph->getConnections()) {
@@ -946,10 +1414,18 @@ void FactoryNodeEditor::draw() {
                         m_dragInitialWaypoints.emplace(conn.id, conn.waypoints);
                     }
                 }
+                m_dragInitialCrossingWaypoints.clear();
+                for (const auto& [key, data] : m_graph->getAllCrossingWaypoints()) {
+                    if (key.canvas_subgraph_id != m_activeSubgraphId || data.waypoints.empty()) continue;
+                    if (findVisualEndpointDelta(key.from).has_value() &&
+                        findVisualEndpointDelta(key.to).has_value()) {
+                        m_dragInitialCrossingWaypoints.emplace(key, data);
+                    }
+                }
                 m_nodeDragTrackingActive = true;
             }
 
-            // Live co-translation of waypoints whose both endpoint nodes are dragged together
+            // Live co-translation of same-subgraph waypoints whose both endpoint nodes are dragged together
             for (const auto& [connId, initialWps] : m_dragInitialWaypoints) {
                 const Connection* conn = m_graph->getConnection(connId);
                 if (!conn) continue;
@@ -969,27 +1445,83 @@ void FactoryNodeEditor::draw() {
                 m_graph->setConnectionWaypoints(connId, std::move(shifted));
             }
 
+            // Live co-translation of per-canvas crossing waypoints whose both visual endpoints are dragged together
+            for (const auto& [key, initialData] : m_dragInitialCrossingWaypoints) {
+                const auto dFrom = findVisualEndpointDelta(key.from);
+                const auto dTo = findVisualEndpointDelta(key.to);
+                if (!dFrom.has_value() || !dTo.has_value()) continue;
+                const Vec2 delta = (*dFrom + *dTo) * 0.5f;
+                if (!delta.isFinite()) continue;
+                CrossingWaypointData shifted = initialData;
+                for (Vec2& wp : shifted.waypoints) {
+                    wp = wp + delta;
+                }
+                m_graph->setCrossingWaypoints(key, std::move(shifted));
+            }
+
             if (anyPosChanged) {
                 m_quadtreeNeedsRebuild = true;
                 m_staggerDirty = true;
             }
 
             if (dragFinished) {
-                std::vector<NodeMoveSpec> moves;
-                moves.reserve(dragged.size());
+                std::vector<NodeMoveSpec> nodeMoves;
+                std::vector<SubgraphMoveSpec> subgraphMoves;
+                std::vector<PortalMoveSpec> portalMoves;
                 for (const auto& dn : dragged) {
-                    const uint64_t nid = IdUtils::fromNodeId(dn.Id);
-                    if (!m_graph->getNode(nid)) continue;
                     const Vec2 startPos{dn.StartPosition.x, dn.StartPosition.y};
                     const Vec2 finalPos{dn.CurrentPosition.x, dn.CurrentPosition.y};
-                    if (startPos.isFinite() && finalPos.isFinite() && startPos != finalPos) {
-                        moves.push_back(NodeMoveSpec{nid, startPos, finalPos});
+                    if (!startPos.isFinite() || !finalPos.isFinite()) continue;
+
+                    switch (IdUtils::classifyNodeId(dn.Id)) {
+                        case IdUtils::NodeIdKind::RealNode: {
+                            const uint64_t nid = IdUtils::fromNodeId(dn.Id);
+                            if (m_graph->getNode(nid) && startPos != finalPos) {
+                                nodeMoves.push_back(NodeMoveSpec{nid, startPos, finalPos});
+                            }
+                            break;
+                        }
+                        case IdUtils::NodeIdKind::SubgraphCard: {
+                            const uint64_t sgId = IdUtils::fromSubgraphNodeId(dn.Id);
+                            if (m_graph->getSubgraph(sgId) && startPos != finalPos) {
+                                subgraphMoves.push_back(SubgraphMoveSpec{sgId, startPos, finalPos});
+                            }
+                            break;
+                        }
+                        case IdUtils::NodeIdKind::BoundaryPortal: {
+                            if (m_activeSubgraphId != kRootSubgraphId) {
+                                const uint64_t peerPortId = IdUtils::fromPortalNodeId(dn.Id);
+                                const std::optional<Vec2> oldSaved =
+                                    m_dragInitialPortalSavedPositions.contains(peerPortId)
+                                        ? m_dragInitialPortalSavedPositions[peerPortId]
+                                        : std::nullopt;
+                                const Vec2 oldEff =
+                                    m_dragInitialPortalEffectivePositions.contains(peerPortId)
+                                        ? m_dragInitialPortalEffectivePositions[peerPortId]
+                                        : startPos;
+                                if (oldEff != finalPos) {
+                                    portalMoves.push_back(PortalMoveSpec{peerPortId, oldSaved, oldEff, finalPos});
+                                } else if (!oldSaved.has_value()) {
+                                    // Clicked without dragging an auto-placed portal: clear transient saved pos
+                                    m_graph->eraseSubgraphPortalPosition(m_activeSubgraphId, peerPortId);
+                                }
+                            }
+                            break;
+                        }
+                        case IdUtils::NodeIdKind::Unknown:
+                            break;
                     }
                 }
-                if (auto cmd = buildMoveNodesWithWaypointsCommand(*m_graph, moves, &m_dragInitialWaypoints)) {
+                if (auto cmd = buildMoveCanvasItemsWithWaypointsCommand(
+                        *m_graph, m_activeSubgraphId,
+                        nodeMoves, subgraphMoves, portalMoves,
+                        &m_dragInitialWaypoints, &m_dragInitialCrossingWaypoints)) {
                     executeCommand(std::move(cmd));
                 }
                 m_dragInitialWaypoints.clear();
+                m_dragInitialCrossingWaypoints.clear();
+                m_dragInitialPortalSavedPositions.clear();
+                m_dragInitialPortalEffectivePositions.clear();
                 m_nodeDragTrackingActive = false;
                 m_staggerDirty = true;
             }
@@ -997,90 +1529,201 @@ void FactoryNodeEditor::draw() {
             for (const auto& [connId, initialWps] : m_dragInitialWaypoints) {
                 m_graph->setConnectionWaypoints(connId, initialWps);
             }
+            for (const auto& [key, initialData] : m_dragInitialCrossingWaypoints) {
+                m_graph->setCrossingWaypoints(key, initialData);
+            }
+            if (m_activeSubgraphId != kRootSubgraphId) {
+                for (const auto& [peerPortId, oldSaved] : m_dragInitialPortalSavedPositions) {
+                    if (oldSaved.has_value()) {
+                        m_graph->setSubgraphPortalPosition(m_activeSubgraphId, peerPortId, *oldSaved);
+                    } else {
+                        m_graph->eraseSubgraphPortalPosition(m_activeSubgraphId, peerPortId);
+                    }
+                }
+            }
             m_dragInitialWaypoints.clear();
+            m_dragInitialCrossingWaypoints.clear();
+            m_dragInitialPortalSavedPositions.clear();
+            m_dragInitialPortalEffectivePositions.clear();
             m_nodeDragTrackingActive = false;
         }
     }
 
     // Apply live & finished waypoint drags reported by DragAction (including drag-on-label to create waypoint)
+    // Handles both RealLink (Connection::waypoints) and VisualLink (per-canvas CrossingWaypointData).
     {
+        auto rollbackLiveCrossingDrag = [&]() {
+            if (!m_liveCrossingWaypointDrag.has_value()) return;
+            if (m_liveCrossingWaypointDrag->initialData.has_value()) {
+                m_graph->setCrossingWaypoints(m_liveCrossingWaypointDrag->key, *m_liveCrossingWaypointDrag->initialData);
+            } else {
+                m_graph->clearCrossingWaypoints(m_liveCrossingWaypointDrag->key);
+            }
+            m_liveCrossingWaypointDrag.reset();
+        };
+
         ed::DraggedWaypoint draggedWp;
         bool wpDragFinished = false;
         if (ed::QueryDraggedWaypoint(&draggedWp, &wpDragFinished) && draggedWp.Index >= 0) {
-            const uint64_t connId = IdUtils::fromLinkId(draggedWp.Link);
             const size_t wpIdx = static_cast<size_t>(draggedWp.Index);
             const Vec2 startPos{draggedWp.StartPosition.x, draggedWp.StartPosition.y};
             const Vec2 curPos{draggedWp.CurrentPosition.x, draggedWp.CurrentPosition.y};
-            if (draggedWp.IsNew) {
-                if (curPos.isFinite()) {
-                    if (!wpDragFinished) {
-                        if (!m_liveCreatedWaypoint.has_value()) {
-                            m_graph->insertConnectionWaypoint(connId, wpIdx, curPos, /*as_label_waypoint=*/true);
-                            m_liveCreatedWaypoint = std::make_pair(connId, wpIdx);
-                        } else if (m_liveCreatedWaypoint->first == connId) {
-                            m_graph->moveConnectionWaypoint(connId, m_liveCreatedWaypoint->second, curPos);
-                        }
-                    } else {
-                        size_t commitIdx = wpIdx;
-                        if (m_liveCreatedWaypoint.has_value()) {
-                            if (m_liveCreatedWaypoint->first == connId) {
-                                commitIdx = m_liveCreatedWaypoint->second;
+
+            if (IdUtils::classifyLinkId(draggedWp.Link) == IdUtils::LinkIdKind::RealLink) {
+                rollbackLiveCrossingDrag();
+                const uint64_t connId = IdUtils::fromLinkId(draggedWp.Link);
+                if (draggedWp.IsNew) {
+                    if (curPos.isFinite()) {
+                        if (!wpDragFinished) {
+                            if (!m_liveCreatedWaypoint.has_value()) {
+                                m_graph->insertConnectionWaypoint(connId, wpIdx, curPos, /*as_label_waypoint=*/true);
+                                m_liveCreatedWaypoint = std::make_pair(connId, wpIdx);
+                            } else if (m_liveCreatedWaypoint->first == connId) {
+                                m_graph->moveConnectionWaypoint(connId, m_liveCreatedWaypoint->second, curPos);
                             }
-                            m_graph->removeConnectionWaypoint(
-                                m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
-                            m_liveCreatedWaypoint.reset();
+                        } else {
+                            size_t commitIdx = wpIdx;
+                            if (m_liveCreatedWaypoint.has_value()) {
+                                if (m_liveCreatedWaypoint->first == connId) {
+                                    commitIdx = m_liveCreatedWaypoint->second;
+                                }
+                                m_graph->removeConnectionWaypoint(
+                                    m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
+                                m_liveCreatedWaypoint.reset();
+                            }
+                            if (!startPos.isFinite() || startPos != curPos) {
+                                executeCommand(std::make_unique<AddWaypointCommand>(
+                                    connId, commitIdx, curPos, /*asLabelWaypoint=*/true));
+                                m_pendingSelectWaypoint = std::make_pair(draggedWp.Link, static_cast<int>(commitIdx));
+                            }
                         }
-                        if (!startPos.isFinite() || startPos != curPos) {
-                            executeCommand(std::make_unique<AddWaypointCommand>(
-                                connId, commitIdx, curPos, /*asLabelWaypoint=*/true));
-                            m_pendingSelectWaypoint = std::make_pair(connId, static_cast<int>(commitIdx));
-                        }
+                    } else if (wpDragFinished && m_liveCreatedWaypoint.has_value()) {
+                        m_graph->removeConnectionWaypoint(
+                            m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
+                        m_liveCreatedWaypoint.reset();
                     }
-                } else if (wpDragFinished && m_liveCreatedWaypoint.has_value()) {
-                    m_graph->removeConnectionWaypoint(
-                        m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
+                } else if (curPos.isFinite()) {
+                    m_graph->moveConnectionWaypoint(connId, wpIdx, curPos);
+                    if (wpDragFinished && startPos.isFinite() && startPos != curPos) {
+                        executeCommand(std::make_unique<MoveWaypointCommand>(connId, wpIdx, startPos, curPos));
+                    }
+                }
+            } else if (IdUtils::classifyLinkId(draggedWp.Link) == IdUtils::LinkIdKind::VisualLink) {
+                if (m_liveCreatedWaypoint.has_value()) {
+                    m_graph->removeConnectionWaypoint(m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
                     m_liveCreatedWaypoint.reset();
                 }
-            } else if (curPos.isFinite()) {
-                m_graph->moveConnectionWaypoint(connId, wpIdx, curPos);
-                if (wpDragFinished && startPos.isFinite() && startPos != curPos) {
-                    executeCommand(std::make_unique<MoveWaypointCommand>(connId, wpIdx, startPos, curPos));
+                const uint64_t internId = IdUtils::fromVisualLinkId(draggedWp.Link);
+                if (const CrossingWaypointKey* keyPtr = m_subgraphHandles.findVisualLink(internId)) {
+                    const CrossingWaypointKey key = *keyPtr;
+                    if (!m_liveCrossingWaypointDrag.has_value() || !(m_liveCrossingWaypointDrag->key == key)) {
+                        rollbackLiveCrossingDrag();
+                        std::optional<CrossingWaypointData> initial;
+                        if (const CrossingWaypointData* existing = m_graph->getCrossingWaypoints(key)) {
+                            initial = *existing;
+                        }
+                        m_liveCrossingWaypointDrag = LiveCrossingWaypointDrag{
+                            key, std::move(initial), wpIdx, draggedWp.IsNew
+                        };
+                    }
+
+                    auto& dragState = *m_liveCrossingWaypointDrag;
+                    if (curPos.isFinite()) {
+                        if (!wpDragFinished) {
+                            if (dragState.isNew) {
+                                CrossingWaypointData preview = insertCrossingWaypointData(
+                                    dragState.initialData, dragState.activeIndex, curPos, /*asLabelWaypoint=*/true);
+                                m_graph->setCrossingWaypoints(key, std::move(preview));
+                            } else if (auto preview = moveCrossingWaypointData(
+                                           dragState.initialData, dragState.activeIndex, curPos)) {
+                                m_graph->setCrossingWaypoints(key, std::move(*preview));
+                            }
+                        } else {
+                            const std::optional<CrossingWaypointData> oldData = dragState.initialData;
+                            const size_t commitIdx = dragState.activeIndex;
+                            const bool wasNew = dragState.isNew;
+                            rollbackLiveCrossingDrag();
+
+                            if (!startPos.isFinite() || startPos != curPos) {
+                                std::optional<CrossingWaypointData> newData;
+                                if (wasNew) {
+                                    newData = insertCrossingWaypointData(oldData, commitIdx, curPos, /*asLabelWaypoint=*/true);
+                                } else {
+                                    newData = moveCrossingWaypointData(oldData, commitIdx, curPos);
+                                }
+                                if (newData.has_value()) {
+                                    executeCommand(std::make_unique<SetCrossingWaypointsCommand>(key, oldData, newData));
+                                    if (wasNew) {
+                                        m_pendingSelectWaypoint = std::make_pair(draggedWp.Link, static_cast<int>(commitIdx));
+                                    }
+                                }
+                            }
+                        }
+                    } else if (wpDragFinished) {
+                        rollbackLiveCrossingDrag();
+                    }
                 }
             }
-        } else if (m_liveCreatedWaypoint.has_value()) {
-            // Live label-create drag aborted without dragFinished: roll back preview waypoint
-            m_graph->removeConnectionWaypoint(
-                m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
-            m_liveCreatedWaypoint.reset();
+        } else {
+            if (m_liveCreatedWaypoint.has_value()) {
+                // Live label-create drag aborted without dragFinished: roll back preview waypoint
+                m_graph->removeConnectionWaypoint(
+                    m_liveCreatedWaypoint->first, m_liveCreatedWaypoint->second);
+                m_liveCreatedWaypoint.reset();
+            }
+            rollbackLiveCrossingDrag();
         }
     }
 
-    // Handle Delete key on a selected waypoint handle
+    // Handle Delete key on a selected waypoint handle (RealLink & VisualLink)
     {
         ed::LinkId deletedWpLink = ed::LinkId::Invalid;
         int deletedWpIdx = -1;
         if (ed::QueryDeletedWaypoint(&deletedWpLink, &deletedWpIdx) && deletedWpIdx >= 0) {
-            const uint64_t connId = IdUtils::fromLinkId(deletedWpLink);
-            if (const Connection* conn = m_graph->getConnection(connId)) {
-                const size_t idx = static_cast<size_t>(deletedWpIdx);
-                if (idx < conn->waypoints.size()) {
-                    executeCommand(std::make_unique<RemoveWaypointCommand>(connId, idx, conn->waypoints[idx]));
+            const size_t idx = static_cast<size_t>(deletedWpIdx);
+            if (IdUtils::classifyLinkId(deletedWpLink) == IdUtils::LinkIdKind::RealLink) {
+                const uint64_t connId = IdUtils::fromLinkId(deletedWpLink);
+                if (const Connection* conn = m_graph->getConnection(connId)) {
+                    if (idx < conn->waypoints.size()) {
+                        executeCommand(std::make_unique<RemoveWaypointCommand>(connId, idx, conn->waypoints[idx]));
+                    }
+                }
+            } else if (IdUtils::classifyLinkId(deletedWpLink) == IdUtils::LinkIdKind::VisualLink) {
+                if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(deletedWpLink))) {
+                    if (const CrossingWaypointData* existing = m_graph->getCrossingWaypoints(*key);
+                        existing && idx < existing->waypoints.size()) {
+                        const std::optional<CrossingWaypointData> oldData = *existing;
+                        const std::optional<CrossingWaypointData> newData = removeCrossingWaypointData(oldData, idx);
+                        executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, newData));
+                    }
                 }
             }
         }
     }
 
-    // Handle double-click on waypoint (delete) or link segment (insert waypoint)
+    // Handle double-click on waypoint (delete) or link segment (insert waypoint) for RealLink & VisualLink
     if (m_isFocused && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         ed::LinkId dblWpLink = ed::LinkId::Invalid;
         int dblWpIdx = -1;
         if (ed::GetDoubleClickedWaypoint(&dblWpLink, &dblWpIdx) && dblWpIdx >= 0) {
-            const uint64_t connId = IdUtils::fromLinkId(dblWpLink);
-            if (const Connection* conn = m_graph->getConnection(connId)) {
-                const size_t idx = static_cast<size_t>(dblWpIdx);
-                if (idx < conn->waypoints.size()) {
-                    executeCommand(std::make_unique<RemoveWaypointCommand>(connId, idx, conn->waypoints[idx]));
-                    ed::ClearSelectedWaypoint();
+            const size_t idx = static_cast<size_t>(dblWpIdx);
+            if (IdUtils::classifyLinkId(dblWpLink) == IdUtils::LinkIdKind::RealLink) {
+                const uint64_t connId = IdUtils::fromLinkId(dblWpLink);
+                if (const Connection* conn = m_graph->getConnection(connId)) {
+                    if (idx < conn->waypoints.size()) {
+                        executeCommand(std::make_unique<RemoveWaypointCommand>(connId, idx, conn->waypoints[idx]));
+                        ed::ClearSelectedWaypoint();
+                    }
+                }
+            } else if (IdUtils::classifyLinkId(dblWpLink) == IdUtils::LinkIdKind::VisualLink) {
+                if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(dblWpLink))) {
+                    if (const CrossingWaypointData* existing = m_graph->getCrossingWaypoints(*key);
+                        existing && idx < existing->waypoints.size()) {
+                        const std::optional<CrossingWaypointData> oldData = *existing;
+                        const std::optional<CrossingWaypointData> newData = removeCrossingWaypointData(oldData, idx);
+                        executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, newData));
+                        ed::ClearSelectedWaypoint();
+                    }
                 }
             }
         } else {
@@ -1088,15 +1731,32 @@ void FactoryNodeEditor::draw() {
             ImVec2 dblPos(0.0f, 0.0f);
             int insertIdx = -1;
             if (ed::GetDoubleClickedLinkInfo(&dblLink, &dblPos, &insertIdx)) {
-                const uint64_t connId = IdUtils::fromLinkId(dblLink);
-                if (const Connection* conn = m_graph->getConnection(connId)) {
-                    const Vec2 wpPos{dblPos.x, dblPos.y};
-                    if (wpPos.isFinite()) {
-                        const size_t clampedIdx = (insertIdx >= 0)
-                            ? std::min(static_cast<size_t>(insertIdx), conn->waypoints.size())
-                            : conn->waypoints.size();
-                        executeCommand(std::make_unique<AddWaypointCommand>(connId, clampedIdx, wpPos));
-                        m_pendingSelectWaypoint = std::make_pair(connId, static_cast<int>(clampedIdx));
+                const Vec2 wpPos{dblPos.x, dblPos.y};
+                if (wpPos.isFinite()) {
+                    if (IdUtils::classifyLinkId(dblLink) == IdUtils::LinkIdKind::RealLink) {
+                        const uint64_t connId = IdUtils::fromLinkId(dblLink);
+                        if (const Connection* conn = m_graph->getConnection(connId)) {
+                            const size_t clampedIdx = (insertIdx >= 0)
+                                ? std::min(static_cast<size_t>(insertIdx), conn->waypoints.size())
+                                : conn->waypoints.size();
+                            executeCommand(std::make_unique<AddWaypointCommand>(connId, clampedIdx, wpPos));
+                            m_pendingSelectWaypoint = std::make_pair(dblLink, static_cast<int>(clampedIdx));
+                        }
+                    } else if (IdUtils::classifyLinkId(dblLink) == IdUtils::LinkIdKind::VisualLink) {
+                        if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(dblLink))) {
+                            std::optional<CrossingWaypointData> oldData;
+                            if (const CrossingWaypointData* existing = m_graph->getCrossingWaypoints(*key)) {
+                                oldData = *existing;
+                            }
+                            const size_t curCount = oldData.has_value() ? oldData->waypoints.size() : 0;
+                            const size_t clampedIdx = (insertIdx >= 0)
+                                ? std::min(static_cast<size_t>(insertIdx), curCount)
+                                : curCount;
+                            const CrossingWaypointData newData = insertCrossingWaypointData(
+                                oldData, clampedIdx, wpPos, /*asLabelWaypoint=*/false);
+                            executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, newData));
+                            m_pendingSelectWaypoint = std::make_pair(dblLink, static_cast<int>(clampedIdx));
+                        }
                     }
                 }
             }
@@ -1113,19 +1773,28 @@ void FactoryNodeEditor::draw() {
             const bool hoveringWp = ed::GetHoveredWaypoint(&hoveredWpLink, &hoveredWpIdx);
             ed::LinkId hoveredLblLink = ed::LinkId::Invalid;
             const bool hoveringLabel = ed::GetHoveredLinkLabel(&hoveredLblLink);
-            if (const Connection* conn = m_graph->getConnection(IdUtils::fromLinkId(hoveredLink))) {
-                const std::string tip = buildLinkTooltipText(*conn, hoveringWp, hoveringLabel);
-                if (!tip.empty()) {
-                    const theme::ThemePalette& pal = theme::getActiveThemePalette();
-                    ImGui::PushStyleColor(ImGuiCol_PopupBg, pal.panelBg);
-                    ImGui::PushStyleColor(ImGuiCol_Text, pal.textPrimary);
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, pal.popupRounding);
-                    ImGui::BeginTooltip();
-                    ImGui::TextUnformatted(tip.c_str());
-                    ImGui::EndTooltip();
-                    ImGui::PopStyleVar();
-                    ImGui::PopStyleColor(2);
+            std::string tip;
+            if (IdUtils::classifyLinkId(hoveredLink) == IdUtils::LinkIdKind::RealLink) {
+                if (const Connection* conn = m_graph->getConnection(IdUtils::fromLinkId(hoveredLink))) {
+                    tip = buildLinkTooltipText(*conn, hoveringWp, hoveringLabel);
                 }
+            } else if (IdUtils::classifyLinkId(hoveredLink) == IdUtils::LinkIdKind::VisualLink) {
+                if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(hoveredLink))) {
+                    if (const VisualLinkView* vl = findCachedVisualLinkView(*key)) {
+                        tip = buildVisualLinkTooltipText(*vl, hoveringWp, hoveringLabel);
+                    }
+                }
+            }
+            if (!tip.empty()) {
+                const theme::ThemePalette& pal = theme::getActiveThemePalette();
+                ImGui::PushStyleColor(ImGuiCol_PopupBg, pal.panelBg);
+                ImGui::PushStyleColor(ImGuiCol_Text, pal.textPrimary);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, pal.popupRounding);
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(tip.c_str());
+                ImGui::EndTooltip();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor(2);
             }
         }
     }
@@ -1187,6 +1856,7 @@ void FactoryNodeEditor::copy(CopyBuffer &copy_buffer) {
     copy_buffer.sourceEditor = this;
 
     for (const auto &nodeId : selectedNodes) {
+        if (IdUtils::classifyNodeId(nodeId) != IdUtils::NodeIdKind::RealNode) continue;
         uint64_t nodeIdInt = IdUtils::fromNodeId(nodeId);
         auto node = m_graph->getNode(nodeIdInt);
         if (!node) continue; // Skip invalid nodes
@@ -1407,12 +2077,19 @@ void FactoryNodeEditor::duplicateSelection() {
 }
 
 void FactoryNodeEditor::selectAll() {
+    ensureCanvasViewFresh();
     ed::ClearSelection();
-    for (const auto &node : m_graph->getNodes()) {
-        ed::SelectNode(IdUtils::toNodeId(node.id), true); // Select all nodes
+    for (uint64_t nid : m_cachedCanvasView.direct_node_ids) {
+        ed::SelectNode(IdUtils::toNodeId(nid), true);
+    }
+    for (const auto& card : m_cachedCanvasView.subgraph_cards) {
+        ed::SelectNode(IdUtils::toSubgraphNodeId(card.subgraph_id), true);
+    }
+    for (const auto& portal : m_cachedCanvasView.portals) {
+        ed::SelectNode(IdUtils::toPortalNodeId(portal.peer_port_id), true);
     }
     syncSelectionCache();
-    VLOG(1) << "Selected all nodes in the graph. At " << m_editorName;
+    VLOG(1) << "Selected all items on active canvas. At " << m_editorName;
 }
 
 void FactoryNodeEditor::toggleMuteSelectedNodes() {
@@ -1430,6 +2107,7 @@ void FactoryNodeEditor::toggleMuteSelectedNodes() {
     validIds.reserve(selectedNodes.size());
     bool anyUnmuted = false;
     for (ed::NodeId nid : selectedNodes) {
+        if (IdUtils::classifyNodeId(nid) != IdUtils::NodeIdKind::RealNode) continue;
         const uint64_t id = IdUtils::fromNodeId(nid);
         if (const Node* n = m_graph->getNode(id)) {
             validIds.push_back(id);
@@ -1589,12 +2267,22 @@ void FactoryNodeEditor::showFlow() {
     for (uint64_t connId : m_visibleConnectionIds) {
         ed::Flow(IdUtils::toLinkId(connId)); // Show flow only for viewport-visible connections (REV-8)
     }
+    for (size_t vlIdx : m_visibleVisualLinkIndices) {
+        if (vlIdx >= m_cachedCanvasView.visual_links.size()) continue;
+        const uint64_t internId = m_subgraphHandles.internVisualLink(
+            m_cachedCanvasView.visual_links[vlIdx].key);
+        ed::Flow(IdUtils::toVisualLinkId(internId));
+    }
 }
 
 void FactoryNodeEditor::fitView(bool force) {
-    const auto& allNodes = m_graph->getNodes();
+    ensureCanvasViewFresh();
+    const size_t totalCanvasItems =
+        m_cachedCanvasView.direct_node_ids.size() +
+        m_cachedCanvasView.subgraph_cards.size() +
+        m_cachedCanvasView.portals.size();
 
-    if (!force && allNodes.size() > 1000) {
+    if (!force && totalCanvasItems > 1000) {
         m_showFitViewConfirmation = true;
         return;
     }
@@ -1602,29 +2290,42 @@ void FactoryNodeEditor::fitView(bool force) {
     ed::SetCurrentEditor(m_context);
     m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
 
-    if (!allNodes.empty()) {
+    if (totalCanvasItems > 0) {
+        const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
         ImRect contentBounds;
-        bool isFirstNode = true;
-
-        for (const auto& node : allNodes) {
-            const ImVec2 nodePos(node.position.x, node.position.y);
-            if (!std::isfinite(nodePos.x) || !std::isfinite(nodePos.y) ||
-                std::abs(nodePos.x) >= kMaxCanvasCoord || std::abs(nodePos.y) >= kMaxCanvasCoord) {
-                continue;
+        bool isFirst = true;
+        auto addBounds = [&](const ImVec2& pos, const ImVec2& sz) {
+            if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+                std::abs(pos.x) >= kMaxCanvasCoord || std::abs(pos.y) >= kMaxCanvasCoord) {
+                return;
             }
-            const ImVec2 nodeSize = resolveNodeSizeForBounds(node, *m_graph);
-            ImRect nodeBounds(nodePos, nodePos + nodeSize);
-
-            if (isFirstNode) {
-                contentBounds = nodeBounds;
-                isFirstNode = false;
+            const ImRect rect(pos, pos + sz);
+            if (isFirst) {
+                contentBounds = rect;
+                isFirst = false;
             } else {
-                contentBounds.Add(nodeBounds);
+                contentBounds.Add(rect);
             }
+        };
+
+        for (uint64_t nid : m_cachedCanvasView.direct_node_ids) {
+            const Node* node = m_graph->getNode(nid);
+            if (!node) continue;
+            addBounds(ImVec2(node->position.x, node->position.y), resolveNodeSizeForBounds(*node, *m_graph));
+        }
+        for (const auto& card : m_cachedCanvasView.subgraph_cards) {
+            const Subgraph* sg = m_graph->getSubgraph(card.subgraph_id);
+            if (!sg) continue;
+            const NodeLayout layout = computeSubgraphCardLayout(card, density);
+            addBounds(ImVec2(sg->position.x, sg->position.y), ImVec2(layout.size.x, layout.size.y));
+        }
+        for (const auto& portal : m_cachedCanvasView.portals) {
+            const NodeLayout layout = computePortalCardLayout(portal, density);
+            addBounds(ImVec2(portal.position.x, portal.position.y), ImVec2(layout.size.x, layout.size.y));
         }
 
-        if (!isFirstNode) {
-            // Add some padding so nodes aren't right at the edge of the view
+        if (!isFirst) {
+            // Add some padding so items aren't right at the edge of the view
             const float padding = 100.0f;
             contentBounds.Min.x -= padding;
             contentBounds.Min.y -= padding;
@@ -1643,31 +2344,48 @@ void FactoryNodeEditor::fitSelection() {
     ed::EditorContext* prevCtx = ed::GetCurrentEditor();
     ed::SetCurrentEditor(m_context);
     syncSelectionCache();
+    ensureCanvasViewFresh();
 
-    if (m_selectedNodeIds.empty()) {
+    if (m_selectedNodeIds.empty() && m_selectedSubgraphIds.empty() && m_selectedPortalIds.empty()) {
         ed::SetCurrentEditor(prevCtx);
         fitView();
         return;
     }
 
+    const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
     ImRect bounds;
     bool first = true;
+    auto addRect = [&](const ImVec2& pos, const ImVec2& sz) {
+        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+            std::abs(pos.x) >= kMaxCanvasCoord || std::abs(pos.y) >= kMaxCanvasCoord) {
+            return;
+        }
+        const ImRect r(pos, pos + sz);
+        if (first) {
+            bounds = r;
+            first = false;
+        } else {
+            bounds.Add(r);
+        }
+    };
+
     for (uint64_t nid : m_selectedNodeIds) {
         const Node* node = m_graph->getNode(nid);
         if (!node) continue;
-        const ImVec2 pos(node->position.x, node->position.y);
-        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
-            std::abs(pos.x) >= kMaxCanvasCoord || std::abs(pos.y) >= kMaxCanvasCoord) {
-            continue;
-        }
-        const ImVec2 sz = resolveNodeSizeForBounds(*node, *m_graph);
-        const ImRect nodeRect(pos, pos + sz);
-        if (first) {
-            bounds = nodeRect;
-            first = false;
-        } else {
-            bounds.Add(nodeRect);
-        }
+        addRect(ImVec2(node->position.x, node->position.y), resolveNodeSizeForBounds(*node, *m_graph));
+    }
+    for (uint64_t sgId : m_selectedSubgraphIds) {
+        const Subgraph* sg = m_graph->getSubgraph(sgId);
+        const SubgraphCardView* card = findCachedSubgraphCardView(sgId);
+        if (!sg || !card) continue;
+        const NodeLayout layout = computeSubgraphCardLayout(*card, density);
+        addRect(ImVec2(sg->position.x, sg->position.y), ImVec2(layout.size.x, layout.size.y));
+    }
+    for (uint64_t peerPortId : m_selectedPortalIds) {
+        const BoundaryPortalView* portal = findCachedPortalView(peerPortId);
+        if (!portal) continue;
+        const NodeLayout layout = computePortalCardLayout(*portal, density);
+        addRect(ImVec2(portal->position.x, portal->position.y), ImVec2(layout.size.x, layout.size.y));
     }
 
     if (!first) {
@@ -1903,34 +2621,72 @@ void FactoryNodeEditor::updateDebugInfo() {
 }
 
 void FactoryNodeEditor::rebuildQuadtree() {
+    ensureCanvasViewFresh();
     m_staggerDirty = true;
     m_connectionBoundsDirty = true;
     float maxAbsCoord = 0.0f;
+    const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
 
     std::vector<NodeQuadtreeData> items;
-    items.reserve(m_graph->getNodes().size());
+    items.reserve(m_cachedCanvasView.direct_node_ids.size() +
+                  m_cachedCanvasView.subgraph_cards.size() +
+                  m_cachedCanvasView.portals.size());
 
-    // Add all nodes to quadtree with finite coordinate checks
-    for (const auto &node : m_graph->getNodes()) {
-        ImVec2 nodePos(node.position.x, node.position.y);
+    auto trackMaxCoord = [&](const ImVec2& pos, const ImVec2& sz) {
+        maxAbsCoord = std::max({maxAbsCoord,
+                                std::abs(pos.x),
+                                std::abs(pos.y),
+                                std::abs(pos.x + sz.x),
+                                std::abs(pos.y + sz.y)});
+    };
+
+    // 1. Direct nodes on active canvas
+    for (uint64_t nid : m_cachedCanvasView.direct_node_ids) {
+        Node* node = m_graph->getNode(nid);
+        if (!node) continue;
+        ImVec2 nodePos(node->position.x, node->position.y);
         if (!std::isfinite(nodePos.x) || !std::isfinite(nodePos.y) ||
             std::abs(nodePos.x) >= kMaxCanvasCoord || std::abs(nodePos.y) >= kMaxCanvasCoord) {
             nodePos = ImVec2(0.0f, 0.0f);
-            m_graph->setNodePosition(node.id, Vec2{0.0f, 0.0f});
+            m_graph->setNodePosition(node->id, Vec2{0.0f, 0.0f});
         }
-        const ImVec2 nodeSize = resolveNodeSizeForBounds(node, *m_graph);
-        if (!std::isfinite(node.size.x) || !std::isfinite(node.size.y) ||
-            node.size.x <= 0.0f || node.size.y <= 0.0f) {
-            if (Node* mutableNode = m_graph->getNode(node.id)) {
-                mutableNode->size = Vec2{nodeSize.x, nodeSize.y};
-            }
+        const ImVec2 nodeSize = resolveNodeSizeForBounds(*node, *m_graph);
+        if (!std::isfinite(node->size.x) || !std::isfinite(node->size.y) ||
+            node->size.x <= 0.0f || node->size.y <= 0.0f) {
+            node->size = Vec2{nodeSize.x, nodeSize.y};
         }
-        maxAbsCoord = std::max({maxAbsCoord,
-                                std::abs(nodePos.x),
-                                std::abs(nodePos.y),
-                                std::abs(nodePos.x + nodeSize.x),
-                                std::abs(nodePos.y + nodeSize.y)});
-        items.emplace_back(node.id, nodePos, nodeSize);
+        trackMaxCoord(nodePos, nodeSize);
+        items.emplace_back(node->id, nodePos, nodeSize, IdUtils::NodeIdKind::RealNode);
+    }
+
+    // 2. Direct child Subgraph Cards on active canvas
+    for (const auto& card : m_cachedCanvasView.subgraph_cards) {
+        Subgraph* sg = m_graph->getSubgraph(card.subgraph_id);
+        if (!sg) continue;
+        ImVec2 sgPos(sg->position.x, sg->position.y);
+        if (!std::isfinite(sgPos.x) || !std::isfinite(sgPos.y) ||
+            std::abs(sgPos.x) >= kMaxCanvasCoord || std::abs(sgPos.y) >= kMaxCanvasCoord) {
+            sgPos = ImVec2(0.0f, 0.0f);
+            m_graph->setSubgraphPosition(sg->id, Vec2{0.0f, 0.0f});
+        }
+        const NodeLayout layout = computeSubgraphCardLayout(card, density);
+        const ImVec2 sgSize(std::max(1.0f, layout.size.x), std::max(1.0f, layout.size.y));
+        sg->size = Vec2{sgSize.x, sgSize.y};
+        trackMaxCoord(sgPos, sgSize);
+        items.emplace_back(sg->id, sgPos, sgSize, IdUtils::NodeIdKind::SubgraphCard);
+    }
+
+    // 3. Boundary Portal Cards on active canvas
+    for (const auto& portal : m_cachedCanvasView.portals) {
+        ImVec2 pPos(portal.position.x, portal.position.y);
+        if (!std::isfinite(pPos.x) || !std::isfinite(pPos.y) ||
+            std::abs(pPos.x) >= kMaxCanvasCoord || std::abs(pPos.y) >= kMaxCanvasCoord) {
+            pPos = ImVec2(0.0f, 0.0f);
+        }
+        const NodeLayout layout = computePortalCardLayout(portal, density);
+        const ImVec2 pSize(std::max(1.0f, layout.size.x), std::max(1.0f, layout.size.y));
+        trackMaxCoord(pPos, pSize);
+        items.emplace_back(portal.peer_port_id, pPos, pSize, IdUtils::NodeIdKind::BoundaryPortal);
     }
 
     const float margin = 2048.0f;
@@ -1949,6 +2705,7 @@ void FactoryNodeEditor::rebuildQuadtree() {
     for (const auto &item : items) {
         m_nodeQuadtree->add(item);
     }
+    m_quadtreeBuiltForViewCount = m_canvasViewRebuildCount;
 }
 
 std::vector<NodeQuadtreeData> FactoryNodeEditor::getVisibleNodes(const ImVec2& viewMin, const ImVec2& viewMax) {
@@ -2128,24 +2885,80 @@ void FactoryNodeEditor::drawNodes() {
     auto visibleNodes = getVisibleNodes(canvasMin, canvasMax);
 
     std::unordered_set<uint64_t> visibleNodeIds;
+    std::unordered_set<uint64_t> visibleSubgraphIds;
+    std::unordered_set<uint64_t> visiblePortalIds;
     visibleNodeIds.reserve(visibleNodes.size());
-    for (const auto& nd : visibleNodes) visibleNodeIds.insert(nd.nodeId);
+    for (const auto& nd : visibleNodes) {
+        switch (nd.kind) {
+            case IdUtils::NodeIdKind::RealNode:
+                visibleNodeIds.insert(nd.nodeId);
+                break;
+            case IdUtils::NodeIdKind::SubgraphCard:
+                visibleSubgraphIds.insert(nd.nodeId);
+                break;
+            case IdUtils::NodeIdKind::BoundaryPortal:
+                visiblePortalIds.insert(nd.nodeId);
+                break;
+            case IdUtils::NodeIdKind::Unknown:
+                break;
+        }
+    }
 
-    // Keep dragged nodes (and endpoints of an actively dragged waypoint link) visible mid-drag
+    auto registerVisualEndpointTarget = [&](const VisualEndpointKey& ep,
+                                            std::unordered_set<uint64_t>& nodeSet,
+                                            std::unordered_set<uint64_t>& sgSet,
+                                            std::unordered_set<uint64_t>& portalSet) {
+        switch (ep.kind) {
+            case VisualEndpointKind::RealPort: {
+                if (const Port* p = m_graph->getPort(ep.id)) {
+                    nodeSet.insert(p->node_id);
+                }
+                break;
+            }
+            case VisualEndpointKind::SubgraphProxyPin:
+                sgSet.insert(ep.id);
+                break;
+            case VisualEndpointKind::BoundaryPortal:
+                portalSet.insert(ep.id);
+                break;
+        }
+    };
+
+    // Keep dragged canvas items (and endpoints of an actively dragged waypoint link) visible mid-drag
     if (detailContext && detailContext->GetDragAction().m_IsActive) {
         for (auto* obj : detailContext->GetDragAction().m_Objects) {
             if (auto* draggedNode = obj ? obj->AsNode() : nullptr) {
-                visibleNodeIds.insert(IdUtils::fromNodeId(draggedNode->m_ID));
+                switch (IdUtils::classifyNodeId(draggedNode->m_ID)) {
+                    case IdUtils::NodeIdKind::RealNode:
+                        visibleNodeIds.insert(IdUtils::fromNodeId(draggedNode->m_ID));
+                        break;
+                    case IdUtils::NodeIdKind::SubgraphCard:
+                        visibleSubgraphIds.insert(IdUtils::fromSubgraphNodeId(draggedNode->m_ID));
+                        break;
+                    case IdUtils::NodeIdKind::BoundaryPortal:
+                        visiblePortalIds.insert(IdUtils::fromPortalNodeId(draggedNode->m_ID));
+                        break;
+                    case IdUtils::NodeIdKind::Unknown:
+                        break;
+                }
             }
         }
         if (detailContext->GetDragAction().IsDraggingWaypoint()) {
-            const uint64_t draggedConnId = IdUtils::fromLinkId(detailContext->GetDragAction().m_DraggedWaypoint.Link);
-            if (const Connection* draggedConn = m_graph->getConnection(draggedConnId)) {
-                if (const Port* fp = m_graph->getPort(draggedConn->from_port)) {
-                    visibleNodeIds.insert(fp->node_id);
+            const ed::LinkId wpLink = detailContext->GetDragAction().m_DraggedWaypoint.Link;
+            if (IdUtils::classifyLinkId(wpLink) == IdUtils::LinkIdKind::RealLink) {
+                const uint64_t draggedConnId = IdUtils::fromLinkId(wpLink);
+                if (const Connection* draggedConn = m_graph->getConnection(draggedConnId)) {
+                    if (const Port* fp = m_graph->getPort(draggedConn->from_port)) {
+                        visibleNodeIds.insert(fp->node_id);
+                    }
+                    if (const Port* tp = m_graph->getPort(draggedConn->to_port)) {
+                        visibleNodeIds.insert(tp->node_id);
+                    }
                 }
-                if (const Port* tp = m_graph->getPort(draggedConn->to_port)) {
-                    visibleNodeIds.insert(tp->node_id);
+            } else if (IdUtils::classifyLinkId(wpLink) == IdUtils::LinkIdKind::VisualLink) {
+                if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(wpLink))) {
+                    registerVisualEndpointTarget(key->from, visibleNodeIds, visibleSubgraphIds, visiblePortalIds);
+                    registerVisualEndpointTarget(key->to, visibleNodeIds, visibleSubgraphIds, visiblePortalIds);
                 }
             }
         }
@@ -2158,32 +2971,56 @@ void FactoryNodeEditor::drawNodes() {
     bool dragIsInput = false;
     std::string dragResourceKey;
     if (activeCreateEdPin != ed::PinId::Invalid) {
-        const uint64_t rawPinId = IdUtils::fromPinId(activeCreateEdPin);
-        if (const Port* dp = m_graph->getPort(rawPinId)) {
-            dragPinId = dp->id;
-            dragNodeId = dp->node_id;
-            dragIsInput = m_graph->isInputPort(dp->id);
-            dragResourceKey = dp->resource_key;
-            visibleNodeIds.insert(dp->node_id);
+        switch (IdUtils::classifyPinId(activeCreateEdPin)) {
+            case IdUtils::PinIdKind::RealPin: {
+                const uint64_t rawPinId = IdUtils::fromPinId(activeCreateEdPin);
+                if (const Port* dp = m_graph->getPort(rawPinId)) {
+                    dragPinId = dp->id;
+                    dragNodeId = dp->node_id;
+                    dragIsInput = m_graph->isInputPort(dp->id);
+                    dragResourceKey = dp->resource_key;
+                    visibleNodeIds.insert(dp->node_id);
+                }
+                break;
+            }
+            case IdUtils::PinIdKind::ProxyPin: {
+                if (const ProxyPinHandleKey* pk = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(activeCreateEdPin))) {
+                    visibleSubgraphIds.insert(pk->subgraph_id);
+                }
+                break;
+            }
+            case IdUtils::PinIdKind::PortalPin: {
+                visiblePortalIds.insert(IdUtils::fromPortalPinId(activeCreateEdPin));
+                break;
+            }
+            case IdUtils::PinIdKind::Unknown:
+                break;
         }
     }
     const bool isDraggingWire = (dragPinId != static_cast<uint64_t>(-1));
 
     if (m_selectedPortId != static_cast<uint64_t>(-1)) {
         if (auto* port = m_graph->getPort(m_selectedPortId)) {
-            visibleNodeIds.insert(port->node_id);
+            if (const Node* owner = m_graph->getNode(port->node_id);
+                owner && owner->subgraph_id == m_activeSubgraphId) {
+                visibleNodeIds.insert(port->node_id);
+            }
         }
     }
     if (m_activeParamEdit.active && !m_activeParamEdit.isGlobal) {
-        if (m_graph->getNode(m_activeParamEdit.nodeId)) {
-            visibleNodeIds.insert(m_activeParamEdit.nodeId);
+        if (const Node* n = m_graph->getNode(m_activeParamEdit.nodeId)) {
+            if (n->subgraph_id == m_activeSubgraphId) {
+                visibleNodeIds.insert(m_activeParamEdit.nodeId);
+            }
         } else {
             m_activeParamEdit = ActiveParamEdit{};
         }
     }
     if (m_inlineMachineEditNodeId != static_cast<uint64_t>(-1)) {
-        if (m_graph->getNode(m_inlineMachineEditNodeId)) {
-            visibleNodeIds.insert(m_inlineMachineEditNodeId);
+        if (const Node* n = m_graph->getNode(m_inlineMachineEditNodeId)) {
+            if (n->subgraph_id == m_activeSubgraphId) {
+                visibleNodeIds.insert(m_inlineMachineEditNodeId);
+            }
         } else {
             m_inlineMachineEditNodeId = static_cast<uint64_t>(-1);
             m_inlineMachineEditEdited = false;
@@ -2192,20 +3029,32 @@ void FactoryNodeEditor::drawNodes() {
     }
 
     std::unordered_set<uint64_t> nodesToRegister = visibleNodeIds;
+    std::unordered_set<uint64_t> subgraphsToRegister = visibleSubgraphIds;
+    std::unordered_set<uint64_t> portalsToRegister = visiblePortalIds;
 
-    // Viewport-cull links using cached endpoint + waypoint AABBs and register both endpoints
-    // of every visible link so their pins exist for ed::Link() and showFlow() (REV-8).
+    // Viewport-cull direct and crossing/bundled links using cached endpoint + waypoint AABBs and
+    // register both endpoints of every visible link so their pins exist for ed::Link() and showFlow() (REV-8).
     ensureConnectionBoundsFresh();
     m_visibleConnectionIds.clear();
+    m_visibleVisualLinkIndices.clear();
     const Rect viewRect(canvasMin.x, canvasMin.y, canvasMax.x, canvasMax.y);
     const bool validViewRect = viewRect.min.isFinite() && viewRect.max.isFinite();
-    const uint64_t draggedWpConnId =
+    const ed::LinkId draggedWpLinkId =
         (detailContext && detailContext->GetDragAction().IsDraggingWaypoint())
-            ? IdUtils::fromLinkId(detailContext->GetDragAction().m_DraggedWaypoint.Link)
-            : static_cast<uint64_t>(-1);
-    const uint64_t pendingWpConnId =
+            ? detailContext->GetDragAction().m_DraggedWaypoint.Link
+            : ed::LinkId::Invalid;
+    const ed::LinkId pendingWpLinkId =
         m_pendingSelectWaypoint.has_value()
             ? m_pendingSelectWaypoint->first
+            : ed::LinkId::Invalid;
+
+    const uint64_t draggedWpConnId =
+        (IdUtils::classifyLinkId(draggedWpLinkId) == IdUtils::LinkIdKind::RealLink)
+            ? IdUtils::fromLinkId(draggedWpLinkId)
+            : static_cast<uint64_t>(-1);
+    const uint64_t pendingWpConnId =
+        (IdUtils::classifyLinkId(pendingWpLinkId) == IdUtils::LinkIdKind::RealLink)
+            ? IdUtils::fromLinkId(pendingWpLinkId)
             : static_cast<uint64_t>(-1);
 
     for (const auto& entry : m_cachedConnectionBounds) {
@@ -2219,7 +3068,28 @@ void FactoryNodeEditor::drawNodes() {
         }
     }
 
-    m_debugInfo.visibleNodes = static_cast<int>(nodesToRegister.size());
+    const CrossingWaypointKey* draggedWpVisualKey =
+        (IdUtils::classifyLinkId(draggedWpLinkId) == IdUtils::LinkIdKind::VisualLink)
+            ? m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(draggedWpLinkId))
+            : nullptr;
+    const CrossingWaypointKey* pendingWpVisualKey =
+        (IdUtils::classifyLinkId(pendingWpLinkId) == IdUtils::LinkIdKind::VisualLink)
+            ? m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(pendingWpLinkId))
+            : nullptr;
+
+    for (const auto& entry : m_cachedVisualLinkBounds) {
+        const bool forceVisible =
+            (draggedWpVisualKey && entry.key == *draggedWpVisualKey) ||
+            (pendingWpVisualKey && entry.key == *pendingWpVisualKey);
+        if (forceVisible || (validViewRect && wire_geom::rectsOverlap(entry.bounds, viewRect))) {
+            m_visibleVisualLinkIndices.push_back(entry.visualLinkIndex);
+            registerVisualEndpointTarget(entry.key.from, nodesToRegister, subgraphsToRegister, portalsToRegister);
+            registerVisualEndpointTarget(entry.key.to, nodesToRegister, subgraphsToRegister, portalsToRegister);
+        }
+    }
+
+    m_debugInfo.visibleNodes = static_cast<int>(
+        nodesToRegister.size() + subgraphsToRegister.size() + portalsToRegister.size());
 
     // Canvas-unit typography constants matching NodeLayoutMetrics::kLayoutEm = 16.0f (D-UI-14)
     constexpr float kCanvasUiFontSize = 13.5f;
@@ -2381,14 +3251,15 @@ void FactoryNodeEditor::drawNodes() {
             };
             nodeHasCompatiblePin = checkList(node->input_ports, true) || checkList(node->output_ports, false);
         }
+        const bool nodeEffectivelyMuted = m_graph->isNodeEffectivelyMuted(node->id);
         const float nodeDragAlpha = nodeHasCompatiblePin ? 1.0f : 0.55f;
-        const float nodeBaseAlpha = (node->muted ? 0.55f : 1.0f) * nodeDragAlpha;
+        const float nodeBaseAlpha = (nodeEffectivelyMuted ? 0.55f : 1.0f) * nodeDragAlpha;
 
         // Node background & border colors
         ImVec4 cardBg = layout.isTerminal
             ? (layout.isTerminalSource ? pal.terminalSourceBg : pal.terminalSinkBg)
             : pal.nodeBg;
-        if (node->muted) {
+        if (nodeEffectivelyMuted) {
             cardBg.w *= 0.48f;
         }
         cardBg.w *= nodeDragAlpha;
@@ -2398,8 +3269,8 @@ void FactoryNodeEditor::drawNodes() {
             cardBorder = evalStatusColor(evalStatus);
         } else if (layout.isTerminal) {
             cardBorder = layout.isTerminalSource ? pal.terminalSourceAccent : pal.terminalSinkAccent;
-            cardBorder.w *= (node->muted ? 0.50f : 0.72f);
-        } else if (node->muted) {
+            cardBorder.w *= (nodeEffectivelyMuted ? 0.50f : 0.72f);
+        } else if (nodeEffectivelyMuted) {
             cardBorder = pal.isDark ? ImVec4(0.45f, 0.45f, 0.48f, 0.70f)
                                     : ImVec4(0.55f, 0.55f, 0.58f, 0.70f);
         }
@@ -2436,7 +3307,7 @@ void FactoryNodeEditor::drawNodes() {
                       port.id, port.node_id, isInput, port.resource_key, port.active)
                 : PinDragHighlight::Neutral;
 
-            const float pinAlpha = (node->muted ? 0.55f : 1.0f) *
+            const float pinAlpha = (nodeEffectivelyMuted ? 0.55f : 1.0f) *
                                    (dragHL == PinDragHighlight::Incompatible ? 0.25f : 1.0f);
 
             const bool sideHasGlyph = isInput ? hasInputGlyph : hasOutputGlyph;
@@ -2668,7 +3539,7 @@ void FactoryNodeEditor::drawNodes() {
                 };
 
                 // Status badge (Muted / Unresolved / Blocked / Error / Warning)
-                if (node->muted) {
+                if (nodeEffectivelyMuted) {
                     drawHeaderPill("MUTED", ImVec4(pal.statusMuted.x, pal.statusMuted.y, pal.statusMuted.z, 0.25f),
                                    pal.textMuted, {});
                 } else if (evalStatus != gamedata::EvalStatus::OK) {
@@ -2749,9 +3620,9 @@ void FactoryNodeEditor::drawNodes() {
                                 ImVec2(hdrMin.x + 6.0f, hdrMidY - tSz.y * 0.5f),
                                 toU32Alpha(pal.textPrimary, nodeBaseAlpha), titleStr.c_str());
                 }
-            } else if (!layout.showHeader && dl && (node->muted || evalStatus != gamedata::EvalStatus::OK)) {
+            } else if (!layout.showHeader && dl && (nodeEffectivelyMuted || evalStatus != gamedata::EvalStatus::OK)) {
                 // Minimal density status dot in top-right corner
-                const ImVec4 dotCol = node->muted ? pal.statusMuted : evalStatusColor(evalStatus);
+                const ImVec4 dotCol = nodeEffectivelyMuted ? pal.statusMuted : evalStatusColor(evalStatus);
                 ui_icons::drawStatusDot(dl, ImVec2(nodeOrigin.x + layout.size.x - 7.0f, nodeOrigin.y + 7.0f),
                                         3.2f, toU32Alpha(dotCol, nodeBaseAlpha));
             }
@@ -3249,6 +4120,567 @@ void FactoryNodeEditor::drawNodes() {
         }
     }
 
+    // Current view scale for zoom-adaptive card LOD (Subgraphs spec §4.2: <0.15 silhouette, <0.45 hide pills)
+    const float canvasInvZoom = ed::GetCurrentZoom();
+    const float canvasViewScale = (std::isfinite(canvasInvZoom) && canvasInvZoom > 1e-6f)
+        ? (1.0f / canvasInvZoom)
+        : 1.0f;
+    const bool useSimplifiedCardLod = (canvasViewScale < 0.15f);
+
+    // ------------------------------------------------------------------------
+    // Subgraph Cards on Active Canvas (Subgraphs spec §4.2)
+    // ------------------------------------------------------------------------
+    for (uint64_t sgId : subgraphsToRegister) {
+        Subgraph* sg = m_graph->getSubgraph(sgId);
+        const SubgraphCardView* card = findCachedSubgraphCardView(sgId);
+        if (!sg || !card) continue;
+
+        const NodeLayout layout = computeSubgraphCardLayout(*card, density);
+        if (std::abs(sg->size.x - layout.size.x) > 0.5f ||
+            std::abs(sg->size.y - layout.size.y) > 0.5f) {
+            sg->size = layout.size;
+            m_quadtreeNeedsRebuild = true;
+        }
+
+        const ImVec4 accentCol = theme::resolveSubgraphAccentColor(pal, sg->accent_color);
+        const bool effectivelyMuted = card->is_effectively_muted || card->all_descendants_muted;
+        const float cardBaseAlpha = effectivelyMuted ? 0.55f : 1.0f;
+
+        ImVec4 cardBg = pal.subgraphBg;
+        if (effectivelyMuted) {
+            cardBg.w *= 0.55f;
+        }
+
+        ImVec4 cardBorder = pal.subgraphBorder;
+        if (card->health == SubgraphHealth::Error) {
+            cardBorder = pal.statusError;
+        } else if (card->health == SubgraphHealth::Bottleneck) {
+            cardBorder = pal.statusBottleneck;
+        } else if (card->health == SubgraphHealth::Warning) {
+            cardBorder = pal.statusWarning;
+        } else if (card->health == SubgraphHealth::Muted || effectivelyMuted) {
+            cardBorder = ImVec4(pal.statusMuted.x, pal.statusMuted.y, pal.statusMuted.z, 0.72f);
+        } else if (!sg->accent_color.empty()) {
+            cardBorder = ImVec4(
+                pal.subgraphBorder.x * 0.45f + accentCol.x * 0.55f,
+                pal.subgraphBorder.y * 0.45f + accentCol.y * 0.55f,
+                pal.subgraphBorder.z * 0.45f + accentCol.z * 0.55f,
+                1.0f);
+        }
+
+        const ImU32 cardFillOpaqueU32 = ImGui::ColorConvertFloat4ToU32(ImVec4(cardBg.x, cardBg.y, cardBg.z, 1.0f));
+        const ed::NodeId edSgNodeId = IdUtils::toSubgraphNodeId(sg->id);
+        const ImVec2 cardOrigin(sg->position.x, sg->position.y);
+
+        ed::PushStyleColor(ed::StyleColor_NodeBg, cardBg);
+        ed::PushStyleColor(ed::StyleColor_NodeBorder, cardBorder);
+        ed::BeginNode(edSgNodeId, cardOrigin, ImVec2(layout.size.x, layout.size.y));
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const bool hasInGlyph = subgraphSideHasConstraintGlyph(*card, true);
+        const bool hasOutGlyph = subgraphSideHasConstraintGlyph(*card, false);
+
+        auto drawResolvedSubgraphIcon = [&](const ImVec2& iMin, const ImVec2& iMax, float alphaScale) {
+            if (!dl) return;
+            const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(std::round(alphaScale * 255.0f)));
+            if (card->resolved_icon_kind == SubgraphIconKind::Resource && !card->resolved_icon_id.empty()) {
+                if (const Resource* res = gameDataRef.findResource(card->resolved_icon_id)) {
+                    dl->AddImage(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                 iMin, iMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
+                    return;
+                }
+            } else if (card->resolved_icon_kind == SubgraphIconKind::Machine && !card->resolved_icon_id.empty()) {
+                if (const Machine* mach = gameDataRef.findMachine(card->resolved_icon_id)) {
+                    dl->AddImage(IconCache::instance().getMachineIcon(m_iconPackageId, *mach),
+                                 iMin, iMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
+                    return;
+                }
+            }
+            const ImVec2 center((iMin.x + iMax.x) * 0.5f, (iMin.y + iMax.y) * 0.5f);
+            const float glyphSz = std::min(iMax.x - iMin.x, iMax.y - iMin.y);
+            ui_icons::drawSubgraphGlyph(dl, center, glyphSz * 0.90f, toU32Alpha(accentCol, alphaScale),
+                                        glyphSz >= 24.0f ? 1.8f : 1.4f);
+        };
+
+        // Stacked-card visual container cue (2.5px offset bottom-right L-edge outside card bounds)
+        if (dl && !useSimplifiedCardLod) {
+            constexpr float kStackOff = 3.0f;
+            const ImVec2 stackPts[3] = {
+                ImVec2(cardOrigin.x + 6.0f, cardOrigin.y + layout.size.y + kStackOff),
+                ImVec2(cardOrigin.x + layout.size.x + kStackOff, cardOrigin.y + layout.size.y + kStackOff),
+                ImVec2(cardOrigin.x + layout.size.x + kStackOff, cardOrigin.y + 6.0f)
+            };
+            dl->AddPolyline(stackPts, 3, toU32Alpha(pal.subgraphStackedBorder, cardBaseAlpha),
+                            ImDrawFlags_None, 2.0f);
+        }
+
+        auto drawProxyPinRow = [&](const ProxyPinView& pin, const Rect& rowRect, bool isInput, bool showLabel) {
+            const uint64_t internId = m_subgraphHandles.internProxyPin(
+                ProxyPinHandleKey{sg->id, pin.is_output, pin.resource_key});
+            const ed::PinId edPin = IdUtils::toProxyPinId(internId);
+            const bool sideHasGlyph = isInput ? hasInGlyph : hasOutGlyph;
+            const PinRowGeometry g = computePinRowGeometry(rowRect, isInput, layout.size.x, showLabel, sideHasGlyph);
+            const ImVec2 socketPos(cardOrigin.x + g.socketCenter.x, cardOrigin.y + g.socketCenter.y);
+            const ImVec2 hitMin(cardOrigin.x + g.hitRect.min.x, cardOrigin.y + g.hitRect.min.y);
+            const ImVec2 hitMax(cardOrigin.x + g.hitRect.max.x, cardOrigin.y + g.hitRect.max.y);
+
+            ed::BeginPin(edPin, isInput ? ed::PinKind::Input : ed::PinKind::Output);
+            ed::PinRect(hitMin, hitMax);
+            ed::PinPivotRect(socketPos, socketPos);
+
+            if (!useSimplifiedCardLod && dl) {
+                const Resource* resPtr = gameDataRef.findResource(pin.resource_key);
+                const PinVisualState vis = resolveProxyPinVisualState(pin);
+                const float pinAlpha = cardBaseAlpha;
+
+                ImVec4 socketCol = pal.pinWiredNeutral;
+                if (vis.accent != PinStatusAccent::None) {
+                    socketCol = accentColorFor(vis.accent);
+                } else if (resPtr && !resPtr->kind.empty()) {
+                    if (const auto* rkDef = gameDataRef.findResourceKind(resPtr->kind);
+                        rkDef && !rkDef->color.empty()) {
+                        ImVec4 kindCol;
+                        if (ui_icons::parseHexColor(rkDef->color, kindCol)) {
+                            socketCol = kindCol;
+                        }
+                    }
+                }
+
+                // 1. Outer edge socket
+                ui_icons::drawPinSocket(
+                    dl, socketPos, NodeLayoutMetrics::kPinSocketRadius, vis.socket_shape,
+                    toU32Alpha(socketCol, pinAlpha), cardFillOpaqueU32, 1.6f);
+
+                // 2. 2px outer status accent strip
+                if (vis.accent != PinStatusAccent::None) {
+                    dl->AddRectFilled(
+                        ImVec2(cardOrigin.x + g.accentRect.min.x, cardOrigin.y + g.accentRect.min.y),
+                        ImVec2(cardOrigin.x + g.accentRect.max.x, cardOrigin.y + g.accentRect.max.y),
+                        toU32Alpha(accentColorFor(vis.accent), pinAlpha), 1.0f);
+                }
+
+                // 3. 1.5px padded framed resource icon slot
+                const ImVec2 frameMin(cardOrigin.x + g.iconFrameRect.min.x, cardOrigin.y + g.iconFrameRect.min.y);
+                const ImVec2 frameMax(cardOrigin.x + g.iconFrameRect.max.x, cardOrigin.y + g.iconFrameRect.max.y);
+                const ImVec2 iconMin(cardOrigin.x + g.iconInnerRect.min.x, cardOrigin.y + g.iconInnerRect.min.y);
+                const ImVec2 iconMax(cardOrigin.x + g.iconInnerRect.max.x, cardOrigin.y + g.iconInnerRect.max.y);
+                const ImVec4 frameBgCol = pal.isDark ? ImVec4(0.11f, 0.11f, 0.13f, 0.80f)
+                                                     : ImVec4(0.95f, 0.96f, 0.98f, 0.90f);
+                const ImVec4 frameBorderCol = (vis.accent != PinStatusAccent::None)
+                    ? accentColorFor(vis.accent)
+                    : pal.pinIconFrameNeutral;
+                dl->AddRectFilled(frameMin, frameMax, toU32Alpha(frameBgCol, pinAlpha), 2.5f);
+                if (resPtr != nullptr) {
+                    const ImTextureID resTex = IconCache::instance().getResourceIcon(m_iconPackageId, *resPtr);
+                    const ImU32 imgTint = IM_COL32(255, 255, 255, static_cast<int>(std::round(pinAlpha * 255.0f)));
+                    dl->AddImage(resTex, iconMin, iconMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), imgTint);
+                } else {
+                    const ImVec2 qSz = calcTextSize(uiFont, kCanvasUiFontSize, "?");
+                    dl->AddText(uiFont, kCanvasUiFontSize,
+                                ImVec2(iconMin.x + (iconMax.x - iconMin.x - qSz.x) * 0.5f,
+                                       iconMin.y + (iconMax.y - iconMin.y - qSz.y) * 0.5f),
+                                toU32Alpha(pal.statusError, pinAlpha), "?");
+                }
+                dl->AddRect(frameMin, frameMax, toU32Alpha(frameBorderCol, pinAlpha), 2.5f, 0, 1.0f);
+
+                // 4. Vector constraint glyph
+                if (vis.constraint_glyph != ConstraintGlyphKind::None) {
+                    const ImVec2 glyphPos(cardOrigin.x + g.glyphCenter.x, cardOrigin.y + g.glyphCenter.y);
+                    ui_icons::drawConstraintGlyph(
+                        dl, glyphPos, NodeLayoutMetrics::kPinGlyphSize, vis.constraint_glyph,
+                        toU32Alpha(glyphColorFor(vis), pinAlpha),
+                        vis.is_bottlenecked, toU32Alpha(pal.statusBottleneck, pinAlpha));
+                }
+
+                // 5. Detailed mode resource name
+                if (showLabel && g.labelRect.width() > 6.0f) {
+                    const std::string resName = resPtr ? resPtr->name : pin.resource_key;
+                    const std::string labelText = truncateForFont(uiFont, kCanvasUiFontSize, resName, g.labelRect.width());
+                    const ImVec2 textSz = calcTextSize(uiFont, kCanvasUiFontSize, labelText);
+                    const float tx = isInput
+                        ? (cardOrigin.x + g.labelRect.min.x)
+                        : (cardOrigin.x + g.labelRect.max.x - textSz.x);
+                    const float ty = cardOrigin.y + g.labelRect.min.y +
+                                     (g.labelRect.height() - textSz.y) * 0.5f;
+                    dl->AddText(uiFont, kCanvasUiFontSize, ImVec2(tx, ty),
+                                toU32Alpha(pal.textPrimary, pinAlpha), labelText.c_str());
+                }
+
+                // Queue floating outside proxy pin rate pill (Subgraphs spec §4.2)
+                if (vis.show_outside_label) {
+                    OutsidePinPill pill;
+                    pill.socketPos = socketPos;
+                    pill.isInput = isInput;
+                    pill.alpha = pinAlpha;
+                    const bool mixed = pin.has_crossing_wires && pin.has_unwired_ports;
+                    if (vis.is_bottlenecked) {
+                        const double totalRate = pin.wired_rate + pin.unwired_rate;
+                        pill.text = formatResourceValueWithUnit(*m_graph, pin.resource_key, totalRate);
+                        pill.accentColor = pal.statusBottleneck;
+                        pill.showSaturationBar = (vis.saturation >= 0.0);
+                        pill.saturation = static_cast<float>(std::clamp(vis.saturation, 0.0, 1.0));
+                    } else if (vis.has_excess) {
+                        pill.text = "+" + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.excess_rate);
+                        pill.accentColor = pal.pinExcess;
+                    } else if (mixed) {
+                        pill.text = "+" + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.unwired_rate);
+                        pill.accentColor = isInput ? pal.pinUnconnectedInput : pal.pinUnconnectedOutput;
+                    } else {
+                        pill.text = formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.unwired_rate);
+                        pill.accentColor = isInput ? pal.pinUnconnectedInput : pal.pinUnconnectedOutput;
+                    }
+                    outsidePills.push_back(std::move(pill));
+                }
+            }
+
+            ed::EndPin();
+
+            if (!useSimplifiedCardLod && canvasHoverAllowed) {
+                const bool pinHovered = (ed::GetHoveredPin() == edPin) ||
+                                        (!isDraggingNode && ImGui::IsMouseHoveringRect(hitMin, hitMax));
+                if (pinHovered) {
+                    deferredTooltip = buildProxyPinTooltipText(*sg, pin);
+                }
+            }
+        };
+
+        // Register proxy pins in both normal and simplified zoom LOD so links stay anchored
+        const size_t inCount = std::min(card->input_pins.size(), layout.inputPinRects.size());
+        for (size_t i = 0; i < inCount; ++i) {
+            drawProxyPinRow(card->input_pins[i], layout.inputPinRects[i], /*isInput=*/true, layout.showResourceNames);
+        }
+        const size_t outCount = std::min(card->output_pins.size(), layout.outputPinRects.size());
+        for (size_t i = 0; i < outCount; ++i) {
+            drawProxyPinRow(card->output_pins[i], layout.outputPinRects[i], /*isInput=*/false, layout.showResourceNames);
+        }
+
+        if (useSimplifiedCardLod && dl) {
+            // Simplified silhouette LOD (< 0.15 zoom, §4.2): accent fill + icon + name/count + border
+            const ImVec2 cMin = cardOrigin;
+            const ImVec2 cMax(cardOrigin.x + layout.size.x, cardOrigin.y + layout.size.y);
+            dl->AddRectFilled(cMin, cMax, toU32Alpha(accentCol, 0.24f * cardBaseAlpha), 5.0f);
+            dl->AddRect(cMin, cMax, toU32Alpha(accentCol, 0.90f * cardBaseAlpha), 5.0f, 0, 2.0f);
+            const float iconSz = std::clamp(std::min(layout.size.x, layout.size.y) * 0.42f, 20.0f, 44.0f);
+            const ImVec2 iMin(cMin.x + (layout.size.x - iconSz) * 0.5f, cMin.y + 8.0f);
+            const ImVec2 iMax(iMin.x + iconSz, iMin.y + iconSz);
+            drawResolvedSubgraphIcon(iMin, iMax, cardBaseAlpha);
+            const std::string silLabel = truncateForFont(uiFont, kCanvasUiFontSize, sg->name, layout.size.x - 10.0f);
+            const ImVec2 lSz = calcTextSize(uiFont, kCanvasUiFontSize, silLabel);
+            dl->AddText(uiFont, kCanvasUiFontSize,
+                        ImVec2(cMin.x + (layout.size.x - lSz.x) * 0.5f, std::min(cMax.y - lSz.y - 4.0f, iMax.y + 4.0f)),
+                        toU32Alpha(pal.textPrimary, cardBaseAlpha), silLabel.c_str());
+        } else if (dl) {
+            // 1. Subgraph Header (always shown across Minimal / Default / Detailed, §4.2)
+            if (layout.showHeader) {
+                const ImVec2 hdrMin(cardOrigin.x + layout.headerRect.min.x, cardOrigin.y + layout.headerRect.min.y);
+                const ImVec2 hdrMax(cardOrigin.x + layout.headerRect.max.x, cardOrigin.y + layout.headerRect.max.y);
+                const float hdrMidY = (hdrMin.y + hdrMax.y) * 0.5f;
+
+                dl->AddRectFilled(hdrMin, hdrMax, toU32Alpha(pal.subgraphHeaderBg, cardBaseAlpha),
+                                  5.0f, ImDrawFlags_RoundCornersTop);
+                dl->AddRectFilled(hdrMin, hdrMax,
+                                  toU32Alpha(accentCol, (pal.isDark ? 0.14f : 0.10f) * cardBaseAlpha),
+                                  5.0f, ImDrawFlags_RoundCornersTop);
+                // Crisp 3px left accent stripe
+                dl->AddRectFilled(hdrMin, ImVec2(hdrMin.x + 3.0f, hdrMax.y),
+                                  toU32Alpha(accentCol, cardBaseAlpha), 5.0f, ImDrawFlags_RoundCornersTopLeft);
+                dl->AddLine(ImVec2(hdrMin.x, hdrMax.y), ImVec2(hdrMax.x, hdrMax.y),
+                            toU32Alpha(pal.border, cardBaseAlpha), 1.0f);
+
+                // Left header icon (15px inside 22px header)
+                constexpr float kHdrIconSz = 15.0f;
+                const float iconLeft = hdrMin.x + 6.0f;
+                drawResolvedSubgraphIcon(
+                    ImVec2(iconLeft, hdrMidY - kHdrIconSz * 0.5f),
+                    ImVec2(iconLeft + kHdrIconSz, hdrMidY + kHdrIconSz * 0.5f),
+                    cardBaseAlpha);
+
+                // Right-to-left: container layers badge + optional MUTED pill or health dot
+                float rightCursor = hdrMax.x - 5.0f;
+                constexpr float kBadgeSz = 12.0f;
+                ui_icons::drawSubgraphGlyph(
+                    dl, ImVec2(rightCursor - kBadgeSz * 0.5f, hdrMidY), kBadgeSz,
+                    toU32Alpha(accentCol, 0.85f * cardBaseAlpha), 1.25f);
+                rightCursor -= (kBadgeSz + 4.0f);
+
+                if (card->is_effectively_muted) {
+                    const std::string mLbl = "MUTED";
+                    const ImVec2 tSz = calcTextSize(uiFont, kCanvasMicroFontSize, mLbl);
+                    const float pillW = tSz.x + 8.0f;
+                    const float pillH = std::min(16.0f, tSz.y + 3.0f);
+                    if (rightCursor - pillW >= iconLeft + kHdrIconSz + 28.0f) {
+                        const ImVec2 pMin(rightCursor - pillW, hdrMidY - pillH * 0.5f);
+                        const ImVec2 pMax(rightCursor, hdrMidY + pillH * 0.5f);
+                        dl->AddRectFilled(pMin, pMax,
+                                          toU32Alpha(ImVec4(pal.statusMuted.x, pal.statusMuted.y, pal.statusMuted.z, 0.25f),
+                                                     cardBaseAlpha), 3.0f);
+                        dl->AddText(uiFont, kCanvasMicroFontSize,
+                                    ImVec2(pMin.x + 4.0f, hdrMidY - tSz.y * 0.5f),
+                                    toU32Alpha(pal.textMuted, cardBaseAlpha), mLbl.c_str());
+                        rightCursor = pMin.x - 4.0f;
+                    }
+                } else if (card->health == SubgraphHealth::Error ||
+                           card->health == SubgraphHealth::Bottleneck ||
+                           card->health == SubgraphHealth::Warning) {
+                    const ImVec4 dotCol = subgraphHealthColor(pal, card->health);
+                    ui_icons::drawStatusDot(dl, ImVec2(rightCursor - 3.5f, hdrMidY), 3.4f,
+                                            toU32Alpha(dotCol, cardBaseAlpha));
+                    rightCursor -= 10.0f;
+                }
+
+                // Truncated subgraph name
+                const float titleLeft = iconLeft + kHdrIconSz + 4.0f;
+                const float titleAvailW = std::max(0.0f, rightCursor - titleLeft);
+                if (titleAvailW > 8.0f) {
+                    const std::string displayName = sg->name.empty()
+                        ? ("Subgraph " + std::to_string(sg->id))
+                        : sg->name;
+                    const std::string truncName = truncateForFont(uiFont, kCanvasUiFontSize, displayName, titleAvailW);
+                    const ImVec2 tSz = calcTextSize(uiFont, kCanvasUiFontSize, truncName);
+                    dl->AddText(uiFont, kCanvasUiFontSize,
+                                ImVec2(titleLeft, hdrMidY - tSz.y * 0.5f),
+                                toU32Alpha(pal.textPrimary, cardBaseAlpha), truncName.c_str());
+                }
+            }
+
+            // 2. Middle Column: Icon + Count/Badge + Subtitle + Compact Default Metrics
+            const ImVec2 iconMin(cardOrigin.x + layout.machineIconRect.min.x,
+                                 cardOrigin.y + layout.machineIconRect.min.y);
+            const ImVec2 iconMax(cardOrigin.x + layout.machineIconRect.max.x,
+                                 cardOrigin.y + layout.machineIconRect.max.y);
+            if (card->resolved_icon_kind == SubgraphIconKind::Auto) {
+                dl->AddRectFilled(iconMin, iconMax,
+                                  toU32Alpha(accentCol, (pal.isDark ? 0.14f : 0.10f) * cardBaseAlpha), 5.0f);
+                dl->AddRect(iconMin, iconMax, toU32Alpha(accentCol, 0.45f * cardBaseAlpha), 5.0f, 0, 1.0f);
+            }
+            drawResolvedSubgraphIcon(iconMin, iconMax, cardBaseAlpha);
+
+            const size_t totalNodesCount = card->total_recipe_nodes + card->total_virtual_terminals;
+            const bool isEmptySubgraph = (totalNodesCount == 0 && card->total_nested_subgraphs == 0);
+
+            // Count / Minimal badge line
+            {
+                const ImVec2 mcMin(cardOrigin.x + layout.machineCountRect.min.x,
+                                   cardOrigin.y + layout.machineCountRect.min.y);
+                const float mcW = layout.machineCountRect.width();
+                const float mcMidY = cardOrigin.y + (layout.machineCountRect.min.y + layout.machineCountRect.max.y) * 0.5f;
+                std::string countText;
+                ImVec4 countCol = pal.textPrimary;
+                ImFont* countFont = mathFont;
+                float countFontSize = kCanvasMathFontSize;
+
+                if (isEmptySubgraph) {
+                    countText = "(Empty)";
+                    countCol = pal.textMuted;
+                    countFont = uiFont;
+                    countFontSize = kCanvasMicroFontSize;
+                } else if (density == NodeDensity::Minimal) {
+                    countText = std::to_string(totalNodesCount) + "n · " +
+                                numfmt::formatNumber(card->total_machines, m_graph->getDisplayPrecision()) + "m";
+                    countFontSize = kCanvasMicroFontSize + 0.5f;
+                } else {
+                    countText = numfmt::formatNumber(card->total_machines, m_graph->getDisplayPrecision());
+                }
+
+                const std::string truncCount = truncateForFont(countFont, countFontSize, countText, mcW - 2.0f);
+                const ImVec2 cSz = calcTextSize(countFont, countFontSize, truncCount);
+                dl->AddText(countFont, countFontSize,
+                            ImVec2(mcMin.x + std::max(0.0f, (mcW - cSz.x) * 0.5f), mcMidY - cSz.y * 0.5f),
+                            toU32Alpha(countCol, cardBaseAlpha), truncCount.c_str());
+            }
+
+            // Subtitle line (Default & Detailed): "12 nodes" or "12 nodes · 2 sub"
+            if (layout.showMachineSubtitle && layout.machineSubtitleRect.height() > 0.0f) {
+                const ImVec2 subMin(cardOrigin.x + layout.machineSubtitleRect.min.x,
+                                    cardOrigin.y + layout.machineSubtitleRect.min.y);
+                const float subW = layout.machineSubtitleRect.width();
+                const float subMidY = cardOrigin.y + (layout.machineSubtitleRect.min.y + layout.machineSubtitleRect.max.y) * 0.5f;
+                std::string subStr = std::to_string(totalNodesCount) +
+                                     (totalNodesCount == 1 ? " node" : " nodes");
+                if (card->total_nested_subgraphs > 0) {
+                    subStr += " · " + std::to_string(card->total_nested_subgraphs) + " sub";
+                }
+                const std::string truncSub = truncateForFont(uiFont, kCanvasMicroFontSize, subStr, subW - 2.0f);
+                const ImVec2 sSz = calcTextSize(uiFont, kCanvasMicroFontSize, truncSub);
+                dl->AddText(uiFont, kCanvasMicroFontSize,
+                            ImVec2(subMin.x + std::max(0.0f, (subW - sSz.x) * 0.5f), subMidY - sSz.y * 0.5f),
+                            toU32Alpha(pal.textMuted, cardBaseAlpha), truncSub.c_str());
+            }
+
+            // Compact Default-density primary metrics in middle column (up to 2)
+            const size_t midMetricCount = std::min(layout.middleMetricRects.size(), card->summary_metrics.size());
+            for (size_t i = 0; i < midMetricCount; ++i) {
+                const auto& mt = card->summary_metrics[i];
+                if (!mt.has_value) continue;
+                const auto* mdef = gameDataRef.findMetric(mt.metric_id);
+                if (!mdef) continue;
+                const Rect& mRect = layout.middleMetricRects[i];
+                const std::string valStr = formatMetricValueString(*mdef, mt.value, *m_graph);
+                const std::string truncVal = truncateForFont(mathFont, kCanvasMicroFontSize, valStr, mRect.width() - 2.0f);
+                const ImVec2 vSz = calcTextSize(mathFont, kCanvasMicroFontSize, truncVal);
+                const float mMidY = cardOrigin.y + (mRect.min.y + mRect.max.y) * 0.5f;
+                dl->AddText(mathFont, kCanvasMicroFontSize,
+                            ImVec2(cardOrigin.x + mRect.min.x + std::max(0.0f, (mRect.width() - vSz.x) * 0.5f),
+                                   mMidY - vSz.y * 0.5f),
+                            toU32Alpha(pal.textMuted, cardBaseAlpha), truncVal.c_str());
+            }
+
+            // 3. Detailed Footer Band: all totals-display metrics
+            if (layout.showBodyExtras && layout.footerRect.height() > 0.0f && !layout.bodyRowRects.empty()) {
+                const ImVec2 fMin(cardOrigin.x + layout.footerRect.min.x, cardOrigin.y + layout.footerRect.min.y);
+                const ImVec2 fMax(cardOrigin.x + layout.footerRect.max.x, cardOrigin.y + layout.footerRect.max.y);
+                dl->AddRectFilled(fMin, fMax, toU32Alpha(pal.subgraphHeaderBg, 0.50f * cardBaseAlpha),
+                                  5.0f, ImDrawFlags_RoundCornersBottom);
+                dl->AddLine(ImVec2(fMin.x, fMin.y), ImVec2(fMax.x, fMin.y),
+                            toU32Alpha(pal.border, cardBaseAlpha), 1.0f);
+
+                const size_t footerCount = std::min(layout.bodyRowRects.size(), card->summary_metrics.size());
+                for (size_t i = 0; i < footerCount; ++i) {
+                    const auto& mt = card->summary_metrics[i];
+                    if (!mt.has_value) continue;
+                    const auto* mdef = gameDataRef.findMetric(mt.metric_id);
+                    if (!mdef) continue;
+                    const Rect& rRect = layout.bodyRowRects[i];
+                    const ImVec2 rMin(cardOrigin.x + rRect.min.x, cardOrigin.y + rRect.min.y);
+                    const ImVec2 rMax(cardOrigin.x + rRect.max.x, cardOrigin.y + rRect.max.y);
+                    const float rMidY = (rMin.y + rMax.y) * 0.5f;
+                    const std::string mLabel = !mdef->label.empty() ? mdef->label : mdef->id;
+                    const std::string valStr = formatMetricValueString(*mdef, mt.value, *m_graph);
+                    const ImVec2 valSz = calcTextSize(mathFont, kCanvasMicroFontSize + 1.0f, valStr);
+                    const float lblBudget = std::max(0.0f, rRect.width() - valSz.x - 4.0f);
+                    const std::string truncLbl = truncateForFont(uiFont, kCanvasMicroFontSize + 1.0f, mLabel, lblBudget);
+                    const ImVec2 lblSz = calcTextSize(uiFont, kCanvasMicroFontSize + 1.0f, truncLbl);
+                    dl->AddText(uiFont, kCanvasMicroFontSize + 1.0f,
+                                ImVec2(rMin.x, rMidY - lblSz.y * 0.5f),
+                                toU32Alpha(pal.textMuted, cardBaseAlpha), truncLbl.c_str());
+                    dl->AddText(mathFont, kCanvasMicroFontSize + 1.0f,
+                                ImVec2(rMax.x - valSz.x, rMidY - valSz.y * 0.5f),
+                                toU32Alpha(pal.textPrimary, cardBaseAlpha), valStr.c_str());
+                }
+            }
+        }
+
+        ImGui::SetCursorScreenPos(cardOrigin);
+        ImGui::Dummy(ImVec2(layout.size.x, layout.size.y));
+        ed::EndNode();
+        ed::PopStyleColor(2);
+
+        if (canvasHoverAllowed && deferredTooltip.empty() &&
+            ed::GetHoveredNode() == edSgNodeId && !m_activeParamEdit.active && !ImGui::IsAnyItemActive()) {
+            deferredTooltip = buildSubgraphCardTooltipText(*sg, *card);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Boundary Portal Cards on Active Canvas (Subgraphs spec §4.3)
+    // ------------------------------------------------------------------------
+    for (uint64_t peerPortId : portalsToRegister) {
+        const BoundaryPortalView* portal = findCachedPortalView(peerPortId);
+        if (!portal) continue;
+
+        const NodeLayout layout = computePortalCardLayout(*portal, density);
+        const float portalAlpha = (portal->peer_muted || portal->aggregate_state == WireState::INACTIVE)
+            ? 0.55f
+            : 1.0f;
+        const ImVec4 accentCol = (portal->aggregate_state == WireState::INVALID)
+            ? pal.statusError
+            : (portal->is_incoming ? pal.portalIncomingAccent : pal.portalOutgoingAccent);
+        ImVec4 cardBg = pal.portalBg;
+        cardBg.w *= portalAlpha;
+        const ImU32 cardFillOpaqueU32 = ImGui::ColorConvertFloat4ToU32(ImVec4(cardBg.x, cardBg.y, cardBg.z, 1.0f));
+
+        const ed::NodeId edPortalNodeId = IdUtils::toPortalNodeId(portal->peer_port_id);
+        const ImVec2 cardOrigin(portal->position.x, portal->position.y);
+
+        // Transparent NodeBorder so our custom dashed border renders cleanly (hover/select borders still show!)
+        ed::PushStyleColor(ed::StyleColor_NodeBg, cardBg);
+        ed::PushStyleColor(ed::StyleColor_NodeBorder, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ed::BeginNode(edPortalNodeId, cardOrigin, ImVec2(layout.size.x, layout.size.y));
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (dl) {
+            ui_icons::drawDashedRoundedRect(
+                dl, cardOrigin, ImVec2(cardOrigin.x + layout.size.x, cardOrigin.y + layout.size.y),
+                toU32Alpha(accentCol, 0.80f * portalAlpha), 5.0f, 1.35f, 5.0f, 3.5f);
+
+            const ImVec2 dirCenter(
+                cardOrigin.x + (layout.terminalDirGlyphRect.min.x + layout.terminalDirGlyphRect.max.x) * 0.5f,
+                cardOrigin.y + (layout.terminalDirGlyphRect.min.y + layout.terminalDirGlyphRect.max.y) * 0.5f);
+            ui_icons::drawPortalDirectionGlyph(
+                dl, dirCenter, layout.terminalDirGlyphRect.height() * 0.92f,
+                portal->is_incoming, toU32Alpha(accentCol, portalAlpha), 1.55f);
+
+            if (layout.showResourceNames && layout.terminalLabelRect.width() > 6.0f) {
+                const std::string truncLabel = truncateForFont(
+                    uiFont, kCanvasUiFontSize, portal->peer_label, layout.terminalLabelRect.width());
+                const ImVec2 tSz = calcTextSize(uiFont, kCanvasUiFontSize, truncLabel);
+                const float tx = portal->is_incoming
+                    ? (cardOrigin.x + layout.terminalLabelRect.min.x)
+                    : (cardOrigin.x + layout.terminalLabelRect.max.x - tSz.x);
+                const float ty = cardOrigin.y + layout.terminalLabelRect.min.y +
+                                 (layout.terminalLabelRect.height() - tSz.y) * 0.5f;
+                dl->AddText(uiFont, kCanvasUiFontSize, ImVec2(tx, ty),
+                            toU32Alpha(pal.textPrimary, portalAlpha), truncLabel.c_str());
+            }
+        }
+
+        // Single Boundary Portal Pin (output right for incoming left portal; input left for outgoing right portal)
+        const bool portalPinIsInput = !portal->is_incoming;
+        const Rect* pinRectPtr = portalPinIsInput
+            ? (!layout.inputPinRects.empty() ? &layout.inputPinRects.front() : nullptr)
+            : (!layout.outputPinRects.empty() ? &layout.outputPinRects.front() : nullptr);
+        if (pinRectPtr) {
+            const ed::PinId edPortalPin = IdUtils::toPortalPinId(portal->peer_port_id);
+            const PinRowGeometry g = computePinRowGeometry(
+                *pinRectPtr, portalPinIsInput, layout.size.x, /*showLabel=*/false, /*hasGlyphSpace=*/false);
+            const ImVec2 socketPos(cardOrigin.x + g.socketCenter.x, cardOrigin.y + g.socketCenter.y);
+            const ImVec2 hitMin(cardOrigin.x + g.hitRect.min.x, cardOrigin.y + g.hitRect.min.y);
+            const ImVec2 hitMax(cardOrigin.x + g.hitRect.max.x, cardOrigin.y + g.hitRect.max.y);
+
+            ed::BeginPin(edPortalPin, portalPinIsInput ? ed::PinKind::Input : ed::PinKind::Output);
+            ed::PinRect(hitMin, hitMax);
+            ed::PinPivotRect(socketPos, socketPos);
+
+            if (dl) {
+                ui_icons::drawPinSocket(
+                    dl, socketPos, NodeLayoutMetrics::kPinSocketRadius, PinSocketShape::FilledCircle,
+                    toU32Alpha(accentCol, portalAlpha), cardFillOpaqueU32, 1.6f);
+
+                const ImVec2 frameMin(cardOrigin.x + g.iconFrameRect.min.x, cardOrigin.y + g.iconFrameRect.min.y);
+                const ImVec2 frameMax(cardOrigin.x + g.iconFrameRect.max.x, cardOrigin.y + g.iconFrameRect.max.y);
+                const ImVec2 iconMin(cardOrigin.x + g.iconInnerRect.min.x, cardOrigin.y + g.iconInnerRect.min.y);
+                const ImVec2 iconMax(cardOrigin.x + g.iconInnerRect.max.x, cardOrigin.y + g.iconInnerRect.max.y);
+                const ImVec4 frameBgCol = pal.isDark ? ImVec4(0.11f, 0.11f, 0.13f, 0.80f)
+                                                     : ImVec4(0.95f, 0.96f, 0.98f, 0.90f);
+                dl->AddRectFilled(frameMin, frameMax, toU32Alpha(frameBgCol, portalAlpha), 2.5f);
+                if (const Resource* resPtr = gameDataRef.findResource(portal->resource_key)) {
+                    const ImTextureID resTex = IconCache::instance().getResourceIcon(m_iconPackageId, *resPtr);
+                    const ImU32 imgTint = IM_COL32(255, 255, 255, static_cast<int>(std::round(portalAlpha * 255.0f)));
+                    dl->AddImage(resTex, iconMin, iconMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), imgTint);
+                } else {
+                    const ImVec2 qSz = calcTextSize(uiFont, kCanvasUiFontSize, "?");
+                    dl->AddText(uiFont, kCanvasUiFontSize,
+                                ImVec2(iconMin.x + (iconMax.x - iconMin.x - qSz.x) * 0.5f,
+                                       iconMin.y + (iconMax.y - iconMin.y - qSz.y) * 0.5f),
+                                toU32Alpha(pal.statusError, portalAlpha), "?");
+                }
+                dl->AddRect(frameMin, frameMax, toU32Alpha(accentCol, 0.70f * portalAlpha), 2.5f, 0, 1.0f);
+            }
+
+            ed::EndPin();
+        }
+
+        ImGui::SetCursorScreenPos(cardOrigin);
+        ImGui::Dummy(ImVec2(layout.size.x, layout.size.y));
+        ed::EndNode();
+        ed::PopStyleColor(2);
+
+        if (canvasHoverAllowed && deferredTooltip.empty() &&
+            ed::GetHoveredNode() == edPortalNodeId && !m_activeParamEdit.active && !ImGui::IsAnyItemActive()) {
+            deferredTooltip = buildPortalTooltipText(*portal);
+        }
+    }
+
     // Keep suppressing node context menu on the release frame if a right-click started on machine count
     if (m_rightClickStartedOnMachineCount) {
         m_suppressNodeContextMenuThisFrame = true;
@@ -3409,21 +4841,28 @@ void FactoryNodeEditor::drawNodes() {
 }
 
 void FactoryNodeEditor::ensureConnectionStaggerFresh() const {
+    ensureCanvasViewFresh();
     const uint64_t topoGen = m_graph ? m_graph->getTopologyGen() : 0;
-    if (!m_staggerDirty && m_staggerCacheTopologyGen == topoGen) {
+    if (!m_staggerDirty &&
+        m_staggerCacheTopologyGen == topoGen &&
+        m_staggerCacheActiveSubgraphId == m_activeSubgraphId) {
         return;
     }
 
     m_cachedConnectionStagger.clear();
+    m_cachedVisualLinkStagger.clear();
     if (!m_graph) {
         m_staggerCacheTopologyGen = topoGen;
+        m_staggerCacheActiveSubgraphId = m_activeSubgraphId;
         m_staggerDirty = false;
         return;
     }
 
-    const auto& conns = m_graph->getConnections();
-    if (conns.empty()) {
+    const auto& directConnIds = m_cachedCanvasView.direct_connection_ids;
+    const auto& visualLinks = m_cachedCanvasView.visual_links;
+    if (directConnIds.empty() && visualLinks.empty()) {
         m_staggerCacheTopologyGen = topoGen;
+        m_staggerCacheActiveSubgraphId = m_activeSubgraphId;
         m_staggerDirty = false;
         return;
     }
@@ -3437,57 +4876,130 @@ void FactoryNodeEditor::ensureConnectionStaggerFresh() const {
         return 0;
     };
 
+    auto proxyOrderInCard = [&](const SubgraphCardView* card, const std::string& resKey, bool isOutput) -> size_t {
+        if (!card) return 0;
+        const auto& list = isOutput ? card->output_pins : card->input_pins;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i].resource_key == resKey) return i;
+        }
+        return 0;
+    };
+
     std::vector<LinkTopologyEntry> entries;
-    entries.reserve(conns.size());
-    for (const auto& c : conns) {
-        const Port* fp = m_graph->getPort(c.from_port);
-        const Port* tp = m_graph->getPort(c.to_port);
+    std::vector<uint64_t> directOrderIds;
+    std::vector<size_t> visualOrderIndices;
+    entries.reserve(directConnIds.size() + visualLinks.size());
+    directOrderIds.reserve(directConnIds.size());
+    visualOrderIndices.reserve(visualLinks.size());
+
+    for (uint64_t connId : directConnIds) {
+        const Connection* c = m_graph->getConnection(connId);
+        if (!c) continue;
+        const Port* fp = m_graph->getPort(c->from_port);
+        const Port* tp = m_graph->getPort(c->to_port);
         const Node* fn = fp ? m_graph->getNode(fp->node_id) : nullptr;
         const Node* tn = tp ? m_graph->getNode(tp->node_id) : nullptr;
         LinkTopologyEntry e;
-        e.connectionId = c.id;
-        e.fromPortId = c.from_port;
-        e.toPortId = c.to_port;
-        e.fromNodeId = fn ? fn->id : 0;
-        e.toNodeId = tn ? tn->id : 0;
+        e.connectionId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toLinkId(c->id).AsPointer()));
+        e.fromPortId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toPinId(c->from_port).AsPointer()));
+        e.toPortId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toPinId(c->to_port).AsPointer()));
+        e.fromNodeId = fn ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toNodeId(fn->id).AsPointer())) : 0;
+        e.toNodeId = tn ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toNodeId(tn->id).AsPointer())) : 0;
         e.fromNodeY = fn ? fn->position.y : 0.0f;
         e.toNodeY = tn ? tn->position.y : 0.0f;
-        e.fromPortOrder = portOrderInNode(fn, c.from_port, false);
-        e.toPortOrder = portOrderInNode(tn, c.to_port, true);
+        e.fromPortOrder = portOrderInNode(fn, c->from_port, false);
+        e.toPortOrder = portOrderInNode(tn, c->to_port, true);
         entries.push_back(e);
+        directOrderIds.push_back(c->id);
+    }
+
+    auto fillVisualEndpoint = [&](const VisualEndpointKey& ep,
+                                  uint64_t& outPortId,
+                                  uint64_t& outNodeId,
+                                  float& outNodeY,
+                                  size_t& outPortOrder) {
+        const ed::PinId edPin = resolveVisualEndpointPinId(ep);
+        outPortId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(edPin.AsPointer()));
+        switch (ep.kind) {
+            case VisualEndpointKind::RealPort: {
+                const Port* p = m_graph->getPort(ep.id);
+                const Node* n = p ? m_graph->getNode(p->node_id) : nullptr;
+                outNodeId = n ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toNodeId(n->id).AsPointer())) : 0;
+                outNodeY = n ? n->position.y : 0.0f;
+                outPortOrder = portOrderInNode(n, ep.id, !ep.is_output);
+                break;
+            }
+            case VisualEndpointKind::SubgraphProxyPin: {
+                const Subgraph* sg = m_graph->getSubgraph(ep.id);
+                const SubgraphCardView* card = findCachedSubgraphCardView(ep.id);
+                outNodeId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toSubgraphNodeId(ep.id).AsPointer()));
+                outNodeY = sg ? sg->position.y : 0.0f;
+                outPortOrder = proxyOrderInCard(card, ep.resource_key, ep.is_output);
+                break;
+            }
+            case VisualEndpointKind::BoundaryPortal: {
+                const BoundaryPortalView* portal = findCachedPortalView(ep.id);
+                outNodeId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toPortalNodeId(ep.id).AsPointer()));
+                outNodeY = portal ? portal->position.y : 0.0f;
+                outPortOrder = 0;
+                break;
+            }
+        }
+    };
+
+    for (size_t i = 0; i < visualLinks.size(); ++i) {
+        const auto& vl = visualLinks[i];
+        const uint64_t internId = m_subgraphHandles.internVisualLink(vl.key);
+        LinkTopologyEntry e;
+        e.connectionId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(IdUtils::toVisualLinkId(internId).AsPointer()));
+        fillVisualEndpoint(vl.key.from, e.fromPortId, e.fromNodeId, e.fromNodeY, e.fromPortOrder);
+        fillVisualEndpoint(vl.key.to, e.toPortId, e.toNodeId, e.toNodeY, e.toPortOrder);
+        entries.push_back(e);
+        visualOrderIndices.push_back(i);
     }
 
     const std::vector<size_t> indices = wire_geom::computeLinkStaggerIndices(entries);
-    m_cachedConnectionStagger.reserve(conns.size());
-    for (size_t i = 0; i < conns.size(); ++i) {
-        m_cachedConnectionStagger[conns[i].id] = indices[i];
+    m_cachedConnectionStagger.reserve(directOrderIds.size());
+    for (size_t i = 0; i < directOrderIds.size(); ++i) {
+        m_cachedConnectionStagger[directOrderIds[i]] = indices[i];
+    }
+    m_cachedVisualLinkStagger.reserve(visualOrderIndices.size());
+    for (size_t j = 0; j < visualOrderIndices.size(); ++j) {
+        m_cachedVisualLinkStagger[visualLinks[visualOrderIndices[j]].key] = indices[directOrderIds.size() + j];
     }
 
     m_staggerCacheTopologyGen = topoGen;
+    m_staggerCacheActiveSubgraphId = m_activeSubgraphId;
     m_staggerDirty = false;
 }
 
 void FactoryNodeEditor::ensureConnectionBoundsFresh() const {
     if (!m_graph) {
         m_cachedConnectionBounds.clear();
+        m_cachedVisualLinkBounds.clear();
         m_connectionBoundsDirty = false;
         return;
     }
 
+    ensureCanvasViewFresh();
     const uint64_t geomGen = m_graph->getGeometryGen();
+    const uint64_t topoGen = m_graph->getTopologyGen();
     const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
     if (!m_connectionBoundsDirty &&
         m_connectionBoundsGeometryGen == geomGen &&
+        m_connectionBoundsTopologyGen == topoGen &&
+        m_connectionBoundsActiveSubgraphId == m_activeSubgraphId &&
         m_connectionBoundsDensity == density) {
         return;
     }
 
     m_cachedConnectionBounds.clear();
-    const auto& connections = m_graph->getConnections();
-    m_cachedConnectionBounds.reserve(connections.size());
-    for (const auto& conn : connections) {
-        const Port* fp = m_graph->getPort(conn.from_port);
-        const Port* tp = m_graph->getPort(conn.to_port);
+    m_cachedConnectionBounds.reserve(m_cachedCanvasView.direct_connection_ids.size());
+    for (uint64_t connId : m_cachedCanvasView.direct_connection_ids) {
+        const Connection* conn = m_graph->getConnection(connId);
+        if (!conn) continue;
+        const Port* fp = m_graph->getPort(conn->from_port);
+        const Port* tp = m_graph->getPort(conn->to_port);
         if (!fp || !tp) continue;
         const Node* nodeA = m_graph->getNode(fp->node_id);
         const Node* nodeB = m_graph->getNode(tp->node_id);
@@ -3503,14 +5015,34 @@ void FactoryNodeEditor::ensureConnectionBoundsFresh() const {
             nodeB->position.x, nodeB->position.y,
             nodeB->position.x, nodeB->position.y + sizeB.y);
         const Rect bounds = wire_geom::computeConnectionAABB(
-            fromPinEdge, toPinEdge, conn.waypoints, wire_geom::kDefaultLinkCullPadding);
+            fromPinEdge, toPinEdge, conn->waypoints, wire_geom::kDefaultLinkCullPadding);
 
         m_cachedConnectionBounds.push_back(CachedConnectionBounds{
-            conn.id, nodeA->id, nodeB->id, bounds
+            conn->id, nodeA->id, nodeB->id, bounds
         });
     }
 
+    m_cachedVisualLinkBounds.clear();
+    m_cachedVisualLinkBounds.reserve(m_cachedCanvasView.visual_links.size());
+    const std::vector<Vec2> kEmptyWaypoints;
+    for (size_t i = 0; i < m_cachedCanvasView.visual_links.size(); ++i) {
+        const auto& vl = m_cachedCanvasView.visual_links[i];
+        const auto fromEdge = resolveVisualEndpointPinEdge(vl.key.from, density);
+        const auto toEdge = resolveVisualEndpointPinEdge(vl.key.to, density);
+        if (!fromEdge.has_value() || !toEdge.has_value()) continue;
+
+        const CrossingWaypointData* wpData = m_graph->getCrossingWaypoints(vl.key);
+        const Rect bounds = wire_geom::computeConnectionAABB(
+            *fromEdge, *toEdge,
+            wpData ? wpData->waypoints : kEmptyWaypoints,
+            wire_geom::kDefaultLinkCullPadding);
+
+        m_cachedVisualLinkBounds.push_back(CachedVisualLinkBounds{i, vl.key, bounds});
+    }
+
     m_connectionBoundsGeometryGen = geomGen;
+    m_connectionBoundsTopologyGen = topoGen;
+    m_connectionBoundsActiveSubgraphId = m_activeSubgraphId;
     m_connectionBoundsDensity = density;
     m_connectionBoundsDirty = false;
     ++m_connectionBoundsRebuildCount;
@@ -3563,9 +5095,60 @@ void FactoryNodeEditor::drawConnections() {
                 ? static_cast<int>(*c.label_waypoint_index)
                 : -1;
             ed::SetLinkLabel(linkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride, labelWpIdx);
-            if (m_pendingSelectWaypoint.has_value() && m_pendingSelectWaypoint->first == c.id) {
+            if (m_pendingSelectWaypoint.has_value() && m_pendingSelectWaypoint->first == linkId) {
                 ed::SelectLink(linkId, /*append=*/false);
                 ed::SelectWaypoint(linkId, m_pendingSelectWaypoint->second);
+                m_pendingSelectWaypoint.reset();
+            }
+        }
+    }
+
+    // Submit visible crossing / bundled visual links on active canvas (Subgraphs spec §3.2, §S3, §S6)
+    for (size_t vlIdx : m_visibleVisualLinkIndices) {
+        if (vlIdx >= m_cachedCanvasView.visual_links.size()) continue;
+        const VisualLinkView& vl = m_cachedCanvasView.visual_links[vlIdx];
+        const ed::PinId fromPin = resolveVisualEndpointPinId(vl.key.from);
+        const ed::PinId toPin = resolveVisualEndpointPinId(vl.key.to);
+        if (fromPin == ed::PinId::Invalid || toPin == ed::PinId::Invalid) continue;
+
+        ImVec4 color = pal.isDark ? ImVec4(0.85f, 0.85f, 0.88f, 0.92f) : ImVec4(0.18f, 0.20f, 0.24f, 0.92f);
+        float labelAlpha = 1.0f;
+        const ImVec4* labelBorderOverride = nullptr;
+        if (vl.aggregate_state == WireState::INVALID) {
+            color = pal.statusError;
+            labelBorderOverride = &pal.statusError;
+        } else if (vl.aggregate_state == WireState::INACTIVE) {
+            color.w = 0.40f;
+            labelAlpha = 0.45f;
+        }
+
+        const CrossingWaypointData* wpData = m_graph->getCrossingWaypoints(vl.key);
+        wpBuf.clear();
+        if (wpData && !wpData->waypoints.empty()) {
+            wpBuf.reserve(wpData->waypoints.size());
+            for (const Vec2& wp : wpData->waypoints) {
+                wpBuf.emplace_back(wp.x, wp.y);
+            }
+        }
+
+        const uint64_t internId = m_subgraphHandles.internVisualLink(vl.key);
+        const ed::LinkId visualLinkId = IdUtils::toVisualLinkId(internId);
+        const float thickness = vl.is_bundled() ? 2.4f : 1.5f;
+        if (ed::Link(visualLinkId, fromPin, toPin, color, thickness, wpBuf)) {
+            ++submittedConnections;
+            const std::string pillText = formatVisualLinkPillText(vl);
+            auto stIt = m_cachedVisualLinkStagger.find(vl.key);
+            const int staggerIdx = (stIt != m_cachedVisualLinkStagger.end())
+                ? static_cast<int>(stIt->second)
+                : 0;
+            const int labelWpIdx = (wpData && wpData->label_waypoint_index.has_value() &&
+                                    *wpData->label_waypoint_index < wpData->waypoints.size())
+                ? static_cast<int>(*wpData->label_waypoint_index)
+                : -1;
+            ed::SetLinkLabel(visualLinkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride, labelWpIdx);
+            if (m_pendingSelectWaypoint.has_value() && m_pendingSelectWaypoint->first == visualLinkId) {
+                ed::SelectLink(visualLinkId, /*append=*/false);
+                ed::SelectWaypoint(visualLinkId, m_pendingSelectWaypoint->second);
                 m_pendingSelectWaypoint.reset();
             }
         }
@@ -3596,60 +5179,69 @@ void FactoryNodeEditor::handleUserInteractions() {
     if (ed::BeginCreate()) {
         ed::PinId start, end;
         if (ed::QueryNewLink(&start, &end)) {
-            uint64_t startId = IdUtils::fromPinId(start);
-            uint64_t endId = IdUtils::fromPinId(end);
-
-            m_selectedPortId = startId;
-
-            if (m_graph->isInputPort(startId)) {
-                std::swap(startId, endId); // Ensure start is always output
-            }
-
-            // ask the graph if the connection is valid (it knows which is input/output)
-            if (!m_graph->isValidConnection(startId, endId)) {
-                ed::RejectNewItem(ImColor(255, 128, 128), 1.0f); // Reject with red color
+            if (IdUtils::classifyPinId(start) != IdUtils::PinIdKind::RealPin ||
+                IdUtils::classifyPinId(end) != IdUtils::PinIdKind::RealPin) {
+                ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
             } else {
-                const bool connectionExists = m_graph->connectionExists(startId, endId);
-                const ImColor color = connectionExists ? ImColor(255,128,128) : ImColor(128,255,128);
+                uint64_t startId = IdUtils::fromPinId(start);
+                uint64_t endId = IdUtils::fromPinId(end);
 
-                if (ed::AcceptNewItem(color, 1.0f)) {
-                    if (connectionExists) {
-                        executeCommand(std::make_unique<RemoveConnectionCommand>(startId, endId));
-                    } else {
-                        executeCommand(std::make_unique<AddConnectionCommand>(startId, endId));
-                    }
+                m_selectedPortId = startId;
+
+                if (m_graph->isInputPort(startId)) {
+                    std::swap(startId, endId); // Ensure start is always output
+                }
+
+                // ask the graph if the connection is valid (it knows which is input/output)
+                if (!m_graph->isValidConnection(startId, endId)) {
+                    ed::RejectNewItem(ImColor(255, 128, 128), 1.0f); // Reject with red color
                 } else {
-                    if (connectionExists) {
-                        showLabel("- Remove Link", ImColor(32, 45, 32, 180)); // Show label for removing link
+                    const bool connectionExists = m_graph->connectionExists(startId, endId);
+                    const ImColor color = connectionExists ? ImColor(255,128,128) : ImColor(128,255,128);
+
+                    if (ed::AcceptNewItem(color, 1.0f)) {
+                        if (connectionExists) {
+                            executeCommand(std::make_unique<RemoveConnectionCommand>(startId, endId));
+                        } else {
+                            executeCommand(std::make_unique<AddConnectionCommand>(startId, endId));
+                        }
                     } else {
-                        showLabel("+ Create Link", ImColor(32, 45, 32, 180)); // Show label for creating link
+                        if (connectionExists) {
+                            showLabel("- Remove Link", ImColor(32, 45, 32, 180)); // Show label for removing link
+                        } else {
+                            showLabel("+ Create Link", ImColor(32, 45, 32, 180)); // Show label for creating link
+                        }
                     }
                 }
             }
         }
         if (ed::QueryNewNode(&start)) {
-            const uint64_t startPortId = IdUtils::fromPinId(start);
-            m_selectedPortId = startPortId;
-            const Port* startPort = m_graph->getPort(startPortId);
-            const bool shiftTerminal = ImGui::GetIO().KeyShift && startPort && !startPort->resource_key.empty();
-            if (shiftTerminal) {
-                const bool srcIsInput = m_graph->isInputPort(startPortId);
-                const std::string resName = getResourceDisplayName(m_graph->getGameData(), startPort->resource_key);
-                const std::string hint = std::string(srcIsInput ? "+ Create " : "+ Create ") +
-                                         resName + (srcIsInput ? " Import" : " Export");
-                showLabel(hint.c_str(), srcIsInput ? ImColor(24, 58, 72, 210) : ImColor(26, 62, 36, 210));
-                if (ed::AcceptNewItem(srcIsInput ? ImColor(56, 189, 248) : ImColor(63, 185, 80), 1.2f)) {
-                    const ImVec2 dropCanvas = ed::ScreenToCanvas(ImGui::GetMousePos());
-                    createConnectedVirtualTerminal(startPortId, Vec2{dropCanvas.x, dropCanvas.y});
-                }
+            if (IdUtils::classifyPinId(start) != IdUtils::PinIdKind::RealPin) {
+                ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
             } else {
-                showLabel("Create Node", ImColor(32, 45, 32, 180)); // Show label for creating node
-                if (ed::AcceptNewItem(ImColor(255, 255, 255), 0.7f)) {
-                    ed::Suspend();
-                    m_recipePicker.contextDismissed = false;
-                    ImGui::OpenPopup("Create new node");
-                    m_storedPopupPosition = ImGui::GetMousePos();
-                    ed::Resume();
+                const uint64_t startPortId = IdUtils::fromPinId(start);
+                m_selectedPortId = startPortId;
+                const Port* startPort = m_graph->getPort(startPortId);
+                const bool shiftTerminal = ImGui::GetIO().KeyShift && startPort && !startPort->resource_key.empty();
+                if (shiftTerminal) {
+                    const bool srcIsInput = m_graph->isInputPort(startPortId);
+                    const std::string resName = getResourceDisplayName(m_graph->getGameData(), startPort->resource_key);
+                    const std::string hint = std::string(srcIsInput ? "+ Create " : "+ Create ") +
+                                             resName + (srcIsInput ? " Import" : " Export");
+                    showLabel(hint.c_str(), srcIsInput ? ImColor(24, 58, 72, 210) : ImColor(26, 62, 36, 210));
+                    if (ed::AcceptNewItem(srcIsInput ? ImColor(56, 189, 248) : ImColor(63, 185, 80), 1.2f)) {
+                        const ImVec2 dropCanvas = ed::ScreenToCanvas(ImGui::GetMousePos());
+                        createConnectedVirtualTerminal(startPortId, Vec2{dropCanvas.x, dropCanvas.y});
+                    }
+                } else {
+                    showLabel("Create Node", ImColor(32, 45, 32, 180)); // Show label for creating node
+                    if (ed::AcceptNewItem(ImColor(255, 255, 255), 0.7f)) {
+                        ed::Suspend();
+                        m_recipePicker.contextDismissed = false;
+                        ImGui::OpenPopup("Create new node");
+                        m_storedPopupPosition = ImGui::GetMousePos();
+                        ed::Resume();
+                    }
                 }
             }
         }
@@ -3664,31 +5256,33 @@ void FactoryNodeEditor::handleUserInteractions() {
 
         ed::NodeId nodeId = 0;
         while (ed::QueryDeletedNode(&nodeId)) {
-            if (ed::AcceptDeletedItem()) {
+            if (IdUtils::classifyNodeId(nodeId) == IdUtils::NodeIdKind::RealNode && ed::AcceptDeletedItem()) {
                 nodesToDelete.push_back(IdUtils::fromNodeId(nodeId));
             }
         }
 
         ed::LinkId linkId = 0;
         while (ed::QueryDeletedLink(&linkId)) {
-            if (ed::AcceptDeletedItem()) {
+            if (IdUtils::classifyLinkId(linkId) == IdUtils::LinkIdKind::RealLink && ed::AcceptDeletedItem()) {
                 linksToDelete.push_back(IdUtils::fromLinkId(linkId));
             }
         }
 
-        auto cmd = std::make_unique<CompositeCommand>("Delete operation");
-        for (uint64_t id : linksToDelete) {
-            auto connection = m_graph->getConnection(id);
-            if (connection != nullptr) {
-                cmd->addCommand(std::make_unique<RemoveConnectionCommand>(connection->from_port, connection->to_port));
+        if (!linksToDelete.empty() || !nodesToDelete.empty()) {
+            auto cmd = std::make_unique<CompositeCommand>("Delete operation");
+            for (uint64_t id : linksToDelete) {
+                auto connection = m_graph->getConnection(id);
+                if (connection != nullptr) {
+                    cmd->addCommand(std::make_unique<RemoveConnectionCommand>(connection->from_port, connection->to_port));
+                }
             }
-        }
 
-        for (uint64_t id : nodesToDelete) {
-            cmd->addCommand(std::make_unique<RemoveNodeCommand>(id));
-        }
+            for (uint64_t id : nodesToDelete) {
+                cmd->addCommand(std::make_unique<RemoveNodeCommand>(id));
+            }
 
-        executeCommand(std::move(cmd));
+            executeCommand(std::move(cmd));
+        }
     }
     ed::EndDelete();
 }
@@ -3700,18 +5294,23 @@ void FactoryNodeEditor::handleContextMenus() {
         (void)ed::ShowNodeContextMenu(&ignoredNodeId);
         m_suppressNodeContextMenuThisFrame = false;
     } else if (ed::ShowNodeContextMenu(&m_contextNodeId)) {
-        commitActiveParamEdit();
-        ImGui::OpenPopup("Node Context Menu");
-        m_isNodeContextMenuInitialized = false;
+        if (IdUtils::classifyNodeId(m_contextNodeId) == IdUtils::NodeIdKind::RealNode) {
+            commitActiveParamEdit();
+            ImGui::OpenPopup("Node Context Menu");
+            m_isNodeContextMenuInitialized = false;
+        }
     }
     ed::PinId clickedPinId = 0;
     if (ed::ShowPinContextMenu(&clickedPinId)) {
-        commitActivePinConstraintEdit();
-        m_contextPinId = clickedPinId;
-        ImGui::OpenPopup("Pin Context Menu");
-        m_isContextMenuInitialized = false;
+        if (IdUtils::classifyPinId(clickedPinId) == IdUtils::PinIdKind::RealPin) {
+            commitActivePinConstraintEdit();
+            m_contextPinId = clickedPinId;
+            ImGui::OpenPopup("Pin Context Menu");
+            m_isContextMenuInitialized = false;
+        }
     } else if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
-        if (ed::PinId dblPin = ed::GetDoubleClickedPin(); dblPin != ed::PinId::Invalid) {
+        if (ed::PinId dblPin = ed::GetDoubleClickedPin();
+            dblPin != ed::PinId::Invalid && IdUtils::classifyPinId(dblPin) == IdUtils::PinIdKind::RealPin) {
             commitActivePinConstraintEdit();
             m_contextPinId = dblPin;
             ImGui::OpenPopup("Pin Context Menu");
@@ -4397,101 +5996,185 @@ void FactoryNodeEditor::handlePopups() {
     }
 
     if (ImGui::BeginPopup("Waypoint Context Menu")) {
-        auto connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextWaypointLinkId));
-        if (connection && m_contextWaypointIndex >= 0 &&
-            static_cast<size_t>(m_contextWaypointIndex) < connection->waypoints.size()) {
-            const size_t wpIdx = static_cast<size_t>(m_contextWaypointIndex);
-            if (const Resource* res = gameData.findResource(connection->resource_key)) {
-                ImGui::Image(
-                    IconCache::instance().getResourceIcon(m_iconPackageId, *res),
-                    ImVec2(24, 24));
-                ImGui::SameLine();
-                ImGui::Text("%s Flow", res->name.c_str());
-            } else {
-                ImGui::Text("%s Flow", connection->resource_key.c_str());
-            }
-            {
-                ScopedFont mf(FontRegistry::resolveMathFont());
-                const std::string linkRateText = formatLinkRateText(*connection);
-                ImGui::TextUnformatted(linkRateText.c_str());
-            }
-            ImGui::Separator();
+        if (IdUtils::classifyLinkId(m_contextWaypointLinkId) == IdUtils::LinkIdKind::RealLink) {
+            auto connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextWaypointLinkId));
+            if (connection && m_contextWaypointIndex >= 0 &&
+                static_cast<size_t>(m_contextWaypointIndex) < connection->waypoints.size()) {
+                const size_t wpIdx = static_cast<size_t>(m_contextWaypointIndex);
+                if (const Resource* res = gameData.findResource(connection->resource_key)) {
+                    ImGui::Image(
+                        IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                        ImVec2(24, 24));
+                    ImGui::SameLine();
+                    ImGui::Text("%s Flow", res->name.c_str());
+                } else {
+                    ImGui::Text("%s Flow", connection->resource_key.c_str());
+                }
+                {
+                    ScopedFont mf(FontRegistry::resolveMathFont());
+                    const std::string linkRateText = formatLinkRateText(*connection);
+                    ImGui::TextUnformatted(linkRateText.c_str());
+                }
+                ImGui::Separator();
 
-            if (ImGui::MenuItem("Delete Waypoint")) {
-                executeCommand(std::make_unique<RemoveWaypointCommand>(
-                    connection->id, wpIdx, connection->waypoints[wpIdx]));
-                ed::ClearSelectedWaypoint();
+                if (ImGui::MenuItem("Delete Waypoint")) {
+                    executeCommand(std::make_unique<RemoveWaypointCommand>(
+                        connection->id, wpIdx, connection->waypoints[wpIdx]));
+                    ed::ClearSelectedWaypoint();
+                }
+                if (connection->waypoints.size() > 1 && ImGui::MenuItem("Clear All Waypoints")) {
+                    executeCommand(std::make_unique<ClearWaypointsCommand>(
+                        connection->id, connection->waypoints));
+                    ed::ClearSelectedWaypoint();
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Delete Link")) {
+                    const uint64_t fromPort = connection->from_port;
+                    const uint64_t toPort = connection->to_port;
+                    executeCommand(std::make_unique<RemoveConnectionCommand>(fromPort, toPort));
+                    ed::ClearSelectedWaypoint();
+                }
             }
-            if (connection->waypoints.size() > 1 && ImGui::MenuItem("Clear All Waypoints")) {
-                executeCommand(std::make_unique<ClearWaypointsCommand>(
-                    connection->id, connection->waypoints));
-                ed::ClearSelectedWaypoint();
-            }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Delete Link")) {
-                const uint64_t fromPort = connection->from_port;
-                const uint64_t toPort = connection->to_port;
-                executeCommand(std::make_unique<RemoveConnectionCommand>(fromPort, toPort));
-                ed::ClearSelectedWaypoint();
+        } else if (IdUtils::classifyLinkId(m_contextWaypointLinkId) == IdUtils::LinkIdKind::VisualLink) {
+            if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(m_contextWaypointLinkId))) {
+                const VisualLinkView* vl = findCachedVisualLinkView(*key);
+                const CrossingWaypointData* wpData = m_graph->getCrossingWaypoints(*key);
+                if (vl && wpData && m_contextWaypointIndex >= 0 &&
+                    static_cast<size_t>(m_contextWaypointIndex) < wpData->waypoints.size()) {
+                    const size_t wpIdx = static_cast<size_t>(m_contextWaypointIndex);
+                    if (const Resource* res = gameData.findResource(vl->resource_key)) {
+                        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res), ImVec2(24, 24));
+                        ImGui::SameLine();
+                        ImGui::Text("%s Flow", res->name.c_str());
+                    } else {
+                        ImGui::Text("%s Flow", vl->resource_key.c_str());
+                    }
+                    {
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        const std::string rateStr = "Current Rate: " + formatResourceValueWithUnit(*m_graph, vl->resource_key, vl->total_rate);
+                        ImGui::TextUnformatted(rateStr.c_str());
+                    }
+                    ImGui::Separator();
+
+                    if (ImGui::MenuItem("Delete Waypoint")) {
+                        const std::optional<CrossingWaypointData> oldData = *wpData;
+                        const std::optional<CrossingWaypointData> newData = removeCrossingWaypointData(oldData, wpIdx);
+                        executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, newData));
+                        ed::ClearSelectedWaypoint();
+                    }
+                    if (wpData->waypoints.size() > 1 && ImGui::MenuItem("Clear All Waypoints")) {
+                        const std::optional<CrossingWaypointData> oldData = *wpData;
+                        executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, std::nullopt));
+                        ed::ClearSelectedWaypoint();
+                    }
+                }
             }
         }
         ImGui::EndPopup();
     }
 
     if (ImGui::BeginPopup("Link Context Menu")) {
-        auto connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextLinkId));
-        if (connection) {
-            if (const Resource* res = gameData.findResource(connection->resource_key)) {
-                ImGui::Image(
-                    IconCache::instance().getResourceIcon(m_iconPackageId, *res),
-                    ImVec2(24, 24));
-                ImGui::SameLine();
-                ImGui::Text("%s Flow", res->name.c_str());
-            } else {
-                ImGui::Text("%s Flow", connection->resource_key.c_str());
-            }
-            ImGui::Separator();
+        if (IdUtils::classifyLinkId(m_contextLinkId) == IdUtils::LinkIdKind::RealLink) {
+            auto connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextLinkId));
+            if (connection) {
+                if (const Resource* res = gameData.findResource(connection->resource_key)) {
+                    ImGui::Image(
+                        IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                        ImVec2(24, 24));
+                    ImGui::SameLine();
+                    ImGui::Text("%s Flow", res->name.c_str());
+                } else {
+                    ImGui::Text("%s Flow", connection->resource_key.c_str());
+                }
+                ImGui::Separator();
 
-            const std::string linkRateText = formatLinkRateText(*connection);
-            {
-                ScopedFont mf(FontRegistry::resolveMathFont());
-                ImGui::TextUnformatted(linkRateText.c_str());
-            }
+                const std::string linkRateText = formatLinkRateText(*connection);
+                {
+                    ScopedFont mf(FontRegistry::resolveMathFont());
+                    ImGui::TextUnformatted(linkRateText.c_str());
+                }
 
-            ImGui::Separator();
+                ImGui::Separator();
 
-            if (ImGui::MenuItem("Add Waypoint Here")) {
-                const Vec2 wpPos{m_contextLinkCanvasPos.x, m_contextLinkCanvasPos.y};
-                if (wpPos.isFinite()) {
-                    const size_t insertIdx = (m_contextLinkInsertIndex >= 0)
-                        ? std::min(static_cast<size_t>(m_contextLinkInsertIndex), connection->waypoints.size())
-                        : connection->waypoints.size();
-                    executeCommand(std::make_unique<AddWaypointCommand>(connection->id, insertIdx, wpPos));
-                    m_pendingSelectWaypoint = std::make_pair(connection->id, static_cast<int>(insertIdx));
+                if (ImGui::MenuItem("Add Waypoint Here")) {
+                    const Vec2 wpPos{m_contextLinkCanvasPos.x, m_contextLinkCanvasPos.y};
+                    if (wpPos.isFinite()) {
+                        const size_t insertIdx = (m_contextLinkInsertIndex >= 0)
+                            ? std::min(static_cast<size_t>(m_contextLinkInsertIndex), connection->waypoints.size())
+                            : connection->waypoints.size();
+                        executeCommand(std::make_unique<AddWaypointCommand>(connection->id, insertIdx, wpPos));
+                        m_pendingSelectWaypoint = std::make_pair(m_contextLinkId, static_cast<int>(insertIdx));
+                    }
+                }
+                if (!connection->waypoints.empty() && ImGui::MenuItem("Clear All Waypoints")) {
+                    executeCommand(std::make_unique<ClearWaypointsCommand>(connection->id, connection->waypoints));
+                    ed::ClearSelectedWaypoint();
+                }
+
+                ImGui::Separator();
+
+                if (ImGui::MenuItem("Delete Link")) {
+                    const uint64_t fromPort = connection->from_port;
+                    const uint64_t toPort = connection->to_port;
+                    executeCommand(std::make_unique<RemoveConnectionCommand>(fromPort, toPort));
+                    connection = nullptr;
+                }
+
+                connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextLinkId));
+                if (showDebug && connection) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Debug Info");
+                    ImGui::Text("Link ID: %" PRIu64, connection->id);
+                    ImGui::Text("From Port: %" PRIu64, connection->from_port);
+                    ImGui::Text("To Port: %" PRIu64, connection->to_port);
+                    ImGui::Text("Waypoints: %zu", connection->waypoints.size());
                 }
             }
-            if (!connection->waypoints.empty() && ImGui::MenuItem("Clear All Waypoints")) {
-                executeCommand(std::make_unique<ClearWaypointsCommand>(connection->id, connection->waypoints));
-                ed::ClearSelectedWaypoint();
-            }
+        } else if (IdUtils::classifyLinkId(m_contextLinkId) == IdUtils::LinkIdKind::VisualLink) {
+            if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(m_contextLinkId))) {
+                const VisualLinkView* vl = findCachedVisualLinkView(*key);
+                if (vl) {
+                    if (const Resource* res = gameData.findResource(vl->resource_key)) {
+                        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res), ImVec2(24, 24));
+                        ImGui::SameLine();
+                        ImGui::Text("%s Flow", res->name.c_str());
+                    } else {
+                        ImGui::Text("%s Flow", vl->resource_key.c_str());
+                    }
+                    if (vl->is_bundled()) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(%zu wires)", vl->connection_ids.size());
+                    }
+                    ImGui::Separator();
+                    {
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        const std::string rateStr = "Current Rate: " + formatResourceValueWithUnit(*m_graph, vl->resource_key, vl->total_rate);
+                        ImGui::TextUnformatted(rateStr.c_str());
+                    }
+                    ImGui::Separator();
 
-            ImGui::Separator();
-
-            if (ImGui::MenuItem("Delete Link")) {
-                const uint64_t fromPort = connection->from_port;
-                const uint64_t toPort = connection->to_port;
-                executeCommand(std::make_unique<RemoveConnectionCommand>(fromPort, toPort));
-                connection = nullptr;
-            }
-
-            connection = m_graph->getConnection(IdUtils::fromLinkId(m_contextLinkId));
-            if (showDebug && connection) {
-                ImGui::Separator();
-                ImGui::TextDisabled("Debug Info");
-                ImGui::Text("Link ID: %" PRIu64, connection->id);
-                ImGui::Text("From Port: %" PRIu64, connection->from_port);
-                ImGui::Text("To Port: %" PRIu64, connection->to_port);
-                ImGui::Text("Waypoints: %zu", connection->waypoints.size());
+                    const CrossingWaypointData* wpData = m_graph->getCrossingWaypoints(*key);
+                    if (ImGui::MenuItem("Add Waypoint Here")) {
+                        const Vec2 wpPos{m_contextLinkCanvasPos.x, m_contextLinkCanvasPos.y};
+                        if (wpPos.isFinite()) {
+                            std::optional<CrossingWaypointData> oldData;
+                            if (wpData) oldData = *wpData;
+                            const size_t curCount = oldData.has_value() ? oldData->waypoints.size() : 0;
+                            const size_t insertIdx = (m_contextLinkInsertIndex >= 0)
+                                ? std::min(static_cast<size_t>(m_contextLinkInsertIndex), curCount)
+                                : curCount;
+                            const CrossingWaypointData newData = insertCrossingWaypointData(
+                                oldData, insertIdx, wpPos, /*asLabelWaypoint=*/false);
+                            executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, newData));
+                            m_pendingSelectWaypoint = std::make_pair(m_contextLinkId, static_cast<int>(insertIdx));
+                        }
+                    }
+                    if (wpData && !wpData->waypoints.empty() && ImGui::MenuItem("Clear All Waypoints")) {
+                        const std::optional<CrossingWaypointData> oldData = *wpData;
+                        executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, std::nullopt));
+                        ed::ClearSelectedWaypoint();
+                    }
+                }
             }
         }
         ImGui::EndPopup();
@@ -7251,6 +8934,169 @@ std::string FactoryNodeEditor::buildLinkTooltipText(
     } else if (hoveringLinkLabel) {
         tip += "\nDrag label to route wire";
     }
+    return tip;
+}
+
+std::string FactoryNodeEditor::formatVisualLinkPillText(const VisualLinkView& vl) const {
+    if (vl.aggregate_state == WireState::INVALID) {
+        return "Mismatch";
+    }
+    std::string text = formatResourceValueWithUnit(*m_graph, vl.resource_key, vl.total_rate);
+    if (vl.is_bundled()) {
+        text += " (" + std::to_string(vl.connection_ids.size()) + ")";
+    }
+    return text;
+}
+
+std::string FactoryNodeEditor::buildVisualLinkTooltipText(
+    const VisualLinkView& vl, bool hoveringWaypoint, bool hoveringLinkLabel) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(vl.resource_key);
+    std::string tip = res ? res->name : vl.resource_key;
+    if (tip.empty()) {
+        tip = "Crossing Connection";
+    }
+    if (vl.is_bundled()) {
+        tip += " (Bundled: " + std::to_string(vl.connection_ids.size()) + " wires)";
+    }
+    tip += "\nFlow: " + formatResourceValueWithUnit(*m_graph, vl.resource_key, vl.total_rate);
+    if (vl.aggregate_state == WireState::INVALID) {
+        tip += "\nStatus: Invalid (resource mismatch)";
+    } else if (vl.aggregate_state == WireState::INACTIVE) {
+        tip += "\nStatus: Inactive (endpoint muted or blocked)";
+    }
+    if (vl.is_bundled()) {
+        constexpr size_t kMaxListedWires = 8;
+        tip += "\nUnderlying wires:";
+        size_t shown = 0;
+        for (uint64_t connId : vl.connection_ids) {
+            if (shown >= kMaxListedWires) {
+                tip += "\n  ... and " + std::to_string(vl.connection_ids.size() - shown) + " more";
+                break;
+            }
+            const Connection* c = m_graph->getConnection(connId);
+            if (!c) continue;
+            const Port* fp = m_graph->getPort(c->from_port);
+            const Port* tp = m_graph->getPort(c->to_port);
+            const Node* fn = fp ? m_graph->getNode(fp->node_id) : nullptr;
+            const Node* tn = tp ? m_graph->getNode(tp->node_id) : nullptr;
+            const std::string fromName = fn ? fn->name : ("Port " + std::to_string(c->from_port));
+            const std::string toName = tn ? tn->name : ("Port " + std::to_string(c->to_port));
+            tip += "\n  " + fromName + " -> " + toName + ": " +
+                   formatResourceValueWithUnit(*m_graph, c->resource_key, c->rate);
+            if (c->state == WireState::INVALID) {
+                tip += " [Mismatch]";
+            } else if (c->state == WireState::INACTIVE) {
+                tip += " [Inactive]";
+            }
+            ++shown;
+        }
+    }
+    if (hoveringWaypoint) {
+        tip += "\nWaypoint: Drag to move · Double-click or Delete to remove";
+    } else if (hoveringLinkLabel) {
+        tip += "\nDrag label to route wire";
+    }
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildSubgraphCardTooltipText(
+    const Subgraph& sg, const SubgraphCardView& card) const {
+    const auto& gameData = m_graph->getGameData();
+    std::string tip = sg.name.empty() ? ("Subgraph " + std::to_string(sg.id)) : sg.name;
+    if (sg.parent_id != kRootSubgraphId) {
+        tip += "\nPath: " + formatFullSubgraphBreadcrumbPath(*m_graph, sg.id);
+    }
+
+    const size_t totalNodes = card.total_recipe_nodes + card.total_virtual_terminals;
+    tip += "\nNodes: " + std::to_string(totalNodes);
+    if (card.total_nested_subgraphs > 0) {
+        tip += " · Subgraphs: " + std::to_string(card.total_nested_subgraphs);
+    }
+    tip += " · Machines: " + numfmt::formatNumber(card.total_machines, m_graph->getDisplayPrecision());
+
+    if (card.is_effectively_muted) {
+        if (!sg.muted) {
+            if (const auto ancId = m_graph->getEffectiveMutingAncestor(sg.id); ancId.has_value()) {
+                if (const Subgraph* anc = m_graph->getSubgraph(*ancId)) {
+                    tip += "\nStatus: Muted by parent '" + anc->name + "'";
+                } else {
+                    tip += "\nStatus: Muted";
+                }
+            } else {
+                tip += "\nStatus: Muted";
+            }
+        } else {
+            tip += "\nStatus: Muted";
+        }
+    } else if (card.health != SubgraphHealth::Ok) {
+        tip += std::string("\nStatus: ") + subgraphHealthLabel(card.health);
+    }
+
+    for (const auto& mt : card.summary_metrics) {
+        if (!mt.has_value) continue;
+        if (const auto* mdef = gameData.findMetric(mt.metric_id)) {
+            const std::string lbl = !mdef->label.empty() ? mdef->label : mdef->id;
+            tip += "\n" + lbl + ": " + formatMetricValueString(*mdef, mt.value, *m_graph);
+        }
+    }
+    tip += "\nDouble-click or press E to step in";
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildProxyPinTooltipText(
+    const Subgraph& sg, const ProxyPinView& pin) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(pin.resource_key);
+    std::string tip = (res ? res->name : pin.resource_key) +
+                      (pin.is_output ? " (Subgraph Output)" : " (Subgraph Input)");
+    if (!sg.name.empty()) {
+        tip += "\nSubgraph: " + sg.name;
+    }
+    if (pin.has_crossing_wires) {
+        tip += "\nCrossing flow: " + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.wired_rate) +
+               " (" + std::to_string(pin.crossing_connection_ids.size()) +
+               (pin.crossing_connection_ids.size() == 1 ? " wire)" : " wires)");
+    }
+    if (pin.has_unwired_ports) {
+        tip += "\nUnwired inner flow: " + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.unwired_rate) +
+               " (" + std::to_string(pin.unwired_port_ids.size()) +
+               (pin.unwired_port_ids.size() == 1 ? " port)" : " ports)");
+    }
+    if (pin.is_output && pin.excess_rate > 1e-4) {
+        tip += "\nExcess: " + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.excess_rate);
+    }
+    tip += "\nInner ports: " + std::to_string(pin.underlying_port_ids.size());
+    if (pin.has_formula_error) {
+        tip += "\nStatus: Invalid constraint formula";
+    } else if (pin.is_bottlenecked) {
+        char satBuf[64];
+        if (pin.min_goal_saturation >= 0.0) {
+            snprintf(satBuf, sizeof(satBuf), "\nStatus: Bottlenecked (%.1f%%)", pin.min_goal_saturation * 100.0);
+            tip += satBuf;
+        } else {
+            tip += "\nStatus: Bottlenecked";
+        }
+    }
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildPortalTooltipText(const BoundaryPortalView& portal) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(portal.resource_key);
+    const Node* peerNode = m_graph->getNode(portal.peer_node_id);
+    const std::string peerName = peerNode ? peerNode->name : portal.peer_label;
+
+    std::string tip = formatFullSubgraphBreadcrumbPath(*m_graph, portal.peer_subgraph_id, peerName);
+    tip += "\nResource: " + (res ? res->name : portal.resource_key);
+    tip += "\nFlow: " + formatResourceValueWithUnit(*m_graph, portal.resource_key, portal.total_rate);
+    tip += "\nWires: " + std::to_string(portal.connection_ids.size());
+    if (portal.aggregate_state == WireState::INVALID) {
+        tip += "\nStatus: Invalid (resource mismatch)";
+    } else if (portal.peer_muted || portal.aggregate_state == WireState::INACTIVE) {
+        tip += "\nStatus: Inactive / Muted";
+    }
+    tip += "\nDouble-click or press E to jump to peer";
     return tip;
 }
 

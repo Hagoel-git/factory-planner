@@ -1,9 +1,11 @@
 #include "editor/Theme.h"
 
+#include "editor/widgets/VectorIcons.h"
 #include "imgui_node_editor.h"
 #include "services/SettingsManager.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 
 namespace ed = ax::NodeEditor;
@@ -96,6 +98,15 @@ ThemePalette makeDarkPalette() {
     p.terminalSinkBg       = rgbaHex(0x222D25, 0.94f);
     p.terminalSinkAccent   = rgbaHex(0x3FB950, 1.00f);
 
+    p.subgraphBg            = rgbaHex(0x21242C, 0.95f);
+    p.subgraphHeaderBg      = rgbaHex(0x2A2E38, 1.00f);
+    p.subgraphBorder        = rgbaHex(0x464B58, 1.00f);
+    p.subgraphStackedBorder = rgbaHex(0x363A46, 0.92f);
+    p.portalBg              = rgbaHex(0x21252D, 0.94f);
+    p.portalBorder          = rgbaHex(0x4C5262, 0.90f);
+    p.portalIncomingAccent  = rgbaHex(0x38BDF8, 1.00f);
+    p.portalOutgoingAccent  = rgbaHex(0x3FB950, 1.00f);
+
     return p;
 }
 
@@ -176,6 +187,15 @@ ThemePalette makeLightPalette() {
     p.terminalSourceAccent = rgbaHex(0x0284C7, 1.00f);
     p.terminalSinkBg       = rgbaHex(0xEEF8F0, 0.97f);
     p.terminalSinkAccent   = rgbaHex(0x107C10, 1.00f);
+
+    p.subgraphBg            = rgbaHex(0xF7F9FC, 0.97f);
+    p.subgraphHeaderBg      = rgbaHex(0xEAEFF6, 1.00f);
+    p.subgraphBorder        = rgbaHex(0xBFC7D4, 1.00f);
+    p.subgraphStackedBorder = rgbaHex(0xCFD6E2, 0.95f);
+    p.portalBg              = rgbaHex(0xF3F6FA, 0.97f);
+    p.portalBorder          = rgbaHex(0xB8C2D1, 0.95f);
+    p.portalIncomingAccent  = rgbaHex(0x0284C7, 1.00f);
+    p.portalOutgoingAccent  = rgbaHex(0x107C10, 1.00f);
 
     return p;
 }
@@ -339,6 +359,55 @@ void applyNodeEditorTheme(const ThemePalette& p) {
     edStyle.Colors[ed::StyleColor_WaypointHandleBorder]     = p.waypointHandleBorder;
     edStyle.Colors[ed::StyleColor_WaypointHandleHover]      = p.waypointHandleHover;
     edStyle.Colors[ed::StyleColor_WaypointHandleSelected]   = p.waypointHandleSelected;
+}
+
+const std::array<SubgraphAccentPreset, kSubgraphAccentPresetCount>& getSubgraphAccentPresets() {
+    static const std::array<SubgraphAccentPreset, kSubgraphAccentPresetCount> kPresets = {{
+        {"",       "Default", rgbaHex(0x007ACC, 1.00f), rgbaHex(0x0066B8, 1.00f)},
+        {"blue",   "Blue",    rgbaHex(0x3B82F6, 1.00f), rgbaHex(0x2563EB, 1.00f)},
+        {"teal",   "Teal",    rgbaHex(0x14B8A6, 1.00f), rgbaHex(0x0D9488, 1.00f)},
+        {"green",  "Green",   rgbaHex(0x22C55E, 1.00f), rgbaHex(0x16A34A, 1.00f)},
+        {"amber",  "Amber",   rgbaHex(0xF59E0B, 1.00f), rgbaHex(0xD97706, 1.00f)},
+        {"orange", "Orange",  rgbaHex(0xF97316, 1.00f), rgbaHex(0xEA580C, 1.00f)},
+        {"rose",   "Rose",    rgbaHex(0xF43F5E, 1.00f), rgbaHex(0xE11D48, 1.00f)},
+        {"purple", "Purple",  rgbaHex(0xA855F7, 1.00f), rgbaHex(0x9333EA, 1.00f)},
+    }};
+    return kPresets;
+}
+
+ImVec4 resolveSubgraphAccentColor(const ThemePalette& palette, std::string_view accentSpec) {
+    if (accentSpec.empty()) {
+        return palette.accent;
+    }
+
+    auto iequals = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                std::tolower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (iequals(accentSpec, "default")) {
+        return palette.accent;
+    }
+
+    for (const auto& preset : getSubgraphAccentPresets()) {
+        if (preset.key[0] != '\0' && iequals(accentSpec, preset.key)) {
+            return palette.isDark ? preset.darkColor : preset.lightColor;
+        }
+    }
+
+    ImVec4 customColor;
+    if (ui_icons::parseHexColor(accentSpec, customColor)) {
+        customColor.w = 1.0f;
+        return customColor;
+    }
+
+    return palette.accent;
 }
 
 } // namespace theme

@@ -6796,6 +6796,455 @@ TEST_F(ApplicationLifecycleTest, Perf_1000Nodes_2000Links_ViewportCullingAndShow
     }
 }
 
+TEST_F(ApplicationLifecycleTest, SubgraphCanvas_ThemeTokensAndAccentPalette) {
+    const theme::ThemePalette& dark = theme::getThemePalette("Dark");
+    const theme::ThemePalette& light = theme::getThemePalette("Light");
+
+    EXPECT_TRUE(dark.isDark);
+    EXPECT_FALSE(light.isDark);
+
+    // Distinct non-transparent subgraph and portal surface tokens in both themes
+    EXPECT_GT(dark.subgraphBg.w, 0.5f);
+    EXPECT_GT(dark.subgraphHeaderBg.w, 0.5f);
+    EXPECT_GT(dark.subgraphBorder.w, 0.5f);
+    EXPECT_GT(dark.subgraphStackedBorder.w, 0.5f);
+    EXPECT_GT(dark.portalBg.w, 0.5f);
+    EXPECT_GT(dark.portalIncomingAccent.w, 0.5f);
+    EXPECT_GT(dark.portalOutgoingAccent.w, 0.5f);
+
+    EXPECT_GT(light.subgraphBg.w, 0.5f);
+    EXPECT_GT(light.subgraphHeaderBg.w, 0.5f);
+    EXPECT_GT(light.portalBg.w, 0.5f);
+    EXPECT_NE(dark.subgraphBg.x, light.subgraphBg.x);
+
+    // Curated 8-color accent palette (Default + 7 named colors)
+    const auto& presets = theme::getSubgraphAccentPresets();
+    ASSERT_EQ(presets.size(), 8u);
+    EXPECT_STREQ(presets[0].key, "");
+    EXPECT_STREQ(presets[0].label, "Default");
+
+    // Default / empty / invalid fall back to palette.accent
+    const ImVec4 darkDef = theme::resolveSubgraphAccentColor(dark, "");
+    EXPECT_FLOAT_EQ(darkDef.x, dark.accent.x);
+    EXPECT_FLOAT_EQ(darkDef.y, dark.accent.y);
+    EXPECT_FLOAT_EQ(darkDef.z, dark.accent.z);
+
+    const ImVec4 lightDef = theme::resolveSubgraphAccentColor(light, "default");
+    EXPECT_FLOAT_EQ(lightDef.x, light.accent.x);
+    EXPECT_FLOAT_EQ(lightDef.z, light.accent.z);
+
+    const ImVec4 badFallback = theme::resolveSubgraphAccentColor(dark, "not_a_color");
+    EXPECT_FLOAT_EQ(badFallback.x, dark.accent.x);
+
+    // Named preset resolves case-insensitively and adapts luminance between Dark+ and Light+
+    const ImVec4 darkTeal = theme::resolveSubgraphAccentColor(dark, "teal");
+    const ImVec4 darkTealUpper = theme::resolveSubgraphAccentColor(dark, "TEAL");
+    const ImVec4 lightTeal = theme::resolveSubgraphAccentColor(light, "teal");
+    EXPECT_FLOAT_EQ(darkTeal.x, darkTealUpper.x);
+    EXPECT_FLOAT_EQ(darkTeal.y, darkTealUpper.y);
+    EXPECT_FLOAT_EQ(darkTeal.z, darkTealUpper.z);
+    EXPECT_NE(darkTeal.y, lightTeal.y);
+
+    // Custom hex color parsing
+    const ImVec4 custom = theme::resolveSubgraphAccentColor(dark, "#33AAFF");
+    EXPECT_NEAR(custom.x, 0x33 / 255.0f, 1e-3f);
+    EXPECT_NEAR(custom.y, 0xAA / 255.0f, 1e-3f);
+    EXPECT_NEAR(custom.z, 0xFF / 255.0f, 1e-3f);
+    EXPECT_FLOAT_EQ(custom.w, 1.0f);
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphCanvas_RenderCardsPortalsBundledLinksCullingAndFlowLod) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_render_test", "name": "Subgraph Render Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals", "body"] }
+      },
+      "profiles": {
+        "powered": { "metrics": { "power": { "value": "node.machines * 4.0" } } }
+      },
+      "machines": [
+        { "id": "miner", "name": "Miner", "profile": "powered" },
+        { "id": "smelter", "name": "Smelter", "profile": "powered" },
+        { "id": "press", "name": "Press", "profile": "powered" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] },
+        { "id": "make_plate", "name": "Make Plate", "time": 1.0, "machines": ["press"],
+          "in": [["ingot", 10.0]], "out": [["plate", 5.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    FactoryNodeEditor editor(pkg, dirA / "sg_render.fpp", "SubgraphRenderTest");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Root Miner -> Subgraph "Smelting" (containing 2 parallel Smelters -> bundled visual link) -> Root Press
+    const uint64_t minerId = graph->addNode("Miner", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(minerId, Vec2{40.0f, 120.0f}));
+    const uint64_t sgSmelt = graph->addSubgraph("Smelting", kRootSubgraphId, Vec2{320.0f, 100.0f});
+    ASSERT_TRUE(graph->setSubgraphAccentColor(sgSmelt, "teal"));
+    const uint64_t smelter1 = graph->addNode("Smelter 1", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(smelter1, Vec2{180.0f, 80.0f}));
+    const uint64_t smelter2 = graph->addNode("Smelter 2", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(smelter2, Vec2{180.0f, 220.0f}));
+    ASSERT_TRUE(graph->setNodeSubgraph(smelter1, sgSmelt));
+    ASSERT_TRUE(graph->setNodeSubgraph(smelter2, sgSmelt));
+    const uint64_t pressId = graph->addNode("Press", "make_plate");
+    ASSERT_TRUE(graph->setNodePosition(pressId, Vec2{640.0f, 120.0f}));
+
+    // Far-off subgraph & node that must be viewport-culled at 1.0x zoom
+    const uint64_t sgFar = graph->addSubgraph("FarOff", kRootSubgraphId, Vec2{8000.0f, 8000.0f});
+    const uint64_t farMiner = graph->addNode("Far Miner", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(farMiner, Vec2{7600.0f, 8000.0f}));
+    const uint64_t farSmelter = graph->addNode("Far Smelter", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(farSmelter, Vec2{0.0f, 0.0f}));
+    ASSERT_TRUE(graph->setNodeSubgraph(farSmelter, sgFar));
+
+    // Parallel crossing wires: Miner -> Smelter 1 & Miner -> Smelter 2 (bundle into 1 visual link on Root)
+    ASSERT_NE(graph->addConnection(graph->getNode(minerId)->output_ports[0],
+                                   graph->getNode(smelter1)->input_ports[0]), static_cast<uint64_t>(-1));
+    ASSERT_NE(graph->addConnection(graph->getNode(minerId)->output_ports[0],
+                                   graph->getNode(smelter2)->input_ports[0]), static_cast<uint64_t>(-1));
+    // Single crossing wire out: Smelter 1 -> Press (Smelter 2 output stays unwired -> mixed proxy pin!)
+    ASSERT_NE(graph->addConnection(graph->getNode(smelter1)->output_ports[0],
+                                   graph->getNode(pressId)->input_ports[0]), static_cast<uint64_t>(-1));
+    // Far-off crossing wire
+    ASSERT_NE(graph->addConnection(graph->getNode(farMiner)->output_ports[0],
+                                   graph->getNode(farSmelter)->input_ports[0]), static_cast<uint64_t>(-1));
+
+    // Set target on Press output so solver produces non-zero flows & metrics
+    ASSERT_TRUE(graph->setPortConstraint(graph->getNode(pressId)->output_ports[0], 10.0));
+    EXPECT_EQ(editor.getSolver()->solve(*graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::GetStyle().FlowDuration = 1.0f;
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+
+    AppSettings settings = SettingsManager::instance().getSettings();
+    const NodeDensity origDensity = settings.nodeDensity;
+
+    // Render across Minimal, Default, Detailed densities and verify deterministic Subgraph::size sync
+    for (NodeDensity d : {NodeDensity::Minimal, NodeDensity::Default, NodeDensity::Detailed}) {
+        settings.nodeDensity = d;
+        SettingsManager::instance().setSettings(settings);
+        renderEditorFrame(editor);
+        renderEditorFrame(editor);
+
+        const SubgraphCanvasView& view = editor.getCachedCanvasView();
+        auto cardIt = std::find_if(view.subgraph_cards.begin(), view.subgraph_cards.end(),
+                                   [&](const SubgraphCardView& c) { return c.subgraph_id == sgSmelt; });
+        ASSERT_NE(cardIt, view.subgraph_cards.end());
+        const NodeLayout expectedLayout = computeSubgraphCardLayout(*cardIt, d);
+        const Subgraph* sgPtr = graph->getSubgraph(sgSmelt);
+        ASSERT_NE(sgPtr, nullptr);
+        EXPECT_NEAR(sgPtr->size.x, expectedLayout.size.x, 0.5f);
+        EXPECT_NEAR(sgPtr->size.y, expectedLayout.size.y, 0.5f);
+    }
+
+    settings.nodeDensity = NodeDensity::Default;
+    SettingsManager::instance().setSettings(settings);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    // Viewport culling: only the 2 near crossing visual links are visible (FarOff is culled!)
+    EXPECT_EQ(editor.getVisibleConnectionIds().size(), 0u);
+    EXPECT_EQ(editor.getVisibleVisualLinkIndices().size(), 2u);
+
+    // Idle frame must not rebuild SubgraphCanvasView or connection bounds
+    const size_t viewRebuildsBefore = editor.getCanvasViewRebuildCount();
+    const size_t boundsRebuildsBefore = editor.getConnectionBoundsRebuildCount();
+    renderEditorFrame(editor);
+    EXPECT_EQ(editor.getCanvasViewRebuildCount(), viewRebuildsBefore);
+    EXPECT_EQ(editor.getConnectionBoundsRebuildCount(), boundsRebuildsBefore);
+
+    // showFlow() activates flow on visible visual links with zoom LOD & clean expiry
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor.getContext());
+    ASSERT_NE(detail, nullptr);
+    const auto& flowCtrl = detail->GetFlowAnimationController();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+
+    editor.showFlow();
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 2u);
+    renderEditorFrame(editor);
+    EXPECT_GT(flowCtrl.GetLastFrameGlowDraws(), 0u);
+    EXPECT_GT(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+
+    // Simplified silhouette LOD (< 0.15x zoom) renders cleanly and skips flow draw
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.10f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetLastFrameGlowDraws(), 0u);
+    EXPECT_EQ(flowCtrl.GetLastFrameMarkerDraws(), 0u);
+
+    // Expire flow animations -> 0 leaks
+    io.DeltaTime = 1.5f;
+    renderEditorFrame(editor);
+    EXPECT_EQ(flowCtrl.GetActiveAnimationCount(), 0u);
+    EXPECT_EQ(detail->GetLiveAnimationCount(), 0u);
+
+    // Switch into "Smelting" subgraph and verify Boundary Portals & portal visual links render
+    io.DeltaTime = 1.0f / 60.0f;
+    ASSERT_TRUE(editor.setActiveSubgraphId(sgSmelt));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(-200.0f, -100.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    const SubgraphCanvasView& innerView = editor.getCachedCanvasView();
+    EXPECT_EQ(innerView.active_subgraph_id, sgSmelt);
+    EXPECT_EQ(innerView.direct_node_ids.size(), 2u);
+    EXPECT_EQ(innerView.portals.size(), 2u); // 1 incoming (Miner), 1 outgoing (Press)
+    EXPECT_EQ(innerView.visual_links.size(), 3u); // Miner->Smelter1, Miner->Smelter2, Smelter1->Press
+    EXPECT_EQ(editor.getVisibleVisualLinkIndices().size(), 3u);
+
+    // selectAll() inside subgraph selects direct inner nodes + boundary portals cleanly
+    ed::SetCurrentEditor(editor.getContext());
+    editor.selectAll();
+    ed::SetCurrentEditor(nullptr);
+    EXPECT_EQ(editor.getSelectedNodeIds().size(), 2u);
+    EXPECT_EQ(editor.getSelectedPortalIds().size(), 2u);
+    EXPECT_TRUE(editor.getSelectedSubgraphIds().empty());
+
+    settings.nodeDensity = origDensity;
+    SettingsManager::instance().setSettings(settings);
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphCanvas_CrossingWaypointsAndMultiDragCoTranslation) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_wp_drag_test", "name": "Subgraph Waypoint Drag Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" }
+      ],
+      "machines": [
+        { "id": "miner", "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    FactoryNodeEditor editor(pkg, dirA / "sg_wp_drag.fpp", "SubgraphWpDragTest");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t minerId = graph->addNode("Miner", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(minerId, Vec2{60.0f, 120.0f}));
+    const uint64_t sgId = graph->addSubgraph("Smelting", kRootSubgraphId, Vec2{360.0f, 120.0f});
+    const uint64_t smelterId = graph->addNode("Smelter", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(smelterId, Vec2{220.0f, 120.0f}));
+    ASSERT_TRUE(graph->setNodeSubgraph(smelterId, sgId));
+    ASSERT_NE(graph->addConnection(graph->getNode(minerId)->output_ports[0],
+                                   graph->getNode(smelterId)->input_ports[0]), static_cast<uint64_t>(-1));
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    // Find the Root crossing visual link key and add a crossing waypoint on Root canvas
+    const SubgraphCanvasView& rootView = editor.getCachedCanvasView();
+    ASSERT_EQ(rootView.visual_links.size(), 1u);
+    const CrossingWaypointKey rootKey = rootView.visual_links[0].key;
+    const Vec2 initialWp{240.0f, 200.0f};
+    CrossingWaypointData initWpData;
+    initWpData.waypoints = {initialWp};
+    initWpData.label_waypoint_index = 0u;
+    graph->setCrossingWaypoints(rootKey, initWpData);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    // Multi-select Miner (RealNode) + Smelting (SubgraphCard) and drag them together via mouse
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SelectNode(IdUtils::toNodeId(minerId), /*append=*/false);
+    ed::SelectNode(IdUtils::toSubgraphNodeId(sgId), /*append=*/true);
+    const ImVec2 minerScreen = ed::CanvasToScreen(ImVec2(
+        graph->getNode(minerId)->position.x + graph->getNode(minerId)->size.x * 0.5f,
+        graph->getNode(minerId)->position.y + graph->getNode(minerId)->size.y * 0.5f));
+    ed::SetCurrentEditor(nullptr);
+
+    const Vec2 minerStart = graph->getNode(minerId)->position;
+    const Vec2 sgStart = graph->getSubgraph(sgId)->position;
+    const size_t undoBeforeRootDrag = getEditorUndoStackSize(editor);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+    io.AddMousePosEvent(minerScreen.x, minerScreen.y);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, true);
+    renderEditorFrame(editor);
+    io.AddMousePosEvent(minerScreen.x + 64.0f, minerScreen.y + 40.0f);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    // Live co-translation during drag: node, subgraph card, AND crossing waypoint all moved!
+    const Vec2 liveMinerPos = graph->getNode(minerId)->position;
+    const Vec2 liveSgPos = graph->getSubgraph(sgId)->position;
+    const CrossingWaypointData* liveWp = graph->getCrossingWaypoints(rootKey);
+    ASSERT_NE(liveWp, nullptr);
+    ASSERT_EQ(liveWp->waypoints.size(), 1u);
+    EXPECT_GT(liveMinerPos.x, minerStart.x + 25.0f);
+    EXPECT_GT(liveSgPos.x, sgStart.x + 25.0f);
+    EXPECT_GT(liveWp->waypoints[0].x, initialWp.x + 25.0f);
+    EXPECT_GT(liveWp->waypoints[0].y, initialWp.y + 15.0f);
+
+    // Release -> commits single composite undo command
+    io.AddMouseButtonEvent(0, false);
+    renderEditorFrame(editor);
+
+    const Vec2 finalMinerPos = graph->getNode(minerId)->position;
+    const Vec2 finalSgPos = graph->getSubgraph(sgId)->position;
+    const Vec2 finalWp = graph->getCrossingWaypoints(rootKey)->waypoints[0];
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeRootDrag + 1);
+    EXPECT_NEAR(finalWp.x - initialWp.x, finalMinerPos.x - minerStart.x, 1.5f);
+    EXPECT_NEAR(finalWp.y - initialWp.y, finalMinerPos.y - minerStart.y, 1.5f);
+
+    // Undo restores node, subgraph card, AND crossing waypoint verbatim; redo re-applies all 3
+    editor.undo();
+    EXPECT_EQ(graph->getNode(minerId)->position, minerStart);
+    EXPECT_EQ(graph->getSubgraph(sgId)->position, sgStart);
+    ASSERT_NE(graph->getCrossingWaypoints(rootKey), nullptr);
+    EXPECT_EQ(graph->getCrossingWaypoints(rootKey)->waypoints[0], initialWp);
+    EXPECT_EQ(graph->getCrossingWaypoints(rootKey)->label_waypoint_index, 0u);
+
+    editor.redo();
+    EXPECT_EQ(graph->getNode(minerId)->position, finalMinerPos);
+    EXPECT_EQ(graph->getSubgraph(sgId)->position, finalSgPos);
+    EXPECT_EQ(graph->getCrossingWaypoints(rootKey)->waypoints[0], finalWp);
+
+    // Part 2: Step into Smelting subgraph, drag auto-placed Boundary Portal + inner Smelter together
+    ASSERT_TRUE(editor.setActiveSubgraphId(sgId));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(-120.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    const SubgraphCanvasView& innerView = editor.getCachedCanvasView();
+    ASSERT_EQ(innerView.portals.size(), 1u);
+    ASSERT_EQ(innerView.visual_links.size(), 1u);
+    const uint64_t peerPortId = innerView.portals[0].peer_port_id;
+    EXPECT_FALSE(innerView.portals[0].has_saved_position);
+    EXPECT_TRUE(graph->getSubgraph(sgId)->portal_positions.empty());
+
+    const CrossingWaypointKey innerKey = innerView.visual_links[0].key;
+    const Vec2 innerInitWp{120.0f, 180.0f};
+    graph->setCrossingWaypoints(innerKey, CrossingWaypointData{{innerInitWp}, std::nullopt});
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    const Vec2 smelterStart = graph->getNode(smelterId)->position;
+    const Vec2 portalStart = innerView.portals[0].position;
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SelectNode(IdUtils::toPortalNodeId(peerPortId), /*append=*/false);
+    ed::SelectNode(IdUtils::toNodeId(smelterId), /*append=*/true);
+    const ImVec2 smelterScreen = ed::CanvasToScreen(ImVec2(
+        smelterStart.x + graph->getNode(smelterId)->size.x * 0.5f,
+        smelterStart.y + graph->getNode(smelterId)->size.y * 0.5f));
+    ed::SetCurrentEditor(nullptr);
+
+    const size_t undoBeforeInnerDrag = getEditorUndoStackSize(editor);
+    io.AddMousePosEvent(smelterScreen.x, smelterScreen.y);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, true);
+    renderEditorFrame(editor);
+    io.AddMousePosEvent(smelterScreen.x + 50.0f, smelterScreen.y + 30.0f);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, false);
+    renderEditorFrame(editor);
+
+    // Portal position is now persisted, Smelter moved, and inner crossing waypoint co-translated
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeInnerDrag + 1);
+    const auto& portalPositions = graph->getSubgraph(sgId)->portal_positions;
+    ASSERT_TRUE(portalPositions.contains(peerPortId));
+    EXPECT_GT(portalPositions.at(peerPortId).x, portalStart.x + 20.0f);
+    const CrossingWaypointData* movedInnerWp = graph->getCrossingWaypoints(innerKey);
+    ASSERT_NE(movedInnerWp, nullptr);
+    EXPECT_GT(movedInnerWp->waypoints[0].x, innerInitWp.x + 20.0f);
+
+    // Undo restores Smelter, inner crossing waypoint, AND clears saved portal position back to auto-placed!
+    editor.undo();
+    EXPECT_EQ(graph->getNode(smelterId)->position, smelterStart);
+    EXPECT_FALSE(graph->getSubgraph(sgId)->portal_positions.contains(peerPortId));
+    ASSERT_NE(graph->getCrossingWaypoints(innerKey), nullptr);
+    EXPECT_EQ(graph->getCrossingWaypoints(innerKey)->waypoints[0], innerInitWp);
+
+    // Verify Root canvas waypoint was completely unaffected by inner subgraph edits
+    EXPECT_EQ(graph->getCrossingWaypoints(rootKey)->waypoints[0], finalWp);
+
+    // Part 3: Interactive crossing waypoint drag + Delete on inner visual link
+    ed::SetCurrentEditor(editor.getContext());
+    const ImVec2 wpScreen = ed::CanvasToScreen(ImVec2(innerInitWp.x, innerInitWp.y));
+    ed::SetCurrentEditor(nullptr);
+
+    const size_t undoBeforeWpDrag = getEditorUndoStackSize(editor);
+    io.AddMousePosEvent(wpScreen.x, wpScreen.y);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, true);
+    renderEditorFrame(editor);
+    io.AddMousePosEvent(wpScreen.x + 35.0f, wpScreen.y - 25.0f);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, false);
+    renderEditorFrame(editor);
+
+    ASSERT_NE(graph->getCrossingWaypoints(innerKey), nullptr);
+    const Vec2 draggedWpPos = graph->getCrossingWaypoints(innerKey)->waypoints[0];
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeWpDrag + 1);
+    EXPECT_GT(draggedWpPos.x, innerInitWp.x + 15.0f);
+    EXPECT_LT(draggedWpPos.y, innerInitWp.y - 10.0f);
+
+    // Undo/redo on crossing waypoint drag
+    editor.undo();
+    EXPECT_EQ(graph->getCrossingWaypoints(innerKey)->waypoints[0], innerInitWp);
+    editor.redo();
+    EXPECT_EQ(graph->getCrossingWaypoints(innerKey)->waypoints[0], draggedWpPos);
+
+    // Press Delete while crossing waypoint is selected -> removes it with undo/redo
+    const size_t undoBeforeWpDel = getEditorUndoStackSize(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, false);
+    renderEditorFrame(editor);
+
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeWpDel + 1);
+    EXPECT_EQ(graph->getCrossingWaypoints(innerKey), nullptr);
+
+    editor.undo();
+    ASSERT_NE(graph->getCrossingWaypoints(innerKey), nullptr);
+    EXPECT_EQ(graph->getCrossingWaypoints(innerKey)->waypoints[0], draggedWpPos);
+}
+
 
 
 

@@ -3,12 +3,14 @@
 #include "imgui_node_editor.h"
 #include "services/UndoRedoSystem.h"
 #include "pvigier/Quadtree.h"
+#include "common/IdUtils.h"
 #include "core/data/RecipeSearchIndex.h"
 #include "core/graph/FactorySolver.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/GraphDiagnostics.h"
 #include "core/graph/NodeLayout.h"
 #include "core/graph/ScopedTotals.h"
+#include "core/graph/SubgraphView.h"
 #include "editor/widgets/MathInput.h"
 #include "services/BulkEdit.h"
 #include <GLFW/glfw3.h>
@@ -25,17 +27,20 @@ enum class SaveAsMode {
     SwitchToNewFile,
 };
 
-// Structure to hold node data for quadtree
+// Structure to hold canvas item data for quadtree (RealNode, SubgraphCard, BoundaryPortal)
 struct NodeQuadtreeData {
-    uint64_t nodeId;
+    IdUtils::NodeIdKind kind = IdUtils::NodeIdKind::RealNode;
+    uint64_t nodeId = 0; // RealNode: Node::id, SubgraphCard: Subgraph::id, BoundaryPortal: peer_port_id
     ImVec2 position;
     ImVec2 size;
 
-    NodeQuadtreeData(uint64_t id, const ImVec2& pos, const ImVec2& sz)
-        : nodeId(id), position(pos), size(sz) {}
+    NodeQuadtreeData(uint64_t id, const ImVec2& pos, const ImVec2& sz,
+                     IdUtils::NodeIdKind k = IdUtils::NodeIdKind::RealNode)
+        : kind(k), nodeId(id), position(pos), size(sz) {}
 
     bool operator==(const NodeQuadtreeData& other) const {
-        return nodeId == other.nodeId &&
+        return kind == other.kind &&
+               nodeId == other.nodeId &&
                position.x == other.position.x && position.y == other.position.y &&
                size.x == other.size.x && size.y == other.size.y;
     }
@@ -169,9 +174,17 @@ public:
     FactorySolver* getSolver() { return m_solver.get(); }
     const FactorySolver* getSolver() const { return m_solver.get(); }
     float getCurrentZoom() const { return m_lastZoom; }
+    uint64_t getActiveSubgraphId() const { return m_activeSubgraphId; }
+    bool setActiveSubgraphId(uint64_t subgraphId);
     const std::vector<uint64_t>& getSelectedNodeIds() const { return m_selectedNodeIds; }
+    const std::vector<uint64_t>& getSelectedSubgraphIds() const { return m_selectedSubgraphIds; }
+    const std::vector<uint64_t>& getSelectedPortalIds() const { return m_selectedPortalIds; }
     const std::vector<uint64_t>& getSelectedLinkIds() const { return m_selectedLinkIds; }
     const std::vector<uint64_t>& getVisibleConnectionIds() const { return m_visibleConnectionIds; }
+    const std::vector<size_t>& getVisibleVisualLinkIndices() const { return m_visibleVisualLinkIndices; }
+    const SubgraphCanvasView& getCachedCanvasView() const { ensureCanvasViewFresh(); return m_cachedCanvasView; }
+    size_t getCanvasViewRebuildCount() const { return m_canvasViewRebuildCount; }
+    const SubgraphHandleTable& getSubgraphHandleTable() const { return m_subgraphHandles; }
     size_t getConnectionBoundsRebuildCount() const { return m_connectionBoundsRebuildCount; }
     uint64_t getTopologyGen() const { return m_graph ? m_graph->getTopologyGen() : 0; }
     uint64_t getSolveGen() const { return m_solveGen; }
@@ -314,15 +327,28 @@ private:
     int m_contextLinkInsertIndex = -1;
     ed::LinkId m_contextWaypointLinkId;
     int m_contextWaypointIndex = -1;
-    std::optional<std::pair<uint64_t, int>> m_pendingSelectWaypoint;
+    std::optional<std::pair<ed::LinkId, int>> m_pendingSelectWaypoint;
     std::optional<std::pair<uint64_t, size_t>> m_liveCreatedWaypoint;
 
+    struct LiveCrossingWaypointDrag {
+        CrossingWaypointKey key;
+        std::optional<CrossingWaypointData> initialData;
+        size_t activeIndex = 0;
+        bool isNew = false;
+    };
+    std::optional<LiveCrossingWaypointDrag> m_liveCrossingWaypointDrag;
+
     std::unordered_map<uint64_t, std::vector<Vec2>> m_dragInitialWaypoints;
+    std::unordered_map<CrossingWaypointKey, CrossingWaypointData> m_dragInitialCrossingWaypoints;
+    std::unordered_map<uint64_t, std::optional<Vec2>> m_dragInitialPortalSavedPositions;
+    std::unordered_map<uint64_t, Vec2> m_dragInitialPortalEffectivePositions;
     bool m_nodeDragTrackingActive = false;
 
     mutable uint64_t m_staggerCacheTopologyGen = 0;
+    mutable uint64_t m_staggerCacheActiveSubgraphId = kRootSubgraphId;
     mutable bool m_staggerDirty = true;
     mutable std::unordered_map<uint64_t, size_t> m_cachedConnectionStagger;
+    mutable std::unordered_map<CrossingWaypointKey, size_t> m_cachedVisualLinkStagger;
 
     // Cached conservative link AABBs (endpoints + waypoints) for viewport culling and showFlow() (REV-8)
     struct CachedConnectionBounds {
@@ -331,12 +357,37 @@ private:
         uint64_t toNodeId = 0;
         Rect bounds{};
     };
+    struct CachedVisualLinkBounds {
+        size_t visualLinkIndex = 0;
+        CrossingWaypointKey key;
+        Rect bounds{};
+    };
     mutable std::vector<CachedConnectionBounds> m_cachedConnectionBounds;
+    mutable std::vector<CachedVisualLinkBounds> m_cachedVisualLinkBounds;
     mutable uint64_t m_connectionBoundsGeometryGen = 0;
+    mutable uint64_t m_connectionBoundsTopologyGen = 0;
+    mutable uint64_t m_connectionBoundsActiveSubgraphId = kRootSubgraphId;
     mutable NodeDensity m_connectionBoundsDensity = NodeDensity::Default;
     mutable bool m_connectionBoundsDirty = true;
     mutable size_t m_connectionBoundsRebuildCount = 0;
     std::vector<uint64_t> m_visibleConnectionIds;
+    std::vector<size_t> m_visibleVisualLinkIndices;
+
+    // Active subgraph scope & generation-cached headless canvas projection (Subgraphs spec §3.2, §10)
+    uint64_t m_activeSubgraphId = kRootSubgraphId;
+    mutable SubgraphHandleTable m_subgraphHandles;
+    mutable SubgraphCanvasView m_cachedCanvasView;
+    mutable std::unordered_map<uint64_t, size_t> m_cardViewIndexBySubgraphId;
+    mutable std::unordered_map<uint64_t, size_t> m_portalViewIndexByPeerPortId;
+    mutable std::unordered_map<CrossingWaypointKey, size_t> m_visualLinkIndexByKey;
+    mutable uint64_t m_canvasViewTopologyGen = 0;
+    mutable uint64_t m_canvasViewGeometryGen = 0;
+    mutable uint64_t m_canvasViewSolveGen = 0;
+    mutable uint64_t m_canvasViewActiveSubgraphId = static_cast<uint64_t>(-1);
+    mutable NodeDensity m_canvasViewDensity = NodeDensity::Default;
+    mutable bool m_canvasViewValid = false;
+    mutable size_t m_canvasViewRebuildCount = 0;
+    size_t m_quadtreeBuiltForViewCount = 0;
 
     ImVec2 m_storedPopupPosition = ImVec2(0.0f, 0.0f);
     ImVec2 m_windowPos;
@@ -384,7 +435,10 @@ private:
     uint64_t m_selectionGen = 1;
     uint64_t m_lastInspectedSelectionGen = 0;
     std::vector<uint64_t> m_selectedNodeIds;
+    std::vector<uint64_t> m_selectedSubgraphIds;
+    std::vector<uint64_t> m_selectedPortalIds;
     std::vector<uint64_t> m_selectedLinkIds;
+    std::vector<uint64_t> m_selectedVisualLinkIds;
     float m_lastZoom = 1.0f;
 
     enum class ProblemFilter {
@@ -532,6 +586,17 @@ private:
     std::string formatLinkRateText(const Connection& connection) const;
     std::string formatLinkPillText(const Connection& connection) const;
     std::string buildLinkTooltipText(const Connection& connection, bool hoveringWaypoint, bool hoveringLinkLabel) const;
+    std::string formatVisualLinkPillText(const VisualLinkView& vl) const;
+    std::string buildVisualLinkTooltipText(const VisualLinkView& vl, bool hoveringWaypoint, bool hoveringLinkLabel) const;
+    std::string buildSubgraphCardTooltipText(const Subgraph& sg, const SubgraphCardView& card) const;
+    std::string buildProxyPinTooltipText(const Subgraph& sg, const ProxyPinView& pin) const;
+    std::string buildPortalTooltipText(const BoundaryPortalView& portal) const;
+    void ensureCanvasViewFresh() const;
+    const SubgraphCardView* findCachedSubgraphCardView(uint64_t subgraphId) const;
+    const BoundaryPortalView* findCachedPortalView(uint64_t peerPortId) const;
+    const VisualLinkView* findCachedVisualLinkView(const CrossingWaypointKey& key) const;
+    ed::PinId resolveVisualEndpointPinId(const VisualEndpointKey& ep) const;
+    std::optional<Rect> resolveVisualEndpointPinEdge(const VisualEndpointKey& ep, NodeDensity density) const;
     void ensureConnectionStaggerFresh() const;
     void ensureConnectionBoundsFresh() const;
 

@@ -2,6 +2,8 @@
 #define THEME_H
 
 #include "imgui.h"
+#include <array>
+#include <cstddef>
 #include <string_view>
 
 namespace theme {
@@ -88,6 +90,16 @@ struct ThemePalette {
     ImVec4 terminalSinkBg;
     ImVec4 terminalSinkAccent;
 
+    // Subgraph cards & boundary portals (Subgraphs spec §4.1)
+    ImVec4 subgraphBg;
+    ImVec4 subgraphHeaderBg;
+    ImVec4 subgraphBorder;
+    ImVec4 subgraphStackedBorder;
+    ImVec4 portalBg;
+    ImVec4 portalBorder;
+    ImVec4 portalIncomingAccent;
+    ImVec4 portalOutgoingAccent;
+
     // Base geometry tokens (unscaled, 1.0x DPI)
     float windowRounding = 0.0f;
     float frameRounding = 3.0f;
@@ -113,6 +125,23 @@ void applyImGuiTheme(const ThemePalette& palette, float dpiScale, float fontSize
 
 // Applies canvas/node/link palette colors to the currently bound ax::NodeEditor context.
 void applyNodeEditorTheme(const ThemePalette& palette);
+
+// Curated 8-color accent palette for Subgraph Cards (Subgraphs spec §4.1).
+// Stored as short preset keys ("", "blue", "teal", "green", "amber", "orange", "rose", "purple")
+// or custom "#RRGGBB" hex strings so Dark+ / Light+ luminance adapts automatically.
+struct SubgraphAccentPreset {
+    const char* key;
+    const char* label;
+    ImVec4 darkColor;
+    ImVec4 lightColor;
+};
+
+inline constexpr size_t kSubgraphAccentPresetCount = 8;
+
+const std::array<SubgraphAccentPreset, kSubgraphAccentPresetCount>& getSubgraphAccentPresets();
+
+// Resolves a Subgraph::accent_color spec (preset key, "#RRGGBB", or empty default) to a theme-adapted color.
+ImVec4 resolveSubgraphAccentColor(const ThemePalette& palette, std::string_view accentSpec);
 
 } // namespace theme
 

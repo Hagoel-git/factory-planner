@@ -35,6 +35,15 @@ void drawConstraintGlyph(ImDrawList* dl, ImVec2 center, float size, ConstraintGl
 void drawTerminalDirectionGlyph(ImDrawList* dl, ImVec2 center, float size, bool isSource,
                                 ImU32 color, float thickness = 1.6f);
 
+// Subgraph container glyph (stacked layers), Boundary Portal arrow glyph (->[ / ]->),
+// and dashed rounded rectangle border (Subgraphs spec §4.2, §4.3).
+void drawSubgraphGlyph(ImDrawList* dl, ImVec2 center, float size, ImU32 color, float thickness = 1.5f);
+void drawPortalDirectionGlyph(ImDrawList* dl, ImVec2 center, float size, bool isIncoming,
+                              ImU32 color, float thickness = 1.6f);
+void drawDashedRoundedRect(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 color,
+                           float rounding = 5.0f, float thickness = 1.3f,
+                           float dashLen = 5.0f, float gapLen = 3.5f);
+
 // Parses "#RRGGBB" or "#RRGGBBAA" CSS hex colors into ImVec4 [0..1]. Returns false on invalid syntax.
 bool parseHexColor(std::string_view hex, ImVec4& outColor);
 // Returns high-contrast foreground text color (dark or light) for a given badge background color.

@@ -290,6 +290,126 @@ void drawTerminalDirectionGlyph(ImDrawList* dl, ImVec2 center, float size, bool 
     dl->AddLine(ImVec2(shaftEnd - headLen, center.y + headH), ImVec2(shaftEnd, center.y), color, thickness);
 }
 
+void drawSubgraphGlyph(ImDrawList* dl, ImVec2 center, float size, ImU32 color, float thickness) {
+    if (!dl || size <= 0.0f) return;
+    const float r = size * 0.44f;
+    const float stroke = std::max(1.2f, thickness);
+    const float offset = std::max(2.0f, size * 0.16f);
+    const float rounding = std::max(1.5f, size * 0.12f);
+
+    // Front container rectangle (slightly shifted up-left)
+    const ImVec2 fMin(center.x - r, center.y - r);
+    const ImVec2 fMax(center.x + r - offset, center.y + r - offset);
+    dl->AddRect(fMin, fMax, color, rounding, 0, stroke);
+
+    // Subtle header divider inside front card when large enough to read cleanly
+    if (size >= 18.0f) {
+        const float hdrY = fMin.y + (fMax.y - fMin.y) * 0.30f;
+        dl->AddLine(ImVec2(fMin.x + 1.0f, hdrY), ImVec2(fMax.x - 1.0f, hdrY), color, std::max(1.0f, stroke * 0.8f));
+    }
+
+    // Offset stacked back-card L-edge (bottom + right)
+    const ImVec2 bMax(center.x + r, center.y + r);
+    const ImVec2 bLeft(fMin.x + offset, bMax.y);
+    const ImVec2 bTop(bMax.x, fMin.y + offset);
+    const ImVec2 stackPts[3] = { bLeft, bMax, bTop };
+    dl->AddPolyline(stackPts, 3, color, ImDrawFlags_None, stroke);
+}
+
+void drawPortalDirectionGlyph(ImDrawList* dl, ImVec2 center, float size, bool isIncoming,
+                              ImU32 color, float thickness) {
+    if (!dl || size <= 0.0f) return;
+    const float r = size * 0.44f;
+    const float stroke = std::max(1.2f, thickness);
+    const float bracketH = r * 0.72f;
+    const float serifW = r * 0.34f;
+    const float headLen = r * 0.42f;
+    const float headH = r * 0.42f;
+
+    if (isIncoming) {
+        // Incoming portal: ->[ (arrow entering from left into right-opening portal bracket)
+        const float gateX = center.x + r * 0.46f;
+        const ImVec2 bracketPts[4] = {
+            ImVec2(gateX + serifW, center.y - bracketH),
+            ImVec2(gateX,          center.y - bracketH),
+            ImVec2(gateX,          center.y + bracketH),
+            ImVec2(gateX + serifW, center.y + bracketH)
+        };
+        dl->AddPolyline(bracketPts, 4, color, ImDrawFlags_None, stroke * 1.05f);
+
+        const float shaftStart = center.x - r * 0.88f;
+        const float shaftEnd = gateX - stroke * 1.4f;
+        dl->AddLine(ImVec2(shaftStart, center.y), ImVec2(shaftEnd, center.y), color, stroke);
+        dl->AddLine(ImVec2(shaftEnd - headLen, center.y - headH), ImVec2(shaftEnd, center.y), color, stroke);
+        dl->AddLine(ImVec2(shaftEnd - headLen, center.y + headH), ImVec2(shaftEnd, center.y), color, stroke);
+    } else {
+        // Outgoing portal: ]-> (left-opening portal bracket with arrow exiting right)
+        const float gateX = center.x - r * 0.46f;
+        const ImVec2 bracketPts[4] = {
+            ImVec2(gateX - serifW, center.y - bracketH),
+            ImVec2(gateX,          center.y - bracketH),
+            ImVec2(gateX,          center.y + bracketH),
+            ImVec2(gateX - serifW, center.y + bracketH)
+        };
+        dl->AddPolyline(bracketPts, 4, color, ImDrawFlags_None, stroke * 1.05f);
+
+        const float shaftStart = gateX + stroke * 1.4f;
+        const float shaftEnd = center.x + r * 0.88f;
+        dl->AddLine(ImVec2(shaftStart, center.y), ImVec2(shaftEnd, center.y), color, stroke);
+        dl->AddLine(ImVec2(shaftEnd - headLen, center.y - headH), ImVec2(shaftEnd, center.y), color, stroke);
+        dl->AddLine(ImVec2(shaftEnd - headLen, center.y + headH), ImVec2(shaftEnd, center.y), color, stroke);
+    }
+}
+
+void drawDashedRoundedRect(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 color,
+                           float rounding, float thickness, float dashLen, float gapLen) {
+    if (!dl || max.x <= min.x || max.y <= min.y) return;
+    const float w = max.x - min.x;
+    const float h = max.y - min.y;
+    const float r = std::clamp(rounding, 0.0f, std::min(w, h) * 0.5f);
+    const float dash = std::max(1.0f, dashLen);
+    const float gap = std::max(1.0f, gapLen);
+    const float stride = dash + gap;
+
+    auto drawDashedSegment = [&](ImVec2 a, ImVec2 b) {
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float len = std::hypot(dx, dy);
+        if (len <= 0.5f) return;
+        const float ux = dx / len;
+        const float uy = dy / len;
+        for (float t = 0.0f; t < len; t += stride) {
+            const float tEnd = std::min(len, t + dash);
+            dl->AddLine(ImVec2(a.x + ux * t, a.y + uy * t),
+                        ImVec2(a.x + ux * tEnd, a.y + uy * tEnd),
+                        color, thickness);
+        }
+    };
+
+    // Straight dashed edges inset by corner rounding
+    drawDashedSegment(ImVec2(min.x + r, min.y), ImVec2(max.x - r, min.y)); // Top
+    drawDashedSegment(ImVec2(max.x, min.y + r), ImVec2(max.x, max.y - r)); // Right
+    drawDashedSegment(ImVec2(max.x - r, max.y), ImVec2(min.x + r, max.y)); // Bottom
+    drawDashedSegment(ImVec2(min.x, max.y - r), ImVec2(min.x, min.y + r)); // Left
+
+    // Crisp corner quarter-arcs
+    if (r > 0.5f) {
+        constexpr int kCornerSegs = 4;
+        auto drawArc = [&](ImVec2 c, float a0, float a1) {
+            ImVec2 pts[kCornerSegs + 1];
+            for (int i = 0; i <= kCornerSegs; ++i) {
+                const float ang = a0 + (a1 - a0) * (static_cast<float>(i) / static_cast<float>(kCornerSegs));
+                pts[i] = ImVec2(c.x + std::cos(ang) * r, c.y + std::sin(ang) * r);
+            }
+            dl->AddPolyline(pts, kCornerSegs + 1, color, ImDrawFlags_None, thickness);
+        };
+        drawArc(ImVec2(min.x + r, min.y + r), kPi,         1.5f * kPi);
+        drawArc(ImVec2(max.x - r, min.y + r), 1.5f * kPi,  2.0f * kPi);
+        drawArc(ImVec2(max.x - r, max.y - r), 0.0f,        0.5f * kPi);
+        drawArc(ImVec2(min.x + r, max.y - r), 0.5f * kPi,  kPi);
+    }
+}
+
 bool parseHexColor(std::string_view hex, ImVec4& outColor) {
     if (hex.empty()) return false;
     if (hex.front() == '#') hex.remove_prefix(1);
