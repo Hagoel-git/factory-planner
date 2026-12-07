@@ -1217,3 +1217,67 @@ TEST(SubgraphViewTest, NavHistoryPushBackForwardTruncationDeletedSkippingAndFall
     EXPECT_EQ(hist.entries.size(), SubgraphNavHistory::kMaxEntries);
     EXPECT_EQ(hist.cursor, SubgraphNavHistory::kMaxEntries - 1);
 }
+
+TEST(SubgraphViewTest, BreadcrumbLayoutCollapsingAndWidthBudget) {
+    // Empty
+    {
+        const auto layout = computeBreadcrumbLayout({}, 12.0f, 24.0f, 300.0f);
+        EXPECT_TRUE(layout.leading_indices.empty());
+        EXPECT_FALSE(layout.is_collapsed());
+    }
+
+    // Single segment (Root) and 2 segments (Root > A) never collapse
+    {
+        const float w1[] = {40.0f};
+        const auto l1 = computeBreadcrumbLayout(w1, 12.0f, 24.0f, 10.0f);
+        EXPECT_EQ(l1.leading_indices, (std::vector<size_t>{0}));
+        EXPECT_FALSE(l1.is_collapsed());
+
+        const float w2[] = {40.0f, 100.0f};
+        const auto l2 = computeBreadcrumbLayout(w2, 12.0f, 24.0f, 50.0f);
+        EXPECT_EQ(l2.leading_indices, (std::vector<size_t>{0, 1}));
+        EXPECT_FALSE(l2.is_collapsed());
+    }
+
+    // 5 segments: Root (40) > A (60) > B (60) > Cracker (80) > Polyethylene (100)
+    // Full width = 40+60+60+80+100 + 4*10 = 380
+    const float w5[] = {40.0f, 60.0f, 60.0f, 80.0f, 100.0f};
+
+    // Fits comfortably -> uncollapsed
+    {
+        const auto l = computeBreadcrumbLayout(w5, 10.0f, 24.0f, 400.0f);
+        EXPECT_FALSE(l.is_collapsed());
+        EXPECT_EQ(l.leading_indices, (std::vector<size_t>{0, 1, 2, 3, 4}));
+        EXPECT_TRUE(l.collapsed_indices.empty());
+        EXPECT_TRUE(l.trailing_indices.empty());
+    }
+
+    // Medium budget (280): Root(40) + sep(10) + ellip(24) + sep(10) + Cracker(80) + sep(10) + Polyethylene(100) = 274 <= 280
+    // Adding B(60)+sep(10) = 344 > 280 -> collapses {1, 2} (A, B) and keeps Cracker + Polyethylene!
+    {
+        const auto l = computeBreadcrumbLayout(w5, 10.0f, 24.0f, 280.0f);
+        EXPECT_TRUE(l.is_collapsed());
+        EXPECT_EQ(l.leading_indices, (std::vector<size_t>{0}));
+        EXPECT_EQ(l.collapsed_indices, (std::vector<size_t>{1, 2}));
+        EXPECT_EQ(l.trailing_indices, (std::vector<size_t>{3, 4}));
+    }
+
+    // Narrow budget (200): only Root > ... > Polyethylene fits -> collapses {1, 2, 3}
+    {
+        const auto l = computeBreadcrumbLayout(w5, 10.0f, 24.0f, 200.0f);
+        EXPECT_TRUE(l.is_collapsed());
+        EXPECT_EQ(l.leading_indices, (std::vector<size_t>{0}));
+        EXPECT_EQ(l.collapsed_indices, (std::vector<size_t>{1, 2, 3}));
+        EXPECT_EQ(l.trailing_indices, (std::vector<size_t>{4}));
+    }
+
+    // 3 segments under tight budget -> collapses middle index {1}
+    {
+        const float w3[] = {40.0f, 80.0f, 100.0f};
+        const auto l = computeBreadcrumbLayout(w3, 10.0f, 24.0f, 180.0f);
+        EXPECT_TRUE(l.is_collapsed());
+        EXPECT_EQ(l.leading_indices, (std::vector<size_t>{0}));
+        EXPECT_EQ(l.collapsed_indices, (std::vector<size_t>{1}));
+        EXPECT_EQ(l.trailing_indices, (std::vector<size_t>{2}));
+    }
+}

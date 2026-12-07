@@ -186,7 +186,17 @@ public:
     const FactorySolver* getSolver() const { return m_solver.get(); }
     float getCurrentZoom() const { return m_lastZoom; }
     uint64_t getActiveSubgraphId() const { return m_activeSubgraphId; }
+    bool enterSubgraph(uint64_t targetSubgraphId, bool recordHistory = true);
     bool setActiveSubgraphId(uint64_t subgraphId);
+    bool stepOutToParent();
+    bool stepInHoveredOrSelected(bool allowHovered = true, bool allowSelected = true);
+    bool navigateBack();
+    bool navigateForward();
+    bool canNavigateBack() const;
+    bool canNavigateForward() const;
+    const SubgraphNavHistory& getNavHistory() const { return m_navHistory; }
+    const SubgraphCamera& getRootCamera() const { return m_rootCamera; }
+    uint64_t getScopeGen() const { return m_scopeGen; }
     const std::vector<uint64_t>& getSelectedNodeIds() const { return m_selectedNodeIds; }
     const std::vector<uint64_t>& getSelectedSubgraphIds() const { return m_selectedSubgraphIds; }
     const std::vector<uint64_t>& getSelectedPortalIds() const { return m_selectedPortalIds; }
@@ -432,8 +442,26 @@ private:
     std::vector<uint64_t> m_visibleConnectionIds;
     std::vector<size_t> m_visibleVisualLinkIndices;
 
-    // Active subgraph scope & generation-cached headless canvas projection (Subgraphs spec §3.2, §10)
+    // Active subgraph scope, navigation history, per-subgraph cameras & canvas view cache (§6.5, §7.1, §7.2)
     uint64_t m_activeSubgraphId = kRootSubgraphId;
+    SubgraphCamera m_rootCamera;
+    SubgraphNavHistory m_navHistory;
+    std::vector<uint64_t> m_activeSubgraphAncestorFallback{kRootSubgraphId};
+    uint64_t m_scopeGen = 1;
+    bool m_hasRenderedOnce = false;
+    bool m_inEditorBeginEnd = false;
+    bool m_pendingAutoFitOnEntry = false;
+    Vec2 m_pendingAutoFitBaselineScroll{0.0f, 0.0f};
+    float m_pendingAutoFitBaselineZoom = 1.0f;
+
+    struct PendingNavRequest {
+        enum class Kind { None, EnterSubgraph, FocusNode, FocusConnection };
+        Kind kind = Kind::None;
+        uint64_t targetId = 0;
+        bool flag = false; // recordHistory for EnterSubgraph, zoomToFit for FocusNode
+    };
+    PendingNavRequest m_pendingNav;
+
     mutable SubgraphHandleTable m_subgraphHandles;
     mutable SubgraphCanvasView m_cachedCanvasView;
     mutable std::unordered_map<uint64_t, size_t> m_cardViewIndexBySubgraphId;
@@ -536,6 +564,7 @@ private:
         uint64_t solveGen = 0;
         uint64_t globalsRevision = 0;
         uint64_t selectionGen = 0;
+        uint64_t activeSubgraphId = kRootSubgraphId;
         TotalsScope scope = TotalsScope::Project;
         bool valid = false;
         ScopedTotalsResult data;
@@ -549,6 +578,7 @@ private:
         uint64_t solveGen = 0;
         uint64_t globalsRevision = 0;
         uint64_t selectionGen = 0;
+        uint64_t activeSubgraphId = kRootSubgraphId;
         TotalsScope scope = TotalsScope::Project;
         int panelSlot = -1; // -1 = Totals & Balance, >= 0 = pack custom panel index
         size_t sectionIndex = 0;
@@ -560,6 +590,15 @@ private:
     mutable size_t m_groupTooltipRecomputeCount = 0;
 
     void runSolve(bool updateDebugTiming = true);
+    void syncActiveCameraToState();
+    bool enterSubgraphImmediate(uint64_t targetSubgraphId, bool recordHistory);
+    void focusNodeImmediate(uint64_t nodeId, bool zoomToFit);
+    void focusConnectionImmediate(uint64_t connId);
+    void flushPendingNavigation();
+    void applyPendingAutoFitOnEntry();
+    void fitViewWithDuration(bool force, float duration);
+    void ensureActiveSubgraphValidAfterMutation();
+    void refreshAncestorFallbackChain();
     void syncSelectionCache();
     void pruneDeletedSelectionIds();
     void ensureProblemsCacheFresh() const;

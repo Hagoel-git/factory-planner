@@ -622,17 +622,57 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
 
         ed_style.FlowDuration = 6.0f;
 
+        SubgraphCamera loadedRootCamera;
+        bool loadedProjectFromFile = false;
         if (std::filesystem::exists(projectFilePath)) {
-            if (!ProjectIO::loadProject(projectFilePath, *m_graph)) {
+            if (!ProjectIO::loadProject(projectFilePath, *m_graph, nullptr, &loadedRootCamera)) {
                 m_loadedSuccessfully = false;
+            } else {
+                loadedProjectFromFile = true;
             }
         }
 
-        // Sync active subgraph scope with loaded graph metadata
+        // Initialize Root camera from loaded file (or default origin for brand-new projects)
+        if (loadedProjectFromFile && loadedRootCamera.initialized) {
+            m_rootCamera = loadedRootCamera;
+        } else {
+            m_rootCamera = SubgraphCamera{Vec2{0.0f, 0.0f}, 1.0f, /*initialized=*/true};
+        }
+
+        // Sync active subgraph scope, history, ancestor fallback chain, and active camera (§7.1, §9.1, S16)
         m_activeSubgraphId = m_graph->getActiveSubgraphId();
         if (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr) {
             m_activeSubgraphId = kRootSubgraphId;
             m_graph->setActiveSubgraphId(kRootSubgraphId);
+        }
+        m_navHistory.reset(m_activeSubgraphId);
+        refreshAncestorFallbackChain();
+
+        if (m_activeSubgraphId != kRootSubgraphId) {
+            const Subgraph* activeSg = m_graph->getSubgraph(m_activeSubgraphId);
+            if (activeSg && activeSg->camera.initialized) {
+                const ImVec2 sc(activeSg->camera.scroll.isFinite() ? activeSg->camera.scroll.x : 0.0f,
+                                activeSg->camera.scroll.isFinite() ? activeSg->camera.scroll.y : 0.0f);
+                const float zm = (std::isfinite(activeSg->camera.zoom) && activeSg->camera.zoom > 0.0f)
+                    ? activeSg->camera.zoom : 1.0f;
+                ed::SetViewState(sc, zm);
+                m_lastZoom = zm;
+                m_pendingAutoFitOnEntry = false;
+            } else {
+                ImVec2 baseScroll(0.0f, 0.0f);
+                float baseZoom = 1.0f;
+                ed::GetViewState(&baseScroll, &baseZoom);
+                m_pendingAutoFitBaselineScroll = Vec2{baseScroll.x, baseScroll.y};
+                m_pendingAutoFitBaselineZoom = baseZoom;
+                m_pendingAutoFitOnEntry = true;
+            }
+        } else {
+            ImVec2 rootScroll(0.0f, 0.0f);
+            float rootZoom = 1.0f;
+            ed::GetViewState(&rootScroll, &rootZoom);
+            if (std::isfinite(rootZoom) && rootZoom > 0.0f) {
+                m_lastZoom = rootZoom;
+            }
         }
 
         // Register package with IconCache and build RecipeSearchIndex after final GameData is loaded.
@@ -706,18 +746,91 @@ void FactoryNodeEditor::runSolve(bool updateDebugTiming) {
     ++m_solveGen;
 }
 
-bool FactoryNodeEditor::setActiveSubgraphId(uint64_t subgraphId) {
+void FactoryNodeEditor::syncActiveCameraToState() {
+    if (!m_context || !m_graph) return;
+    if (m_pendingAutoFitOnEntry && m_activeSubgraphId != kRootSubgraphId) {
+        return;
+    }
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
+    ImVec2 scroll(0.0f, 0.0f);
+    float zoom = 1.0f;
+    ed::GetViewState(&scroll, &zoom);
+    ed::SetCurrentEditor(prevCtx);
+
+    if (!std::isfinite(scroll.x) || !std::isfinite(scroll.y)) {
+        scroll = ImVec2(0.0f, 0.0f);
+    }
+    if (!std::isfinite(zoom) || zoom <= 0.0f) {
+        zoom = 1.0f;
+    }
+
+    const SubgraphCamera cam{Vec2{scroll.x, scroll.y}, zoom, /*initialized=*/true};
+    if (m_activeSubgraphId == kRootSubgraphId) {
+        m_rootCamera = cam;
+    } else if (m_graph->getSubgraph(m_activeSubgraphId) != nullptr) {
+        m_graph->setSubgraphCamera(m_activeSubgraphId, cam);
+    }
+}
+
+void FactoryNodeEditor::refreshAncestorFallbackChain() {
+    if (!m_graph) {
+        m_activeSubgraphAncestorFallback = {kRootSubgraphId};
+        return;
+    }
+    if (m_activeSubgraphId == kRootSubgraphId || m_graph->getSubgraph(m_activeSubgraphId) != nullptr) {
+        m_activeSubgraphAncestorFallback = m_graph->getSubgraphPath(m_activeSubgraphId);
+        if (m_activeSubgraphAncestorFallback.empty()) {
+            m_activeSubgraphAncestorFallback = {kRootSubgraphId};
+        }
+    }
+}
+
+bool FactoryNodeEditor::enterSubgraph(uint64_t targetSubgraphId, bool recordHistory) {
     if (!m_graph) return false;
-    if (subgraphId != kRootSubgraphId && m_graph->getSubgraph(subgraphId) == nullptr) {
+    if (targetSubgraphId != kRootSubgraphId && m_graph->getSubgraph(targetSubgraphId) == nullptr) {
         return false;
     }
-    if (m_activeSubgraphId == subgraphId) {
+    if (m_activeSubgraphId == targetSubgraphId) {
         return true;
     }
-    commitPendingEdits();
-    m_activeSubgraphId = subgraphId;
-    m_graph->setActiveSubgraphId(subgraphId);
+    if (m_inEditorBeginEnd) {
+        m_pendingNav = PendingNavRequest{PendingNavRequest::Kind::EnterSubgraph, targetSubgraphId, recordHistory};
+        return true;
+    }
+    return enterSubgraphImmediate(targetSubgraphId, recordHistory);
+}
 
+bool FactoryNodeEditor::enterSubgraphImmediate(uint64_t targetSubgraphId, bool recordHistory) {
+    if (!m_graph) return false;
+    if (targetSubgraphId != kRootSubgraphId && m_graph->getSubgraph(targetSubgraphId) == nullptr) {
+        return false;
+    }
+    if (m_activeSubgraphId == targetSubgraphId) {
+        return true;
+    }
+
+    // 1. Commit any active inline math / param / constraint edits before switching scope (§7.2)
+    commitPendingEdits();
+
+    // 2. Save outgoing canvas camera (skip if outgoing subgraph was already deleted or never auto-fitted)
+    if (m_context) {
+        const bool outgoingExists =
+            (m_activeSubgraphId == kRootSubgraphId) || (m_graph->getSubgraph(m_activeSubgraphId) != nullptr);
+        if (outgoingExists && !m_pendingAutoFitOnEntry) {
+            syncActiveCameraToState();
+        }
+    }
+
+    // 3. Switch active scope & update ancestor fallback chain + navigation history
+    m_activeSubgraphId = targetSubgraphId;
+    m_graph->setActiveSubgraphId(targetSubgraphId);
+    refreshAncestorFallbackChain();
+    if (recordHistory) {
+        m_navHistory.push(targetSubgraphId);
+    }
+
+    // 4. Clear editor selection, transient interactions, popups, and library state (§7.2 step 7)
     m_selectedNodeIds.clear();
     m_selectedSubgraphIds.clear();
     m_selectedPortalIds.clear();
@@ -743,6 +856,14 @@ bool FactoryNodeEditor::setActiveSubgraphId(uint64_t subgraphId) {
     m_proxyPinEditBuffers.clear();
     m_contextPinProxyOrigin.reset();
     m_recipePickerProxyContext.reset();
+    m_recipePickerOpen = false;
+    m_inlineMachineEditNodeId = static_cast<uint64_t>(-1);
+    m_inlineMachineEditEdited = false;
+    m_activeBodyParamPopup = PendingParamPopup{};
+    m_pendingBodyParamPopup = PendingParamPopup{};
+    m_showFitViewConfirmation = false;
+    m_flowAnimationUntil = 0.0;
+    m_navigationAnimationUntil = 0.0;
 
     if (m_context) {
         ed::EditorContext* prevCtx = ed::GetCurrentEditor();
@@ -752,11 +873,218 @@ bool FactoryNodeEditor::setActiveSubgraphId(uint64_t subgraphId) {
         ed::SetCurrentEditor(prevCtx);
     }
 
+    // 5. Invalidate canvas projection, spatial index, link bounds, and scoped totals caches (§7.2 step 8)
     m_canvasViewValid = false;
     m_quadtreeNeedsRebuild = true;
     m_staggerDirty = true;
     m_connectionBoundsDirty = true;
+    ++m_scopeGen;
+
+    // 6. Restore target camera or defer first-entry auto-fit (§7.2 step 9)
+    if (m_context) {
+        SubgraphCamera targetCam;
+        if (targetSubgraphId == kRootSubgraphId) {
+            targetCam = m_rootCamera;
+        } else if (const Subgraph* targetSg = m_graph->getSubgraph(targetSubgraphId)) {
+            targetCam = targetSg->camera;
+        }
+
+        ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+        ed::SetCurrentEditor(m_context);
+        if (targetCam.initialized) {
+            const ImVec2 sc(targetCam.scroll.isFinite() ? targetCam.scroll.x : 0.0f,
+                            targetCam.scroll.isFinite() ? targetCam.scroll.y : 0.0f);
+            const float zm = (std::isfinite(targetCam.zoom) && targetCam.zoom > 0.0f)
+                ? targetCam.zoom : 1.0f;
+            ed::SetViewState(sc, zm);
+            m_lastZoom = zm;
+            m_pendingAutoFitOnEntry = false;
+        } else {
+            ImVec2 baseScroll(0.0f, 0.0f);
+            float baseZoom = 1.0f;
+            ed::GetViewState(&baseScroll, &baseZoom);
+            m_pendingAutoFitBaselineScroll = Vec2{baseScroll.x, baseScroll.y};
+            m_pendingAutoFitBaselineZoom = baseZoom;
+            m_pendingAutoFitOnEntry = true;
+        }
+        ed::SetCurrentEditor(prevCtx);
+    }
+
     return true;
+}
+
+bool FactoryNodeEditor::setActiveSubgraphId(uint64_t subgraphId) {
+    return enterSubgraph(subgraphId, /*recordHistory=*/true);
+}
+
+bool FactoryNodeEditor::stepOutToParent() {
+    if (!m_graph || m_activeSubgraphId == kRootSubgraphId) {
+        return false;
+    }
+    const Subgraph* cur = m_graph->getSubgraph(m_activeSubgraphId);
+    const uint64_t parentId = cur ? cur->parent_id : kRootSubgraphId;
+    return enterSubgraph(parentId, /*recordHistory=*/true);
+}
+
+bool FactoryNodeEditor::stepInHoveredOrSelected(bool allowHovered, bool allowSelected) {
+    if (!m_graph || !m_context) return false;
+    ensureCanvasViewFresh();
+
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
+    const ed::NodeId hoveredNode = allowHovered ? ed::GetHoveredNode() : ed::NodeId::Invalid;
+    ed::SetCurrentEditor(prevCtx);
+
+    if (allowHovered && hoveredNode != ed::NodeId::Invalid) {
+        const auto kind = IdUtils::classifyNodeId(hoveredNode);
+        if (kind == IdUtils::NodeIdKind::SubgraphCard) {
+            return enterSubgraph(IdUtils::fromSubgraphNodeId(hoveredNode), /*recordHistory=*/true);
+        }
+        if (kind == IdUtils::NodeIdKind::BoundaryPortal) {
+            const uint64_t peerPortId = IdUtils::fromPortalNodeId(hoveredNode);
+            if (const BoundaryPortalView* portal = findCachedPortalView(peerPortId)) {
+                focusNode(portal->peer_node_id, /*zoomToFit=*/false);
+                return true;
+            }
+        }
+    }
+
+    if (allowSelected) {
+        syncSelectionCache();
+        if (m_selectedSubgraphIds.size() == 1 && m_selectedNodeIds.empty() && m_selectedPortalIds.empty()) {
+            return enterSubgraph(m_selectedSubgraphIds[0], /*recordHistory=*/true);
+        }
+        if (m_selectedPortalIds.size() == 1 && m_selectedNodeIds.empty() && m_selectedSubgraphIds.empty()) {
+            if (const BoundaryPortalView* portal = findCachedPortalView(m_selectedPortalIds[0])) {
+                focusNode(portal->peer_node_id, /*zoomToFit=*/false);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool FactoryNodeEditor::canNavigateBack() const {
+    if (!m_graph || m_navHistory.entries.empty() ||
+        m_navHistory.cursor == 0 || m_navHistory.cursor >= m_navHistory.entries.size()) {
+        return false;
+    }
+    for (size_t i = m_navHistory.cursor; i-- > 0;) {
+        const uint64_t candidate = m_navHistory.entries[i];
+        const bool exists = (candidate == kRootSubgraphId || m_graph->getSubgraph(candidate) != nullptr);
+        if (exists && candidate != m_activeSubgraphId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FactoryNodeEditor::canNavigateForward() const {
+    if (!m_graph || m_navHistory.entries.empty() ||
+        m_navHistory.cursor + 1 >= m_navHistory.entries.size()) {
+        return false;
+    }
+    for (size_t i = m_navHistory.cursor + 1; i < m_navHistory.entries.size(); ++i) {
+        const uint64_t candidate = m_navHistory.entries[i];
+        const bool exists = (candidate == kRootSubgraphId || m_graph->getSubgraph(candidate) != nullptr);
+        if (exists && candidate != m_activeSubgraphId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FactoryNodeEditor::navigateBack() {
+    if (!m_graph) return false;
+    while (auto target = m_navHistory.goBack(*m_graph)) {
+        if (*target != m_activeSubgraphId) {
+            return enterSubgraph(*target, /*recordHistory=*/false);
+        }
+    }
+    return false;
+}
+
+bool FactoryNodeEditor::navigateForward() {
+    if (!m_graph) return false;
+    while (auto target = m_navHistory.goForward(*m_graph)) {
+        if (*target != m_activeSubgraphId) {
+            return enterSubgraph(*target, /*recordHistory=*/false);
+        }
+    }
+    return false;
+}
+
+void FactoryNodeEditor::flushPendingNavigation() {
+    if (m_pendingNav.kind == PendingNavRequest::Kind::None) {
+        return;
+    }
+    const PendingNavRequest req = m_pendingNav;
+    m_pendingNav = PendingNavRequest{};
+    switch (req.kind) {
+        case PendingNavRequest::Kind::EnterSubgraph:
+            enterSubgraphImmediate(req.targetId, req.flag);
+            break;
+        case PendingNavRequest::Kind::FocusNode:
+            focusNodeImmediate(req.targetId, req.flag);
+            break;
+        case PendingNavRequest::Kind::FocusConnection:
+            focusConnectionImmediate(req.targetId);
+            break;
+        case PendingNavRequest::Kind::None:
+            break;
+    }
+}
+
+void FactoryNodeEditor::applyPendingAutoFitOnEntry() {
+    if (!m_pendingAutoFitOnEntry || !m_context || !m_graph || !m_hasRenderedOnce) {
+        return;
+    }
+    m_pendingAutoFitOnEntry = false;
+
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
+    ImVec2 curScroll(0.0f, 0.0f);
+    float curZoom = 1.0f;
+    ed::GetViewState(&curScroll, &curZoom);
+
+    // If caller explicitly set a custom view state after enterSubgraph(), respect it instead of clobbering.
+    const bool externallyOverridden =
+        (std::abs(curScroll.x - m_pendingAutoFitBaselineScroll.x) > 1e-3f) ||
+        (std::abs(curScroll.y - m_pendingAutoFitBaselineScroll.y) > 1e-3f) ||
+        (std::abs(curZoom - m_pendingAutoFitBaselineZoom) > 1e-4f);
+
+    if (!externallyOverridden) {
+        fitViewWithDuration(/*force=*/true, /*duration=*/0.0f);
+        ed::GetViewState(&curScroll, &curZoom);
+    }
+
+    if (!std::isfinite(curScroll.x) || !std::isfinite(curScroll.y)) {
+        curScroll = ImVec2(0.0f, 0.0f);
+    }
+    if (!std::isfinite(curZoom) || curZoom <= 0.0f) {
+        curZoom = 1.0f;
+    }
+    m_lastZoom = curZoom;
+    ed::SetCurrentEditor(prevCtx);
+
+    const SubgraphCamera cam{Vec2{curScroll.x, curScroll.y}, curZoom, /*initialized=*/true};
+    if (m_activeSubgraphId == kRootSubgraphId) {
+        m_rootCamera = cam;
+    } else if (m_graph->getSubgraph(m_activeSubgraphId) != nullptr) {
+        m_graph->setSubgraphCamera(m_activeSubgraphId, cam);
+    }
+}
+
+void FactoryNodeEditor::ensureActiveSubgraphValidAfterMutation() {
+    if (!m_graph) return;
+    if (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr) {
+        const uint64_t surviving = resolveSurvivingSubgraphAncestor(*m_graph, m_activeSubgraphAncestorFallback);
+        // Silent in-place fallback to nearest surviving ancestor (§6.5, S14)
+        enterSubgraph(surviving, /*recordHistory=*/false);
+    } else {
+        refreshAncestorFallbackChain();
+    }
 }
 
 void FactoryNodeEditor::ensureCanvasViewFresh() const {
@@ -1074,12 +1402,15 @@ void FactoryNodeEditor::ensureScopedPanelCacheFresh(
     const uint64_t globRev = m_graph->getGlobalsRevision();
     const bool selectionMatches =
         (m_totalsScope != TotalsScope::Selection) || (cache.selectionGen == m_selectionGen);
+    const bool subgraphMatches =
+        (m_totalsScope != TotalsScope::Subgraph) || (cache.activeSubgraphId == m_activeSubgraphId);
     if (cache.valid &&
         cache.topologyGen == topoGen &&
         cache.solveGen == m_solveGen &&
         cache.globalsRevision == globRev &&
         cache.scope == m_totalsScope &&
-        selectionMatches) {
+        selectionMatches &&
+        subgraphMatches) {
         return;
     }
     cache.data = computeScopedTotals(*m_graph, *m_solver, m_totalsScope, m_selectedNodeIds, sectionDefs);
@@ -1087,6 +1418,7 @@ void FactoryNodeEditor::ensureScopedPanelCacheFresh(
     cache.solveGen = m_solveGen;
     cache.globalsRevision = globRev;
     cache.selectionGen = m_selectionGen;
+    cache.activeSubgraphId = m_activeSubgraphId;
     cache.scope = m_totalsScope;
     cache.valid = true;
     ++cache.recomputeCount;
@@ -1136,12 +1468,15 @@ const GroupBreakdownTooltipData& FactoryNodeEditor::getOrComputeGroupTooltip(
     const uint64_t globRev = m_graph ? m_graph->getGlobalsRevision() : 0;
     const bool selectionMatches =
         (m_totalsScope != TotalsScope::Selection) || (m_groupTooltipCache.selectionGen == m_selectionGen);
+    const bool subgraphMatches =
+        (m_totalsScope != TotalsScope::Subgraph) || (m_groupTooltipCache.activeSubgraphId == m_activeSubgraphId);
     if (m_groupTooltipCache.valid &&
         m_groupTooltipCache.topologyGen == topoGen &&
         m_groupTooltipCache.solveGen == m_solveGen &&
         m_groupTooltipCache.globalsRevision == globRev &&
         m_groupTooltipCache.scope == m_totalsScope &&
         selectionMatches &&
+        subgraphMatches &&
         m_groupTooltipCache.panelSlot == panelSlot &&
         m_groupTooltipCache.sectionIndex == sectionIndex &&
         m_groupTooltipCache.bucketKey == row.bucket_key) {
@@ -1157,6 +1492,7 @@ const GroupBreakdownTooltipData& FactoryNodeEditor::getOrComputeGroupTooltip(
     m_groupTooltipCache.solveGen = m_solveGen;
     m_groupTooltipCache.globalsRevision = globRev;
     m_groupTooltipCache.selectionGen = m_selectionGen;
+    m_groupTooltipCache.activeSubgraphId = m_activeSubgraphId;
     m_groupTooltipCache.scope = m_totalsScope;
     m_groupTooltipCache.panelSlot = panelSlot;
     m_groupTooltipCache.sectionIndex = sectionIndex;
@@ -1213,6 +1549,15 @@ void FactoryNodeEditor::draw() {
 
     ed::SetCurrentEditor(m_context);
 
+    // Ensure active subgraph still exists before starting the canvas frame (silent ancestor fallback)
+    ensureActiveSubgraphValidAfterMutation();
+
+    // If canvas already initialized on a prior frame and first-entry auto-fit is pending, apply before Begin()
+    // so this frame renders already framed with zero single-frame flash.
+    if (m_hasRenderedOnce && m_pendingAutoFitOnEntry) {
+        applyPendingAutoFitOnEntry();
+    }
+
     updateDebugInfo();
 
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -1221,13 +1566,10 @@ void FactoryNodeEditor::draw() {
     m_windowPos = ImGui::GetCursorScreenPos();
     m_windowSize = canvasSize;
 
+    m_inEditorBeginEnd = true;
     ed::Begin(m_editorName.c_str(), canvasSize);
 
     // Ensure cached headless canvas view is current before quadtree / draw passes
-    if (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr) {
-        m_activeSubgraphId = kRootSubgraphId;
-        m_graph->setActiveSubgraphId(kRootSubgraphId);
-    }
     ensureCanvasViewFresh();
     if (m_quadtreeBuiltForViewCount != m_canvasViewRebuildCount) {
         m_quadtreeNeedsRebuild = true;
@@ -1299,6 +1641,17 @@ void FactoryNodeEditor::draw() {
     }
 
     ed::End(); // End node editor
+    m_inEditorBeginEnd = false;
+    m_hasRenderedOnce = true;
+
+    // Flush any scope navigation triggered inside Begin..End (double-click card/portal, context menu jumps)
+    // and apply first-entry auto-fit now that m_Canvas is initialized and out of Begin..End.
+    if (m_pendingNav.kind != PendingNavRequest::Kind::None) {
+        flushPendingNavigation();
+    }
+    if (m_pendingAutoFitOnEntry) {
+        applyPendingAutoFitOnEntry();
+    }
 
     // Apply live drag updates and commit finished drags reported by DragAction
     // Supports direct Nodes, Subgraph Cards, and Boundary Portals with co-translation of
@@ -1827,7 +2180,9 @@ bool FactoryNodeEditor::save() {
         LOG(WARNING) << "Save refused: editor was not loaded successfully or path is empty: " << m_projectFilePath;
         return false;
     }
-    if (ProjectIO::saveProject(m_projectFilePath, *m_graph, this->m_context)) {
+    syncActiveCameraToState();
+    const SubgraphCamera* rootCam = m_rootCamera.initialized ? &m_rootCamera : nullptr;
+    if (ProjectIO::saveProject(m_projectFilePath, *m_graph, this->m_context, rootCam)) {
         m_isDirty = false;
         return true;
     }
@@ -1845,7 +2200,9 @@ bool FactoryNodeEditor::saveAs(const std::filesystem::path &newFilePath, SaveAsM
         return false;
     }
     commitPendingEdits();
-    if (ProjectIO::saveProject(resolvedPath, *m_graph, this->m_context)) {
+    syncActiveCameraToState();
+    const SubgraphCamera* rootCam = m_rootCamera.initialized ? &m_rootCamera : nullptr;
+    if (ProjectIO::saveProject(resolvedPath, *m_graph, this->m_context, rootCam)) {
         if (mode == SaveAsMode::SwitchToNewFile) {
             m_projectFilePath = resolvedPath;
             m_editorName = resolvedPath.stem().string();
@@ -2648,6 +3005,10 @@ void FactoryNodeEditor::showFlow() {
 }
 
 void FactoryNodeEditor::fitView(bool force) {
+    fitViewWithDuration(force, -1.0f);
+}
+
+void FactoryNodeEditor::fitViewWithDuration(bool force, float duration) {
     ensureCanvasViewFresh();
     const size_t totalCanvasItems =
         m_cachedCanvasView.direct_node_ids.size() +
@@ -2659,8 +3020,11 @@ void FactoryNodeEditor::fitView(bool force) {
         return;
     }
 
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
     ed::SetCurrentEditor(m_context);
-    m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
+    if (duration != 0.0f) {
+        m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
+    }
 
     if (totalCanvasItems > 0) {
         const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
@@ -2704,11 +3068,26 @@ void FactoryNodeEditor::fitView(bool force) {
             contentBounds.Max.x += padding;
             contentBounds.Max.y += padding;
 
-            ed::NavigateTo(contentBounds);
+            ed::NavigateTo(contentBounds, /*zoomIn=*/true, duration);
+            if (duration == 0.0f) {
+                ImVec2 sc(0.0f, 0.0f);
+                float zm = 1.0f;
+                ed::GetViewState(&sc, &zm);
+                ed::SetViewState(sc, zm);
+                if (std::isfinite(zm) && zm > 0.0f) {
+                    m_lastZoom = zm;
+                }
+            }
         }
     } else {
-        ed::NavigateToContent();
+        if (duration == 0.0f) {
+            ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+            m_lastZoom = 1.0f;
+        } else {
+            ed::NavigateToContent(duration);
+        }
     }
+    ed::SetCurrentEditor(prevCtx);
 }
 
 void FactoryNodeEditor::fitSelection() {
@@ -2793,11 +3172,23 @@ void FactoryNodeEditor::resetZoom() {
 }
 
 void FactoryNodeEditor::focusNode(uint64_t nodeId, bool zoomToFit) {
+    if (!m_context || !m_graph || !m_graph->getNode(nodeId)) return;
+    if (m_inEditorBeginEnd) {
+        m_pendingNav = PendingNavRequest{PendingNavRequest::Kind::FocusNode, nodeId, zoomToFit};
+        return;
+    }
+    focusNodeImmediate(nodeId, zoomToFit);
+}
+
+void FactoryNodeEditor::focusNodeImmediate(uint64_t nodeId, bool zoomToFit) {
     if (!m_context || !m_graph) return;
     const Node* node = m_graph->getNode(nodeId);
     if (!node) return;
-    if (node->subgraph_id != m_activeSubgraphId) {
-        setActiveSubgraphId(node->subgraph_id);
+    const bool switchedScope = (node->subgraph_id != m_activeSubgraphId);
+    if (switchedScope) {
+        if (!enterSubgraphImmediate(node->subgraph_id, /*recordHistory=*/true)) {
+            return;
+        }
         node = m_graph->getNode(nodeId);
         if (!node) return;
     }
@@ -2815,63 +3206,217 @@ void FactoryNodeEditor::focusNode(uint64_t nodeId, bool zoomToFit) {
         if (zoomToFit) {
             bounds.Expand(120.0f);
         }
-        m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
-        ed::NavigateTo(bounds, zoomToFit);
+
+        // If we just entered an uninitialized subgraph specifically to focus this node, cancel
+        // full-subgraph auto-fit and center directly on the target node at 100% zoom (or zoomed to fit).
+        if (m_pendingAutoFitOnEntry) {
+            m_pendingAutoFitOnEntry = false;
+            ImVec2 canvasSize = (m_windowSize.x > 4.0f && m_windowSize.y > 4.0f) ? m_windowSize : ed::GetScreenSize();
+            if (!std::isfinite(canvasSize.x) || canvasSize.x <= 4.0f) canvasSize.x = 800.0f;
+            if (!std::isfinite(canvasSize.y) || canvasSize.y <= 4.0f) canvasSize.y = 600.0f;
+            const ImVec2 center = bounds.GetCenter();
+            ed::SetViewState(ImVec2(center.x - canvasSize.x * 0.5f, center.y - canvasSize.y * 0.5f), 1.0f);
+            if (zoomToFit && m_hasRenderedOnce) {
+                ed::NavigateTo(bounds, /*zoomIn=*/true, /*duration=*/0.0f);
+                ImVec2 sc(0.0f, 0.0f);
+                float zm = 1.0f;
+                ed::GetViewState(&sc, &zm);
+                ed::SetViewState(sc, zm);
+                if (std::isfinite(zm) && zm > 0.0f) m_lastZoom = zm;
+            } else {
+                m_lastZoom = 1.0f;
+            }
+            ed::SetCurrentEditor(prevCtx);
+            syncActiveCameraToState();
+            return;
+        }
+
+        const float navDuration = switchedScope ? 0.0f : -1.0f;
+        if (navDuration != 0.0f) {
+            m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
+        }
+        ed::NavigateTo(bounds, zoomToFit, navDuration);
+        if (navDuration == 0.0f) {
+            ImVec2 sc(0.0f, 0.0f);
+            float zm = 1.0f;
+            ed::GetViewState(&sc, &zm);
+            ed::SetViewState(sc, zm);
+            if (std::isfinite(zm) && zm > 0.0f) m_lastZoom = zm;
+        }
     }
     ed::SetCurrentEditor(prevCtx);
+    if (switchedScope) {
+        syncActiveCameraToState();
+    }
 }
 
 void FactoryNodeEditor::focusConnection(uint64_t connId) {
+    if (!m_context || !m_graph || !m_graph->getConnection(connId)) return;
+    if (m_inEditorBeginEnd) {
+        m_pendingNav = PendingNavRequest{PendingNavRequest::Kind::FocusConnection, connId, false};
+        return;
+    }
+    focusConnectionImmediate(connId);
+}
+
+void FactoryNodeEditor::focusConnectionImmediate(uint64_t connId) {
     if (!m_context || !m_graph) return;
     const Connection* conn = m_graph->getConnection(connId);
     if (!conn) return;
-
-    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
-    ed::SetCurrentEditor(m_context);
-    ed::SelectLink(IdUtils::toLinkId(connId), /*append=*/false);
-    syncSelectionCache();
 
     const Port* fromPort = m_graph->getPort(conn->from_port);
     const Port* toPort = m_graph->getPort(conn->to_port);
     const Node* fromNode = fromPort ? m_graph->getNode(fromPort->node_id) : nullptr;
     const Node* toNode = toPort ? m_graph->getNode(toPort->node_id) : nullptr;
 
-    ImRect bounds;
-    bool hasBounds = false;
-    auto addNode = [&](const Node* n) {
-        if (!n) return;
-        const ImVec2 pos(n->position.x, n->position.y);
-        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
-            std::abs(pos.x) >= kMaxCanvasCoord || std::abs(pos.y) >= kMaxCanvasCoord) {
-            return;
+    const bool isSameSubgraph = (fromNode && toNode && fromNode->subgraph_id == toNode->subgraph_id);
+    bool switchedScope = false;
+
+    if (isSameSubgraph) {
+        if (fromNode->subgraph_id != m_activeSubgraphId) {
+            if (!enterSubgraphImmediate(fromNode->subgraph_id, /*recordHistory=*/true)) {
+                return;
+            }
+            switchedScope = true;
+            conn = m_graph->getConnection(connId);
+            fromPort = conn ? m_graph->getPort(conn->from_port) : nullptr;
+            toPort = conn ? m_graph->getPort(conn->to_port) : nullptr;
+            fromNode = fromPort ? m_graph->getNode(fromPort->node_id) : nullptr;
+            toNode = toPort ? m_graph->getNode(toPort->node_id) : nullptr;
+            if (!conn) return;
         }
-        const ImRect r(pos, pos + resolveNodeSizeForBounds(*n, *m_graph));
-        if (!hasBounds) {
-            bounds = r;
-            hasBounds = true;
-        } else {
-            bounds.Add(r);
-        }
-    };
-    addNode(fromNode);
-    addNode(toNode);
-    for (const Vec2& wp : conn->waypoints) {
-        if (wp.isFinite() && std::abs(wp.x) < kMaxCanvasCoord && std::abs(wp.y) < kMaxCanvasCoord) {
-            const ImVec2 p(wp.x, wp.y);
+
+        ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+        ed::SetCurrentEditor(m_context);
+        ed::SelectLink(IdUtils::toLinkId(connId), /*append=*/false);
+        syncSelectionCache();
+
+        ImRect bounds;
+        bool hasBounds = false;
+        auto addNode = [&](const Node* n) {
+            if (!n) return;
+            const ImVec2 pos(n->position.x, n->position.y);
+            if (!std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+                std::abs(pos.x) >= kMaxCanvasCoord || std::abs(pos.y) >= kMaxCanvasCoord) {
+                return;
+            }
+            const ImRect r(pos, pos + resolveNodeSizeForBounds(*n, *m_graph));
             if (!hasBounds) {
-                bounds = ImRect(p, p);
+                bounds = r;
                 hasBounds = true;
             } else {
-                bounds.Add(p);
+                bounds.Add(r);
+            }
+        };
+        addNode(fromNode);
+        addNode(toNode);
+        for (const Vec2& wp : conn->waypoints) {
+            if (wp.isFinite() && std::abs(wp.x) < kMaxCanvasCoord && std::abs(wp.y) < kMaxCanvasCoord) {
+                const ImVec2 p(wp.x, wp.y);
+                if (!hasBounds) {
+                    bounds = ImRect(p, p);
+                    hasBounds = true;
+                } else {
+                    bounds.Add(p);
+                }
+            }
+        }
+        if (hasBounds) {
+            bounds.Expand(80.0f);
+            if (m_pendingAutoFitOnEntry) {
+                m_pendingAutoFitOnEntry = false;
+                ImVec2 canvasSize = (m_windowSize.x > 4.0f && m_windowSize.y > 4.0f) ? m_windowSize : ed::GetScreenSize();
+                if (!std::isfinite(canvasSize.x) || canvasSize.x <= 4.0f) canvasSize.x = 800.0f;
+                if (!std::isfinite(canvasSize.y) || canvasSize.y <= 4.0f) canvasSize.y = 600.0f;
+                const ImVec2 center = bounds.GetCenter();
+                ed::SetViewState(ImVec2(center.x - canvasSize.x * 0.5f, center.y - canvasSize.y * 0.5f), 1.0f);
+                m_lastZoom = 1.0f;
+            } else {
+                const float navDuration = switchedScope ? 0.0f : -1.0f;
+                if (navDuration != 0.0f) {
+                    m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
+                }
+                ed::NavigateTo(bounds, /*zoomIn=*/false, navDuration);
+                if (navDuration == 0.0f) {
+                    ImVec2 sc(0.0f, 0.0f);
+                    float zm = 1.0f;
+                    ed::GetViewState(&sc, &zm);
+                    ed::SetViewState(sc, zm);
+                }
+            }
+        }
+        ed::SetCurrentEditor(prevCtx);
+        if (switchedScope) {
+            syncActiveCameraToState();
+        }
+        return;
+    }
+
+    // Crossing connection: stay in current canvas if visible here as a VisualLink, else jump to fromNode's subgraph.
+    auto findVisualLinkForConn = [&]() -> const VisualLinkView* {
+        ensureCanvasViewFresh();
+        for (const auto& vl : m_cachedCanvasView.visual_links) {
+            if (std::find(vl.connection_ids.begin(), vl.connection_ids.end(), connId) != vl.connection_ids.end()) {
+                return &vl;
+            }
+        }
+        return nullptr;
+    };
+
+    const VisualLinkView* vl = findVisualLinkForConn();
+    if (!vl && fromNode && fromNode->subgraph_id != m_activeSubgraphId) {
+        if (enterSubgraphImmediate(fromNode->subgraph_id, /*recordHistory=*/true)) {
+            switchedScope = true;
+            vl = findVisualLinkForConn();
+        }
+    }
+
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
+    if (vl) {
+        const uint64_t vlHandle = m_subgraphHandles.internVisualLink(vl->key);
+        ed::SelectLink(IdUtils::toVisualLinkId(vlHandle), /*append=*/false);
+        syncSelectionCache();
+        ensureConnectionBoundsFresh();
+        ImRect bounds;
+        bool hasBounds = false;
+        for (const auto& cb : m_cachedVisualLinkBounds) {
+            if (cb.key == vl->key) {
+                bounds = ImRect(ImVec2(cb.bounds.min.x, cb.bounds.min.y),
+                                ImVec2(cb.bounds.max.x, cb.bounds.max.y));
+                hasBounds = true;
+                break;
+            }
+        }
+        if (hasBounds) {
+            bounds.Expand(80.0f);
+            if (m_pendingAutoFitOnEntry) {
+                m_pendingAutoFitOnEntry = false;
+                ImVec2 canvasSize = (m_windowSize.x > 4.0f && m_windowSize.y > 4.0f) ? m_windowSize : ed::GetScreenSize();
+                if (!std::isfinite(canvasSize.x) || canvasSize.x <= 4.0f) canvasSize.x = 800.0f;
+                if (!std::isfinite(canvasSize.y) || canvasSize.y <= 4.0f) canvasSize.y = 600.0f;
+                const ImVec2 center = bounds.GetCenter();
+                ed::SetViewState(ImVec2(center.x - canvasSize.x * 0.5f, center.y - canvasSize.y * 0.5f), 1.0f);
+                m_lastZoom = 1.0f;
+            } else {
+                const float navDuration = switchedScope ? 0.0f : -1.0f;
+                if (navDuration != 0.0f) {
+                    m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
+                }
+                ed::NavigateTo(bounds, /*zoomIn=*/false, navDuration);
+                if (navDuration == 0.0f) {
+                    ImVec2 sc(0.0f, 0.0f);
+                    float zm = 1.0f;
+                    ed::GetViewState(&sc, &zm);
+                    ed::SetViewState(sc, zm);
+                }
             }
         }
     }
-    if (hasBounds) {
-        bounds.Expand(80.0f);
-        m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
-        ed::NavigateTo(bounds, /*zoomIn=*/false);
-    }
     ed::SetCurrentEditor(prevCtx);
+    if (switchedScope) {
+        syncActiveCameraToState();
+    }
 }
 
 void FactoryNodeEditor::selectNodes(const std::vector<uint64_t>& nodeIds, bool append) {
@@ -2911,6 +3456,7 @@ void FactoryNodeEditor::undo() {
 
     m_undoRedoManager.undo(*m_graph);
     m_isDirty = true;
+    ensureActiveSubgraphValidAfterMutation();
     pruneDeletedSelectionIds();
     VLOG(1) << "Undo command '" << command->getDescription() << "' executed in editor: " << m_editorName;
 
@@ -2941,6 +3487,7 @@ void FactoryNodeEditor::redo() {
 
     m_undoRedoManager.redo(*m_graph);
     m_isDirty = true;
+    ensureActiveSubgraphValidAfterMutation();
     pruneDeletedSelectionIds();
     VLOG(1) << "Redo command '" << command->getDescription() << "' executed in editor: " << m_editorName;
 
@@ -2963,6 +3510,7 @@ void FactoryNodeEditor::executeCommand(std::unique_ptr<Command> command) {
     CommandFlags flags = command->getFlags();
     m_undoRedoManager.executeCommand(std::move(command), *m_graph);
     m_isDirty = true;
+    ensureActiveSubgraphValidAfterMutation();
     pruneDeletedSelectionIds();
     if (flags.needsSolve) {
         runSolve(/*updateDebugTiming=*/true);
@@ -6153,6 +6701,23 @@ void FactoryNodeEditor::handleContextMenus() {
                 m_isContextMenuInitialized = false;
             } else if (pinKind == IdUtils::PinIdKind::ProxyPin) {
                 openProxyPinAction(dblPin);
+            } else if (pinKind == IdUtils::PinIdKind::PortalPin) {
+                const uint64_t peerPortId = IdUtils::fromPortalPinId(dblPin);
+                ensureCanvasViewFresh();
+                if (const BoundaryPortalView* portal = findCachedPortalView(peerPortId)) {
+                    focusNode(portal->peer_node_id, /*zoomToFit=*/false);
+                }
+            }
+        } else if (ed::NodeId dblNode = ed::GetDoubleClickedNode(); dblNode != ed::NodeId::Invalid) {
+            const auto nodeKind = IdUtils::classifyNodeId(dblNode);
+            if (nodeKind == IdUtils::NodeIdKind::SubgraphCard) {
+                enterSubgraph(IdUtils::fromSubgraphNodeId(dblNode), /*recordHistory=*/true);
+            } else if (nodeKind == IdUtils::NodeIdKind::BoundaryPortal) {
+                const uint64_t peerPortId = IdUtils::fromPortalNodeId(dblNode);
+                ensureCanvasViewFresh();
+                if (const BoundaryPortalView* portal = findCachedPortalView(peerPortId)) {
+                    focusNode(portal->peer_node_id, /*zoomToFit=*/false);
+                }
             }
         }
     }

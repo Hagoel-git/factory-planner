@@ -239,4 +239,19 @@ uint64_t resolveSurvivingSubgraphAncestor(
     const FactoryGraph& graph,
     std::span<const uint64_t> ancestorChain);
 
+// Pure headless layout helper for Bottom Status Bar breadcrumb middle-ancestor collapsing (§7.3).
+struct BreadcrumbLayout {
+    std::vector<size_t> leading_indices;   // {0..N-1} when uncollapsed, {0} when collapsed
+    std::vector<size_t> collapsed_indices; // Hidden middle ancestor indices (empty when uncollapsed)
+    std::vector<size_t> trailing_indices;  // Kept trailing indices after ellipsis (empty when uncollapsed)
+
+    bool is_collapsed() const { return !collapsed_indices.empty(); }
+};
+
+BreadcrumbLayout computeBreadcrumbLayout(
+    std::span<const float> segmentWidths,
+    float separatorWidth,
+    float ellipsisWidth,
+    float maxTotalWidth);
+
 #endif // SUBGRAPHVIEW_H

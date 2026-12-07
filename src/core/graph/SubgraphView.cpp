@@ -1196,3 +1196,60 @@ uint64_t resolveSurvivingSubgraphAncestor(
     }
     return kRootSubgraphId;
 }
+
+BreadcrumbLayout computeBreadcrumbLayout(
+    std::span<const float> segmentWidths,
+    float separatorWidth,
+    float ellipsisWidth,
+    float maxTotalWidth) {
+    BreadcrumbLayout out;
+    const size_t n = segmentWidths.size();
+    if (n == 0) {
+        return out;
+    }
+
+    const float sep = std::max(0.0f, separatorWidth);
+    const float ellip = std::max(0.0f, ellipsisWidth);
+
+    float fullWidth = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        fullWidth += std::max(0.0f, segmentWidths[i]);
+        if (i + 1 < n) {
+            fullWidth += sep;
+        }
+    }
+
+    if (n <= 2 || fullWidth <= maxTotalWidth) {
+        out.leading_indices.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            out.leading_indices.push_back(i);
+        }
+        return out;
+    }
+
+    // Collapse middle ancestors: always show [0] > [...] > [kept trailing...] > [n-1].
+    out.leading_indices.push_back(0);
+    float usedWidth = std::max(0.0f, segmentWidths[0]) + sep + ellip + sep + std::max(0.0f, segmentWidths[n - 1]);
+
+    std::vector<size_t> keptMiddleReverse;
+    for (size_t i = n - 1; i-- > 2;) {
+        const float w = std::max(0.0f, segmentWidths[i]);
+        if (usedWidth + sep + w <= maxTotalWidth) {
+            usedWidth += sep + w;
+            keptMiddleReverse.push_back(i);
+        } else {
+            break;
+        }
+    }
+
+    for (size_t k = keptMiddleReverse.size(); k-- > 0;) {
+        out.trailing_indices.push_back(keptMiddleReverse[k]);
+    }
+    out.trailing_indices.push_back(n - 1);
+
+    const size_t firstTrailing = out.trailing_indices.front();
+    for (size_t i = 1; i < firstTrailing; ++i) {
+        out.collapsed_indices.push_back(i);
+    }
+    return out;
+}

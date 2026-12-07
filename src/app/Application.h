@@ -197,6 +197,10 @@ private:
     void groupSelectedActiveEditor();
     void ungroupSelectedActiveEditor();
     void createNewSubgraphActiveEditor();
+    void stepInActiveEditor(bool allowHovered, bool allowSelected);
+    void stepOutActiveEditor();
+    void navigateBackActiveEditor();
+    void navigateForwardActiveEditor();
 
     void showFlowActiveEditor();
 

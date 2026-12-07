@@ -7821,6 +7821,587 @@ TEST_F(ApplicationLifecycleTest, SubgraphPopovers_ProxyPinOneToOneOneToManyAndBu
     EXPECT_EQ(remainingWires, 1u);
 }
 
+TEST_F(ApplicationLifecycleTest, SubgraphNav_CameraSaveRestoreFirstEntryAutoFitAndProjectIoSync) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_nav_cam_test", "name": "Subgraph Nav Camera Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt",    "name": "Smelt",    "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] }
+      ]
+    })JSON";
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+    const auto sharedGd = FactoryGraph::makeSharedGameData(pkg);
+
+    const fs::path projPath = dirA / "nav_cam_sync.fpp";
+    uint64_t sgOuter = 0;
+    uint64_t sgEmpty = 0;
+    {
+        FactoryNodeEditor editor(sharedGd, projPath, "NavCam");
+        FactoryGraph* graph = editor.getGraph();
+        ASSERT_NE(graph, nullptr);
+
+        const uint64_t minerId = graph->addNode("Miner", "mine_ore");
+        ASSERT_TRUE(graph->setNodePosition(minerId, Vec2{100.0f, 100.0f}));
+        const uint64_t smelterId = graph->addNode("Smelter", "smelt");
+        ASSERT_TRUE(graph->setNodePosition(smelterId, Vec2{600.0f, 350.0f}));
+        sgOuter = graph->addSubgraph("Petrochem", kRootSubgraphId, Vec2{320.0f, 120.0f});
+        sgEmpty = graph->addSubgraph("EmptyChild", sgOuter, Vec2{900.0f, 350.0f});
+        ASSERT_TRUE(graph->setNodeSubgraph(smelterId, sgOuter));
+        ASSERT_NE(graph->addConnection(graph->getNode(minerId)->output_ports[0],
+                                       graph->getNode(smelterId)->input_ports[0]),
+                  static_cast<uint64_t>(-1));
+        ASSERT_FALSE(graph->getSubgraph(sgOuter)->camera.initialized);
+        ASSERT_FALSE(graph->getSubgraph(sgEmpty)->camera.initialized);
+
+        // Render Root and set a distinct Root camera + selection + flow animation
+        renderEditorFrame(editor);
+        ed::SetCurrentEditor(editor.getContext());
+        ed::SetViewState(ImVec2(150.0f, -90.0f), 1.25f);
+        ed::SelectNode(IdUtils::toNodeId(minerId), false);
+        ed::SetCurrentEditor(nullptr);
+        editor.showFlow();
+        renderEditorFrame(editor);
+        EXPECT_EQ(editor.getSelectedNodeIds().size(), 1u);
+
+        // 1. First entry into sgOuter: saves Root camera, clears selection/flow, runs first-entry auto-fit!
+        const uint64_t scopeBefore = editor.getScopeGen();
+        ASSERT_TRUE(editor.enterSubgraph(sgOuter, /*recordHistory=*/true));
+        EXPECT_GT(editor.getScopeGen(), scopeBefore);
+        EXPECT_EQ(editor.getActiveSubgraphId(), sgOuter);
+        EXPECT_TRUE(editor.getSelectedNodeIds().empty());
+        EXPECT_EQ(editor.getFlowAnimationUntil(), 0.0);
+        EXPECT_TRUE(editor.getRootCamera().initialized);
+        EXPECT_NEAR(editor.getRootCamera().scroll.x, 150.0f, 1e-2f);
+        EXPECT_NEAR(editor.getRootCamera().scroll.y, -90.0f, 1e-2f);
+        EXPECT_NEAR(editor.getRootCamera().zoom, 1.25f, 1e-3f);
+
+        renderEditorFrame(editor);
+        // First-entry auto-fit must have marked sgOuter->camera.initialized = true and moved away from Root's camera
+        ASSERT_TRUE(graph->getSubgraph(sgOuter)->camera.initialized);
+        ImVec2 fittedScroll(0.0f, 0.0f);
+        float fittedZoom = 1.0f;
+        ed::SetCurrentEditor(editor.getContext());
+        ed::GetViewState(&fittedScroll, &fittedZoom);
+        ed::SetCurrentEditor(nullptr);
+        EXPECT_NEAR(fittedScroll.x, graph->getSubgraph(sgOuter)->camera.scroll.x, 1e-2f);
+        EXPECT_NEAR(fittedScroll.y, graph->getSubgraph(sgOuter)->camera.scroll.y, 1e-2f);
+        EXPECT_NEAR(fittedZoom, graph->getSubgraph(sgOuter)->camera.zoom, 1e-3f);
+
+        // Set a custom camera inside sgOuter
+        ed::SetCurrentEditor(editor.getContext());
+        ed::SetViewState(ImVec2(-220.0f, 45.0f), 0.8f);
+        ed::SetCurrentEditor(nullptr);
+        renderEditorFrame(editor);
+
+        // 2. First entry into empty subgraph sgEmpty: saves sgOuter camera, centers empty canvas at (0,0), 1.0f
+        ASSERT_TRUE(editor.enterSubgraph(sgEmpty, /*recordHistory=*/true));
+        renderEditorFrame(editor);
+        EXPECT_NEAR(graph->getSubgraph(sgOuter)->camera.scroll.x, -220.0f, 1e-2f);
+        EXPECT_NEAR(graph->getSubgraph(sgOuter)->camera.scroll.y, 45.0f, 1e-2f);
+        EXPECT_NEAR(graph->getSubgraph(sgOuter)->camera.zoom, 0.8f, 1e-3f);
+
+        ASSERT_TRUE(graph->getSubgraph(sgEmpty)->camera.initialized);
+        ed::SetCurrentEditor(editor.getContext());
+        ImVec2 emptyScroll(99.0f, 99.0f);
+        float emptyZoom = 99.0f;
+        ed::GetViewState(&emptyScroll, &emptyZoom);
+        EXPECT_NEAR(emptyScroll.x, 0.0f, 1e-2f);
+        EXPECT_NEAR(emptyScroll.y, 0.0f, 1e-2f);
+        EXPECT_NEAR(emptyZoom, 1.0f, 1e-3f);
+
+        // Pan inside sgEmpty and save WHILE INSIDE sgEmpty!
+        ed::SetViewState(ImVec2(33.0f, 44.0f), 0.6f);
+        ed::SetCurrentEditor(nullptr);
+        renderEditorFrame(editor);
+        ASSERT_TRUE(editor.save());
+    }
+
+    // 3. Verify saved .fpp JSON has Root's camera in top-level "camera" and sgEmpty's active_subgraph_id + camera!
+    {
+        std::ifstream ifs(projPath);
+        ASSERT_TRUE(ifs.good());
+        nlohmann::json j;
+        ifs >> j;
+        ASSERT_TRUE(j.contains("camera") && j["camera"].is_object());
+        EXPECT_NEAR(j["camera"]["scroll"][0].get<float>(), 150.0f, 1e-2f);
+        EXPECT_NEAR(j["camera"]["scroll"][1].get<float>(), -90.0f, 1e-2f);
+        EXPECT_NEAR(j["camera"]["zoom"].get<float>(), 1.25f, 1e-3f);
+        EXPECT_EQ(j["graph_data"]["active_subgraph_id"].get<uint64_t>(), sgEmpty);
+    }
+
+    // 4. Reopen project in a fresh editor: restores sgEmpty + its camera, and stepping out restores sgOuter + Root!
+    {
+        FactoryNodeEditor reopened(sharedGd, projPath, "NavCamReopen");
+        ASSERT_TRUE(reopened.isLoadedSuccessfully());
+        EXPECT_EQ(reopened.getActiveSubgraphId(), sgEmpty);
+        EXPECT_TRUE(reopened.getRootCamera().initialized);
+        EXPECT_NEAR(reopened.getRootCamera().scroll.x, 150.0f, 1e-2f);
+        EXPECT_NEAR(reopened.getRootCamera().scroll.y, -90.0f, 1e-2f);
+        EXPECT_NEAR(reopened.getRootCamera().zoom, 1.25f, 1e-3f);
+
+        ImVec2 sc(0.0f, 0.0f);
+        float zm = 1.0f;
+        ed::SetCurrentEditor(reopened.getContext());
+        ed::GetViewState(&sc, &zm);
+        ed::SetCurrentEditor(nullptr);
+        EXPECT_NEAR(sc.x, 33.0f, 1e-2f);
+        EXPECT_NEAR(sc.y, 44.0f, 1e-2f);
+        EXPECT_NEAR(zm, 0.6f, 1e-3f);
+
+        ASSERT_TRUE(reopened.stepOutToParent());
+        EXPECT_EQ(reopened.getActiveSubgraphId(), sgOuter);
+        ed::SetCurrentEditor(reopened.getContext());
+        ed::GetViewState(&sc, &zm);
+        ed::SetCurrentEditor(nullptr);
+        EXPECT_NEAR(sc.x, -220.0f, 1e-2f);
+        EXPECT_NEAR(sc.y, 45.0f, 1e-2f);
+        EXPECT_NEAR(zm, 0.8f, 1e-3f);
+
+        ASSERT_TRUE(reopened.stepOutToParent());
+        EXPECT_EQ(reopened.getActiveSubgraphId(), kRootSubgraphId);
+        ed::SetCurrentEditor(reopened.getContext());
+        ed::GetViewState(&sc, &zm);
+        ed::SetCurrentEditor(nullptr);
+        EXPECT_NEAR(sc.x, 150.0f, 1e-2f);
+        EXPECT_NEAR(sc.y, -90.0f, 1e-2f);
+        EXPECT_NEAR(zm, 1.25f, 1e-3f);
+    }
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphNav_DoubleClickCardsPortalsAndKeyboardMouseHistoryShortcuts) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_nav_keys_test", "name": "Subgraph Nav Keys Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt",    "name": "Smelt",    "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] }
+      ]
+    })JSON";
+    const fs::path gdDir = dirA / "gd_nav_keys";
+    fs::create_directories(gdDir);
+    const fs::path gdPath = gdDir / "game.json";
+    {
+        std::ofstream ofs(gdPath);
+        ofs << manifest;
+    }
+
+    AppSettings savedSettings = SettingsManager::instance().getSettings();
+    AppSettings testSettings = savedSettings;
+    testSettings.snapToGrid = false;
+    testSettings.snapModifierMode = SnapModifierMode::TapToggle;
+    SettingsManager::instance().setSettings(testSettings);
+
+    Application app;
+    const fs::path projFile = dirA / "nav_keys.fpp";
+    app.createNewEditor(gdPath, projFile, "NavKeys", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor* editor = app.getEditor(0);
+    ASSERT_NE(editor, nullptr);
+    FactoryGraph* graph = editor->getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t minerId = graph->addNode("Miner", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(minerId, Vec2{60.0f, 140.0f}));
+    const uint64_t smelterId = graph->addNode("Smelter", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(smelterId, Vec2{280.0f, 140.0f}));
+    const uint64_t sgA = graph->addSubgraph("Smelting", kRootSubgraphId, Vec2{380.0f, 140.0f});
+    ASSERT_TRUE(graph->setNodeSubgraph(smelterId, sgA));
+    ASSERT_TRUE(graph->setSubgraphCamera(sgA, SubgraphCamera{Vec2{-160.0f, 0.0f}, 1.0f, true}));
+    const uint64_t minerOut = graph->getNode(minerId)->output_ports[0];
+    const uint64_t smelterIn = graph->getNode(smelterId)->input_ports[0];
+    ASSERT_NE(graph->addConnection(minerOut, smelterIn), static_cast<uint64_t>(-1));
+
+    auto renderApp = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    auto getNodeScreenCenter = [&](ed::NodeId nid) -> ImVec2 {
+        auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor->getContext());
+        ed::Detail::Node* n = detail ? detail->FindNode(nid) : nullptr;
+        if (!n) return ImVec2(0.0f, 0.0f);
+        ed::SetCurrentEditor(editor->getContext());
+        const ImVec2 sc = ed::CanvasToScreen(n->m_Bounds.GetCenter());
+        ed::SetCurrentEditor(nullptr);
+        return sc;
+    };
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+    ed::SetCurrentEditor(editor->getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderApp();
+    renderApp();
+
+    // Focus canvas window
+    const ImVec2 sgCardCenter = getNodeScreenCenter(IdUtils::toSubgraphNodeId(sgA));
+    ASSERT_GT(sgCardCenter.x, 1.0f);
+    ASSERT_GT(sgCardCenter.y, 1.0f);
+
+    // 1. Double-click Subgraph Card -> steps into sgA!
+    io.AddMousePosEvent(sgCardCenter.x, sgCardCenter.y);
+    renderApp();
+    io.AddMouseButtonEvent(0, true);
+    renderApp();
+    io.AddMouseButtonEvent(0, false);
+    renderApp();
+    io.AddMouseButtonEvent(0, true);
+    renderApp();
+    io.AddMouseButtonEvent(0, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), sgA);
+
+    // 2. Inside sgA: Double-click incoming Boundary Portal Card -> jumps to Miner on Root and selects it!
+    renderApp();
+    const ImVec2 portalCenter = getNodeScreenCenter(IdUtils::toPortalNodeId(minerOut));
+    ASSERT_GT(portalCenter.x, 1.0f);
+    io.AddMousePosEvent(portalCenter.x, portalCenter.y);
+    renderApp();
+    io.AddMouseButtonEvent(0, true);
+    renderApp();
+    io.AddMouseButtonEvent(0, false);
+    renderApp();
+    io.AddMouseButtonEvent(0, true);
+    renderApp();
+    io.AddMouseButtonEvent(0, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+    EXPECT_EQ(editor->getSelectedNodeIds(), std::vector<uint64_t>{minerId});
+
+    // 3. Hover priority for E: Miner is selected, mouse hovers sgA card -> pressing E steps into sgA!
+    renderApp();
+    const ImVec2 sgCenter2 = getNodeScreenCenter(IdUtils::toSubgraphNodeId(sgA));
+    io.AddMousePosEvent(sgCenter2.x, sgCenter2.y);
+    renderApp();
+    setEditorFocused(*editor, true);
+    io.AddKeyEvent(ImGuiKey_E, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_E, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), sgA);
+
+    // 4. Inside sgA: hover Portal Card + E -> jumps to Miner on Root!
+    renderApp();
+    const ImVec2 portalCenter2 = getNodeScreenCenter(IdUtils::toPortalNodeId(minerOut));
+    io.AddMousePosEvent(portalCenter2.x, portalCenter2.y);
+    renderApp();
+    setEditorFocused(*editor, true);
+    io.AddKeyEvent(ImGuiKey_E, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_E, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+    EXPECT_EQ(editor->getSelectedNodeIds(), std::vector<uint64_t>{minerId});
+
+    // 5. Select single Subgraph Card + Enter -> steps into sgA!
+    io.AddMousePosEvent(10.0f, 10.0f); // Move cursor off any card
+    renderApp();
+    ed::SetCurrentEditor(editor->getContext());
+    ed::SelectNode(IdUtils::toSubgraphNodeId(sgA), /*append=*/false);
+    ed::SetCurrentEditor(nullptr);
+    setEditorFocused(*editor, true);
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), sgA);
+
+    // 6. Step Out via Q, then re-enter, Step Out via Backspace, re-enter, Step Out via Alt+Up (no snap toggle!)
+    setEditorFocused(*editor, true);
+    io.AddKeyEvent(ImGuiKey_Q, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_Q, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+
+    ASSERT_TRUE(editor->enterSubgraph(sgA, true));
+    renderApp();
+    setEditorFocused(*editor, true);
+    io.AddKeyEvent(ImGuiKey_Backspace, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_Backspace, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+
+    ASSERT_TRUE(editor->enterSubgraph(sgA, true));
+    renderApp();
+    setEditorFocused(*editor, true);
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    io.AddKeyEvent(ImGuiKey_LeftAlt, true);
+    io.AddKeyEvent(ImGuiKey_UpArrow, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_UpArrow, false);
+    io.AddKeyEvent(ImGuiKey_LeftAlt, false);
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+    EXPECT_FALSE(SettingsManager::instance().getSettings().snapToGrid);
+
+    // 7. Browser-style Back/Forward via Mouse4/Mouse5 and Alt+Left/Alt+Right (even when canvas NOT focused!)
+    // Current history ends with [..., sgA, Root]; Back goes to sgA, Forward returns to Root.
+    setEditorFocused(*editor, false);
+    io.AddMouseButtonEvent(3, true);
+    renderApp();
+    io.AddMouseButtonEvent(3, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), sgA);
+
+    io.AddMouseButtonEvent(4, true);
+    renderApp();
+    io.AddMouseButtonEvent(4, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    io.AddKeyEvent(ImGuiKey_LeftAlt, true);
+    io.AddKeyEvent(ImGuiKey_LeftArrow, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+    io.AddKeyEvent(ImGuiKey_LeftAlt, false);
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), sgA);
+    EXPECT_FALSE(SettingsManager::instance().getSettings().snapToGrid);
+
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    io.AddKeyEvent(ImGuiKey_LeftAlt, true);
+    io.AddKeyEvent(ImGuiKey_RightArrow, true);
+    renderApp();
+    io.AddKeyEvent(ImGuiKey_RightArrow, false);
+    io.AddKeyEvent(ImGuiKey_LeftAlt, false);
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+    EXPECT_FALSE(SettingsManager::instance().getSettings().snapToGrid);
+
+    // 8. WantTextInput suppresses Q / Backspace / Alt+Left
+    ASSERT_TRUE(editor->enterSubgraph(sgA, true));
+    setEditorFocused(*editor, true);
+    io.AddKeyEvent(ImGuiKey_Q, true);
+    ImGui::NewFrame();
+    io.WantTextInput = true;
+    handleApplicationShortcuts(app);
+    ImGui::EndFrame();
+    io.AddKeyEvent(ImGuiKey_Q, false);
+    EXPECT_EQ(editor->getActiveSubgraphId(), sgA);
+
+    SettingsManager::instance().setSettings(savedSettings);
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphNav_SilentCrossScopeUndoRedoAndNearestAncestorFallback) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_nav_undo_test", "name": "Subgraph Nav Undo Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [ { "id": "ore", "name": "Iron Ore" } ],
+      "machines":  [ { "id": "miner", "name": "Miner" } ],
+      "recipes":   [ { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+                       "in": [], "out": [["ore", 10.0]] } ]
+    })JSON";
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    FactoryNodeEditor editor(pkg, dirA / "nav_undo.fpp", "NavUndo");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Build Root -> sgA -> sgB -> sgC
+    const uint64_t sgA = graph->addSubgraph("A", kRootSubgraphId);
+    const uint64_t sgB = graph->addSubgraph("B", sgA);
+    const uint64_t sgC = graph->addSubgraph("C", sgB);
+    renderEditorFrame(editor);
+
+    // Visit A and save distinct camera, then visit B and save distinct camera, then C
+    ASSERT_TRUE(editor.enterSubgraph(sgA, true));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(111.0f, 222.0f), 0.75f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+
+    ASSERT_TRUE(editor.enterSubgraph(sgB, true));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(333.0f, 444.0f), 1.5f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+
+    ASSERT_TRUE(editor.enterSubgraph(sgC, true));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(555.0f, 666.0f), 0.5f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+
+    // 1. Silent cross-scope Undo/Redo (S14): add a node inside sgC, step out to sgA, undo -> stays in sgA!
+    editor.executeCommand(std::make_unique<AddNodeCommand>(
+        "InnerMiner", "mine_ore", static_cast<uint64_t>(-1), Vec2{0.0f, 0.0f}, "miner", sgC));
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    ASSERT_TRUE(editor.enterSubgraph(sgA, true));
+    editor.undo();
+    EXPECT_EQ(graph->getNodes().size(), 0u);
+    EXPECT_EQ(editor.getActiveSubgraphId(), sgA); // Stayed silently in sgA!
+    editor.redo();
+    EXPECT_EQ(graph->getNodes().size(), 1u);
+    EXPECT_EQ(editor.getActiveSubgraphId(), sgA); // Stayed silently in sgA!
+
+    // 2. Undo deletes currently active subgraph sgD -> falls back silently to parent sgC and restores sgC's camera!
+    ASSERT_TRUE(editor.enterSubgraph(sgC, true));
+    const uint64_t sgD = editor.createEmptySubgraphAt(Vec2{50.0f, 50.0f});
+    ASSERT_NE(sgD, kRootSubgraphId);
+    ASSERT_TRUE(editor.enterSubgraph(sgD, true));
+    EXPECT_EQ(editor.getActiveSubgraphId(), sgD);
+
+    editor.undo(); // Removes sgD while we are inside sgD!
+    EXPECT_EQ(graph->getSubgraph(sgD), nullptr);
+    EXPECT_EQ(editor.getActiveSubgraphId(), sgC);
+    ImVec2 sc(0.0f, 0.0f);
+    float zm = 1.0f;
+    ed::SetCurrentEditor(editor.getContext());
+    ed::GetViewState(&sc, &zm);
+    ed::SetCurrentEditor(nullptr);
+    EXPECT_NEAR(sc.x, 555.0f, 1e-2f);
+    EXPECT_NEAR(sc.y, 666.0f, 1e-2f);
+    EXPECT_NEAR(zm, 0.5f, 1e-3f);
+
+    // 3. Multi-level ancestor deletion: delete sgB (which contains sgC), undo to restore, enter sgC,
+    //    then redo deletion -> falls back to nearest surviving ancestor sgA and restores sgA's camera!
+    ASSERT_TRUE(editor.enterSubgraph(sgA, true));
+    editor.executeCommand(std::make_unique<DeleteSubgraphCommand>(sgB));
+    ASSERT_EQ(graph->getSubgraph(sgB), nullptr);
+    ASSERT_EQ(graph->getSubgraph(sgC), nullptr);
+    editor.undo();
+    ASSERT_NE(graph->getSubgraph(sgB), nullptr);
+    ASSERT_NE(graph->getSubgraph(sgC), nullptr);
+
+    ASSERT_TRUE(editor.enterSubgraph(sgC, true));
+    ASSERT_EQ(editor.getActiveSubgraphId(), sgC);
+    editor.redo(); // Deletes sgB AND sgC while inside sgC!
+    EXPECT_EQ(graph->getSubgraph(sgC), nullptr);
+    EXPECT_EQ(graph->getSubgraph(sgB), nullptr);
+    EXPECT_EQ(editor.getActiveSubgraphId(), sgA);
+    ed::SetCurrentEditor(editor.getContext());
+    ed::GetViewState(&sc, &zm);
+    ed::SetCurrentEditor(nullptr);
+    EXPECT_NEAR(sc.x, 111.0f, 1e-2f);
+    EXPECT_NEAR(sc.y, 222.0f, 1e-2f);
+    EXPECT_NEAR(zm, 0.75f, 1e-3f);
+
+    // History navigation skips deleted sgB/sgC cleanly
+    EXPECT_TRUE(editor.canNavigateBack());
+    EXPECT_TRUE(editor.navigateBack());
+    EXPECT_EQ(editor.getActiveSubgraphId(), kRootSubgraphId);
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphNav_StatusBarBreadcrumbsOverflowDropdownAndMutedPill) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_nav_bc_test", "name": "BC" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [ { "id": "ore", "name": "Iron Ore" } ],
+      "machines":  [ { "id": "miner", "name": "Miner" } ],
+      "recipes":   [ { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+                       "in": [], "out": [["ore", 10.0]] } ]
+    })JSON";
+    const fs::path gdDir = dirA / "gd_nav_bc";
+    fs::create_directories(gdDir);
+    const fs::path gdPath = gdDir / "game.json";
+    {
+        std::ofstream ofs(gdPath);
+        ofs << manifest;
+    }
+
+    Application app;
+    app.createNewEditor(gdPath, dirA / "nav_bc.fpp", "NavBC", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor* editor = app.getEditor(0);
+    ASSERT_NE(editor, nullptr);
+    FactoryGraph* graph = editor->getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t l1 = graph->addSubgraph("PetrochemicalPlant", kRootSubgraphId);
+    const uint64_t l2 = graph->addSubgraph("NaphthaCrackingUnit", l1);
+    const uint64_t l3 = graph->addSubgraph("EthyleneDistillation", l2);
+    const uint64_t l4 = graph->addSubgraph("PolyethyleneReactor", l3);
+    ASSERT_TRUE(graph->setSubgraphMuted(l2, true)); // l4 inherits mute from l2!
+
+    ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 origDisplaySize = io.DisplaySize;
+    auto renderApp = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    // 1. Wide window: all segments rendered, clicking ancestor l1 jumps directly to l1!
+    io.DisplaySize = ImVec2(1920.0f, 900.0f);
+    ASSERT_TRUE(editor->enterSubgraph(l4, true));
+    renderApp();
+    renderApp();
+
+    ImGuiWindow* sbWin = ImGui::FindWindowByName("##WorkbenchStatusBar");
+    ASSERT_NE(sbWin, nullptr);
+    EXPECT_TRUE(graph->isSubgraphEffectivelyMuted(l4));
+
+    const std::string l1BtnId = "##sb_bc_" + std::to_string(l1);
+    ImGui::ActivateItemByID(ImHashStr(l1BtnId.c_str(), 0, sbWin->ID));
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), l1);
+
+    // 2. Narrow window inside l4: middle ancestors collapse into "##sb_bc_ellipsis" dropdown -> clicking l2 jumps to l2!
+    ASSERT_TRUE(editor->enterSubgraph(l4, true));
+    io.DisplaySize = ImVec2(980.0f, 700.0f);
+    renderApp();
+    renderApp();
+
+    sbWin = ImGui::FindWindowByName("##WorkbenchStatusBar");
+    ASSERT_NE(sbWin, nullptr);
+    ImGui::ActivateItemByID(ImHashStr("##sb_bc_ellipsis", 0, sbWin->ID));
+    renderApp();
+    renderApp();
+
+    ImGuiWindow* overflowPopup = findOpenPopupWindow();
+    ASSERT_NE(overflowPopup, nullptr);
+    const ImGuiID l2Scope = ImHashData(&l2, sizeof(int), overflowPopup->ID);
+    ImGui::ActivateItemByID(ImHashStr("NaphthaCrackingUnit", 0, l2Scope));
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), l2);
+
+    // 3. Click Root breadcrumb -> returns to Root
+    sbWin = ImGui::FindWindowByName("##WorkbenchStatusBar");
+    ASSERT_NE(sbWin, nullptr);
+    ImGui::ActivateItemByID(ImHashStr("##sb_bc_0", 0, sbWin->ID));
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+
+    io.DisplaySize = origDisplaySize;
+}
+
 
 
 

@@ -92,16 +92,26 @@ bool validateProjectFormatVersion(const json& projectData, const std::filesystem
 
 } // namespace
 
-bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGraph &factoryGraph, ax::NodeEditor::EditorContext *context) {
+bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGraph &factoryGraph,
+                            ax::NodeEditor::EditorContext *context,
+                            const SubgraphCamera* rootCameraOverride) {
     ed::EditorContext* prevEditor = ed::GetCurrentEditor();
     try {
         json projectData;
         projectData["format_version"] = kFormatVersion;
 
-        // Serialize camera view state directly via nlohmann::json
+        // Serialize Root camera view state directly via nlohmann::json (Subgraphs spec §9.1, S16)
         ImVec2 scroll(0.0f, 0.0f);
         float zoom = 1.0f;
-        if (context != nullptr) {
+        if (rootCameraOverride != nullptr && rootCameraOverride->initialized) {
+            if (rootCameraOverride->scroll.isFinite()) {
+                scroll = ImVec2(rootCameraOverride->scroll.x, rootCameraOverride->scroll.y);
+            }
+            if (std::isfinite(rootCameraOverride->zoom) && rootCameraOverride->zoom > 0.0f) {
+                zoom = rootCameraOverride->zoom;
+            }
+            VLOG(2) << "Root camera override view state serialized.";
+        } else if (context != nullptr) {
             ed::SetCurrentEditor(context);
             ed::GetViewState(&scroll, &zoom);
             ed::SetCurrentEditor(prevEditor);
@@ -202,9 +212,13 @@ bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGrap
     }
 }
 
-bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &factoryGraph, std::string* outError) {
+bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &factoryGraph,
+                            std::string* outError, SubgraphCamera* outRootCamera) {
     if (outError) {
         outError->clear();
+    }
+    if (outRootCamera) {
+        *outRootCamera = SubgraphCamera{};
     }
 
     try {
@@ -340,8 +354,8 @@ bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &fac
         }
         VLOG(2) << "Graph data deserialized successfully.";
 
-        // Apply camera view state if present and an editor context is active
-        if (projectData.contains("camera") && projectData["camera"].is_object() && ed::GetCurrentEditor() != nullptr) {
+        // Parse Root camera view state if present; expose to caller and apply to editor context when active
+        if (projectData.contains("camera") && projectData["camera"].is_object()) {
             const auto& camJson = projectData["camera"];
             ImVec2 scroll(0.0f, 0.0f);
             float zoom = 1.0f;
@@ -359,8 +373,15 @@ bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &fac
                     zoom = z;
                 }
             }
-            ed::SetViewState(scroll, zoom);
-            VLOG(2) << "Camera view state applied successfully.";
+            if (outRootCamera) {
+                outRootCamera->scroll = Vec2{scroll.x, scroll.y};
+                outRootCamera->zoom = zoom;
+                outRootCamera->initialized = true;
+            }
+            if (ed::GetCurrentEditor() != nullptr) {
+                ed::SetViewState(scroll, zoom);
+                VLOG(2) << "Camera view state applied successfully.";
+            }
         }
         return true;
 

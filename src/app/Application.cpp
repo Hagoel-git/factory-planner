@@ -1,5 +1,6 @@
 #include "Application.h"
 #include <algorithm>
+#include <cinttypes>
 #include <fstream>
 #include <thread>
 #include <atomic>
@@ -727,107 +728,7 @@ float Application::drawStatusBar() {
             }
         };
 
-        // --- Left Cluster: Active Pack · Subgraph Breadcrumb · Solver Status & Time / Problems · Selection Count ---
-        ImGui::SetCursorPosY(textY);
-        if (activeEd && activeEd->getGraph()) {
-            const auto& gd = activeEd->getGraph()->getGameData();
-            std::string packLabel = gd.game.name.empty() ? gd.game.id : gd.game.name;
-            if (!gd.game.data_version.empty()) {
-                packLabel += " " + gd.game.data_version;
-            }
-            if (packLabel.empty()) {
-                packLabel = "Untitled Pack";
-            }
-            ImGui::TextUnformatted(packLabel.c_str());
-
-            drawVerticalDivider();
-
-            // Subgraph Breadcrumb slot (ready for ADD-9 Subgraphs: Root > Petrochem > ...)
-            ImGui::SameLine();
-            ImGui::SetCursorPosY(textY);
-            ImGui::PushStyleColor(ImGuiCol_Text, pal.textMuted);
-            ImGui::TextUnformatted("Root");
-            ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Active graph scope (Subgraphs navigation)");
-            }
-
-            drawVerticalDivider();
-
-            // Clickable Solver Status + Time + Problems indicator (vector glyph, zero Unicode dingbats)
-            const ProblemCounts counts = activeEd->getProblemCounts();
-            const DebugInfo& dbg = activeEd->getDebugInfo();
-            const bool solverOk = (dbg.lastSolverResult == FactorySolver::SolverResultStatus::SUCCESS);
-            char statusText[96];
-            if (!solverOk) {
-                std::snprintf(statusText, sizeof(statusText), "%s", dbg.lastSolverStatus.c_str());
-            } else if (counts.total() > 0) {
-                std::snprintf(statusText, sizeof(statusText), "%zu %s  %.1f ms",
-                              counts.total(),
-                              counts.total() == 1 ? "problem" : "problems",
-                              dbg.lastTotalSolveDurationMs);
-            } else {
-                std::snprintf(statusText, sizeof(statusText), "%.1f ms", dbg.lastTotalSolveDurationMs);
-            }
-
-            const float glyphSz = std::max(11.0f, ImGui::GetFontSize() * 0.80f);
-            ImFont* mathFont = FontRegistry::resolveMathFont();
-            const float fontSize = ImGui::GetFontSize();
-            const ImVec2 txtSz = mathFont
-                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, statusText)
-                : ImGui::CalcTextSize(statusText);
-            const float statusBtnW = padX * 2.0f + glyphSz + 5.0f + txtSz.x;
-
-            ImGui::SameLine();
-            ImGui::SetCursorPosY(btnY);
-            const ImVec2 sbBtnPos = ImGui::GetCursorScreenPos();
-            if (ImGui::InvisibleButton("##sb_problems_btn", ImVec2(statusBtnW, btnH))) {
-                m_showProblems = true;
-                m_focusProblemsPanelNextFrame = true;
-            }
-            const bool sbHov = ImGui::IsItemHovered();
-            if (dl && sbHov) {
-                dl->AddRectFilled(sbBtnPos, ImVec2(sbBtnPos.x + statusBtnW, sbBtnPos.y + btnH),
-                                  ImGui::GetColorU32(pal.buttonHover), style.FrameRounding);
-            }
-            ImVec4 statusCol = pal.statusOk;
-            if (!solverOk || counts.errors > 0) statusCol = pal.statusError;
-            else if (counts.bottlenecks > 0) statusCol = pal.statusBottleneck;
-            else if (counts.warnings > 0) statusCol = pal.statusWarning;
-
-            const ImVec2 glyphCenter(sbBtnPos.x + padX + glyphSz * 0.5f, sbBtnPos.y + btnH * 0.5f);
-            if (!solverOk || counts.errors > 0) {
-                ui_icons::drawErrorCircle(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
-            } else if (counts.total() > 0) {
-                ui_icons::drawWarningTriangle(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
-            } else {
-                ui_icons::drawCheckmark(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
-            }
-            if (dl) {
-                dl->AddText(mathFont, fontSize,
-                            ImVec2(sbBtnPos.x + padX + glyphSz + 5.0f, sbBtnPos.y + (btnH - txtSz.y) * 0.5f),
-                            ImGui::GetColorU32(counts.total() > 0 || !solverOk ? statusCol : pal.textPrimary),
-                            statusText);
-            }
-            if (sbHov) {
-                ImGui::SetTooltip("Solver: %s (%.2f ms)\nErrors: %zu | Warnings: %zu | Bottlenecks: %zu\nClick to open Problems panel",
-                                  dbg.lastSolverStatus.c_str(), dbg.lastTotalSolveDurationMs,
-                                  counts.errors, counts.warnings, counts.bottlenecks);
-            }
-
-            const size_t selCount = activeEd->getSelectedNodeIds().size() + activeEd->getSelectedLinkIds().size();
-            if (selCount > 0) {
-                drawVerticalDivider();
-                ImGui::SameLine();
-                ImGui::SetCursorPosY(textY);
-                ScopedFont mf(FontRegistry::resolveMathFont());
-                ImGui::TextDisabled("%zu selected", selCount);
-            }
-        } else {
-            ImGui::TextDisabled("No project open");
-        }
-
-        // --- Right Cluster: [Project Display: Rate Unit | Precision] | [App View: Density | Links | Snap | Grid | Zoom %] ---
+        // Pre-compute Right Cluster width so Left Cluster breadcrumb can collapse cleanly without overlap (§7.3)
         const AppSettings& settings = SettingsManager::instance().getSettings();
         std::string rateUnitText;
         std::string precisionText;
@@ -871,8 +772,285 @@ float Application::drawStatusBar() {
                            divW + sp +
                            sp + measureBtn(zoomText, true);
         }
-
         const float rightStartX = barSize.x - rightTotalW - 8.0f * m_dpiScale;
+
+        // --- Left Cluster: Active Pack · Subgraph Breadcrumb · Solver Status & Time / Problems · Selection Count ---
+        ImGui::SetCursorPosY(textY);
+        if (activeEd && activeEd->getGraph()) {
+            FactoryGraph& activeGraph = *activeEd->getGraph();
+            const auto& gd = activeGraph.getGameData();
+            std::string packLabel = gd.game.name.empty() ? gd.game.id : gd.game.name;
+            if (!gd.game.data_version.empty()) {
+                packLabel += " " + gd.game.data_version;
+            }
+            if (packLabel.empty()) {
+                packLabel = "Untitled Pack";
+            }
+            ImGui::TextUnformatted(packLabel.c_str());
+
+            drawVerticalDivider();
+
+            // Pre-compute Solver Status / Problems button width to budget breadcrumb width cleanly
+            const ProblemCounts counts = activeEd->getProblemCounts();
+            const DebugInfo& dbg = activeEd->getDebugInfo();
+            const bool solverOk = (dbg.lastSolverResult == FactorySolver::SolverResultStatus::SUCCESS);
+            char statusText[96];
+            if (!solverOk) {
+                std::snprintf(statusText, sizeof(statusText), "%s", dbg.lastSolverStatus.c_str());
+            } else if (counts.total() > 0) {
+                std::snprintf(statusText, sizeof(statusText), "%zu %s  %.1f ms",
+                              counts.total(),
+                              counts.total() == 1 ? "problem" : "problems",
+                              dbg.lastTotalSolveDurationMs);
+            } else {
+                std::snprintf(statusText, sizeof(statusText), "%.1f ms", dbg.lastTotalSolveDurationMs);
+            }
+
+            const float glyphSz = std::max(11.0f, ImGui::GetFontSize() * 0.80f);
+            ImFont* mathFont = FontRegistry::resolveMathFont();
+            const float fontSize = ImGui::GetFontSize();
+            const ImVec2 txtSz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, statusText)
+                : ImGui::CalcTextSize(statusText);
+            const float statusBtnW = padX * 2.0f + glyphSz + 5.0f + txtSz.x;
+
+            // --- Subgraph Breadcrumb Path + Optional [MUTED] Pill (Subgraphs spec §7.3, S13) ---
+            const uint64_t activeSgId = activeEd->getActiveSubgraphId();
+            const std::vector<uint64_t> pathIds = activeGraph.getSubgraphPath(activeSgId);
+            struct BreadcrumbSeg {
+                uint64_t id = kRootSubgraphId;
+                std::string label;
+                float width = 0.0f;
+            };
+            const float segPadX = std::max(4.0f, 5.0f * m_dpiScale);
+            const float chevSlotW = std::max(10.0f, 12.0f * m_dpiScale);
+            const float chevSz = std::max(6.5f, 7.5f * m_dpiScale);
+            std::vector<BreadcrumbSeg> segs;
+            segs.reserve(pathIds.size());
+            std::vector<float> segWidths;
+            segWidths.reserve(pathIds.size());
+            for (uint64_t id : pathIds) {
+                BreadcrumbSeg seg;
+                seg.id = id;
+                if (id == kRootSubgraphId) {
+                    seg.label = "Root";
+                } else if (const Subgraph* sg = activeGraph.getSubgraph(id)) {
+                    seg.label = sg->name.empty() ? ("Subgraph " + std::to_string(id)) : sg->name;
+                } else {
+                    seg.label = "Subgraph " + std::to_string(id);
+                }
+                seg.width = ImGui::CalcTextSize(seg.label.c_str()).x + segPadX * 2.0f;
+                segWidths.push_back(seg.width);
+                segs.push_back(std::move(seg));
+            }
+
+            const bool showMutedPill =
+                (activeSgId != kRootSubgraphId) && activeGraph.isSubgraphEffectivelyMuted(activeSgId);
+            const char* mutedLabel = "MUTED";
+            const float mutedPillPadX = std::max(4.0f, 5.0f * m_dpiScale);
+            const float mutedPillW = showMutedPill
+                ? (ImGui::CalcTextSize(mutedLabel).x + mutedPillPadX * 2.0f + 4.0f * m_dpiScale)
+                : 0.0f;
+            const float ellipsisW = ImGui::CalcTextSize("...").x + segPadX * 2.0f;
+
+            const float bcStartX = std::max(0.0f, ImGui::GetItemRectMax().x - barPos.x);
+            const float reserveAfterBc = divW + sp * 3.0f + statusBtnW + mutedPillW + 16.0f * m_dpiScale;
+            const float maxBcWidth = std::max(80.0f * m_dpiScale, rightStartX - bcStartX - reserveAfterBc);
+            const BreadcrumbLayout bcLayout = computeBreadcrumbLayout(segWidths, chevSlotW, ellipsisW, maxBcWidth);
+
+            const std::string fullPathText = (activeSgId == kRootSubgraphId)
+                ? "Root"
+                : ("Root / " + activeGraph.formatSubgraphPath(activeSgId, " / "));
+
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+            bool needChevron = false;
+
+            auto drawBreadcrumbChevron = [&]() {
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(btnY);
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                ImGui::Dummy(ImVec2(chevSlotW, btnH));
+                if (dl) {
+                    ui_icons::drawChevron(dl,
+                                          ImVec2(p.x + chevSlotW * 0.5f, p.y + btnH * 0.5f),
+                                          chevSz,
+                                          ImGui::GetColorU32(pal.textMuted),
+                                          ui_icons::ChevronDir::Right,
+                                          1.3f);
+                }
+            };
+
+            auto drawBreadcrumbSegment = [&](size_t segIdx) {
+                if (needChevron) {
+                    drawBreadcrumbChevron();
+                }
+                needChevron = true;
+
+                const BreadcrumbSeg& seg = segs[segIdx];
+                const bool isCurrent = (segIdx + 1 == segs.size());
+                const bool isImmediateParent = (!isCurrent && segIdx + 2 == segs.size());
+
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(btnY);
+                const ImVec2 segPos = ImGui::GetCursorScreenPos();
+                char btnId[48];
+                std::snprintf(btnId, sizeof(btnId), "##sb_bc_%" PRIu64, seg.id);
+                if (ImGui::InvisibleButton(btnId, ImVec2(seg.width, btnH)) && !isCurrent) {
+                    activeEd->enterSubgraph(seg.id, /*recordHistory=*/true);
+                }
+                const bool hovered = ImGui::IsItemHovered();
+                if (dl && hovered && !isCurrent) {
+                    dl->AddRectFilled(segPos, ImVec2(segPos.x + seg.width, segPos.y + btnH),
+                                      ImGui::GetColorU32(pal.buttonHover), style.FrameRounding);
+                }
+                if (dl) {
+                    const ImVec2 labelSz = ImGui::CalcTextSize(seg.label.c_str());
+                    const ImVec4 textCol = (isCurrent || hovered) ? pal.textPrimary : pal.textMuted;
+                    dl->AddText(ImVec2(segPos.x + segPadX, segPos.y + (btnH - labelSz.y) * 0.5f),
+                                ImGui::GetColorU32(textCol),
+                                seg.label.c_str());
+                }
+                if (hovered) {
+                    if (isCurrent) {
+                        ImGui::SetTooltip("Active graph scope: %s", fullPathText.c_str());
+                    } else if (isImmediateParent) {
+                        ImGui::SetTooltip("Step out to %s (Q / Backspace / Alt+Up)", seg.label.c_str());
+                    } else {
+                        ImGui::SetTooltip("Jump to %s", seg.label.c_str());
+                    }
+                }
+            };
+
+            for (size_t idx : bcLayout.leading_indices) {
+                drawBreadcrumbSegment(idx);
+            }
+            if (bcLayout.is_collapsed()) {
+                if (needChevron) {
+                    drawBreadcrumbChevron();
+                }
+                needChevron = true;
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(btnY);
+                const ImVec2 ellPos = ImGui::GetCursorScreenPos();
+                if (ImGui::InvisibleButton("##sb_bc_ellipsis", ImVec2(ellipsisW, btnH))) {
+                    ImGui::OpenPopup("##sb_breadcrumb_overflow");
+                }
+                const bool ellHov = ImGui::IsItemHovered();
+                if (dl && ellHov) {
+                    dl->AddRectFilled(ellPos, ImVec2(ellPos.x + ellipsisW, ellPos.y + btnH),
+                                      ImGui::GetColorU32(pal.buttonHover), style.FrameRounding);
+                }
+                if (dl) {
+                    const ImVec2 ellSz = ImGui::CalcTextSize("...");
+                    dl->AddText(ImVec2(ellPos.x + segPadX, ellPos.y + (btnH - ellSz.y) * 0.5f),
+                                ImGui::GetColorU32(ellHov ? pal.textPrimary : pal.textMuted),
+                                "...");
+                }
+                if (ellHov) {
+                    ImGui::SetTooltip("Show %zu collapsed ancestor %s",
+                                      bcLayout.collapsed_indices.size(),
+                                      bcLayout.collapsed_indices.size() == 1 ? "subgraph" : "subgraphs");
+                }
+                if (ImGui::BeginPopup("##sb_breadcrumb_overflow")) {
+                    for (size_t cIdx : bcLayout.collapsed_indices) {
+                        const BreadcrumbSeg& seg = segs[cIdx];
+                        ImGui::PushID(static_cast<int>(seg.id));
+                        if (ImGui::MenuItem(seg.label.c_str())) {
+                            activeEd->enterSubgraph(seg.id, /*recordHistory=*/true);
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndPopup();
+                }
+                for (size_t idx : bcLayout.trailing_indices) {
+                    drawBreadcrumbSegment(idx);
+                }
+            }
+            ImGui::PopStyleVar(); // ItemSpacing
+
+            if (showMutedPill) {
+                ImGui::SameLine(0.0f, 4.0f * m_dpiScale);
+                const float pillH = std::max(14.0f, btnH - 2.0f);
+                const float pillY = std::max(0.0f, (barHeight - pillH) * 0.5f);
+                const ImVec2 mutedTxtSz = ImGui::CalcTextSize(mutedLabel);
+                const float pillW = mutedTxtSz.x + mutedPillPadX * 2.0f;
+                ImGui::SetCursorPosY(pillY);
+                const ImVec2 pillPos = ImGui::GetCursorScreenPos();
+                ImGui::InvisibleButton("##sb_bc_muted_pill", ImVec2(pillW, pillH));
+                if (dl) {
+                    const ImVec4 pillBg(pal.statusMuted.x, pal.statusMuted.y, pal.statusMuted.z, 0.22f);
+                    dl->AddRectFilled(pillPos, ImVec2(pillPos.x + pillW, pillPos.y + pillH),
+                                      ImGui::GetColorU32(pillBg), 3.0f);
+                    dl->AddRect(pillPos, ImVec2(pillPos.x + pillW, pillPos.y + pillH),
+                                ImGui::GetColorU32(pal.statusMuted), 3.0f, 0, 1.0f);
+                    dl->AddText(ImVec2(pillPos.x + mutedPillPadX, pillPos.y + (pillH - mutedTxtSz.y) * 0.5f),
+                                ImGui::GetColorU32(pal.textPrimary),
+                                mutedLabel);
+                }
+                if (ImGui::IsItemHovered()) {
+                    const auto mutingAnc = activeGraph.getEffectiveMutingAncestor(activeSgId);
+                    const Subgraph* ancSg = mutingAnc ? activeGraph.getSubgraph(*mutingAnc) : nullptr;
+                    const std::string ancName = (ancSg && !ancSg->name.empty()) ? ancSg->name : "Subgraph";
+                    ImGui::SetTooltip("Muted by '%s' (press M on card to unmute)", ancName.c_str());
+                }
+            }
+
+            drawVerticalDivider();
+
+            // Clickable Solver Status + Time + Problems indicator (vector glyph, zero Unicode dingbats)
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(btnY);
+            const ImVec2 sbBtnPos = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##sb_problems_btn", ImVec2(statusBtnW, btnH))) {
+                m_showProblems = true;
+                m_focusProblemsPanelNextFrame = true;
+            }
+            const bool sbHov = ImGui::IsItemHovered();
+            if (dl && sbHov) {
+                dl->AddRectFilled(sbBtnPos, ImVec2(sbBtnPos.x + statusBtnW, sbBtnPos.y + btnH),
+                                  ImGui::GetColorU32(pal.buttonHover), style.FrameRounding);
+            }
+            ImVec4 statusCol = pal.statusOk;
+            if (!solverOk || counts.errors > 0) statusCol = pal.statusError;
+            else if (counts.bottlenecks > 0) statusCol = pal.statusBottleneck;
+            else if (counts.warnings > 0) statusCol = pal.statusWarning;
+
+            const ImVec2 glyphCenter(sbBtnPos.x + padX + glyphSz * 0.5f, sbBtnPos.y + btnH * 0.5f);
+            if (!solverOk || counts.errors > 0) {
+                ui_icons::drawErrorCircle(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
+            } else if (counts.total() > 0) {
+                ui_icons::drawWarningTriangle(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
+            } else {
+                ui_icons::drawCheckmark(dl, glyphCenter, glyphSz, ImGui::GetColorU32(statusCol));
+            }
+            if (dl) {
+                dl->AddText(mathFont, fontSize,
+                            ImVec2(sbBtnPos.x + padX + glyphSz + 5.0f, sbBtnPos.y + (btnH - txtSz.y) * 0.5f),
+                            ImGui::GetColorU32(counts.total() > 0 || !solverOk ? statusCol : pal.textPrimary),
+                            statusText);
+            }
+            if (sbHov) {
+                ImGui::SetTooltip("Solver: %s (%.2f ms)\nErrors: %zu | Warnings: %zu | Bottlenecks: %zu\nClick to open Problems panel",
+                                  dbg.lastSolverStatus.c_str(), dbg.lastTotalSolveDurationMs,
+                                  counts.errors, counts.warnings, counts.bottlenecks);
+            }
+
+            const size_t selCount = activeEd->getSelectedNodeIds().size() +
+                                    activeEd->getSelectedSubgraphIds().size() +
+                                    activeEd->getSelectedPortalIds().size() +
+                                    activeEd->getSelectedLinkIds().size();
+            if (selCount > 0) {
+                drawVerticalDivider();
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(textY);
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                ImGui::TextDisabled("%zu selected", selCount);
+            }
+        } else {
+            ImGui::TextDisabled("No project open");
+        }
+
+        // --- Right Cluster: [Project Display: Rate Unit | Precision] | [App View: Density | Links | Snap | Grid | Zoom %] ---
         if (rightStartX > ImGui::GetCursorPosX() + 8.0f) {
             ImGui::SameLine();
             ImGui::SetCursorPos(ImVec2(rightStartX, btnY));
@@ -1491,6 +1669,23 @@ void Application::drawMenuBar() {
                 resetZoomActiveEditor();
             }
             ImGui::Separator();
+            FactoryNodeEditor* navEd = getActiveEditor();
+            const bool canStepOut = (navEd != nullptr && navEd->getActiveSubgraphId() != kRootSubgraphId);
+            const bool canGoBack = (navEd != nullptr && navEd->canNavigateBack());
+            const bool canGoForward = (navEd != nullptr && navEd->canNavigateForward());
+            if (ImGui::MenuItem("Step Out to Parent", "Q", false, canStepOut)) {
+                VLOG(1) << "Menu: Step Out to Parent selected.";
+                stepOutActiveEditor();
+            }
+            if (ImGui::MenuItem("Navigate Back", "Alt+Left", false, canGoBack)) {
+                VLOG(1) << "Menu: Navigate Back selected.";
+                navigateBackActiveEditor();
+            }
+            if (ImGui::MenuItem("Navigate Forward", "Alt+Right", false, canGoForward)) {
+                VLOG(1) << "Menu: Navigate Forward selected.";
+                navigateForwardActiveEditor();
+            }
+            ImGui::Separator();
             const AppSettings& viewSettings = SettingsManager::instance().getSettings();
             bool gridVal = viewSettings.showGrid;
             if (ImGui::MenuItem("Show Grid", nullptr, &gridVal)) {
@@ -1638,6 +1833,35 @@ void Application::handleShortcuts() {
         }
     }
 
+    const bool anyModalOpen =
+        m_showNewProjectDialog || m_showOpenProjectDialog ||
+        m_showSaveDialog || m_showShortcutsModal ||
+        m_showUnsavedChangesDialog || m_showFileAlreadyOpenPopup;
+    const bool anyPopupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+    const bool editorOverlayOpen =
+        hasActiveProject &&
+        (activeEd->isRecipePickerOpen() ||
+         activeEd->isSubgraphPortChooserOpen() ||
+         activeEd->isProxyPinPopoverOpen());
+    const bool historyNavAllowed =
+        hasActiveProject && !io.WantTextInput && !anyModalOpen && !anyPopupOpen && !editorOverlayOpen;
+    const bool canvasNavAllowed = canvasFocused && historyNavAllowed;
+
+    // Browser-style Back/Forward subgraph navigation (works anywhere in active project window, §7.4)
+    if (historyNavAllowed) {
+        if (ImGui::IsMouseClicked(3) ||
+            (io.KeyAlt && !io.KeyCtrl && !io.KeyShift &&
+             ImGui::IsKeyPressed(ImGuiKey_LeftArrow, /*repeat=*/false))) {
+            VLOG(1) << "Shortcut: Navigate Back triggered.";
+            navigateBackActiveEditor();
+        } else if (ImGui::IsMouseClicked(4) ||
+                   (io.KeyAlt && !io.KeyCtrl && !io.KeyShift &&
+                    ImGui::IsKeyPressed(ImGuiKey_RightArrow, /*repeat=*/false))) {
+            VLOG(1) << "Shortcut: Navigate Forward triggered.";
+            navigateForwardActiveEditor();
+        }
+    }
+
     if (io.KeyCtrl) {
         // --- Global shortcuts ---
         if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_Slash)) {
@@ -1760,6 +1984,27 @@ void Application::handleShortcuts() {
                 !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
                 VLOG(1) << "M Key pressed. Toggling mute on selected nodes in active editor.";
                 toggleMuteActiveEditor();
+            }
+        }
+        // --- Canvas-Only Subgraph Navigation shortcuts (E/Enter, Q/Backspace/Alt+Up, §7.4) ---
+        if (canvasNavAllowed) {
+            if (!io.KeyAlt && !io.KeyShift) {
+                if (ImGui::IsKeyPressed(ImGuiKey_E, /*repeat=*/false)) {
+                    VLOG(1) << "E Key pressed. Stepping into hovered/selected subgraph or jumping portal.";
+                    stepInActiveEditor(/*allowHovered=*/true, /*allowSelected=*/true);
+                } else if (ImGui::IsKeyPressed(ImGuiKey_Enter, /*repeat=*/false) ||
+                           ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, /*repeat=*/false)) {
+                    VLOG(1) << "Enter Key pressed. Stepping into selected subgraph or jumping portal.";
+                    stepInActiveEditor(/*allowHovered=*/false, /*allowSelected=*/true);
+                } else if (ImGui::IsKeyPressed(ImGuiKey_Q, /*repeat=*/false) ||
+                           ImGui::IsKeyPressed(ImGuiKey_Backspace, /*repeat=*/false)) {
+                    VLOG(1) << "Q/Backspace pressed. Stepping out to parent subgraph.";
+                    stepOutActiveEditor();
+                }
+            } else if (io.KeyAlt && !io.KeyShift &&
+                       ImGui::IsKeyPressed(ImGuiKey_UpArrow, /*repeat=*/false)) {
+                VLOG(1) << "Alt+Up pressed. Stepping out to parent subgraph.";
+                stepOutActiveEditor();
             }
         }
     }
@@ -2760,6 +3005,54 @@ void Application::createNewSubgraphActiveEditor() {
     if (editor) {
         ed::SetCurrentEditor(editor->getContext());
         editor->createEmptySubgraphAtViewportCenter();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::stepInActiveEditor(bool allowHovered, bool allowSelected) {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->stepInHoveredOrSelected(allowHovered, allowSelected);
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::stepOutActiveEditor() {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->stepOutToParent();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::navigateBackActiveEditor() {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->navigateBack();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::navigateForwardActiveEditor() {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->navigateForward();
         ed::SetCurrentEditor(nullptr);
     }
 }
