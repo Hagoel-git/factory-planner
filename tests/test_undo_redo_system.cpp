@@ -1721,6 +1721,504 @@ TEST(UndoRedoV4CommandsTest, FormulaSourceOfTruthMachineConstraintAndMuteCommand
     EXPECT_EQ(pastedOut->constraint_expr_unit, gamedata::RateUnit::PerSecond);
 }
 
+// ============================================================================
+// Subgraphs Task S.2: Full Headless Undo/Redo Commands & Recursive Clipboard Tests
+// ============================================================================
+
+namespace {
+
+gamedata::GamePackage makeSubgraphUndoPackage() {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_undo_test", "name": "Subgraph Undo Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [
+        { "id": "miner", "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" },
+        { "id": "press", "name": "Press" }
+      ],
+      "recipes": [
+        { "id": "mine", "name": "Mine", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] },
+        { "id": "press_plate", "name": "Press Plate", "time": 1.0, "machines": ["press"],
+          "in": [["ingot", 10.0]], "out": [["plate", 5.0]] }
+      ]
+    })JSON";
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    const bool ok = gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report);
+    EXPECT_TRUE(ok);
+    return pkg;
+}
+
+} // namespace
+
+TEST(SubgraphUndoTest, CreateRenameStyleMuteMovePortalAndCrossingWaypointsSymmetry) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    const uint64_t nMiner = g.addNode("Miner", "mine");
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+
+    // 1. CreateSubgraphCommand
+    auto createCmd = std::make_unique<CreateSubgraphCommand>("Alpha", kRootSubgraphId, Vec2{100.0f, 50.0f});
+    const CreateSubgraphCommand* rawCreate = createCmd.get();
+    mgr.executeCommand(std::move(createCmd), g);
+    const uint64_t sgId = rawCreate->getCreatedSubgraphId();
+    ASSERT_NE(sgId, kRootSubgraphId);
+    ASSERT_NE(g.getSubgraph(sgId), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Alpha");
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{100.0f, 50.0f}));
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId), nullptr);
+    mgr.redo(g);
+    ASSERT_NE(g.getSubgraph(sgId), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgId)->id, sgId);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{100.0f, 50.0f}));
+
+    // 2. RenameSubgraphCommand
+    mgr.executeCommand(std::make_unique<RenameSubgraphCommand>(sgId, "Alpha", "Smelting"), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Smelting");
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Alpha");
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Smelting");
+
+    // 3. SetSubgraphStyleCommand (accent, icon, hide_unwired_pins)
+    mgr.executeCommand(std::make_unique<SetSubgraphStyleCommand>(
+        sgId,
+        std::string(""), std::string("teal"),
+        SubgraphIconSpec{SubgraphIconKind::Auto, ""}, SubgraphIconSpec{SubgraphIconKind::Resource, "ingot"},
+        false, true), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->accent_color, "teal");
+    EXPECT_EQ(g.getSubgraph(sgId)->icon.kind, SubgraphIconKind::Resource);
+    EXPECT_EQ(g.getSubgraph(sgId)->icon.id, "ingot");
+    EXPECT_TRUE(g.getSubgraph(sgId)->hide_unwired_pins);
+    mgr.undo(g);
+    EXPECT_TRUE(g.getSubgraph(sgId)->accent_color.empty());
+    EXPECT_EQ(g.getSubgraph(sgId)->icon.kind, SubgraphIconKind::Auto);
+    EXPECT_FALSE(g.getSubgraph(sgId)->hide_unwired_pins);
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->accent_color, "teal");
+    EXPECT_TRUE(g.getSubgraph(sgId)->hide_unwired_pins);
+
+    // 4. ToggleSubgraphMutedCommand
+    mgr.executeCommand(std::make_unique<ToggleSubgraphMutedCommand>(sgId, false, true), g);
+    EXPECT_TRUE(g.getSubgraph(sgId)->muted);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->muted);
+    mgr.redo(g);
+    EXPECT_TRUE(g.getSubgraph(sgId)->muted);
+
+    // 5. MoveSubgraphCommand
+    mgr.executeCommand(std::make_unique<MoveSubgraphCommand>(sgId, Vec2{100.0f, 50.0f}, Vec2{250.0f, 180.0f}), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{250.0f, 180.0f}));
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{100.0f, 50.0f}));
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{250.0f, 180.0f}));
+
+    // 6. MovePortalCommand (auto-placed nullopt -> saved -> moved -> undo restores exact optionality)
+    mgr.executeCommand(std::make_unique<MovePortalCommand>(sgId, pMinerOut, std::nullopt, Vec2{-180.0f, 40.0f}), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-180.0f, 40.0f}));
+    mgr.executeCommand(std::make_unique<MovePortalCommand>(
+        sgId, pMinerOut, Vec2{-180.0f, 40.0f}, Vec2{-210.0f, 90.0f}), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-210.0f, 90.0f}));
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-180.0f, 40.0f}));
+    mgr.undo(g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->portal_positions.contains(pMinerOut));
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-180.0f, 40.0f}));
+
+    // 7. SetCrossingWaypointsCommand
+    const CrossingWaypointKey cKey{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pMinerOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgId, "ore", false}
+    };
+    const CrossingWaypointData wp1{{Vec2{120.0f, 60.0f}, Vec2{180.0f, 90.0f}}, 1u};
+    mgr.executeCommand(std::make_unique<SetCrossingWaypointsCommand>(cKey, std::nullopt, wp1), g);
+    ASSERT_NE(g.getCrossingWaypoints(cKey), nullptr);
+    EXPECT_EQ(*g.getCrossingWaypoints(cKey), wp1);
+    mgr.undo(g);
+    EXPECT_EQ(g.getCrossingWaypoints(cKey), nullptr);
+    mgr.redo(g);
+    ASSERT_NE(g.getCrossingWaypoints(cKey), nullptr);
+    EXPECT_EQ(*g.getCrossingWaypoints(cKey), wp1);
+}
+
+TEST(SubgraphUndoTest, GroupAndUngroupWithWaypointsAndMutedBakeSymmetry) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    const uint64_t nMiner = g.addNode("Miner", "mine");
+    const uint64_t nSmelt = g.addNode("Smelter", "smelt");
+    const uint64_t nPress = g.addNode("Press", "press_plate");
+    const uint64_t sgInner = g.addSubgraph("Inner", kRootSubgraphId, Vec2{500.0f, 200.0f});
+
+    g.setNodePosition(nMiner, Vec2{0.0f, 100.0f});
+    g.setNodePosition(nSmelt, Vec2{200.0f, 100.0f});
+    g.setNodePosition(nPress, Vec2{400.0f, 100.0f});
+    const Vec2 origSmeltPos = g.getNodePosition(nSmelt);
+    const Vec2 origPressPos = g.getNodePosition(nPress);
+    const Vec2 origInnerPos = g.getSubgraph(sgInner)->position;
+
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+    const uint64_t pSmeltIn = g.getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = g.getNode(nSmelt)->output_ports[0];
+    const uint64_t pPressIn = g.getNode(nPress)->input_ports[0];
+
+    const uint64_t cExt = g.addConnection(pMinerOut, pSmeltIn);
+    const uint64_t cInt = g.addConnection(pSmeltOut, pPressIn);
+    g.setConnectionWaypoints(cExt, {Vec2{100.0f, 120.0f}});
+    g.setConnectionLabelWaypoint(cExt, 0u);
+    g.setConnectionWaypoints(cInt, {Vec2{300.0f, 120.0f}});
+    g.setConnectionLabelWaypoint(cInt, 0u);
+
+    // Crossing waypoint on Root between nPress and sgInner (will migrate inside grouped subgraph!)
+    const CrossingWaypointKey cwKey{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, g.getNode(nPress)->output_ports[0], "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgInner, "plate", false}
+    };
+    g.setCrossingWaypoints(cwKey, CrossingWaypointData{{Vec2{460.0f, 150.0f}}, 0u});
+
+    // Group {nSmelt, nPress} + {sgInner} with smart auto-name ("Iron Plate")
+    auto groupCmd = std::make_unique<GroupSubgraphCommand>(
+        kRootSubgraphId,
+        std::vector<uint64_t>{nSmelt, nPress},
+        std::vector<uint64_t>{sgInner});
+    const GroupSubgraphCommand* rawGroup = groupCmd.get();
+    mgr.executeCommand(std::move(groupCmd), g);
+
+    const uint64_t sgNew = rawGroup->getCreatedSubgraphId();
+    ASSERT_NE(sgNew, kRootSubgraphId);
+    ASSERT_NE(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgNew)->name, "Iron Plate");
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, sgNew);
+    EXPECT_EQ(g.getNode(nPress)->subgraph_id, sgNew);
+    EXPECT_EQ(g.getSubgraph(sgInner)->parent_id, sgNew);
+    // Relative displacement between Smelt and Press preserved
+    EXPECT_NEAR((g.getNodePosition(nPress) - g.getNodePosition(nSmelt)).x, 200.0f, 1e-3f);
+    // Newly crossing connection cExt had its flat waypoints cleared
+    EXPECT_TRUE(g.getConnection(cExt)->waypoints.empty());
+    // Internal connection cInt waypoints translated by same delta as nSmelt
+    const Vec2 groupDelta = g.getNodePosition(nSmelt) - origSmeltPos;
+    ASSERT_EQ(g.getConnection(cInt)->waypoints.size(), 1u);
+    EXPECT_NEAR(g.getConnection(cInt)->waypoints[0].x, 300.0f + groupDelta.x, 1e-3f);
+    EXPECT_EQ(g.getConnection(cInt)->label_waypoint_index, std::optional<size_t>(0u));
+    // Crossing waypoint migrated from Root to sgNew
+    EXPECT_EQ(g.getCrossingWaypoints(cwKey), nullptr);
+    CrossingWaypointKey migratedKey = cwKey;
+    migratedKey.canvas_subgraph_id = sgNew;
+    ASSERT_NE(g.getCrossingWaypoints(migratedKey), nullptr);
+    EXPECT_NEAR(g.getCrossingWaypoints(migratedKey)->waypoints[0].x, 460.0f + groupDelta.x, 1e-3f);
+
+    // Undo GroupSubgraphCommand -> restores EVERYTHING verbatim!
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNode(nPress)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getSubgraph(sgInner)->parent_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNodePosition(nSmelt), origSmeltPos);
+    EXPECT_EQ(g.getNodePosition(nPress), origPressPos);
+    EXPECT_EQ(g.getSubgraph(sgInner)->position, origInnerPos);
+    ASSERT_EQ(g.getConnection(cExt)->waypoints.size(), 1u);
+    EXPECT_EQ(g.getConnection(cExt)->waypoints[0], (Vec2{100.0f, 120.0f}));
+    EXPECT_EQ(g.getConnection(cExt)->label_waypoint_index, std::optional<size_t>(0u));
+    ASSERT_EQ(g.getConnection(cInt)->waypoints.size(), 1u);
+    EXPECT_EQ(g.getConnection(cInt)->waypoints[0], (Vec2{300.0f, 120.0f}));
+    ASSERT_NE(g.getCrossingWaypoints(cwKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(migratedKey), nullptr);
+
+    // Redo GroupSubgraphCommand restores exact subgraph ID
+    mgr.redo(g);
+    ASSERT_NE(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, sgNew);
+
+    // Now mute sgNew (leaving nSmelt.muted == false, nPress.muted == true, sgInner.muted == false)
+    ASSERT_TRUE(g.setNodeMuted(nPress, true));
+    ASSERT_TRUE(g.setSubgraphMuted(sgNew, true));
+    ASSERT_FALSE(g.getNode(nSmelt)->muted);
+    ASSERT_TRUE(g.getNode(nPress)->muted);
+    ASSERT_FALSE(g.getSubgraph(sgInner)->muted);
+
+    // Ungroup muted sgNew -> bakes muted=true onto direct children (INV-SOLVE-2)
+    auto ungroupCmd = std::make_unique<UngroupSubgraphCommand>(sgNew);
+    const UngroupSubgraphCommand* rawUngroup = ungroupCmd.get();
+    mgr.executeCommand(std::move(ungroupCmd), g);
+
+    EXPECT_EQ(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNode(nPress)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getSubgraph(sgInner)->parent_id, kRootSubgraphId);
+    EXPECT_TRUE(g.getNode(nSmelt)->muted);       // Baked!
+    EXPECT_TRUE(g.getNode(nPress)->muted);       // Stayed muted
+    EXPECT_TRUE(g.getSubgraph(sgInner)->muted);  // Baked!
+    EXPECT_EQ(rawUngroup->getUngroupedNodeIds().size(), 2u);
+    EXPECT_EQ(rawUngroup->getUngroupedSubgraphIds(), std::vector<uint64_t>{sgInner});
+    // Crossing waypoint migrated back to Root
+    ASSERT_NE(g.getCrossingWaypoints(cwKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(migratedKey), nullptr);
+
+    // Undo UngroupSubgraphCommand -> restores sgNew AND restores nSmelt.muted=false & sgInner.muted=false!
+    mgr.undo(g);
+    ASSERT_NE(g.getSubgraph(sgNew), nullptr);
+    EXPECT_TRUE(g.getSubgraph(sgNew)->muted);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, sgNew);
+    EXPECT_FALSE(g.getNode(nSmelt)->muted);
+    EXPECT_TRUE(g.getNode(nPress)->muted);
+    EXPECT_FALSE(g.getSubgraph(sgInner)->muted);
+    ASSERT_NE(g.getCrossingWaypoints(migratedKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(cwKey), nullptr);
+}
+
+TEST(SubgraphUndoTest, SetMembershipDeleteSubgraphAndMultiItemMoveWithWaypoints) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    const uint64_t sgA = g.addSubgraph("A", kRootSubgraphId, Vec2{100.0f, 100.0f});
+    const uint64_t sgB = g.addSubgraph("B", sgA, Vec2{50.0f, 50.0f});
+    const uint64_t sgTarget = g.addSubgraph("Target", kRootSubgraphId, Vec2{600.0f, 100.0f});
+
+    const uint64_t nExisting = g.addNode("ExistingInTarget", "mine");
+    ASSERT_TRUE(g.setNodeSubgraph(nExisting, sgTarget));
+    g.setNodePosition(nExisting, Vec2{0.0f, 0.0f});
+
+    const uint64_t n1 = g.addNode("Miner", "mine");
+    const uint64_t n2 = g.addNode("Smelt", "smelt");
+    g.setNodePosition(n1, Vec2{10.0f, 20.0f});
+    g.setNodePosition(n2, Vec2{210.0f, 20.0f});
+    const uint64_t c12 = g.addConnection(g.getNode(n1)->output_ports[0], g.getNode(n2)->input_ports[0]);
+    g.setConnectionWaypoints(c12, {Vec2{110.0f, 40.0f}});
+
+    // Cycle-creating SetSubgraphMembershipCommand (moving A into its descendant B) is a safe no-op
+    auto badMove = std::make_unique<SetSubgraphMembershipCommand>(sgB, std::vector<uint64_t>{}, std::vector<uint64_t>{sgA});
+    const SetSubgraphMembershipCommand* rawBad = badMove.get();
+    mgr.executeCommand(std::move(badMove), g);
+    EXPECT_FALSE(rawBad->didMoveAnything());
+    EXPECT_EQ(g.getSubgraph(sgA)->parent_id, kRootSubgraphId);
+
+    // Valid SetSubgraphMembershipCommand: move {n1, n2} into non-empty sgTarget
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        sgTarget, std::vector<uint64_t>{n1, n2}), g);
+    EXPECT_EQ(g.getNode(n1)->subgraph_id, sgTarget);
+    EXPECT_EQ(g.getNode(n2)->subgraph_id, sgTarget);
+    // Placed to the right of nExisting without overlap
+    EXPECT_GT(g.getNodePosition(n1).x, g.getNodePosition(nExisting).x);
+    // Internal connection c12 waypoints co-translated with n1 & n2!
+    const Vec2 moveDelta = g.getNodePosition(n1) - Vec2{10.0f, 20.0f};
+    ASSERT_EQ(g.getConnection(c12)->waypoints.size(), 1u);
+    EXPECT_NEAR(g.getConnection(c12)->waypoints[0].x, 110.0f + moveDelta.x, 1e-3f);
+
+    // Undo restores exact positions, parent, and waypoints
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(n1)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNodePosition(n1), (Vec2{10.0f, 20.0f}));
+    EXPECT_EQ(g.getConnection(c12)->waypoints[0], (Vec2{110.0f, 40.0f}));
+
+    // Build cross-boundary topology for DeleteSubgraphCommand & multi-item drag test:
+    // Root: n1 -> A > B > nInB; crossing waypoint on Root; sibling portal in sgTarget
+    const uint64_t nInB = g.addNode("InB", "smelt");
+    ASSERT_TRUE(g.setNodeSubgraph(nInB, sgB));
+    const uint64_t pN1Out = g.getNode(n1)->output_ports[0];
+    const uint64_t pInBIn = g.getNode(nInB)->input_ports[0];
+    const uint64_t cCross = g.addConnection(pN1Out, pInBIn);
+    ASSERT_NE(cCross, static_cast<uint64_t>(-1));
+
+    const CrossingWaypointKey rootCrossKey{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pN1Out, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgA, "ore", false}
+    };
+    g.setCrossingWaypoints(rootCrossKey, CrossingWaypointData{{Vec2{60.0f, 80.0f}}, 0u});
+    g.setSubgraphPortalPosition(sgTarget, pInBIn, Vec2{300.0f, 40.0f});
+
+    // Multi-item drag on Root moving n1 (+50, +10) and sgA (+50, +10) co-translates rootCrossKey!
+    auto dragCmd = buildMoveCanvasItemsWithWaypointsCommand(
+        g, kRootSubgraphId,
+        {NodeMoveSpec{n1, Vec2{10.0f, 20.0f}, Vec2{60.0f, 30.0f}}},
+        {SubgraphMoveSpec{sgA, Vec2{100.0f, 100.0f}, Vec2{150.0f, 110.0f}}});
+    ASSERT_NE(dragCmd, nullptr);
+    mgr.executeCommand(std::move(dragCmd), g);
+    EXPECT_EQ(g.getNodePosition(n1), (Vec2{60.0f, 30.0f}));
+    EXPECT_EQ(g.getSubgraph(sgA)->position, (Vec2{150.0f, 110.0f}));
+    ASSERT_NE(g.getCrossingWaypoints(rootCrossKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey)->waypoints[0], (Vec2{110.0f, 90.0f}));
+    mgr.undo(g);
+    EXPECT_EQ(g.getNodePosition(n1), (Vec2{10.0f, 20.0f}));
+    EXPECT_EQ(g.getSubgraph(sgA)->position, (Vec2{100.0f, 100.0f}));
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey)->waypoints[0], (Vec2{60.0f, 80.0f}));
+
+    // DeleteSubgraphCommand on sgA removes A, nested B, nInB, cCross, rootCrossKey, and sibling portal!
+    mgr.executeCommand(std::make_unique<DeleteSubgraphCommand>(sgA), g);
+    EXPECT_EQ(g.getSubgraph(sgA), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgB), nullptr);
+    EXPECT_EQ(g.getNode(nInB), nullptr);
+    EXPECT_EQ(g.getConnection(cCross), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey), nullptr);
+    EXPECT_FALSE(g.getSubgraph(sgTarget)->portal_positions.contains(pInBIn));
+
+    // Undo DeleteSubgraphCommand restores exact IDs, nested hierarchy, connection, crossing waypoints & sibling portal!
+    mgr.undo(g);
+    ASSERT_NE(g.getSubgraph(sgA), nullptr);
+    ASSERT_NE(g.getSubgraph(sgB), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgB)->parent_id, sgA);
+    ASSERT_NE(g.getNode(nInB), nullptr);
+    EXPECT_EQ(g.getNode(nInB)->subgraph_id, sgB);
+    ASSERT_NE(g.getConnection(cCross), nullptr);
+    ASSERT_NE(g.getCrossingWaypoints(rootCrossKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey)->waypoints[0], (Vec2{60.0f, 80.0f}));
+    EXPECT_EQ(g.getSubgraph(sgTarget)->portal_positions.at(pInBIn), (Vec2{300.0f, 40.0f}));
+
+    // Redo re-deletes cleanly
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgA), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgB), nullptr);
+    EXPECT_EQ(g.getNode(nInB), nullptr);
+}
+
+TEST(SubgraphUndoTest, RecursiveCopyAndPasteCommandWithAndWithoutExternalConnections) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    // External Root Miner -> Subgraph Outer (pos 100,100) containing:
+    //   Direct node Smelt (pos 10, 20)
+    //   Nested Subgraph Inner (pos 200, 30, accent="blue") containing Press (pos 5, 15)
+    //   Internal wire Smelt -> Press + crossing waypoint on Outer + portal position in Outer & Inner
+    const uint64_t nExtMiner = g.addNode("ExtMiner", "mine");
+    g.setNodePosition(nExtMiner, Vec2{-200.0f, 100.0f});
+
+    const uint64_t sgOuter = g.addSubgraph("Outer", kRootSubgraphId, Vec2{100.0f, 100.0f});
+    ASSERT_TRUE(g.setSubgraphAccentColor(sgOuter, "green"));
+    const uint64_t sgInner = g.addSubgraph("Inner", sgOuter, Vec2{200.0f, 30.0f});
+    ASSERT_TRUE(g.setSubgraphAccentColor(sgInner, "blue"));
+
+    const uint64_t nSmelt = g.addNode("Smelt", "smelt");
+    const uint64_t nPress = g.addNode("Press", "press_plate");
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt, sgOuter));
+    ASSERT_TRUE(g.setNodeSubgraph(nPress, sgInner));
+    g.setNodePosition(nSmelt, Vec2{10.0f, 20.0f});
+    g.setNodePosition(nPress, Vec2{5.0f, 15.0f});
+
+    const uint64_t pExtOut = g.getNode(nExtMiner)->output_ports[0];
+    const uint64_t pSmeltIn = g.getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = g.getNode(nSmelt)->output_ports[0];
+    const uint64_t pPressIn = g.getNode(nPress)->input_ports[0];
+
+    ASSERT_NE(g.addConnection(pExtOut, pSmeltIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmeltOut, pPressIn), static_cast<uint64_t>(-1));
+
+    // Saved portal inside Outer (for external pExtOut) and inside Inner (for internal pSmeltOut)
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgOuter, pExtOut, Vec2{-180.0f, 20.0f}));
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgInner, pSmeltOut, Vec2{-150.0f, 15.0f}));
+
+    // Crossing waypoint inside Outer: Smelt.out -> Inner(ingot)
+    const CrossingWaypointKey outerCwKey{
+        sgOuter,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pSmeltOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgInner, "ingot", false}
+    };
+    g.setCrossingWaypoints(outerCwKey, CrossingWaypointData{{Vec2{110.0f, 25.0f}}, 0u});
+
+    const CopyBuffer buf = buildCopyBufferFromSelection(
+        g, std::span<const uint64_t>{}, std::vector<uint64_t>{sgOuter});
+    EXPECT_EQ(buf.subgraphs.size(), 2u);
+    EXPECT_EQ(buf.rootCopiedSubgraphIds.size(), 1u);
+    EXPECT_EQ(buf.nodes.size(), 2u);
+    EXPECT_EQ(buf.connections.size(), 2u);
+    EXPECT_EQ(buf.crossingWaypoints.size(), 1u);
+
+    // 1. Paste without mapExternalConnections at (500, 400)
+    auto pasteNoExt = std::make_unique<PasteCommand>(
+        buf, /*map_external_connections=*/false, Vec2{500.0f, 400.0f}, kRootSubgraphId);
+    const PasteCommand* rawNoExt = pasteNoExt.get();
+    mgr.executeCommand(std::move(pasteNoExt), g);
+
+    ASSERT_EQ(rawNoExt->getPastedSubgraphs().size(), 2u);
+    ASSERT_EQ(rawNoExt->getPastedTopLevelSubgraphIds().size(), 1u);
+    const uint64_t newOuterId = rawNoExt->getPastedTopLevelSubgraphIds()[0];
+    const Subgraph* newOuter = g.getSubgraph(newOuterId);
+    ASSERT_NE(newOuter, nullptr);
+    EXPECT_NE(newOuterId, sgOuter);
+    EXPECT_EQ(newOuter->name, "Outer");
+    EXPECT_EQ(newOuter->accent_color, "green");
+    EXPECT_EQ(newOuter->position, (Vec2{500.0f, 400.0f}));
+    // External portal NOT mapped when mapExternalConnections == false
+    EXPECT_TRUE(newOuter->portal_positions.empty());
+
+    const auto newOuterChildSgs = g.getDirectChildSubgraphs(newOuterId);
+    ASSERT_EQ(newOuterChildSgs.size(), 1u);
+    const uint64_t newInnerId = newOuterChildSgs[0];
+    const Subgraph* newInner = g.getSubgraph(newInnerId);
+    ASSERT_NE(newInner, nullptr);
+    EXPECT_EQ(newInner->accent_color, "blue");
+    // Inner subgraph keeps its exact relative position (200, 30)!
+    EXPECT_EQ(newInner->position, (Vec2{200.0f, 30.0f}));
+    // Inner node Smelt & Press keep their exact relative positions!
+    const auto newSmelts = g.getDirectChildNodes(newOuterId);
+    const auto newPresses = g.getDirectChildNodes(newInnerId);
+    ASSERT_EQ(newSmelts.size(), 1u);
+    ASSERT_EQ(newPresses.size(), 1u);
+    EXPECT_EQ(g.getNodePosition(newSmelts[0]), (Vec2{10.0f, 20.0f}));
+    EXPECT_EQ(g.getNodePosition(newPresses[0]), (Vec2{5.0f, 15.0f}));
+    // Internal portal in newInner remapped to newSmelt's output port!
+    const uint64_t newSmeltOut = g.getNode(newSmelts[0])->output_ports[0];
+    ASSERT_TRUE(newInner->portal_positions.contains(newSmeltOut));
+    EXPECT_EQ(newInner->portal_positions.at(newSmeltOut), (Vec2{-150.0f, 15.0f}));
+    // Internal wire newSmelt -> newPress exists, external wire pExtOut -> newSmelt does NOT
+    EXPECT_TRUE(g.connectionExists(newSmeltOut, g.getNode(newPresses[0])->input_ports[0]));
+    EXPECT_FALSE(g.connectionExists(pExtOut, g.getNode(newSmelts[0])->input_ports[0]));
+    // Internal crossing waypoint remapped to newOuterId & preserved untranslated
+    const CrossingWaypointKey expectedNewCw{
+        newOuterId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, newSmeltOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, newInnerId, "ingot", false}
+    };
+    ASSERT_NE(g.getCrossingWaypoints(expectedNewCw), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(expectedNewCw)->waypoints[0], (Vec2{110.0f, 25.0f}));
+
+    // Undo & Redo symmetry
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraphs().size(), 2u);
+    EXPECT_EQ(g.getNodes().size(), 3u);
+    EXPECT_EQ(g.getCrossingWaypoints(expectedNewCw), nullptr);
+
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraphs().size(), 4u);
+    EXPECT_EQ(g.getNodes().size(), 5u);
+    ASSERT_NE(g.getSubgraph(newOuterId), nullptr);
+    ASSERT_NE(g.getCrossingWaypoints(expectedNewCw), nullptr);
+
+    // 2. Paste WITH mapExternalConnections = true into a target subgraph
+    const uint64_t sgDest = g.addSubgraph("Dest", kRootSubgraphId);
+    auto pasteWithExt = std::make_unique<PasteCommand>(
+        buf, /*map_external_connections=*/true, Vec2{50.0f, 50.0f}, sgDest);
+    const PasteCommand* rawWithExt = pasteWithExt.get();
+    mgr.executeCommand(std::move(pasteWithExt), g);
+
+    ASSERT_EQ(rawWithExt->getPastedTopLevelSubgraphIds().size(), 1u);
+    const uint64_t extOuterId = rawWithExt->getPastedTopLevelSubgraphIds()[0];
+    const Subgraph* extOuter = g.getSubgraph(extOuterId);
+    ASSERT_NE(extOuter, nullptr);
+    EXPECT_EQ(extOuter->parent_id, sgDest);
+    // External portal & external connection ARE mapped!
+    EXPECT_TRUE(extOuter->portal_positions.contains(pExtOut));
+    const auto extSmelts = g.getDirectChildNodes(extOuterId);
+    ASSERT_EQ(extSmelts.size(), 1u);
+    EXPECT_TRUE(g.connectionExists(pExtOut, g.getNode(extSmelts[0])->input_ports[0]));
+}
+
+
 
 
 

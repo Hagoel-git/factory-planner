@@ -5,12 +5,15 @@
 #include <string>
 #include <vector>
 
+#include "common/IdUtils.h"
 #include "core/data/GameDataLoader.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/FactorySolver.h"
 #include "core/graph/GraphDiagnostics.h"
+#include "core/graph/NodeLayout.h"
 #include "core/graph/ScopedTotals.h"
 #include "core/graph/Subgraph.h"
+#include "core/graph/SubgraphView.h"
 
 namespace {
 
@@ -544,4 +547,673 @@ TEST(SubgraphCoreTest, CrossingWaypointsAndPruneOrphanedRoutingData) {
     g.setCrossingWaypoints(kB_RootB, CrossingWaypointData{{}, std::nullopt});
     EXPECT_EQ(g.getCrossingWaypoints(kB_RootB), nullptr);
     EXPECT_FALSE(g.clearCrossingWaypoints(kB_RootB));
+}
+
+// ============================================================================
+// Task S.2 Tests: IdUtils Handle Spaces, SubgraphView Projection, Layout & History
+// ============================================================================
+
+namespace {
+
+gamedata::GamePackage makeRichSubgraphTestPackage() {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "subgraph_view_test", "name": "Subgraph View Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" },
+        { "id": "copper", "name": "Copper Ore" },
+        { "id": "slag", "name": "Slag" }
+      ],
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals", "body"] },
+        "heat": { "label": "Heat", "unit": "HU", "aggregate": "sum", "display": ["totals"] },
+        "body_only": { "label": "BodyOnly", "unit": "u", "aggregate": "sum", "display": ["body"] }
+      },
+      "parameters": {
+        "clock": { "type": "number", "label": "Clock", "min": 1.0, "max": 250.0, "default": 100.0 }
+      },
+      "profiles": {
+        "powered": {
+          "params": ["clock"],
+          "metrics": {
+            "power": { "value": "node.machines * 5.0" },
+            "heat": { "value": "node.machines * 2.0" },
+            "body_only": { "value": "node.machines * 1.0" }
+          }
+        }
+      },
+      "machines": [
+        { "id": "miner", "name": "Miner", "profile": "powered" },
+        { "id": "smelter", "name": "Smelter", "profile": "powered" },
+        { "id": "press", "name": "Press", "profile": "powered" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "mine_copper", "name": "Mine Copper", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["copper", 10.0]] },
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] },
+        { "id": "smelt_with_slag", "name": "Smelt With Slag", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0], ["slag", 2.0]] },
+        { "id": "make_plate", "name": "Make Plate", "time": 1.0, "machines": ["press"],
+          "in": [["ingot", 10.0]], "out": [["plate", 5.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    const bool ok = gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report);
+    EXPECT_TRUE(ok) << (report.errors.empty() ? "" : report.errors.front().formatted);
+    return pkg;
+}
+
+const SubgraphCardView* findCard(const SubgraphCanvasView& view, uint64_t sgId) {
+    for (const auto& c : view.subgraph_cards) {
+        if (c.subgraph_id == sgId) return &c;
+    }
+    return nullptr;
+}
+
+const ProxyPinView* findPin(const std::vector<ProxyPinView>& pins, std::string_view res) {
+    for (const auto& p : pins) {
+        if (p.resource_key == res) return &p;
+    }
+    return nullptr;
+}
+
+const BoundaryPortalView* findPortal(const SubgraphCanvasView& view, uint64_t peerPortId) {
+    for (const auto& p : view.portals) {
+        if (p.peer_port_id == peerPortId) return &p;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST(SubgraphViewTest, IdUtilsDisjointRangesAndHandleTable) {
+    namespace ed = ax::NodeEditor;
+
+    // Invalid handles classify as Unknown
+    EXPECT_EQ(IdUtils::classifyNodeId(ed::NodeId::Invalid), IdUtils::NodeIdKind::Unknown);
+    EXPECT_EQ(IdUtils::classifyPinId(ed::PinId::Invalid), IdUtils::PinIdKind::Unknown);
+    EXPECT_EQ(IdUtils::classifyLinkId(ed::LinkId::Invalid), IdUtils::LinkIdKind::Unknown);
+
+    // Round-trip & classification across boundary values
+    const uint64_t sampleIds[] = {0u, 1u, 42u, 123456u, 0x0FFFFFFFu};
+    for (uint64_t id : sampleIds) {
+        const auto nReal = IdUtils::toNodeId(id);
+        const auto nSg = IdUtils::toSubgraphNodeId(id);
+        const auto nPortal = IdUtils::toPortalNodeId(id);
+        EXPECT_EQ(IdUtils::classifyNodeId(nReal), IdUtils::NodeIdKind::RealNode);
+        EXPECT_EQ(IdUtils::classifyNodeId(nSg), IdUtils::NodeIdKind::SubgraphCard);
+        EXPECT_EQ(IdUtils::classifyNodeId(nPortal), IdUtils::NodeIdKind::BoundaryPortal);
+        EXPECT_EQ(IdUtils::fromNodeId(nReal), id);
+        EXPECT_EQ(IdUtils::fromSubgraphNodeId(nSg), id);
+        EXPECT_EQ(IdUtils::fromPortalNodeId(nPortal), id);
+        EXPECT_NE(nReal, nSg);
+        EXPECT_NE(nReal, nPortal);
+        EXPECT_NE(nSg, nPortal);
+
+        const auto pReal = IdUtils::toPinId(id);
+        const auto pProxy = IdUtils::toProxyPinId(id);
+        const auto pPortal = IdUtils::toPortalPinId(id);
+        EXPECT_EQ(IdUtils::classifyPinId(pReal), IdUtils::PinIdKind::RealPin);
+        EXPECT_EQ(IdUtils::classifyPinId(pProxy), IdUtils::PinIdKind::ProxyPin);
+        EXPECT_EQ(IdUtils::classifyPinId(pPortal), IdUtils::PinIdKind::PortalPin);
+        EXPECT_EQ(IdUtils::fromPinId(pReal), id);
+        EXPECT_EQ(IdUtils::fromProxyPinId(pProxy), id);
+        EXPECT_EQ(IdUtils::fromPortalPinId(pPortal), id);
+        EXPECT_NE(pReal, pProxy);
+        EXPECT_NE(pReal, pPortal);
+        EXPECT_NE(pProxy, pPortal);
+
+        const auto lReal = IdUtils::toLinkId(id);
+        const auto lVis = IdUtils::toVisualLinkId(id);
+        EXPECT_EQ(IdUtils::classifyLinkId(lReal), IdUtils::LinkIdKind::RealLink);
+        EXPECT_EQ(IdUtils::classifyLinkId(lVis), IdUtils::LinkIdKind::VisualLink);
+        EXPECT_EQ(IdUtils::fromLinkId(lReal), id);
+        EXPECT_EQ(IdUtils::fromVisualLinkId(lVis), id);
+        EXPECT_NE(lReal, lVis);
+    }
+
+    // Cross-kind classification returns Unknown (e.g. a Pin handle passed to classifyNodeId)
+    EXPECT_EQ(IdUtils::classifyNodeId(ed::NodeId(IdUtils::toPinId(1u).AsPointer())),
+              IdUtils::NodeIdKind::Unknown);
+    EXPECT_EQ(IdUtils::classifyLinkId(ed::LinkId(IdUtils::toSubgraphNodeId(1u).AsPointer())),
+              IdUtils::LinkIdKind::Unknown);
+
+    // SubgraphHandleTable stable interning
+    SubgraphHandleTable table;
+    const ProxyPinHandleKey pk1{1u, false, "ore"};
+    const ProxyPinHandleKey pk2{1u, true, "ingot"};
+    const uint64_t h1 = table.internProxyPin(pk1);
+    const uint64_t h2 = table.internProxyPin(pk2);
+    EXPECT_NE(h1, h2);
+    EXPECT_EQ(table.internProxyPin(pk1), h1);
+    ASSERT_NE(table.findProxyPin(h1), nullptr);
+    EXPECT_EQ(*table.findProxyPin(h1), pk1);
+    EXPECT_EQ(table.findProxyPin(9999u), nullptr);
+
+    const CrossingWaypointKey lk1{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, 10u, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, 1u, "ore", false}
+    };
+    const uint64_t lh1 = table.internVisualLink(lk1);
+    EXPECT_EQ(table.internVisualLink(lk1), lh1);
+    ASSERT_NE(table.findVisualLink(lh1), nullptr);
+    EXPECT_EQ(*table.findVisualLink(lh1), lk1);
+    table.clear();
+    EXPECT_EQ(table.findProxyPin(h1), nullptr);
+    EXPECT_EQ(table.findVisualLink(lh1), nullptr);
+}
+
+TEST(SubgraphViewTest, ProxyPinsHideUnwiredMutedStabilityAndVirtualTerminals) {
+    const auto pkg = makeRichSubgraphTestPackage();
+    FactoryGraph g(pkg);
+    FactorySolver solver;
+
+    // Root Miner -> Subgraph S containing: Smelter1 (wired from Miner), Smelter2 (unwired ore input),
+    // Press (wired internally from Smelter1, unwired plate output), and an unwired virtual ResourceSource.
+    const uint64_t nMiner = g.addNode("Miner", "mine_ore");
+    const uint64_t nSmelt1 = g.addNode("Smelt1", "smelt");
+    const uint64_t nSmelt2 = g.addNode("Smelt2", "smelt");
+    const uint64_t nPress = g.addNode("Press", "make_plate");
+    const uint64_t nVSource = g.addVirtualNode(NodeKind::ResourceSource, "copper", "Local Copper");
+
+    const uint64_t sg = g.addSubgraph("Iron Line", kRootSubgraphId, Vec2{300.0f, 0.0f});
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt1, sg));
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt2, sg));
+    ASSERT_TRUE(g.setNodeSubgraph(nPress, sg));
+    ASSERT_TRUE(g.setNodeSubgraph(nVSource, sg));
+
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+    const uint64_t pSmelt1In = g.getNode(nSmelt1)->input_ports[0];
+    const uint64_t pSmelt1Out = g.getNode(nSmelt1)->output_ports[0];
+    const uint64_t pSmelt2In = g.getNode(nSmelt2)->input_ports[0];
+    const uint64_t pSmelt2Out = g.getNode(nSmelt2)->output_ports[0];
+    const uint64_t pPressIn = g.getNode(nPress)->input_ports[0];
+    const uint64_t pPressOut = g.getNode(nPress)->output_ports[0];
+
+    ASSERT_NE(g.addConnection(pMinerOut, pSmelt1In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmelt1Out, pPressIn), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(g.setPortConstraint(pPressOut, 5.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(g.setPortConstraint(pSmelt2Out, 10.0, ConstraintMode::TARGET));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    const SubgraphCanvasView rootView = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    EXPECT_TRUE(rootView.portals.empty());
+    ASSERT_EQ(rootView.subgraph_cards.size(), 1u);
+    const SubgraphCardView* card = findCard(rootView, sg);
+    ASSERT_NE(card, nullptr);
+    EXPECT_EQ(card->total_recipe_nodes, 3u);
+    EXPECT_EQ(card->total_virtual_terminals, 1u);
+    EXPECT_NEAR(card->total_machines, 3.0, 1e-6); // Smelt1 (1) + Smelt2 (1) + Press (1)
+
+    // Virtual terminal's unwired copper output must NOT sprout an unwired proxy pin
+    EXPECT_EQ(findPin(card->output_pins, "copper"), nullptr);
+
+    // Ore input pin is MIXED: wired crossing (Smelt1: 10/s) + unwired inner port (Smelt2: 10/s)
+    const ProxyPinView* oreIn = findPin(card->input_pins, "ore");
+    ASSERT_NE(oreIn, nullptr);
+    EXPECT_TRUE(oreIn->has_crossing_wires);
+    EXPECT_TRUE(oreIn->has_ok_crossing_wire);
+    EXPECT_TRUE(oreIn->has_unwired_ports);
+    EXPECT_NEAR(oreIn->wired_rate, 10.0, 1e-6);
+    EXPECT_NEAR(oreIn->unwired_rate, 10.0, 1e-6);
+    EXPECT_EQ(oreIn->underlying_port_ids.size(), 2u);
+    EXPECT_EQ(oreIn->unwired_port_ids.size(), 1u);
+    EXPECT_EQ(oreIn->unwired_port_ids[0], pSmelt2In);
+
+    const PinVisualState oreVis = resolveProxyPinVisualState(*oreIn);
+    EXPECT_EQ(oreVis.socket_shape, PinSocketShape::FilledCircle);
+    EXPECT_TRUE(oreVis.show_outside_label);
+
+    // Output pins: Iron Ingot (unwired from Smelt2, 10/s) and Iron Plate (unwired from Press, 5/s)
+    ASSERT_EQ(card->output_pins.size(), 2u);
+    const ProxyPinView* ingotOut = findPin(card->output_pins, "ingot");
+    const ProxyPinView* plateOut = findPin(card->output_pins, "plate");
+    ASSERT_NE(ingotOut, nullptr);
+    ASSERT_NE(plateOut, nullptr);
+    EXPECT_FALSE(ingotOut->has_crossing_wires);
+    EXPECT_TRUE(ingotOut->has_unwired_ports);
+    EXPECT_NEAR(ingotOut->unwired_rate, 10.0, 1e-6);
+    EXPECT_TRUE(plateOut->has_constraint);
+    EXPECT_EQ(plateOut->single_user_mode, ConstraintMode::TARGET);
+    EXPECT_EQ(resolveProxyPinVisualState(*plateOut).socket_shape, PinSocketShape::HollowCircle);
+    EXPECT_EQ(resolveProxyPinVisualState(*plateOut).constraint_glyph, ConstraintGlyphKind::Target);
+
+    // Hide unwired pins: hides ingot/plate unwired outputs, keeps crossing ore input (now wired-only!)
+    ASSERT_TRUE(g.setSubgraphHideUnwiredPins(sg, true));
+    const SubgraphCanvasView hiddenView = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    const SubgraphCardView* hiddenCard = findCard(hiddenView, sg);
+    ASSERT_NE(hiddenCard, nullptr);
+    EXPECT_TRUE(hiddenCard->output_pins.empty());
+    ASSERT_EQ(hiddenCard->input_pins.size(), 1u);
+    EXPECT_EQ(hiddenCard->input_pins[0].resource_key, "ore");
+    EXPECT_TRUE(hiddenCard->input_pins[0].has_crossing_wires);
+    EXPECT_FALSE(hiddenCard->input_pins[0].has_unwired_ports);
+    EXPECT_EQ(hiddenCard->input_pins[0].underlying_port_ids, std::vector<uint64_t>{pSmelt1In});
+
+    // Muted-card pin stability rule (§3.3): muting S must NOT sprout unwired pins for internally-wired Smelt1->Press
+    ASSERT_TRUE(g.setSubgraphHideUnwiredPins(sg, false));
+    ASSERT_TRUE(g.setSubgraphMuted(sg, true));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    const SubgraphCanvasView mutedView = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    const SubgraphCardView* mutedCard = findCard(mutedView, sg);
+    ASSERT_NE(mutedCard, nullptr);
+    EXPECT_TRUE(mutedCard->is_effectively_muted);
+    EXPECT_EQ(mutedCard->health, SubgraphHealth::Muted);
+    EXPECT_EQ(mutedCard->input_pins.size(), card->input_pins.size());
+    EXPECT_EQ(mutedCard->output_pins.size(), card->output_pins.size());
+    // Internally-wired pPressIn must NOT appear as an unwired input pin!
+    EXPECT_EQ(findPin(mutedCard->input_pins, "ingot"), nullptr);
+}
+
+TEST(SubgraphViewTest, LinkBundlingMultiLevelNestingPortalsAndAutoPlacement) {
+    const auto pkg = makeRichSubgraphTestPackage();
+    FactoryGraph g(pkg);
+    FactorySolver solver;
+
+    // Topology:
+    // Root: Miner1 (ore), Miner2 (ore)
+    // A (child of Root):
+    //   B (child of A): Smelt1 (ore->ingot), Smelt2 (ore->ingot)
+    // C (sibling of A under Root): Press1 (ingot->plate), Press2 (ingot->plate)
+    // Wires:
+    //   Miner1 -> Smelt1, Miner1 -> Smelt2 (2 parallel wires from Miner1.out -> A's ore proxy -> B's ore proxy)
+    //   Miner2 -> Smelt2
+    //   Smelt1 -> Press1, Smelt2 -> Press2 (2 parallel wires A's ingot proxy -> C's ingot proxy!)
+    const uint64_t nMiner1 = g.addNode("Miner A", "mine_ore");
+    const uint64_t nMiner2 = g.addNode("Miner B", "mine_ore");
+    const uint64_t nSmelt1 = g.addNode("Smelt 1", "smelt");
+    const uint64_t nSmelt2 = g.addNode("Smelt 2", "smelt");
+    const uint64_t nPress1 = g.addNode("Press 1", "make_plate");
+    const uint64_t nPress2 = g.addNode("Press 2", "make_plate");
+
+    const uint64_t sgA = g.addSubgraph("Smelting", kRootSubgraphId, Vec2{300.0f, 100.0f});
+    const uint64_t sgB = g.addSubgraph("Furnaces", sgA, Vec2{100.0f, 50.0f});
+    const uint64_t sgC = g.addSubgraph("Stamping", kRootSubgraphId, Vec2{700.0f, 100.0f});
+
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt1, sgB));
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt2, sgB));
+    ASSERT_TRUE(g.setNodeSubgraph(nPress1, sgC));
+    ASSERT_TRUE(g.setNodeSubgraph(nPress2, sgC));
+
+    g.setNodePosition(nSmelt1, Vec2{200.0f, 100.0f});
+    g.setNodePosition(nSmelt2, Vec2{200.0f, 100.0f}); // Same Y so auto-placed portals trigger de-overlap!
+    g.setNodePosition(nPress1, Vec2{100.0f, 50.0f});
+    g.setNodePosition(nPress2, Vec2{100.0f, 200.0f});
+
+    const uint64_t pM1Out = g.getNode(nMiner1)->output_ports[0];
+    const uint64_t pM2Out = g.getNode(nMiner2)->output_ports[0];
+    const uint64_t pS1In = g.getNode(nSmelt1)->input_ports[0];
+    const uint64_t pS2In = g.getNode(nSmelt2)->input_ports[0];
+    const uint64_t pS1Out = g.getNode(nSmelt1)->output_ports[0];
+    const uint64_t pS2Out = g.getNode(nSmelt2)->output_ports[0];
+    const uint64_t pP1In = g.getNode(nPress1)->input_ports[0];
+    const uint64_t pP2In = g.getNode(nPress2)->input_ports[0];
+    const uint64_t pP1Out = g.getNode(nPress1)->output_ports[0];
+    const uint64_t pP2Out = g.getNode(nPress2)->output_ports[0];
+
+    const uint64_t cM1S1 = g.addConnection(pM1Out, pS1In);
+    const uint64_t cM1S2 = g.addConnection(pM1Out, pS2In);
+    const uint64_t cM2S2 = g.addConnection(pM2Out, pS2In);
+    const uint64_t cS1P1 = g.addConnection(pS1Out, pP1In);
+    const uint64_t cS2P2 = g.addConnection(pS2Out, pP2In);
+    ASSERT_TRUE(g.setPortConstraint(pP1Out, 5.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(g.setPortConstraint(pP2Out, 10.0, ConstraintMode::TARGET));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    // --- Check Root canvas projection ---
+    const SubgraphCanvasView rootView = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    EXPECT_EQ(rootView.direct_node_ids.size(), 2u);
+    EXPECT_EQ(rootView.subgraph_cards.size(), 2u);
+    EXPECT_TRUE(rootView.portals.empty());
+
+    const SubgraphCardView* cardA = findCard(rootView, sgA);
+    ASSERT_NE(cardA, nullptr);
+    EXPECT_EQ(cardA->direct_child_subgraphs, 1u);
+    EXPECT_EQ(cardA->total_nested_subgraphs, 1u);
+    EXPECT_EQ(cardA->total_recipe_nodes, 2u);
+
+    // Root visual links:
+    // 1) Miner A -> A(ore): bundled {cM1S1, cM1S2}
+    // 2) Miner B -> A(ore): single {cM2S2}
+    // 3) A(ingot) -> C(ingot): bundled {cS1P1, cS2P2} with summed rate 10 + 20 = 30
+    ASSERT_EQ(rootView.visual_links.size(), 3u);
+    const VisualLinkView* linkAC = nullptr;
+    const VisualLinkView* linkM1A = nullptr;
+    for (const auto& vl : rootView.visual_links) {
+        if (vl.key.from.kind == VisualEndpointKind::SubgraphProxyPin &&
+            vl.key.from.id == sgA &&
+            vl.key.to.kind == VisualEndpointKind::SubgraphProxyPin &&
+            vl.key.to.id == sgC) {
+            linkAC = &vl;
+        }
+        if (vl.key.from.kind == VisualEndpointKind::RealPort &&
+            vl.key.from.id == pM1Out) {
+            linkM1A = &vl;
+        }
+    }
+    ASSERT_NE(linkAC, nullptr);
+    EXPECT_TRUE(linkAC->is_bundled());
+    EXPECT_EQ(linkAC->connection_ids, (std::vector<uint64_t>{cS1P1, cS2P2}));
+    EXPECT_NEAR(linkAC->total_rate, 30.0, 1e-6);
+    EXPECT_EQ(linkAC->aggregate_state, WireState::OK);
+
+    ASSERT_NE(linkM1A, nullptr);
+    EXPECT_TRUE(linkM1A->is_bundled());
+    EXPECT_EQ(linkM1A->connection_ids, (std::vector<uint64_t>{cM1S1, cM1S2}));
+
+    // --- Check inside B (Root > A > B) projection: portals & de-overlap & LCA-relative labels ---
+    const SubgraphCanvasView viewB = buildSubgraphCanvasView(g, &solver, sgB);
+    EXPECT_EQ(viewB.direct_node_ids.size(), 2u);
+    ASSERT_EQ(viewB.portals.size(), 4u); // Incoming: pM1Out, pM2Out; Outgoing: pP1In, pP2In
+
+    const BoundaryPortalView* portM1 = findPortal(viewB, pM1Out);
+    const BoundaryPortalView* portM2 = findPortal(viewB, pM2Out);
+    const BoundaryPortalView* portP1 = findPortal(viewB, pP1In);
+    const BoundaryPortalView* portP2 = findPortal(viewB, pP2In);
+    ASSERT_NE(portM1, nullptr);
+    ASSERT_NE(portM2, nullptr);
+    ASSERT_NE(portP1, nullptr);
+    ASSERT_NE(portP2, nullptr);
+
+    EXPECT_TRUE(portM1->is_incoming);
+    EXPECT_TRUE(portM2->is_incoming);
+    EXPECT_FALSE(portP1->is_incoming);
+    EXPECT_FALSE(portP2->is_incoming);
+    // LCA(B, Root) = Root -> peer label is just "Miner A"
+    EXPECT_EQ(portM1->peer_label, "Miner A");
+    // LCA(B, C) = Root -> peer label is "Stamping / Press 1"
+    EXPECT_EQ(portP1->peer_label, "Stamping / Press 1");
+    EXPECT_EQ(portP2->peer_label, "Stamping / Press 2");
+
+    // De-overlap: since Smelt1 and Smelt2 share Y=100, auto-placed incoming portals must be >= 40 px apart
+    EXPECT_GE(std::abs(portM2->position.y - portM1->position.y), 40.0f - 1e-3f);
+    // Same for auto-placed outgoing portals
+    EXPECT_GE(std::abs(portP2->position.y - portP1->position.y), 40.0f - 1e-3f);
+    // Incoming portals placed to the left of Smelt1 (x=200 -> 200 - 220 = -20)
+    EXPECT_LT(portM1->position.x, 200.0f);
+    // Outgoing portals placed to the right of Smelt1
+    EXPECT_GT(portP1->position.x, 200.0f);
+
+    // Saved portal position is respected verbatim
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgB, pM1Out, Vec2{-400.0f, 333.0f}));
+    const SubgraphCanvasView viewBSaved = buildSubgraphCanvasView(g, &solver, sgB);
+    const BoundaryPortalView* portM1Saved = findPortal(viewBSaved, pM1Out);
+    ASSERT_NE(portM1Saved, nullptr);
+    EXPECT_TRUE(portM1Saved->has_saved_position);
+    EXPECT_EQ(portM1Saved->position, (Vec2{-400.0f, 333.0f}));
+
+    // --- Check inside C (sibling of A): incoming portal labels show "Smelting / Furnaces / Smelt 1" ---
+    const SubgraphCanvasView viewC = buildSubgraphCanvasView(g, &solver, sgC);
+    const BoundaryPortalView* portS1InC = findPortal(viewC, pS1Out);
+    ASSERT_NE(portS1InC, nullptr);
+    EXPECT_EQ(portS1InC->peer_label, "Smelting / Furnaces / Smelt 1");
+}
+
+TEST(SubgraphViewTest, AutoIconHealthPriorityMetricsCardAndPortalLayout) {
+    const auto pkg = makeRichSubgraphTestPackage();
+    FactoryGraph g(pkg);
+    FactorySolver solver;
+
+    const uint64_t sgEmpty = g.addSubgraph("Empty", kRootSubgraphId);
+    const uint64_t sgAutoIcon = g.addSubgraph("Prod", kRootSubgraphId);
+    const uint64_t sgMachOnly = g.addSubgraph("NoOut", kRootSubgraphId);
+
+    // sgAutoIcon: smelt_with_slag produces 10 ingot + 2 slag -> auto-icon picks highest-rate output ("ingot")
+    const uint64_t nSmelt = g.addNode("Smelter", "smelt_with_slag");
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt, sgAutoIcon));
+    ASSERT_TRUE(g.setPortConstraint(g.getNode(nSmelt)->output_ports[0], 10.0, ConstraintMode::TARGET));
+
+    // sgMachOnly: hide_unwired_pins = true so no output_pins -> falls back to dominant machine ("miner")
+    const uint64_t nM1 = g.addNode("M1", "mine_ore");
+    const uint64_t nM2 = g.addNode("M2", "mine_copper");
+    ASSERT_TRUE(g.setNodeSubgraph(nM1, sgMachOnly));
+    ASSERT_TRUE(g.setNodeSubgraph(nM2, sgMachOnly));
+    ASSERT_TRUE(g.setSubgraphHideUnwiredPins(sgMachOnly, true));
+
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    const SubgraphCanvasView view1 = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    const SubgraphCardView* cEmpty = findCard(view1, sgEmpty);
+    const SubgraphCardView* cProd = findCard(view1, sgAutoIcon);
+    const SubgraphCardView* cMach = findCard(view1, sgMachOnly);
+    ASSERT_NE(cEmpty, nullptr);
+    ASSERT_NE(cProd, nullptr);
+    ASSERT_NE(cMach, nullptr);
+
+    // Auto-icon priority
+    EXPECT_EQ(cEmpty->resolved_icon_kind, SubgraphIconKind::Auto);
+    EXPECT_TRUE(cEmpty->resolved_icon_id.empty());
+    EXPECT_EQ(cProd->resolved_icon_kind, SubgraphIconKind::Resource);
+    EXPECT_EQ(cProd->resolved_icon_id, "ingot");
+    EXPECT_EQ(cMach->resolved_icon_kind, SubgraphIconKind::Machine);
+    EXPECT_EQ(cMach->resolved_icon_id, "miner");
+
+    // Explicit icon override takes precedence
+    ASSERT_TRUE(g.setSubgraphIcon(sgAutoIcon, SubgraphIconSpec{SubgraphIconKind::Machine, "press"}));
+    const SubgraphCanvasView viewOverride = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    const SubgraphCardView* cProdOvr = findCard(viewOverride, sgAutoIcon);
+    ASSERT_NE(cProdOvr, nullptr);
+    EXPECT_EQ(cProdOvr->resolved_icon_kind, SubgraphIconKind::Machine);
+    EXPECT_EQ(cProdOvr->resolved_icon_id, "press");
+
+    // Metrics: only display: ["totals"] metrics (power, heat) appear; body_only is excluded!
+    EXPECT_EQ(cProd->summary_metrics.size(), 2u);
+    for (const auto& mt : cProd->summary_metrics) {
+        EXPECT_NE(mt.metric_id, "body_only");
+    }
+
+    // Health rollup: Ok -> Warning -> Bottleneck -> Error (priority: Error > Bottleneck > Warning > Muted > Ok)
+    EXPECT_EQ(cProd->health, SubgraphHealth::Ok);
+
+    // Trigger Warning (out-of-range numeric parameter clamped with WARNING)
+    ASSERT_TRUE(g.setNodeParam(nSmelt, "clock", gamedata::ParamValue::number(999.0)));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(findCard(buildSubgraphCanvasView(g, &solver, kRootSubgraphId), sgAutoIcon)->health,
+              SubgraphHealth::Warning);
+
+    // Trigger Bottleneck (cap ore input below 10/s target) -> overrides Warning
+    ASSERT_TRUE(g.setPortConstraint(g.getNode(nSmelt)->input_ports[0], 5.0, ConstraintMode::LIMIT));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    {
+        const SubgraphCanvasView bv = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+        const SubgraphCardView* bc = findCard(bv, sgAutoIcon);
+        ASSERT_NE(bc, nullptr);
+        EXPECT_EQ(bc->health, SubgraphHealth::Bottleneck);
+        const ProxyPinView* ingotPin = findPin(bc->output_pins, "ingot");
+        ASSERT_NE(ingotPin, nullptr);
+        EXPECT_TRUE(ingotPin->is_bottlenecked);
+        EXPECT_NEAR(ingotPin->min_goal_saturation, 0.5, 1e-4);
+    }
+
+    // Trigger Error (invalid formula on machine constraint) -> overrides Bottleneck
+    ASSERT_TRUE(g.setNodeMachineConstraintExpr(nSmelt, "1 / 0"));
+    EXPECT_EQ(findCard(buildSubgraphCanvasView(g, &solver, kRootSubgraphId), sgAutoIcon)->health,
+              SubgraphHealth::Error);
+
+    // Muting all descendants overrides to Muted (no active non-muted nodes have errors)
+    ASSERT_TRUE(g.setNodeMuted(nSmelt, true));
+    {
+        const SubgraphCanvasView mv = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+        const SubgraphCardView* mc = findCard(mv, sgAutoIcon);
+        ASSERT_NE(mc, nullptr);
+        EXPECT_TRUE(mc->all_descendants_muted);
+        EXPECT_EQ(mc->health, SubgraphHealth::Muted);
+    }
+
+    // --- Deterministic Card Layout across Minimal / Default / Detailed ---
+    const NodeLayout layMin = computeSubgraphCardLayout(*cProd, NodeDensity::Minimal);
+    const NodeLayout layDef = computeSubgraphCardLayout(*cProd, NodeDensity::Default);
+    const NodeLayout layDet = computeSubgraphCardLayout(*cProd, NodeDensity::Detailed);
+
+    EXPECT_TRUE(layMin.isSubgraphCard);
+    EXPECT_TRUE(layMin.showHeader); // Header ALWAYS shown on Subgraph Cards (§4.2)
+    EXPECT_TRUE(layDef.showHeader);
+    EXPECT_TRUE(layDet.showHeader);
+    EXPECT_FALSE(layMin.showResourceNames);
+    EXPECT_FALSE(layDef.showResourceNames);
+    EXPECT_TRUE(layDet.showResourceNames);
+    EXPECT_EQ(layDef.inputPinRects.size(), cProd->input_pins.size());
+    EXPECT_EQ(layDef.outputPinRects.size(), cProd->output_pins.size());
+    EXPECT_TRUE(layMin.middleMetricRects.empty());
+    EXPECT_EQ(layDef.middleMetricRects.size(), 2u);
+    EXPECT_TRUE(layDef.bodyRowRects.empty());
+    EXPECT_TRUE(layDet.middleMetricRects.empty());
+    EXPECT_EQ(layDet.bodyRowRects.size(), 2u);
+    EXPECT_GT(layDet.footerRect.height(), 0.0f);
+    EXPECT_LE(layMin.size.x, layDef.size.x);
+    EXPECT_LT(layDef.size.x, layDet.size.x);
+    EXPECT_LT(layMin.size.y, layDef.size.y);
+    EXPECT_LT(layDef.size.y, layDet.size.y);
+
+    // --- Boundary Portal Layout ---
+    BoundaryPortalView inPortal;
+    inPortal.is_incoming = true;
+    inPortal.peer_label = "Miner A";
+    const NodeLayout pInDef = computePortalCardLayout(inPortal, NodeDensity::Default);
+    const NodeLayout pInMin = computePortalCardLayout(inPortal, NodeDensity::Minimal);
+    EXPECT_TRUE(pInDef.isPortal);
+    EXPECT_TRUE(pInDef.isTerminal);
+    EXPECT_TRUE(pInDef.isTerminalSource);
+    EXPECT_FLOAT_EQ(pInDef.size.y, NodeLayoutMetrics::kTerminalHeight);
+    EXPECT_EQ(pInDef.outputPinRects.size(), 1u);
+    EXPECT_TRUE(pInDef.inputPinRects.empty());
+    EXPECT_LT(pInMin.size.x, pInDef.size.x);
+
+    BoundaryPortalView outPortal;
+    outPortal.is_incoming = false;
+    outPortal.peer_label = "Press 1";
+    const NodeLayout pOutDef = computePortalCardLayout(outPortal, NodeDensity::Default);
+    EXPECT_TRUE(pOutDef.isPortal);
+    EXPECT_FALSE(pOutDef.isTerminalSource);
+    EXPECT_FLOAT_EQ(pOutDef.size.y, NodeLayoutMetrics::kTerminalHeight);
+    EXPECT_EQ(pOutDef.inputPinRects.size(), 1u);
+    EXPECT_TRUE(pOutDef.outputPinRects.empty());
+}
+
+TEST(SubgraphViewTest, CompatibleInnerPortsCardBodyDetectionAndSmartNaming) {
+    const auto pkg = makeRichSubgraphTestPackage();
+    FactoryGraph g(pkg);
+    FactorySolver solver;
+
+    const uint64_t nMiner = g.addNode("RootMiner", "mine_ore");
+    const uint64_t sg = g.addSubgraph("Smelting", kRootSubgraphId);
+    const uint64_t sgSub = g.addSubgraph("Bay 2", sg);
+
+    const uint64_t nS1 = g.addNode("Smelter 1", "smelt"); // Wired from RootMiner
+    const uint64_t nS2 = g.addNode("Smelter 2", "smelt"); // Unwired in sgSub
+    const uint64_t nS3 = g.addNode("Smelter 3", "smelt"); // Muted -> excluded
+    ASSERT_TRUE(g.setNodeSubgraph(nS1, sg));
+    ASSERT_TRUE(g.setNodeSubgraph(nS2, sgSub));
+    ASSERT_TRUE(g.setNodeSubgraph(nS3, sg));
+    ASSERT_TRUE(g.setNodeMuted(nS3, true));
+
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+    const uint64_t pS1In = g.getNode(nS1)->input_ports[0];
+    const uint64_t pS2In = g.getNode(nS2)->input_ports[0];
+    ASSERT_NE(g.addConnection(pMinerOut, pS1In), static_cast<uint64_t>(-1));
+
+    // Even when hide_unwired_pins = true, card-body detection finds compatible inner ore inputs!
+    ASSERT_TRUE(g.setSubgraphHideUnwiredPins(sg, true));
+    EXPECT_TRUE(subgraphHasCompatibleInnerPort(g, sg, "ore", /*wantInput=*/true, nMiner));
+    EXPECT_FALSE(subgraphHasCompatibleInnerPort(g, sg, "copper", /*wantInput=*/true, nMiner));
+
+    const auto ports = collectCompatibleInnerPorts(g, sg, "ore", /*wantInput=*/true, pMinerOut);
+    ASSERT_EQ(ports.size(), 2u); // Muted nS3 excluded
+    // Unwired port (Smelter 2 in Bay 2) sorts BEFORE already-wired port (Smelter 1)
+    EXPECT_EQ(ports[0].port_id, pS2In);
+    EXPECT_TRUE(ports[0].is_unwired);
+    EXPECT_EQ(ports[0].relative_path, "Bay 2");
+    EXPECT_FALSE(ports[0].already_connected_to_exclude);
+
+    EXPECT_EQ(ports[1].port_id, pS1In);
+    EXPECT_FALSE(ports[1].is_unwired);
+    EXPECT_TRUE(ports[1].relative_path.empty());
+    EXPECT_TRUE(ports[1].already_connected_to_exclude);
+
+    // Smart naming (proposeSubgraphName, §6.1)
+    // 1. Single output resource -> resource display name ("Iron Ingot")
+    EXPECT_EQ(proposeSubgraphName(g, kRootSubgraphId, std::vector<uint64_t>{nS1}), "Iron Ingot");
+
+    // 2. Multiple outputs with unique highest rate -> highest-rate resource name
+    const uint64_t nSlagSmelt = g.addNode("SlagSmelt", "smelt_with_slag");
+    ASSERT_TRUE(g.setPortConstraint(g.getNode(nSlagSmelt)->output_ports[0], 10.0, ConstraintMode::TARGET));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(proposeSubgraphName(g, kRootSubgraphId, std::vector<uint64_t>{nSlagSmelt}), "Iron Ingot");
+
+    // 3. No outputs / tied 0-rate outputs -> fallback "Subgraph 1", then "Subgraph 2" skipping existing
+    const uint64_t nV1 = g.addVirtualNode(NodeKind::ResourceSink, "ore");
+    EXPECT_EQ(proposeSubgraphName(g, kRootSubgraphId, std::vector<uint64_t>{nV1}), "Subgraph 1");
+    g.addSubgraph("Subgraph 1", kRootSubgraphId);
+    EXPECT_EQ(proposeSubgraphName(g, kRootSubgraphId, std::vector<uint64_t>{nV1}), "Subgraph 2");
+}
+
+TEST(SubgraphViewTest, NavHistoryPushBackForwardTruncationDeletedSkippingAndFallback) {
+    const auto pkg = makeRichSubgraphTestPackage();
+    FactoryGraph g(pkg);
+
+    const uint64_t sgA = g.addSubgraph("A", kRootSubgraphId);
+    const uint64_t sgB = g.addSubgraph("B", sgA);
+    const uint64_t sgC = g.addSubgraph("C", kRootSubgraphId);
+
+    SubgraphNavHistory hist;
+    EXPECT_FALSE(hist.canGoBack(g));
+    EXPECT_FALSE(hist.canGoForward(g));
+
+    // Duplicate push is a no-op
+    hist.push(kRootSubgraphId);
+    EXPECT_EQ(hist.entries.size(), 1u);
+
+    hist.push(sgA);
+    hist.push(sgB);
+    EXPECT_TRUE(hist.canGoBack(g));
+    EXPECT_FALSE(hist.canGoForward(g));
+
+    // Back -> A -> Root
+    EXPECT_EQ(hist.goBack(g), std::optional<uint64_t>(sgA));
+    EXPECT_TRUE(hist.canGoForward(g));
+    EXPECT_EQ(hist.goBack(g), std::optional<uint64_t>(kRootSubgraphId));
+    EXPECT_FALSE(hist.canGoBack(g));
+
+    // Forward -> A, then push C truncates B from forward stack
+    EXPECT_EQ(hist.goForward(g), std::optional<uint64_t>(sgA));
+    hist.push(sgC);
+    EXPECT_FALSE(hist.canGoForward(g));
+    EXPECT_EQ(hist.entries, (std::vector<uint64_t>{kRootSubgraphId, sgA, sgC}));
+
+    // Delete sgA -> goBack from C skips deleted A and lands directly on Root!
+    ASSERT_TRUE(g.setSubgraphParent(sgB, kRootSubgraphId));
+    ASSERT_TRUE(g.removeSubgraph(sgA));
+    EXPECT_TRUE(hist.canGoBack(g));
+    EXPECT_EQ(hist.goBack(g), std::optional<uint64_t>(kRootSubgraphId));
+    EXPECT_EQ(hist.goForward(g), std::optional<uint64_t>(sgC));
+
+    // Silent undo/redo ancestor fallback (§6.5)
+    const uint64_t sgX = g.addSubgraph("X", kRootSubgraphId);
+    const uint64_t sgY = g.addSubgraph("Y", sgX);
+    const uint64_t sgZ = g.addSubgraph("Z", sgY);
+    const std::vector<uint64_t> chain = g.getSubgraphPath(sgZ); // [0, X, Y, Z]
+    EXPECT_EQ(resolveSurvivingSubgraphAncestor(g, chain), sgZ);
+    ASSERT_TRUE(g.removeSubgraph(sgZ));
+    EXPECT_EQ(resolveSurvivingSubgraphAncestor(g, chain), sgY);
+    ASSERT_TRUE(g.removeSubgraph(sgY));
+    EXPECT_EQ(resolveSurvivingSubgraphAncestor(g, chain), sgX);
+    ASSERT_TRUE(g.removeSubgraph(sgX));
+    EXPECT_EQ(resolveSurvivingSubgraphAncestor(g, chain), kRootSubgraphId);
+
+    // kMaxEntries cap enforcement
+    hist.reset(kRootSubgraphId);
+    for (size_t i = 0; i < SubgraphNavHistory::kMaxEntries + 20; ++i) {
+        hist.push((i % 2 == 0) ? sgB : sgC);
+    }
+    EXPECT_EQ(hist.entries.size(), SubgraphNavHistory::kMaxEntries);
+    EXPECT_EQ(hist.cursor, SubgraphNavHistory::kMaxEntries - 1);
 }

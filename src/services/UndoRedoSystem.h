@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "common/NumberFormat.h"
 #include "core/data/GameDataV4.h"
 #include "core/graph/GraphMath.h"
+#include "core/graph/Subgraph.h"
 
 class FactoryGraph;
 
@@ -66,6 +68,7 @@ private:
     std::string machineKey;
     uint64_t fromPort;
     Vec2 position;
+    uint64_t subgraphId;
 
     Node nodeData;
     std::vector<Port> ports_data;
@@ -73,12 +76,13 @@ private:
     bool executed;
 public:
     AddNodeCommand(std::string name, std::string recipeKey, uint64_t fromPort, const Vec2& pos,
-                   std::string machineKey = {})
+                   std::string machineKey = {}, uint64_t subgraphId = kRootSubgraphId)
         : nodeName(std::move(name)),
           recipeKey(std::move(recipeKey)),
           machineKey(std::move(machineKey)),
           fromPort(fromPort),
           position(pos),
+          subgraphId(subgraphId),
           nodeData(),
           connectionData(-1, -1, -1, ""),
           executed(false) {
@@ -87,6 +91,7 @@ public:
     void undo(FactoryGraph& graph) override;
     CommandFlags getFlags() const override { return CommandFlags{true, true}; }
     std::string getDescription() const override { return "Add Node: " + nodeName; }
+    uint64_t getCreatedNodeId() const { return executed ? nodeData.id : static_cast<uint64_t>(-1); }
 };
 
 class AddVirtualNodeCommand : public Command {
@@ -96,6 +101,7 @@ private:
     std::string nodeName;
     uint64_t fromPort;
     Vec2 position;
+    uint64_t subgraphId;
 
     Node nodeData;
     std::vector<Port> ports_data;
@@ -103,12 +109,13 @@ private:
     bool executed;
 public:
     AddVirtualNodeCommand(NodeKind kind, std::string resourceKey, uint64_t fromPort, const Vec2& pos,
-                          std::string name = {})
+                          std::string name = {}, uint64_t subgraphId = kRootSubgraphId)
         : kind(kind),
           resourceKey(std::move(resourceKey)),
           nodeName(std::move(name)),
           fromPort(fromPort),
           position(pos),
+          subgraphId(subgraphId),
           nodeData(),
           connectionData(-1, -1, -1, ""),
           executed(false) {
@@ -190,22 +197,35 @@ public:
     }
 };
 
+// Headless recursive CopyBuffer builder for nodes and subgraphs (Subgraphs spec §6.4).
+CopyBuffer buildCopyBufferFromSelection(
+    const FactoryGraph& graph,
+    std::span<const uint64_t> selectedNodeIds,
+    std::span<const uint64_t> selectedSubgraphIds = {});
+
 class PasteCommand : public Command {
 private:
     CopyBuffer copy_buffer;
     bool mapExternalConnections;
     std::optional<Vec2> pasteAnchor;
+    uint64_t targetSubgraphId;
 
+    std::vector<Subgraph> pastedSubgraphs; // Top-down restoration order
     std::vector<Node> pastedNodes;
     std::unordered_multimap<uint64_t, Port> pastedPorts;
     std::vector<Connection> pastedConnections;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> pastedCrossingWaypoints;
+    std::vector<uint64_t> pastedTopLevelNodeIds;
+    std::vector<uint64_t> pastedTopLevelSubgraphIds;
     bool executed;
 public:
     PasteCommand(CopyBuffer copy_buffer, bool map_external_connections,
-                 std::optional<Vec2> paste_anchor = std::nullopt)
+                 std::optional<Vec2> paste_anchor = std::nullopt,
+                 uint64_t target_subgraph_id = kRootSubgraphId)
         : copy_buffer(std::move(copy_buffer)),
           mapExternalConnections(map_external_connections),
           pasteAnchor(paste_anchor),
+          targetSubgraphId(target_subgraph_id),
           executed(false) {
     }
 
@@ -213,9 +233,16 @@ public:
     void undo(FactoryGraph& graph) override;
     CommandFlags getFlags() const override { return CommandFlags{true, true}; }
     std::string getDescription() const override {
+        if (!copy_buffer.subgraphs.empty()) {
+            return "Pasted " + std::to_string(copy_buffer.nodes.size()) + " nodes, " +
+                   std::to_string(copy_buffer.subgraphs.size()) + " subgraphs";
+        }
         return "Pasted " + std::to_string(copy_buffer.nodes.size()) + " nodes";
     }
     const std::vector<Node>& getPastedNodes() const { return pastedNodes; }
+    const std::vector<Subgraph>& getPastedSubgraphs() const { return pastedSubgraphs; }
+    const std::vector<uint64_t>& getPastedTopLevelNodeIds() const { return pastedTopLevelNodeIds; }
+    const std::vector<uint64_t>& getPastedTopLevelSubgraphIds() const { return pastedTopLevelSubgraphIds; }
 };
 
 class ChangeNodeParamCommand : public Command {
@@ -503,12 +530,373 @@ struct NodeMoveSpec {
     Vec2 newPosition{};
 };
 
+struct SubgraphMoveSpec {
+    uint64_t subgraphId = 0;
+    Vec2 oldPosition{};
+    Vec2 newPosition{};
+};
+
+struct PortalMoveSpec {
+    uint64_t peerPortId = 0;
+    std::optional<Vec2> oldSavedPosition; // std::nullopt if portal was auto-placed prior to drag
+    Vec2 oldEffectivePosition{};          // Effective position prior to drag (for waypoint delta)
+    Vec2 newPosition{};
+};
+
 // Builds a MoveNodeCommand or CompositeCommand moving the specified nodes and
 // co-translating waypoints on every connection whose both endpoint nodes are moved.
 std::unique_ptr<Command> buildMoveNodesWithWaypointsCommand(
     const FactoryGraph& graph,
     const std::vector<NodeMoveSpec>& moves,
     const std::unordered_map<uint64_t, std::vector<Vec2>>* initialWaypointsOverride = nullptr);
+
+// Extended multi-item move builder for Subgraphs (§6.3): moves direct nodes, child Subgraph Cards,
+// and Boundary Portals together while co-translating both same-subgraph Connection::waypoints and
+// per-canvas CrossingWaypointData whose both visual endpoints move together.
+std::unique_ptr<Command> buildMoveCanvasItemsWithWaypointsCommand(
+    const FactoryGraph& graph,
+    uint64_t activeSubgraphId,
+    const std::vector<NodeMoveSpec>& nodeMoves,
+    const std::vector<SubgraphMoveSpec>& subgraphMoves,
+    const std::vector<PortalMoveSpec>& portalMoves = {},
+    const std::unordered_map<uint64_t, std::vector<Vec2>>* initialWaypointsOverride = nullptr,
+    const std::unordered_map<CrossingWaypointKey, CrossingWaypointData>* initialCrossingWaypointsOverride = nullptr);
+
+// ============================================================================
+// Subgraph Commands (Subgraphs Spec §6.2, §6.3)
+// ============================================================================
+
+class CreateSubgraphCommand : public Command {
+private:
+    std::string m_name;
+    uint64_t m_parentId = kRootSubgraphId;
+    Vec2 m_position{0.0f, 0.0f};
+    Subgraph m_createdSubgraph;
+    bool m_executed = false;
+public:
+    CreateSubgraphCommand(std::string name,
+                          uint64_t parentId = kRootSubgraphId,
+                          const Vec2& pos = {0.0f, 0.0f})
+        : m_name(std::move(name)), m_parentId(parentId), m_position(pos) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, true}; }
+    std::string getDescription() const override {
+        return "Create Subgraph: " + (!m_createdSubgraph.name.empty() ? m_createdSubgraph.name : m_name);
+    }
+    uint64_t getCreatedSubgraphId() const { return m_executed ? m_createdSubgraph.id : kRootSubgraphId; }
+};
+
+class GroupSubgraphCommand : public Command {
+private:
+    struct MovedItem {
+        uint64_t id = 0;
+        Vec2 oldPos{};
+        Vec2 newPos{};
+    };
+    struct ConnWaypointChange {
+        uint64_t connId = 0;
+        std::vector<Vec2> oldWaypoints;
+        std::optional<size_t> oldLabelIdx;
+        std::vector<Vec2> newWaypoints;
+        std::optional<size_t> newLabelIdx;
+    };
+
+    uint64_t m_parentId = kRootSubgraphId;
+    std::vector<uint64_t> m_inputNodeIds;
+    std::vector<uint64_t> m_inputSubgraphIds;
+    std::string m_requestedName;
+    std::optional<Vec2> m_cardPositionOverride;
+
+    Subgraph m_createdSubgraph;
+    std::vector<MovedItem> m_movedNodes;
+    std::vector<MovedItem> m_movedSubgraphs;
+    std::vector<ConnWaypointChange> m_connWaypointChanges;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_removedCrossingWaypoints;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_migratedCrossingWaypoints;
+    bool m_executed = false;
+public:
+    GroupSubgraphCommand(uint64_t parentId,
+                         std::vector<uint64_t> nodeIds,
+                         std::vector<uint64_t> childSubgraphIds = {},
+                         std::string name = {},
+                         std::optional<Vec2> cardPositionOverride = std::nullopt)
+        : m_parentId(parentId),
+          m_inputNodeIds(std::move(nodeIds)),
+          m_inputSubgraphIds(std::move(childSubgraphIds)),
+          m_requestedName(std::move(name)),
+          m_cardPositionOverride(cardPositionOverride) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, true}; }
+    std::string getDescription() const override {
+        return "Group Subgraph: " + (!m_createdSubgraph.name.empty() ? m_createdSubgraph.name : m_requestedName);
+    }
+    uint64_t getCreatedSubgraphId() const { return m_executed ? m_createdSubgraph.id : kRootSubgraphId; }
+};
+
+class UngroupSubgraphCommand : public Command {
+private:
+    struct ChildState {
+        uint64_t id = 0;
+        Vec2 oldPos{};
+        Vec2 newPos{};
+        bool oldMuted = false;
+        bool newMuted = false;
+    };
+    struct ConnWaypointChange {
+        uint64_t connId = 0;
+        std::vector<Vec2> oldWaypoints;
+        std::optional<size_t> oldLabelIdx;
+        std::vector<Vec2> newWaypoints;
+        std::optional<size_t> newLabelIdx;
+    };
+
+    uint64_t m_subgraphId = kRootSubgraphId;
+    Subgraph m_removedSubgraph;
+    std::vector<ChildState> m_childNodes;
+    std::vector<ChildState> m_childSubgraphs;
+    std::vector<uint64_t> m_ungroupedNodeIds;
+    std::vector<uint64_t> m_ungroupedSubgraphIds;
+    std::vector<ConnWaypointChange> m_connWaypointChanges;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_removedCrossingWaypoints;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_migratedCrossingWaypoints;
+    bool m_executed = false;
+public:
+    explicit UngroupSubgraphCommand(uint64_t subgraphId)
+        : m_subgraphId(subgraphId) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, true}; }
+    std::string getDescription() const override {
+        return "Ungroup Subgraph: " + (!m_removedSubgraph.name.empty() ? m_removedSubgraph.name : std::to_string(m_subgraphId));
+    }
+    const std::vector<uint64_t>& getUngroupedNodeIds() const { return m_ungroupedNodeIds; }
+    const std::vector<uint64_t>& getUngroupedSubgraphIds() const { return m_ungroupedSubgraphIds; }
+};
+
+class SetSubgraphMembershipCommand : public Command {
+private:
+    struct ItemMove {
+        uint64_t id = 0;
+        uint64_t oldParentId = kRootSubgraphId;
+        Vec2 oldPos{};
+        Vec2 newPos{};
+    };
+    struct ConnWaypointChange {
+        uint64_t connId = 0;
+        std::vector<Vec2> oldWaypoints;
+        std::optional<size_t> oldLabelIdx;
+        std::vector<Vec2> newWaypoints;
+        std::optional<size_t> newLabelIdx;
+    };
+
+    uint64_t m_targetSubgraphId = kRootSubgraphId;
+    std::vector<uint64_t> m_inputNodeIds;
+    std::vector<uint64_t> m_inputSubgraphIds;
+    std::optional<Vec2> m_positionDeltaOverride;
+
+    std::vector<ItemMove> m_movedNodes;
+    std::vector<ItemMove> m_movedSubgraphs;
+    std::vector<ConnWaypointChange> m_connWaypointChanges;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_removedCrossingWaypoints;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_migratedCrossingWaypoints;
+    bool m_executed = false;
+public:
+    SetSubgraphMembershipCommand(uint64_t targetSubgraphId,
+                                 std::vector<uint64_t> nodeIds,
+                                 std::vector<uint64_t> subgraphIds = {},
+                                 std::optional<Vec2> positionDeltaOverride = std::nullopt)
+        : m_targetSubgraphId(targetSubgraphId),
+          m_inputNodeIds(std::move(nodeIds)),
+          m_inputSubgraphIds(std::move(subgraphIds)),
+          m_positionDeltaOverride(positionDeltaOverride) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, true}; }
+    std::string getDescription() const override {
+        return "Move to Subgraph " + std::to_string(m_targetSubgraphId);
+    }
+    bool didMoveAnything() const { return m_executed && (!m_movedNodes.empty() || !m_movedSubgraphs.empty()); }
+};
+
+class DeleteSubgraphCommand : public Command {
+private:
+    struct ExternalPortalEntry {
+        uint64_t subgraphId = kRootSubgraphId;
+        uint64_t peerPortId = 0;
+        Vec2 position{};
+    };
+
+    uint64_t m_subgraphId = kRootSubgraphId;
+    std::string m_subgraphName;
+    std::vector<Subgraph> m_deletedSubgraphs; // Top-down order
+    std::vector<Node> m_deletedNodes;
+    std::unordered_multimap<uint64_t, Port> m_deletedPortsByNode;
+    std::vector<Connection> m_deletedConnections;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_deletedCrossingWaypoints;
+    std::vector<ExternalPortalEntry> m_deletedExternalPortals;
+    bool m_executed = false;
+public:
+    explicit DeleteSubgraphCommand(uint64_t subgraphId)
+        : m_subgraphId(subgraphId) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, true}; }
+    std::string getDescription() const override {
+        return "Delete Subgraph: " + (!m_subgraphName.empty() ? m_subgraphName : std::to_string(m_subgraphId));
+    }
+};
+
+class MoveSubgraphCommand : public Command {
+private:
+    uint64_t m_subgraphId = kRootSubgraphId;
+    Vec2 m_oldPosition{};
+    Vec2 m_newPosition{};
+public:
+    MoveSubgraphCommand(uint64_t subgraphId, const Vec2& oldPosition, const Vec2& newPosition)
+        : m_subgraphId(subgraphId), m_oldPosition(oldPosition), m_newPosition(newPosition) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, true}; }
+    std::string getDescription() const override {
+        return "Move Subgraph ID " + std::to_string(m_subgraphId);
+    }
+};
+
+class MovePortalCommand : public Command {
+private:
+    uint64_t m_subgraphId = kRootSubgraphId;
+    uint64_t m_peerPortId = 0;
+    std::optional<Vec2> m_oldSavedPosition;
+    Vec2 m_newPosition{};
+public:
+    MovePortalCommand(uint64_t subgraphId,
+                      uint64_t peerPortId,
+                      std::optional<Vec2> oldSavedPosition,
+                      const Vec2& newPosition)
+        : m_subgraphId(subgraphId),
+          m_peerPortId(peerPortId),
+          m_oldSavedPosition(oldSavedPosition),
+          m_newPosition(newPosition) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, true}; }
+    std::string getDescription() const override {
+        return "Move Boundary Portal (Port ID " + std::to_string(m_peerPortId) + ")";
+    }
+};
+
+class RenameSubgraphCommand : public Command {
+private:
+    uint64_t m_subgraphId = kRootSubgraphId;
+    std::string m_oldName;
+    std::string m_newName;
+public:
+    RenameSubgraphCommand(uint64_t subgraphId, std::string oldName, std::string newName)
+        : m_subgraphId(subgraphId), m_oldName(std::move(oldName)), m_newName(std::move(newName)) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, false}; }
+    std::string getDescription() const override {
+        return "Rename Subgraph: '" + m_oldName + "' -> '" + m_newName + "'";
+    }
+};
+
+class SetSubgraphStyleCommand : public Command {
+private:
+    uint64_t m_subgraphId = kRootSubgraphId;
+    std::optional<std::string> m_oldAccentColor;
+    std::optional<std::string> m_newAccentColor;
+    std::optional<SubgraphIconSpec> m_oldIcon;
+    std::optional<SubgraphIconSpec> m_newIcon;
+    std::optional<bool> m_oldHideUnwiredPins;
+    std::optional<bool> m_newHideUnwiredPins;
+public:
+    SetSubgraphStyleCommand(uint64_t subgraphId,
+                            std::optional<std::string> oldAccentColor,
+                            std::optional<std::string> newAccentColor,
+                            std::optional<SubgraphIconSpec> oldIcon = std::nullopt,
+                            std::optional<SubgraphIconSpec> newIcon = std::nullopt,
+                            std::optional<bool> oldHideUnwiredPins = std::nullopt,
+                            std::optional<bool> newHideUnwiredPins = std::nullopt)
+        : m_subgraphId(subgraphId),
+          m_oldAccentColor(std::move(oldAccentColor)),
+          m_newAccentColor(std::move(newAccentColor)),
+          m_oldIcon(std::move(oldIcon)),
+          m_newIcon(std::move(newIcon)),
+          m_oldHideUnwiredPins(oldHideUnwiredPins),
+          m_newHideUnwiredPins(newHideUnwiredPins) {}
+
+    static std::unique_ptr<SetSubgraphStyleCommand> accentColor(
+        uint64_t subgraphId, std::string oldColor, std::string newColor) {
+        return std::make_unique<SetSubgraphStyleCommand>(
+            subgraphId, std::move(oldColor), std::move(newColor));
+    }
+
+    static std::unique_ptr<SetSubgraphStyleCommand> icon(
+        uint64_t subgraphId, SubgraphIconSpec oldIcon, SubgraphIconSpec newIcon) {
+        return std::make_unique<SetSubgraphStyleCommand>(
+            subgraphId, std::nullopt, std::nullopt, std::move(oldIcon), std::move(newIcon));
+    }
+
+    static std::unique_ptr<SetSubgraphStyleCommand> hideUnwiredPins(
+        uint64_t subgraphId, bool oldHide, bool newHide) {
+        return std::make_unique<SetSubgraphStyleCommand>(
+            subgraphId, std::nullopt, std::nullopt, std::nullopt, std::nullopt, oldHide, newHide);
+    }
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, true}; }
+    std::string getDescription() const override {
+        return "Update Subgraph Style (ID " + std::to_string(m_subgraphId) + ")";
+    }
+};
+
+class ToggleSubgraphMutedCommand : public Command {
+private:
+    uint64_t m_subgraphId = kRootSubgraphId;
+    bool m_oldMuted = false;
+    bool m_newMuted = false;
+public:
+    ToggleSubgraphMutedCommand(uint64_t subgraphId, bool oldMuted, bool newMuted)
+        : m_subgraphId(subgraphId), m_oldMuted(oldMuted), m_newMuted(newMuted) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, false}; }
+    std::string getDescription() const override {
+        return std::string(m_newMuted ? "Mute" : "Unmute") + " Subgraph ID " + std::to_string(m_subgraphId);
+    }
+};
+
+class SetCrossingWaypointsCommand : public Command {
+private:
+    CrossingWaypointKey m_key;
+    std::optional<CrossingWaypointData> m_oldData;
+    std::optional<CrossingWaypointData> m_newData;
+public:
+    SetCrossingWaypointsCommand(CrossingWaypointKey key,
+                                std::optional<CrossingWaypointData> oldData,
+                                std::optional<CrossingWaypointData> newData)
+        : m_key(std::move(key)), m_oldData(std::move(oldData)), m_newData(std::move(newData)) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, false}; }
+    std::string getDescription() const override {
+        return "Update Crossing Link Waypoints";
+    }
+};
 
 class ChangeMachineCommand : public Command {
 private:

@@ -10,6 +10,7 @@
 #include "core/graph/GraphMath.h"
 #include "core/graph/Node.h"
 #include "core/graph/Port.h"
+#include "core/graph/SubgraphView.h"
 
 enum class NodeDensity {
     Minimal,
@@ -51,6 +52,11 @@ struct NodeLayoutMetrics {
     static constexpr float kTerminalHeight = 30.0f;
     static constexpr float kTerminalWidthCompact = 62.0f;   // Minimal (unconstrained)
     static constexpr float kTerminalWidthDefault = 136.0f;  // Default / Detailed (unconstrained)
+
+    // Subgraph Card metrics (Subgraphs spec §4.2)
+    static constexpr float kSubgraphMinimalIconSize = 28.0f;
+    static constexpr float kSubgraphMetricLineHeight = 15.0f;
+    static constexpr size_t kSubgraphDefaultMaxMetrics = 2u;
 };
 
 // Local coordinates of every visual element inside a single pin row (relative to node origin).
@@ -78,9 +84,12 @@ struct NodeLayout {
     std::vector<Rect> inputPinRects;
     std::vector<Rect> outputPinRects;
     std::vector<Rect> bodyRowRects;
+    std::vector<Rect> middleMetricRects; // Compact primary metrics inside Subgraph Card middle column (Default density)
 
-    // Virtual terminal geometry (populated when isTerminal == true)
+    // Subgraph / virtual terminal / portal geometry
+    bool isSubgraphCard = false;
     bool isTerminal = false;
+    bool isPortal = false;
     bool isTerminalSource = false;
     Rect terminalDirGlyphRect;
     Rect terminalLabelRect;
@@ -103,6 +112,17 @@ NodeLayout computeNodeLayout(const Node& node,
                              const gamedata::EvaluatedNodeView* precomputedNodeView = nullptr,
                              bool hasInputGlyph = false,
                              bool hasOutputGlyph = false);
+
+// Pure headless deterministic Subgraph Card layout (Subgraphs spec §4.2).
+// Always displays the header bar across Minimal/Default/Detailed densities and shares
+// edge-flush pin columns so computePinRowGeometry() works identically on proxy pins.
+NodeLayout computeSubgraphCardLayout(const SubgraphCardView& card,
+                                     NodeDensity density = NodeDensity::Default);
+
+// Pure headless deterministic Boundary Portal Card layout (Subgraphs spec §4.3).
+// Matches kTerminalHeight (30 px) so portals align natively alongside virtual terminals.
+NodeLayout computePortalCardLayout(const BoundaryPortalView& portal,
+                                   NodeDensity density = NodeDensity::Default);
 
 // Pure headless per-pin sub-element geometry (socket center, 2px accent strip, 1.5px framed icon,
 // vector constraint glyph center, detailed label rect, and pin hit rect) in node-local canvas units.
@@ -164,6 +184,10 @@ PinVisualState resolvePinVisualState(
     bool isBottlenecked,
     bool isBindingCap,
     bool hasFormulaError);
+
+// Resolves colorblind-safe socket shape, edge accent, constraint glyph, and outside-pill
+// visibility for a Subgraph Card ProxyPinView (Subgraphs spec §4.2).
+PinVisualState resolveProxyPinVisualState(const ProxyPinView& pin);
 
 enum class PinDragHighlight {
     Neutral,      // No active wire drag

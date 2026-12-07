@@ -325,6 +325,246 @@ NodeLayout computeNodeLayout(const Node& node,
     return layout;
 }
 
+NodeLayout computeSubgraphCardLayout(const SubgraphCardView& card,
+                                     NodeDensity density) {
+    using M = NodeLayoutMetrics;
+
+    NodeLayout layout;
+    layout.isSubgraphCard = true;
+    layout.outsideLabelGutter = M::kOutsideLabelGutter;
+    // Subgraph Cards always show their header (name is the container's identity, §4.2).
+    layout.showHeader = true;
+    layout.showResourceNames = (density == NodeDensity::Detailed);
+    layout.showMachineSubtitle = (density != NodeDensity::Minimal);
+    layout.showBodyExtras = (density == NodeDensity::Detailed);
+
+    bool hasInputGlyph = false;
+    for (const auto& p : card.input_pins) {
+        if (p.has_constraint || p.has_formula_error) {
+            hasInputGlyph = true;
+            break;
+        }
+    }
+    bool hasOutputGlyph = false;
+    for (const auto& p : card.output_pins) {
+        if (p.has_constraint || p.has_formula_error) {
+            hasOutputGlyph = true;
+            break;
+        }
+    }
+
+    const size_t visibleInputs = card.input_pins.size();
+    const size_t visibleOutputs = card.output_pins.size();
+
+    const float leftPinW = layout.showResourceNames
+        ? (M::kPinColWidthDetailed + (hasInputGlyph ? (M::kPinColWidthCompactGlyph - M::kPinColWidthCompact) : 0.0f))
+        : (hasInputGlyph ? M::kPinColWidthCompactGlyph : M::kPinColWidthCompact);
+    const float rightPinW = layout.showResourceNames
+        ? (M::kPinColWidthDetailed + (hasOutputGlyph ? (M::kPinColWidthCompactGlyph - M::kPinColWidthCompact) : 0.0f))
+        : (hasOutputGlyph ? M::kPinColWidthCompactGlyph : M::kPinColWidthCompact);
+    const float leftWidth = (visibleInputs > 0) ? leftPinW : 0.0f;
+    const float rightWidth = (visibleOutputs > 0) ? rightPinW : 0.0f;
+
+    float middleWidth = 68.0f;
+    if (density == NodeDensity::Default) {
+        middleWidth = 84.0f;
+    } else if (density == NodeDensity::Detailed) {
+        middleWidth = 88.0f;
+    }
+
+    auto columnHeightForRows = [](size_t count, float rowH, float spacing) -> float {
+        if (count == 0) return 0.0f;
+        return static_cast<float>(count) * rowH + static_cast<float>(count - 1) * spacing;
+    };
+
+    const float inputsHeight = columnHeightForRows(visibleInputs, M::kPinRowHeight, M::kPinRowSpacing);
+    const float outputsHeight = columnHeightForRows(visibleOutputs, M::kPinRowHeight, M::kPinRowSpacing);
+
+    const float iconSize = (density == NodeDensity::Minimal)
+        ? M::kSubgraphMinimalIconSize
+        : M::kMachineIconSize;
+
+    const size_t middleMetricCount = (density == NodeDensity::Default)
+        ? std::min(card.summary_metrics.size(), M::kSubgraphDefaultMaxMetrics)
+        : 0u;
+    const size_t footerRowCount = (density == NodeDensity::Detailed)
+        ? card.summary_metrics.size()
+        : 0u;
+
+    float middleHeight = iconSize + M::kBodyRowSpacing + M::kMachineCountHeight;
+    if (layout.showMachineSubtitle) {
+        middleHeight += 2.0f + M::kMachineSubtitleHeight;
+    }
+    if (middleMetricCount > 0) {
+        middleHeight += 2.0f + columnHeightForRows(middleMetricCount, M::kSubgraphMetricLineHeight, 2.0f);
+    }
+
+    const float bodyHeight = std::max({inputsHeight, middleHeight, outputsHeight, iconSize});
+
+    const float leftSidePad = (leftWidth > 0.0f) ? 0.0f : M::kPaddingX;
+    const float rightSidePad = (rightWidth > 0.0f) ? 0.0f : M::kPaddingX;
+
+    float contentWidth = leftSidePad + middleWidth + rightSidePad;
+    if (leftWidth > 0.0f) {
+        contentWidth += leftWidth + M::kColumnGap;
+    }
+    if (rightWidth > 0.0f) {
+        contentWidth += rightWidth + M::kColumnGap;
+    }
+
+    float totalWidth = std::ceil(contentWidth);
+    float minCardWidth = M::kMinHeaderWidth;
+    if (footerRowCount > 0) {
+        minCardWidth = std::max(minCardWidth, M::kMinFooterWidth);
+    }
+    if (totalWidth < minCardWidth) {
+        const float extra = minCardWidth - totalWidth;
+        middleWidth += extra;
+        totalWidth = minCardWidth;
+    }
+
+    const float footerRowsHeight = columnHeightForRows(footerRowCount, M::kBodyRowHeight, M::kBodyRowSpacing);
+    const float footerHeight = (footerRowCount > 0)
+        ? (M::kFooterPaddingY + footerRowsHeight + M::kFooterPaddingY)
+        : 0.0f;
+
+    const float headerBand = M::kHeaderHeight + M::kHeaderGap;
+    const float totalHeight = std::ceil(headerBand + bodyHeight + M::kPaddingY + footerHeight);
+
+    layout.size = Vec2{totalWidth, totalHeight};
+    layout.headerRect = Rect{0.0f, 0.0f, totalWidth, M::kHeaderHeight};
+
+    const float bodyTop = headerBand;
+    const float bodyBottom = bodyTop + bodyHeight;
+    float cursorX = leftSidePad;
+
+    if (leftWidth > 0.0f) {
+        layout.leftColumnRect = Rect{cursorX, bodyTop, cursorX + leftWidth, bodyBottom};
+        float pinY = bodyTop + (bodyHeight - inputsHeight) * 0.5f;
+        layout.inputPinRects.reserve(visibleInputs);
+        for (size_t i = 0; i < visibleInputs; ++i) {
+            layout.inputPinRects.emplace_back(cursorX, pinY, cursorX + leftWidth, pinY + M::kPinRowHeight);
+            pinY += M::kPinRowHeight + M::kPinRowSpacing;
+        }
+        cursorX += leftWidth + M::kColumnGap;
+    }
+
+    layout.middleColumnRect = Rect{cursorX, bodyTop, cursorX + middleWidth, bodyBottom};
+    {
+        float midY = bodyTop + (bodyHeight - middleHeight) * 0.5f;
+        const float iconX = cursorX + (middleWidth - iconSize) * 0.5f;
+        layout.machineIconRect = Rect{iconX, midY, iconX + iconSize, midY + iconSize};
+        midY += iconSize + M::kBodyRowSpacing;
+
+        layout.machineCountRect = Rect{cursorX, midY, cursorX + middleWidth, midY + M::kMachineCountHeight};
+        midY += M::kMachineCountHeight;
+
+        if (layout.showMachineSubtitle) {
+            midY += 2.0f;
+            layout.machineSubtitleRect = Rect{cursorX, midY, cursorX + middleWidth, midY + M::kMachineSubtitleHeight};
+            midY += M::kMachineSubtitleHeight;
+        }
+
+        if (middleMetricCount > 0) {
+            midY += 2.0f;
+            layout.middleMetricRects.reserve(middleMetricCount);
+            for (size_t i = 0; i < middleMetricCount; ++i) {
+                layout.middleMetricRects.emplace_back(
+                    cursorX, midY, cursorX + middleWidth, midY + M::kSubgraphMetricLineHeight);
+                midY += M::kSubgraphMetricLineHeight + 2.0f;
+            }
+        }
+    }
+    cursorX += middleWidth;
+
+    if (rightWidth > 0.0f) {
+        cursorX += M::kColumnGap;
+        layout.rightColumnRect = Rect{cursorX, bodyTop, cursorX + rightWidth, bodyBottom};
+        float pinY = bodyTop + (bodyHeight - outputsHeight) * 0.5f;
+        layout.outputPinRects.reserve(visibleOutputs);
+        for (size_t i = 0; i < visibleOutputs; ++i) {
+            layout.outputPinRects.emplace_back(cursorX, pinY, cursorX + rightWidth, pinY + M::kPinRowHeight);
+            pinY += M::kPinRowHeight + M::kPinRowSpacing;
+        }
+    }
+
+    if (footerRowCount > 0) {
+        const float footerTop = bodyBottom + M::kPaddingY;
+        layout.footerRect = Rect{0.0f, footerTop, layout.size.x, layout.size.y};
+        float rowY = footerTop + M::kFooterPaddingY;
+        const float rowLeft = M::kPaddingX + 1.0f;
+        const float rowRight = layout.size.x - M::kPaddingX - 1.0f;
+        layout.bodyRowRects.reserve(footerRowCount);
+        for (size_t i = 0; i < footerRowCount; ++i) {
+            layout.bodyRowRects.emplace_back(rowLeft, rowY, rowRight, rowY + M::kBodyRowHeight);
+            rowY += M::kBodyRowHeight + M::kBodyRowSpacing;
+        }
+    }
+
+    return layout;
+}
+
+NodeLayout computePortalCardLayout(const BoundaryPortalView& portal,
+                                   NodeDensity density) {
+    using M = NodeLayoutMetrics;
+
+    NodeLayout layout;
+    layout.isTerminal = true;
+    layout.isPortal = true;
+    layout.isTerminalSource = portal.is_incoming;
+    layout.outsideLabelGutter = M::kOutsideLabelGutter;
+    layout.showHeader = false;
+    layout.showBodyExtras = false;
+    layout.showResourceNames = (density != NodeDensity::Minimal);
+    layout.showMachineSubtitle = false;
+
+    const float pinColW = M::kPinColWidthCompact;
+    const float width = (density == NodeDensity::Minimal)
+        ? M::kTerminalWidthCompact
+        : M::kTerminalWidthDefault;
+    const float height = M::kTerminalHeight;
+    layout.size = Vec2{std::ceil(width), std::ceil(height)};
+
+    const float pinTop = (height - M::kPinRowHeight) * 0.5f;
+    const float dirBoxSize = M::kLayoutEm;
+    const float dirTop = (height - dirBoxSize) * 0.5f;
+
+    if (portal.is_incoming) {
+        // Incoming left portal (outputs into active subgraph): right outer socket
+        layout.terminalDirGlyphRect = Rect{6.0f, dirTop, 6.0f + dirBoxSize, dirTop + dirBoxSize};
+        const float pinColStart = width - pinColW;
+        layout.rightColumnRect = Rect{pinColStart, pinTop, width, pinTop + M::kPinRowHeight};
+        layout.outputPinRects.emplace_back(pinColStart, pinTop, width, pinTop + M::kPinRowHeight);
+        if (layout.showResourceNames) {
+            layout.terminalLabelRect = Rect{
+                layout.terminalDirGlyphRect.max.x + 4.0f,
+                4.0f,
+                pinColStart - 2.0f,
+                height - 4.0f
+            };
+        }
+    } else {
+        // Outgoing right portal (receives from active subgraph): left outer socket
+        const float pinColEnd = pinColW;
+        layout.leftColumnRect = Rect{0.0f, pinTop, pinColEnd, pinTop + M::kPinRowHeight};
+        layout.inputPinRects.emplace_back(0.0f, pinTop, pinColEnd, pinTop + M::kPinRowHeight);
+        layout.terminalDirGlyphRect = Rect{
+            width - 6.0f - dirBoxSize, dirTop,
+            width - 6.0f, dirTop + dirBoxSize
+        };
+        if (layout.showResourceNames) {
+            layout.terminalLabelRect = Rect{
+                pinColEnd + 2.0f,
+                4.0f,
+                layout.terminalDirGlyphRect.min.x - 4.0f,
+                height - 4.0f
+            };
+        }
+    }
+
+    return layout;
+}
+
 PinRowGeometry computePinRowGeometry(const Rect& rowRect,
                                      bool isInput,
                                      float cardWidth,
@@ -472,6 +712,68 @@ PinVisualState resolvePinVisualState(
     // normal satisfied wired pins stay ultra-clean (flow shown on wire pills from 6.8).
     st.show_outside_label = st.is_unconnected || st.has_excess || st.is_bottlenecked;
 
+    return st;
+}
+
+PinVisualState resolveProxyPinVisualState(const ProxyPinView& pin) {
+    PinVisualState st;
+    const bool isInput = !pin.is_output;
+    const bool wiredOnly = pin.has_crossing_wires && !pin.has_unwired_ports;
+    const bool unwiredOnly = !pin.has_crossing_wires && pin.has_unwired_ports;
+    const bool mixed = pin.has_crossing_wires && pin.has_unwired_ports;
+
+    st.is_unconnected = unwiredOnly;
+    st.has_excess = (pin.is_output && pin.has_crossing_wires && pin.excess_rate > kExcessDisplayEpsilon);
+    st.is_bottlenecked = pin.is_bottlenecked;
+    st.is_active_cap = pin.is_active_cap;
+    st.has_formula_error = pin.has_formula_error;
+    st.saturation = pin.min_goal_saturation;
+
+    // 1. Socket shape (Subgraphs spec §4.2)
+    if (st.has_excess) {
+        st.socket_shape = PinSocketShape::DoubleRingCircle;
+    } else if (unwiredOnly && isInput) {
+        st.socket_shape = PinSocketShape::HollowDiamond;
+    } else if (unwiredOnly && !isInput) {
+        st.socket_shape = PinSocketShape::HollowCircle;
+    } else {
+        // Both wiredOnly and mixed use FilledCircle
+        st.socket_shape = PinSocketShape::FilledCircle;
+    }
+
+    // 2. 2px edge accent
+    if (pin.has_formula_error) {
+        st.accent = PinStatusAccent::InvalidFormula;
+    } else if (pin.is_bottlenecked) {
+        st.accent = PinStatusAccent::Bottlenecked;
+    } else if (st.has_excess) {
+        st.accent = PinStatusAccent::Excess;
+    } else if (unwiredOnly || mixed) {
+        st.accent = isInput ? PinStatusAccent::UnconnectedInput : PinStatusAccent::UnconnectedOutput;
+    } else if (wiredOnly) {
+        st.accent = PinStatusAccent::None;
+    }
+
+    // 3. Constraint glyph
+    if (pin.has_formula_error) {
+        st.constraint_glyph = ConstraintGlyphKind::Error;
+    } else if (pin.has_constraint) {
+        const ConstraintMode effective = (pin.single_resolved_mode != ConstraintMode::AUTO)
+            ? pin.single_resolved_mode
+            : pin.single_user_mode;
+        switch (effective) {
+            case ConstraintMode::LIMIT:  st.constraint_glyph = ConstraintGlyphKind::Limit; break;
+            case ConstraintMode::PUSH:   st.constraint_glyph = ConstraintGlyphKind::Push; break;
+            case ConstraintMode::TARGET:
+            case ConstraintMode::AUTO:
+            default:                     st.constraint_glyph = ConstraintGlyphKind::Target; break;
+        }
+    } else {
+        st.constraint_glyph = ConstraintGlyphKind::None;
+    }
+
+    // 4. Outside floating rate pill: unwired-only, mixed (+unwired_rate), excess (+excess_rate), or bottlenecked
+    st.show_outside_label = unwiredOnly || mixed || st.has_excess || st.is_bottlenecked;
     return st;
 }
 
