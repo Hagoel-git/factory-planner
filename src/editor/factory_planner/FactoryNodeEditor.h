@@ -102,6 +102,17 @@ public:
 
     void toggleMuteSelectedNodes();
 
+    uint64_t groupSelectedIntoSubgraph();
+    bool ungroupSelectedSubgraphs();
+    uint64_t createEmptySubgraphAt(const Vec2& canvasPos);
+    uint64_t createEmptySubgraphAtViewportCenter();
+    bool moveSelectionToSubgraph(uint64_t targetSubgraphId);
+    bool moveItemsToSubgraph(uint64_t targetSubgraphId,
+                             const std::vector<uint64_t>& nodeIds,
+                             const std::vector<uint64_t>& subgraphIds);
+    bool isSubgraphPortChooserOpen() const { return m_portChooser.open; }
+    bool isProxyPinPopoverOpen() const { return m_proxyPinPopoverOpen; }
+
     void showFlow();
 
     void fitView(bool force = false);
@@ -281,6 +292,54 @@ private:
     bool m_openPinContextMenuDeferred = false;
     uint64_t m_deferredPinContextPortId = static_cast<uint64_t>(-1);
     ImVec2 m_deferredPinContextPos = ImVec2(0.0f, 0.0f);
+    std::optional<ProxyPinHandleKey> m_contextPinProxyOrigin;
+
+    // 1:N Proxy Pin Multi-Port Popover state (Subgraphs spec §5.4, S8)
+    bool m_openProxyPinPopoverDeferred = false;
+    bool m_proxyPinPopoverOpen = false;
+    ProxyPinHandleKey m_contextProxyPinKey;
+    ImVec2 m_proxyPinPopoverPos = ImVec2(0.0f, 0.0f);
+    std::unordered_map<uint64_t, MathEditSession> m_proxyPinMathSessions;
+    std::unordered_map<uint64_t, std::string> m_proxyPinEditBuffers;
+
+    // Proxy-pin Recipe Picker drag context (Subgraphs spec §5.2)
+    std::optional<ProxyPinHandleKey> m_recipePickerProxyContext;
+
+    // Subgraph Port Chooser Popup state (Subgraphs spec §5.3, S5)
+    enum class PortChooserMode {
+        SingleTarget,
+        DualSubgraph,
+        CreateRecipeNode,
+        CreateVirtualTerminal
+    };
+    struct SubgraphPortChooserState {
+        bool open = false;
+        bool shouldOpen = false;
+        PortChooserMode mode = PortChooserMode::SingleTarget;
+        ImVec2 anchorScreenPos = ImVec2(0.0f, 0.0f);
+        char searchBuf[128] = "";
+        int highlightRow = 0;
+        bool focusSearchNextFrame = false;
+
+        uint64_t targetSubgraphId = kRootSubgraphId;
+        std::string resourceKey;
+        bool wantInput = true;
+
+        uint64_t fixedPortId = static_cast<uint64_t>(-1);
+        bool fixedIsInput = false;
+
+        uint64_t outSubgraphId = kRootSubgraphId;
+        uint64_t inSubgraphId = kRootSubgraphId;
+        int dualStep = 0;
+        uint64_t chosenOutPortId = static_cast<uint64_t>(-1);
+
+        Vec2 pendingNodeCanvasPos{0.0f, 0.0f};
+        std::string pendingRecipeName;
+        std::string pendingRecipeId;
+        std::string pendingMachineId;
+        NodeKind pendingTerminalKind = NodeKind::ResourceSource;
+    };
+    SubgraphPortChooserState m_portChooser;
 
     NodeDensity m_lastRenderedDensity = NodeDensity::Default;
 
@@ -540,6 +599,24 @@ private:
     void cancelInlineMachineEdit();
     void openPinConstraintPopover(uint64_t portId, const ImVec2& screenPos);
     void createConnectedVirtualTerminal(uint64_t fromPortId, const Vec2& canvasPos);
+    void createConnectedVirtualTerminalForPorts(NodeKind kind,
+                                                const std::string& resourceKey,
+                                                const std::vector<uint64_t>& targetPortIds,
+                                                const Vec2& canvasPos,
+                                                bool openRatePopover);
+    std::optional<uint64_t> hitTestSubgraphCardAtCanvasPos(const ImVec2& canvasPos) const;
+    bool hitTestNonSubgraphCardAtCanvasPos(const ImVec2& canvasPos) const;
+    void openSubgraphPortChooser(const SubgraphPortChooserState& state);
+    void drawSubgraphPortChooserPopup();
+    void drawProxyPinMultiPortPopover();
+    void drawMoveToSubgraphMenuItems(const std::vector<uint64_t>& nodeIds,
+                                     const std::vector<uint64_t>& subgraphIds);
+    std::unique_ptr<Command> buildDeleteVisualLinkCommand(const CrossingWaypointKey& key,
+                                                          const VisualLinkView& vl) const;
+    std::unique_ptr<Command> buildDisconnectPortalCommand(uint64_t peerPortId) const;
+    void selectCanvasItems(const std::vector<uint64_t>& nodeIds,
+                           const std::vector<uint64_t>& subgraphIds,
+                           bool append = false);
 
     void drawNodeParameters(uint64_t nodeId, bool onlyBodyPlacement, bool inNodeBody, float itemWidth, std::string* hoveredTooltipOut);
     void drawParameterWidget(bool isGlobal, uint64_t nodeId, const gamedata::ParameterDef& pdef,

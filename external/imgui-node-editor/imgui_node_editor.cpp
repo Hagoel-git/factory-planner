@@ -4314,7 +4314,7 @@ bool ed::CreateItemAction::Process(const Control& control)
             if (m_UserAction == UserAccept)
                 freePin = control.HotPin;
         }
-        else if (control.BackgroundHot)
+        else if (control.BackgroundHot || control.HotNode)
             DropNode();
         else
             DropNothing();

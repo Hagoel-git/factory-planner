@@ -67,20 +67,24 @@ private:
     std::string recipeKey;
     std::string machineKey;
     uint64_t fromPort;
+    std::vector<uint64_t> extraConnectPorts;
     Vec2 position;
     uint64_t subgraphId;
 
     Node nodeData;
     std::vector<Port> ports_data;
     Connection connectionData;
+    std::vector<Connection> extraConnectionsData;
     bool executed;
 public:
     AddNodeCommand(std::string name, std::string recipeKey, uint64_t fromPort, const Vec2& pos,
-                   std::string machineKey = {}, uint64_t subgraphId = kRootSubgraphId)
+                   std::string machineKey = {}, uint64_t subgraphId = kRootSubgraphId,
+                   std::vector<uint64_t> extraConnectPorts = {})
         : nodeName(std::move(name)),
           recipeKey(std::move(recipeKey)),
           machineKey(std::move(machineKey)),
           fromPort(fromPort),
+          extraConnectPorts(std::move(extraConnectPorts)),
           position(pos),
           subgraphId(subgraphId),
           nodeData(),
@@ -100,20 +104,24 @@ private:
     std::string resourceKey;
     std::string nodeName;
     uint64_t fromPort;
+    std::vector<uint64_t> extraConnectPorts;
     Vec2 position;
     uint64_t subgraphId;
 
     Node nodeData;
     std::vector<Port> ports_data;
     Connection connectionData;
+    std::vector<Connection> extraConnectionsData;
     bool executed;
 public:
     AddVirtualNodeCommand(NodeKind kind, std::string resourceKey, uint64_t fromPort, const Vec2& pos,
-                          std::string name = {}, uint64_t subgraphId = kRootSubgraphId)
+                          std::string name = {}, uint64_t subgraphId = kRootSubgraphId,
+                          std::vector<uint64_t> extraConnectPorts = {})
         : kind(kind),
           resourceKey(std::move(resourceKey)),
           nodeName(std::move(name)),
           fromPort(fromPort),
+          extraConnectPorts(std::move(extraConnectPorts)),
           position(pos),
           subgraphId(subgraphId),
           nodeData(),
@@ -775,7 +783,7 @@ private:
     uint64_t m_subgraphId = kRootSubgraphId;
     uint64_t m_peerPortId = 0;
     std::optional<Vec2> m_oldSavedPosition;
-    Vec2 m_newPosition{};
+    std::optional<Vec2> m_newPosition;
 public:
     MovePortalCommand(uint64_t subgraphId,
                       uint64_t peerPortId,
@@ -786,11 +794,22 @@ public:
           m_oldSavedPosition(oldSavedPosition),
           m_newPosition(newPosition) {}
 
+    MovePortalCommand(uint64_t subgraphId,
+                      uint64_t peerPortId,
+                      std::optional<Vec2> oldSavedPosition,
+                      std::optional<Vec2> newPosition)
+        : m_subgraphId(subgraphId),
+          m_peerPortId(peerPortId),
+          m_oldSavedPosition(oldSavedPosition),
+          m_newPosition(newPosition) {}
+
     void execute(FactoryGraph& graph) override;
     void undo(FactoryGraph& graph) override;
     CommandFlags getFlags() const override { return CommandFlags{false, true}; }
     std::string getDescription() const override {
-        return "Move Boundary Portal (Port ID " + std::to_string(m_peerPortId) + ")";
+        return m_newPosition.has_value()
+            ? ("Move Boundary Portal (Port ID " + std::to_string(m_peerPortId) + ")")
+            : ("Clear Boundary Portal Position (Port ID " + std::to_string(m_peerPortId) + ")");
     }
 };
 

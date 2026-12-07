@@ -2218,6 +2218,85 @@ TEST(SubgraphUndoTest, RecursiveCopyAndPasteCommandWithAndWithoutExternalConnect
     EXPECT_TRUE(g.connectionExists(pExtOut, g.getNode(extSmelts[0])->input_ports[0]));
 }
 
+TEST(SubgraphUndoRedoTest, MultiPortAtomicCreationAndPortalEraseUndoRedo) {
+    gamedata::GamePackage pkg = makeSubgraphUndoPackage();
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr(50);
+
+    const uint64_t sgId = g.addSubgraph("Smelting", kRootSubgraphId, Vec2{300.0f, 100.0f});
+    const uint64_t s1 = g.addNode("Smelter 1", "smelt");
+    const uint64_t s2 = g.addNode("Smelter 2", "smelt");
+    ASSERT_TRUE(g.setNodeSubgraph(s1, sgId));
+    ASSERT_TRUE(g.setNodeSubgraph(s2, sgId));
+    const uint64_t s1In = g.getNode(s1)->input_ports[0];
+    const uint64_t s2In = g.getNode(s2)->input_ports[0];
+
+    // 1. AddNodeCommand connecting to 2 inner ports atomically on Root canvas
+    auto addMiner = std::make_unique<AddNodeCommand>(
+        "Mine Ore", "mine", s1In, Vec2{40.0f, 100.0f}, std::string{}, kRootSubgraphId,
+        std::vector<uint64_t>{s2In});
+    const AddNodeCommand* rawMiner = addMiner.get();
+    mgr.executeCommand(std::move(addMiner), g);
+
+    const uint64_t minerId = rawMiner->getCreatedNodeId();
+    ASSERT_NE(minerId, static_cast<uint64_t>(-1));
+    const uint64_t minerOut = g.getNode(minerId)->output_ports[0];
+    EXPECT_EQ(g.getNode(minerId)->subgraph_id, kRootSubgraphId);
+    EXPECT_TRUE(g.connectionExists(minerOut, s1In));
+    EXPECT_TRUE(g.connectionExists(minerOut, s2In));
+    EXPECT_EQ(g.getConnections().size(), 2u);
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(minerId), nullptr);
+    EXPECT_TRUE(g.getConnections().empty());
+
+    mgr.redo(g);
+    ASSERT_NE(g.getNode(minerId), nullptr);
+    EXPECT_TRUE(g.connectionExists(minerOut, s1In));
+    EXPECT_TRUE(g.connectionExists(minerOut, s2In));
+    EXPECT_EQ(g.getConnections().size(), 2u);
+
+    // 2. AddVirtualNodeCommand connecting to 2 inner output ports atomically inside a target subgraph
+    const uint64_t s1Out = g.getNode(s1)->output_ports[0];
+    const uint64_t s2Out = g.getNode(s2)->output_ports[0];
+    auto addSink = std::make_unique<AddVirtualNodeCommand>(
+        NodeKind::ResourceSink, "ingot", s1Out, Vec2{520.0f, 100.0f},
+        std::string{}, kRootSubgraphId, std::vector<uint64_t>{s2Out});
+    const AddVirtualNodeCommand* rawSink = addSink.get();
+    mgr.executeCommand(std::move(addSink), g);
+
+    const uint64_t sinkId = rawSink->getCreatedNodeId();
+    const uint64_t sinkIn = rawSink->getCreatedPortId();
+    ASSERT_NE(sinkId, static_cast<uint64_t>(-1));
+    EXPECT_TRUE(g.connectionExists(s1Out, sinkIn));
+    EXPECT_TRUE(g.connectionExists(s2Out, sinkIn));
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(sinkId), nullptr);
+    EXPECT_EQ(g.getConnections().size(), 2u);
+
+    mgr.redo(g);
+    ASSERT_NE(g.getNode(sinkId), nullptr);
+    EXPECT_TRUE(g.connectionExists(s1Out, sinkIn));
+    EXPECT_TRUE(g.connectionExists(s2Out, sinkIn));
+
+    // 3. MovePortalCommand with std::nullopt erases saved portal position and restores on undo
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgId, minerOut, Vec2{-180.0f, 45.0f}));
+    ASSERT_TRUE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+
+    mgr.executeCommand(std::make_unique<MovePortalCommand>(
+        sgId, minerOut, std::optional<Vec2>(Vec2{-180.0f, 45.0f}), std::optional<Vec2>(std::nullopt)), g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+
+    mgr.undo(g);
+    ASSERT_TRUE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(minerOut), (Vec2{-180.0f, 45.0f}));
+
+    mgr.redo(g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+}
+
+
 
 
 

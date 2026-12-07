@@ -7245,6 +7245,583 @@ TEST_F(ApplicationLifecycleTest, SubgraphCanvas_CrossingWaypointsAndMultiDragCoT
     EXPECT_EQ(graph->getCrossingWaypoints(innerKey)->waypoints[0], draggedWpPos);
 }
 
+TEST_F(ApplicationLifecycleTest, SubgraphActions_GroupUngroupNewMoveMuteAndDelete) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_actions_test", "name": "Subgraph Actions Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" },
+        { "id": "press",   "name": "Press" }
+      ],
+      "recipes": [
+        { "id": "mine_ore",   "name": "Mine Ore",   "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt",      "name": "Smelt",      "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] },
+        { "id": "make_plate", "name": "Make Plate", "time": 1.0, "machines": ["press"],
+          "in": [["ingot", 10.0]], "out": [["plate", 5.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    FactoryNodeEditor editor(pkg, dirA / "sg_actions.fpp", "SubgraphActionsTest");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t minerId = graph->addNode("Miner", "mine_ore");
+    const uint64_t smelter1 = graph->addNode("Smelter 1", "smelt");
+    const uint64_t smelter2 = graph->addNode("Smelter 2", "smelt");
+    const uint64_t pressId = graph->addNode("Press", "make_plate");
+    ASSERT_TRUE(graph->setNodePosition(minerId, Vec2{40.0f, 120.0f}));
+    ASSERT_TRUE(graph->setNodePosition(smelter1, Vec2{260.0f, 80.0f}));
+    ASSERT_TRUE(graph->setNodePosition(smelter2, Vec2{260.0f, 220.0f}));
+    ASSERT_TRUE(graph->setNodePosition(pressId, Vec2{520.0f, 120.0f}));
+
+    const uint64_t minerOut = graph->getNode(minerId)->output_ports[0];
+    const uint64_t s1In = graph->getNode(smelter1)->input_ports[0];
+    const uint64_t s2In = graph->getNode(smelter2)->input_ports[0];
+    const uint64_t s1Out = graph->getNode(smelter1)->output_ports[0];
+    const uint64_t pressIn = graph->getNode(pressId)->input_ports[0];
+    const uint64_t pressOut = graph->getNode(pressId)->output_ports[0];
+
+    ASSERT_NE(graph->addConnection(minerOut, s1In), static_cast<uint64_t>(-1));
+    ASSERT_NE(graph->addConnection(minerOut, s2In), static_cast<uint64_t>(-1));
+    ASSERT_NE(graph->addConnection(s1Out, pressIn), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(graph->setPortConstraint(pressOut, 5.0));
+    EXPECT_EQ(editor.getSolver()->solve(*graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+    const double basePressRate = graph->getPort(pressOut)->rate;
+    EXPECT_NEAR(basePressRate, 5.0, 1e-6);
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    // 1. "New Subgraph" creates empty container, selects it, undo/redo works
+    const uint64_t emptySgId = editor.createEmptySubgraphAt(Vec2{720.0f, 120.0f});
+    ASSERT_NE(emptySgId, kRootSubgraphId);
+    ASSERT_NE(graph->getSubgraph(emptySgId), nullptr);
+    EXPECT_EQ(graph->getSubgraph(emptySgId)->name, "Subgraph 1");
+    EXPECT_EQ(editor.getSelectedSubgraphIds(), std::vector<uint64_t>{emptySgId});
+    editor.undo();
+    EXPECT_EQ(graph->getSubgraph(emptySgId), nullptr);
+    editor.redo();
+    ASSERT_NE(graph->getSubgraph(emptySgId), nullptr);
+
+    // 2. Ctrl+G (groupSelectedIntoSubgraph): smart auto-name ("Iron Ingot"), selects new Subgraph Card, solver invariant
+    editor.selectNodes({smelter1, smelter2}, /*append=*/false);
+    const uint64_t groupedSgId = editor.groupSelectedIntoSubgraph();
+    ASSERT_NE(groupedSgId, kRootSubgraphId);
+    ASSERT_NE(graph->getSubgraph(groupedSgId), nullptr);
+    EXPECT_EQ(graph->getSubgraph(groupedSgId)->name, "Iron Ingot");
+    EXPECT_EQ(graph->getNode(smelter1)->subgraph_id, groupedSgId);
+    EXPECT_EQ(graph->getNode(smelter2)->subgraph_id, groupedSgId);
+    EXPECT_EQ(editor.getSelectedSubgraphIds(), std::vector<uint64_t>{groupedSgId});
+    EXPECT_NEAR(graph->getPort(pressOut)->rate, basePressRate, 1e-6);
+
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    // 3. M (toggleMuteSelectedNodes) on mixed RealNode (Miner) + SubgraphCard (Iron Ingot) selection
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SelectNode(IdUtils::toNodeId(minerId), /*append=*/false);
+    ed::SelectNode(IdUtils::toSubgraphNodeId(groupedSgId), /*append=*/true);
+    ed::SetCurrentEditor(nullptr);
+    const size_t undoBeforeMute = getEditorUndoStackSize(editor);
+    editor.toggleMuteSelectedNodes();
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeMute + 1);
+    EXPECT_TRUE(graph->getNode(minerId)->muted);
+    EXPECT_TRUE(graph->getSubgraph(groupedSgId)->muted);
+    EXPECT_TRUE(graph->isNodeEffectivelyMuted(smelter1));
+    EXPECT_FALSE(graph->getNode(smelter1)->muted); // Inner node's own muted flag preserved!
+    EXPECT_NEAR(graph->getNode(minerId)->machine_count, 0.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(smelter1)->machine_count, 0.0, 1e-6);
+    EXPECT_NEAR(graph->getPort(s1Out)->rate, 0.0, 1e-6);
+
+    // Press M again -> unmutes both in 1 command and restores solved flow
+    editor.toggleMuteSelectedNodes();
+    EXPECT_FALSE(graph->getNode(minerId)->muted);
+    EXPECT_FALSE(graph->getSubgraph(groupedSgId)->muted);
+    EXPECT_GT(graph->getPort(s1Out)->rate, 1.0);
+    EXPECT_NEAR(graph->getPort(pressOut)->rate, basePressRate, 1e-6);
+
+    // 4. Move to Subgraph & Move to Parent (with cycle prevention)
+    EXPECT_FALSE(editor.moveItemsToSubgraph(groupedSgId, {}, {groupedSgId})); // Self-parent rejected
+    EXPECT_TRUE(editor.moveItemsToSubgraph(emptySgId, {pressId}, {}));
+    EXPECT_EQ(graph->getNode(pressId)->subgraph_id, emptySgId);
+    EXPECT_TRUE(graph->connectionExists(s1Out, pressIn)); // Wires preserved!
+    EXPECT_TRUE(editor.moveItemsToSubgraph(kRootSubgraphId, {pressId}, {}));
+    EXPECT_EQ(graph->getNode(pressId)->subgraph_id, kRootSubgraphId);
+
+    // 5. Delete bundled VisualLink (Miner -> Smelter 1 & 2) + its crossing waypoint via Delete key
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+    const SubgraphCanvasView& rootView = editor.getCachedCanvasView();
+    const VisualLinkView* bundledVl = nullptr;
+    for (const VisualLinkView& vl : rootView.visual_links) {
+        if (vl.is_bundled()) {
+            bundledVl = &vl;
+            break;
+        }
+    }
+    ASSERT_NE(bundledVl, nullptr);
+    ASSERT_EQ(bundledVl->connection_ids.size(), 2u);
+    const CrossingWaypointKey bundledKey = bundledVl->key;
+    graph->setCrossingWaypoints(bundledKey, CrossingWaypointData{{Vec2{160.0f, 150.0f}}, 0u});
+    renderEditorFrame(editor);
+
+    // Focus the canvas window once so keyboard Delete is routed to the editor
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+    io.AddMousePosEvent(12.0f, 12.0f);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, true);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, false);
+    renderEditorFrame(editor);
+
+    const ed::LinkId bundledEdLink = IdUtils::toVisualLinkId(
+        const_cast<SubgraphHandleTable&>(editor.getSubgraphHandleTable()).internVisualLink(bundledKey));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::ClearSelection();
+    ed::SelectLink(bundledEdLink, /*append=*/false);
+    ed::SetCurrentEditor(nullptr);
+
+    const size_t undoBeforeDelLink = getEditorUndoStackSize(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, false);
+    renderEditorFrame(editor);
+
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeDelLink + 1);
+    EXPECT_FALSE(graph->connectionExists(minerOut, s1In));
+    EXPECT_FALSE(graph->connectionExists(minerOut, s2In));
+    EXPECT_EQ(graph->getCrossingWaypoints(bundledKey), nullptr);
+
+    // Undo restores both parallel wires AND crossing waypoint!
+    editor.undo();
+    EXPECT_TRUE(graph->connectionExists(minerOut, s1In));
+    EXPECT_TRUE(graph->connectionExists(minerOut, s2In));
+    ASSERT_NE(graph->getCrossingWaypoints(bundledKey), nullptr);
+
+    // 6. Step inside Iron Ingot and Delete a Boundary Portal Card -> disconnects its wires & clears portal position
+    ASSERT_TRUE(editor.setActiveSubgraphId(groupedSgId));
+    ASSERT_TRUE(graph->setSubgraphPortalPosition(groupedSgId, minerOut, Vec2{-200.0f, 100.0f}));
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SelectNode(IdUtils::toPortalNodeId(minerOut), /*append=*/false);
+    ed::SetCurrentEditor(nullptr);
+    const size_t undoBeforeDelPortal = getEditorUndoStackSize(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, false);
+    renderEditorFrame(editor);
+
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeDelPortal + 1);
+    EXPECT_FALSE(graph->connectionExists(minerOut, s1In));
+    EXPECT_FALSE(graph->connectionExists(minerOut, s2In));
+    EXPECT_FALSE(graph->getSubgraph(groupedSgId)->portal_positions.contains(minerOut));
+
+    editor.undo();
+    EXPECT_TRUE(graph->connectionExists(minerOut, s1In));
+    EXPECT_TRUE(graph->connectionExists(minerOut, s2In));
+    EXPECT_TRUE(graph->getSubgraph(groupedSgId)->portal_positions.contains(minerOut));
+
+    // 7. Return to Root: Delete Subgraph Card deletes entire subtree & wires (S11), undo restores all!
+    ASSERT_TRUE(editor.setActiveSubgraphId(kRootSubgraphId));
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SelectNode(IdUtils::toSubgraphNodeId(groupedSgId), /*append=*/false);
+    ed::SetCurrentEditor(nullptr);
+    const size_t undoBeforeDelSg = getEditorUndoStackSize(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Delete, false);
+    renderEditorFrame(editor);
+
+    EXPECT_EQ(getEditorUndoStackSize(editor), undoBeforeDelSg + 1);
+    EXPECT_EQ(graph->getSubgraph(groupedSgId), nullptr);
+    EXPECT_EQ(graph->getNode(smelter1), nullptr);
+    EXPECT_EQ(graph->getNode(smelter2), nullptr);
+
+    editor.undo();
+    ASSERT_NE(graph->getSubgraph(groupedSgId), nullptr);
+    ASSERT_NE(graph->getNode(smelter1), nullptr);
+    ASSERT_NE(graph->getNode(smelter2), nullptr);
+    EXPECT_TRUE(graph->connectionExists(minerOut, s1In));
+    EXPECT_TRUE(graph->connectionExists(s1Out, pressIn));
+
+    // 8. Ctrl+Shift+G (ungroupSelectedSubgraphs) on muted subgraph bakes mute onto direct children & selects them
+    executeEditorCommand(editor, std::make_unique<ToggleSubgraphMutedCommand>(groupedSgId, false, true));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SelectNode(IdUtils::toSubgraphNodeId(groupedSgId), /*append=*/false);
+    ed::SetCurrentEditor(nullptr);
+    ASSERT_TRUE(editor.ungroupSelectedSubgraphs());
+    EXPECT_EQ(graph->getSubgraph(groupedSgId), nullptr);
+    EXPECT_EQ(graph->getNode(smelter1)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(graph->getNode(smelter2)->subgraph_id, kRootSubgraphId);
+    EXPECT_TRUE(graph->getNode(smelter1)->muted);
+    EXPECT_TRUE(graph->getNode(smelter2)->muted);
+    EXPECT_EQ(editor.getSelectedNodeIds().size(), 2u);
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphWiring_ProxyPinCardBodyPortalAndPortChooser) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_wiring_test", "name": "Subgraph Wiring Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" },
+        { "id": "press",   "name": "Press" }
+      ],
+      "recipes": [
+        { "id": "mine_ore",   "name": "Mine Ore",   "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt",      "name": "Smelt",      "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] },
+        { "id": "make_plate", "name": "Make Plate", "time": 1.0, "machines": ["press"],
+          "in": [["ingot", 10.0]], "out": [["plate", 5.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    FactoryNodeEditor editor(pkg, dirA / "sg_wiring.fpp", "SubgraphWiringTest");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t minerId = graph->addNode("Miner", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(minerId, Vec2{40.0f, 120.0f}));
+
+    // Subgraph 1: Single Smelter (1:1 auto-connect via proxy pin)
+    const uint64_t sgSingle = graph->addSubgraph("Single Smelt", kRootSubgraphId, Vec2{320.0f, 80.0f});
+    const uint64_t sSingle = graph->addNode("Single Smelter", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(sSingle, Vec2{220.0f, 100.0f}));
+    ASSERT_TRUE(graph->setNodeSubgraph(sSingle, sgSingle));
+
+    // Subgraph 2: Two Smelters (1:N -> Card-Body Drop opens Port Chooser!)
+    const uint64_t sgMulti = graph->addSubgraph("Dual Smelt", kRootSubgraphId, Vec2{320.0f, 260.0f});
+    const uint64_t sMultiA = graph->addNode("Smelter A", "smelt");
+    const uint64_t sMultiB = graph->addNode("Smelter B", "smelt");
+    ASSERT_TRUE(graph->setNodePosition(sMultiA, Vec2{200.0f, 80.0f}));
+    ASSERT_TRUE(graph->setNodePosition(sMultiB, Vec2{200.0f, 220.0f}));
+    ASSERT_TRUE(graph->setNodeSubgraph(sMultiA, sgMulti));
+    ASSERT_TRUE(graph->setNodeSubgraph(sMultiB, sgMulti));
+    // Hide unwired pins on sgMulti to prove Card-Body Drop reaches hidden inner ports!
+    ASSERT_TRUE(graph->setSubgraphHideUnwiredPins(sgMulti, true));
+
+    const uint64_t minerOut = graph->getNode(minerId)->output_ports[0];
+    const uint64_t sSingleIn = graph->getNode(sSingle)->input_ports[0];
+    const uint64_t sSingleOut = graph->getNode(sSingle)->output_ports[0];
+    const uint64_t sMultiAIn = graph->getNode(sMultiA)->input_ports[0];
+    const uint64_t sMultiBIn = graph->getNode(sMultiB)->input_ports[0];
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    auto getPinScreenCenter = [&](ed::PinId pid) -> ImVec2 {
+        auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor.getContext());
+        ed::Detail::Pin* pin = detail ? detail->FindPin(pid) : nullptr;
+        if (!pin) return ImVec2(0.0f, 0.0f);
+        ed::SetCurrentEditor(editor.getContext());
+        const ImVec2 sc = ed::CanvasToScreen(pin->m_Bounds.GetCenter());
+        ed::SetCurrentEditor(nullptr);
+        return sc;
+    };
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+
+    auto dragMouse = [&](const ImVec2& from, const ImVec2& to) {
+        // Advance time past ImGui's double-click window so consecutive drags from the same pin aren't treated as double-click
+        io.DeltaTime = 0.5f;
+        renderEditorFrame(editor);
+        io.DeltaTime = 1.0f / 60.0f;
+
+        io.AddMousePosEvent(from.x, from.y);
+        renderEditorFrame(editor);
+        io.AddMouseButtonEvent(0, true);
+        renderEditorFrame(editor);
+        io.AddMousePosEvent(to.x, to.y);
+        renderEditorFrame(editor);
+        renderEditorFrame(editor);
+        renderEditorFrame(editor);
+        io.AddMouseButtonEvent(0, false);
+        renderEditorFrame(editor);
+        renderEditorFrame(editor);
+        renderEditorFrame(editor);
+    };
+
+    // 1. RealPin -> ProxyPin (1 match -> auto-connects immediately!)
+    const uint64_t singleOreProxyId =
+        const_cast<SubgraphHandleTable&>(editor.getSubgraphHandleTable()).internProxyPin(
+            ProxyPinHandleKey{sgSingle, /*is_output=*/false, "ore"});
+    const ImVec2 minerPinScreen = getPinScreenCenter(IdUtils::toPinId(minerOut));
+    const ImVec2 singleProxyScreen = getPinScreenCenter(IdUtils::toProxyPinId(singleOreProxyId));
+
+    dragMouse(minerPinScreen, singleProxyScreen);
+
+    EXPECT_TRUE(graph->connectionExists(minerOut, sSingleIn));
+    EXPECT_FALSE(editor.isSubgraphPortChooserOpen());
+
+    // 2. RealPin -> Subgraph Card Body (hidden unwired pins, 2 matches -> opens Port Chooser!)
+    const Subgraph* multiSgPtr = graph->getSubgraph(sgMulti);
+    ASSERT_NE(multiSgPtr, nullptr);
+    ed::SetCurrentEditor(editor.getContext());
+    const ImVec2 multiBodyScreen = ed::CanvasToScreen(ImVec2(
+        multiSgPtr->position.x + multiSgPtr->size.x * 0.5f,
+        multiSgPtr->position.y + multiSgPtr->size.y * 0.5f));
+    ed::SetCurrentEditor(nullptr);
+
+    dragMouse(minerPinScreen, multiBodyScreen);
+
+    EXPECT_TRUE(editor.isSubgraphPortChooserOpen());
+
+    // Press Enter in Port Chooser -> connects first unwired inner port (Smelter A)
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderEditorFrame(editor);
+
+    EXPECT_FALSE(editor.isSubgraphPortChooserOpen());
+    EXPECT_TRUE(graph->connectionExists(minerOut, sMultiAIn));
+    EXPECT_FALSE(graph->connectionExists(minerOut, sMultiBIn));
+
+    // 3. ProxyPin -> Empty Canvas with Shift+Drag (1 match -> creates ResourceSink in Root & connects!)
+    const uint64_t singleIngotProxyId =
+        const_cast<SubgraphHandleTable&>(editor.getSubgraphHandleTable()).internProxyPin(
+            ProxyPinHandleKey{sgSingle, /*is_output=*/true, "ingot"});
+    const ImVec2 singleOutProxyScreen = getPinScreenCenter(IdUtils::toProxyPinId(singleIngotProxyId));
+    ed::SetCurrentEditor(editor.getContext());
+    const ImVec2 emptyDropScreen = ed::CanvasToScreen(ImVec2(680.0f, 100.0f));
+    ed::SetCurrentEditor(nullptr);
+
+    const size_t nodesBeforeShiftDrag = graph->getNodes().size();
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    dragMouse(singleOutProxyScreen, emptyDropScreen);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    renderEditorFrame(editor);
+
+    EXPECT_EQ(graph->getNodes().size(), nodesBeforeShiftDrag + 1u);
+    bool foundConnectedExport = false;
+    for (const Node& n : graph->getNodes()) {
+        if (n.kind == NodeKind::ResourceSink && n.subgraph_id == kRootSubgraphId &&
+            !n.input_ports.empty() && graph->connectionExists(sSingleOut, n.input_ports[0])) {
+            foundConnectedExport = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(foundConnectedExport);
+    // ProxyPin Shift+Drag also opens the newly created terminal's rate popover (§5.2); dismiss with Esc
+    EXPECT_NE(findOpenPopupWindow(), nullptr);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    renderEditorFrame(editor);
+
+    // 4. Inside sgMulti: drag from incoming Boundary Portal Pin (Miner) to Smelter B input pin -> connects unambiguously!
+    ASSERT_TRUE(editor.setActiveSubgraphId(sgMulti));
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(-120.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    const ImVec2 portalPinScreen = getPinScreenCenter(IdUtils::toPortalPinId(minerOut));
+    const ImVec2 smelterBInScreen = getPinScreenCenter(IdUtils::toPinId(sMultiBIn));
+
+    dragMouse(portalPinScreen, smelterBInScreen);
+
+    EXPECT_TRUE(graph->connectionExists(minerOut, sMultiBIn));
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphPopovers_ProxyPinOneToOneOneToManyAndBundledLinkContextMenu) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_popovers_test", "name": "Subgraph Popovers Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt",    "name": "Smelt",    "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    FactoryNodeEditor editor(pkg, dirA / "sg_popovers.fpp", "SubgraphPopoversTest");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t minerId = graph->addNode("Miner", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(minerId, Vec2{40.0f, 120.0f}));
+
+    const uint64_t sgOne = graph->addSubgraph("One", kRootSubgraphId, Vec2{320.0f, 60.0f});
+    const uint64_t s1 = graph->addNode("Smelter 1", "smelt");
+    ASSERT_TRUE(graph->setNodeSubgraph(s1, sgOne));
+
+    const uint64_t sgTwo = graph->addSubgraph("Two", kRootSubgraphId, Vec2{320.0f, 240.0f});
+    const uint64_t s2a = graph->addNode("Smelter 2A", "smelt");
+    const uint64_t s2b = graph->addNode("Smelter 2B", "smelt");
+    ASSERT_TRUE(graph->setNodeSubgraph(s2a, sgTwo));
+    ASSERT_TRUE(graph->setNodeSubgraph(s2b, sgTwo));
+
+    const uint64_t minerOut = graph->getNode(minerId)->output_ports[0];
+    const uint64_t s1Out = graph->getNode(s1)->output_ports[0];
+    const uint64_t s2aIn = graph->getNode(s2a)->input_ports[0];
+    const uint64_t s2bIn = graph->getNode(s2b)->input_ports[0];
+    ASSERT_NE(graph->addConnection(minerOut, s2aIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(graph->addConnection(minerOut, s2bIn), static_cast<uint64_t>(-1));
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    auto getPinScreenCenter = [&](ed::PinId pid) -> ImVec2 {
+        auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor.getContext());
+        ed::Detail::Pin* pin = detail ? detail->FindPin(pid) : nullptr;
+        if (!pin) return ImVec2(0.0f, 0.0f);
+        ed::SetCurrentEditor(editor.getContext());
+        const ImVec2 sc = ed::CanvasToScreen(pin->m_Bounds.GetCenter());
+        ed::SetCurrentEditor(nullptr);
+        return sc;
+    };
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+    // Focus editor window first
+    io.AddMousePosEvent(12.0f, 12.0f);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, true);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(0, false);
+    renderEditorFrame(editor);
+
+    // 1. Right-clicking 1:1 Proxy Pin on sgOne (output ingot) opens standard "Pin Context Menu" targeting s1Out!
+    const uint64_t oneOutProxyId =
+        const_cast<SubgraphHandleTable&>(editor.getSubgraphHandleTable()).internProxyPin(
+            ProxyPinHandleKey{sgOne, /*is_output=*/true, "ingot"});
+    const ImVec2 oneOutScreen = getPinScreenCenter(IdUtils::toProxyPinId(oneOutProxyId));
+
+    io.AddMousePosEvent(oneOutScreen.x, oneOutScreen.y);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(1, true);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(1, false);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    ASSERT_NE(findOpenPopupWindow(), nullptr);
+    // Render one frame so SetKeyboardFocusHere() activates the MathInput before typing
+    renderEditorFrame(editor);
+    io.AddInputCharactersUTF8("25");
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    renderEditorFrame(editor);
+
+    EXPECT_NEAR(graph->getPort(s1Out)->user_constraint, 25.0, 1e-6);
+
+    // 2. Right-clicking 1:N Proxy Pin on sgTwo (input ore, 2 underlying ports) opens "##ProxyPinPopover"
+    const uint64_t twoInProxyId =
+        const_cast<SubgraphHandleTable&>(editor.getSubgraphHandleTable()).internProxyPin(
+            ProxyPinHandleKey{sgTwo, /*is_output=*/false, "ore"});
+    const ImVec2 twoInScreen = getPinScreenCenter(IdUtils::toProxyPinId(twoInProxyId));
+
+    io.AddMousePosEvent(twoInScreen.x, twoInScreen.y);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(1, true);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(1, false);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    EXPECT_TRUE(editor.isProxyPinPopoverOpen());
+    ASSERT_NE(findOpenPopupWindow(), nullptr);
+
+    // Close 1:N popup cleanly with Escape
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    renderEditorFrame(editor);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    renderEditorFrame(editor);
+    EXPECT_FALSE(editor.isProxyPinPopoverOpen());
+
+    // 3. Right-click bundled VisualLink (Miner -> Smelter 2A & 2B) -> Link Context Menu shows per-wire Disconnect!
+    const SubgraphCanvasView& view = editor.getCachedCanvasView();
+    const VisualLinkView* bundled = nullptr;
+    for (const VisualLinkView& vl : view.visual_links) {
+        if (vl.is_bundled()) {
+            bundled = &vl;
+            break;
+        }
+    }
+    ASSERT_NE(bundled, nullptr);
+    ASSERT_EQ(bundled->connection_ids.size(), 2u);
+    const uint64_t firstConnId = bundled->connection_ids[0];
+    const ImVec2 minerOutScreen = getPinScreenCenter(IdUtils::toPinId(minerOut));
+    const ImVec2 linkMidScreen((minerOutScreen.x + twoInScreen.x) * 0.5f,
+                               (minerOutScreen.y + twoInScreen.y) * 0.5f);
+
+    io.AddMousePosEvent(linkMidScreen.x, linkMidScreen.y);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(1, true);
+    renderEditorFrame(editor);
+    io.AddMouseButtonEvent(1, false);
+    renderEditorFrame(editor);
+    renderEditorFrame(editor);
+
+    ImGuiWindow* linkMenu = findOpenPopupWindow();
+    ASSERT_NE(linkMenu, nullptr);
+    const ImGuiID wireScope = ImHashData(&firstConnId, sizeof(int), linkMenu->ID);
+    ImGui::ActivateItemByID(ImHashStr("Disconnect", 0, wireScope));
+    renderEditorFrame(editor);
+
+    // Exactly 1 of the 2 parallel wires was disconnected; the other remains intact!
+    const size_t remainingWires =
+        (graph->connectionExists(minerOut, s2aIn) ? 1u : 0u) +
+        (graph->connectionExists(minerOut, s2bIn) ? 1u : 0u);
+    EXPECT_EQ(remainingWires, 1u);
+}
+
+
 
 
 

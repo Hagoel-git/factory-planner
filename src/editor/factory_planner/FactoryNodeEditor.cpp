@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <unordered_set>
 
@@ -21,6 +22,7 @@
 #include "common/CopyBuffer.h"
 #include "common/FilesystemUtils.h"
 #include "common/NumberFormat.h"
+#include "common/StringUtils.h"
 #include "core/graph/NodeLayout.h"
 #include "editor/Theme.h"
 #include "editor/widgets/VectorIcons.h"
@@ -731,6 +733,16 @@ bool FactoryNodeEditor::setActiveSubgraphId(uint64_t subgraphId) {
     m_dragInitialPortalSavedPositions.clear();
     m_dragInitialPortalEffectivePositions.clear();
     m_nodeDragTrackingActive = false;
+    m_openPinContextMenuDeferred = false;
+    m_openMachineConstraintPopover = false;
+    m_portChooser.shouldOpen = false;
+    m_portChooser.open = false;
+    m_openProxyPinPopoverDeferred = false;
+    m_proxyPinPopoverOpen = false;
+    m_proxyPinMathSessions.clear();
+    m_proxyPinEditBuffers.clear();
+    m_contextPinProxyOrigin.reset();
+    m_recipePickerProxyContext.reset();
 
     if (m_context) {
         ed::EditorContext* prevCtx = ed::GetCurrentEditor();
@@ -881,6 +893,10 @@ std::optional<Rect> FactoryNodeEditor::resolveVisualEndpointPinEdge(
 
 void FactoryNodeEditor::syncSelectionCache() {
     if (!m_context) return;
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    if (prevCtx != m_context) {
+        ed::SetCurrentEditor(m_context);
+    }
     std::vector<uint64_t> nextNodes;
     std::vector<uint64_t> nextSubgraphs;
     std::vector<uint64_t> nextPortals;
@@ -949,6 +965,9 @@ void FactoryNodeEditor::syncSelectionCache() {
         }
         sortDedup(nextLinks);
         sortDedup(nextVisualLinks);
+    }
+    if (prevCtx != m_context) {
+        ed::SetCurrentEditor(prevCtx);
     }
 
     if (nextNodes != m_selectedNodeIds ||
@@ -2095,44 +2114,232 @@ void FactoryNodeEditor::selectAll() {
 void FactoryNodeEditor::toggleMuteSelectedNodes() {
     if (!m_context || !m_graph) return;
     commitPendingEdits();
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
     ed::SetCurrentEditor(m_context);
     std::vector<ed::NodeId> selectedNodes;
     selectedNodes.resize(static_cast<size_t>(std::max(0, ed::GetSelectedObjectCount())));
     int nodeCount = ed::GetSelectedNodes(selectedNodes.data(), static_cast<int>(selectedNodes.size()));
     selectedNodes.resize(static_cast<size_t>(std::max(0, nodeCount)));
-    ed::SetCurrentEditor(nullptr);
+    ed::SetCurrentEditor(prevCtx);
     if (selectedNodes.empty()) return;
 
-    std::vector<uint64_t> validIds;
-    validIds.reserve(selectedNodes.size());
+    std::vector<uint64_t> validNodeIds;
+    std::vector<uint64_t> validSubgraphIds;
+    validNodeIds.reserve(selectedNodes.size());
     bool anyUnmuted = false;
     for (ed::NodeId nid : selectedNodes) {
-        if (IdUtils::classifyNodeId(nid) != IdUtils::NodeIdKind::RealNode) continue;
-        const uint64_t id = IdUtils::fromNodeId(nid);
-        if (const Node* n = m_graph->getNode(id)) {
-            validIds.push_back(id);
-            if (!n->muted) {
-                anyUnmuted = true;
+        const auto kind = IdUtils::classifyNodeId(nid);
+        if (kind == IdUtils::NodeIdKind::RealNode) {
+            const uint64_t id = IdUtils::fromNodeId(nid);
+            if (const Node* n = m_graph->getNode(id)) {
+                validNodeIds.push_back(id);
+                if (!n->muted) {
+                    anyUnmuted = true;
+                }
+            }
+        } else if (kind == IdUtils::NodeIdKind::SubgraphCard) {
+            const uint64_t sgId = IdUtils::fromSubgraphNodeId(nid);
+            if (const Subgraph* sg = m_graph->getSubgraph(sgId)) {
+                validSubgraphIds.push_back(sgId);
+                if (!sg->muted) {
+                    anyUnmuted = true;
+                }
             }
         }
     }
-    if (validIds.empty()) return;
+    if (validNodeIds.empty() && validSubgraphIds.empty()) return;
 
     const bool targetMuted = anyUnmuted;
-    if (validIds.size() == 1) {
-        if (const Node* n = m_graph->getNode(validIds[0]); n && n->muted != targetMuted) {
-            executeCommand(std::make_unique<ToggleNodeMutedCommand>(validIds[0], n->muted, targetMuted));
+    const size_t totalItems = validNodeIds.size() + validSubgraphIds.size();
+    if (totalItems == 1) {
+        if (validNodeIds.size() == 1) {
+            if (const Node* n = m_graph->getNode(validNodeIds[0]); n && n->muted != targetMuted) {
+                executeCommand(std::make_unique<ToggleNodeMutedCommand>(validNodeIds[0], n->muted, targetMuted));
+            }
+        } else {
+            if (const Subgraph* sg = m_graph->getSubgraph(validSubgraphIds[0]); sg && sg->muted != targetMuted) {
+                executeCommand(std::make_unique<ToggleSubgraphMutedCommand>(validSubgraphIds[0], sg->muted, targetMuted));
+            }
         }
         return;
     }
 
-    auto cmd = std::make_unique<CompositeCommand>(targetMuted ? "Mute Nodes" : "Unmute Nodes");
-    for (uint64_t id : validIds) {
+    auto cmd = std::make_unique<CompositeCommand>(
+        targetMuted ? "Mute Selection" : "Unmute Selection", CommandFlags{true, false});
+    for (uint64_t id : validNodeIds) {
         if (const Node* n = m_graph->getNode(id); n && n->muted != targetMuted) {
             cmd->addCommand(std::make_unique<ToggleNodeMutedCommand>(id, n->muted, targetMuted));
         }
     }
+    for (uint64_t sgId : validSubgraphIds) {
+        if (const Subgraph* sg = m_graph->getSubgraph(sgId); sg && sg->muted != targetMuted) {
+            cmd->addCommand(std::make_unique<ToggleSubgraphMutedCommand>(sgId, sg->muted, targetMuted));
+        }
+    }
+    if (!cmd->isEmpty()) {
+        executeCommand(std::move(cmd));
+    }
+}
+
+uint64_t FactoryNodeEditor::groupSelectedIntoSubgraph() {
+    if (!m_context || !m_graph) return kRootSubgraphId;
+    commitPendingEdits();
+    syncSelectionCache();
+
+    std::vector<uint64_t> nodesToGroup;
+    for (uint64_t nid : m_selectedNodeIds) {
+        if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
+            nodesToGroup.push_back(nid);
+        }
+    }
+    std::vector<uint64_t> subgraphsToGroup;
+    for (uint64_t sgId : m_selectedSubgraphIds) {
+        if (const Subgraph* sg = m_graph->getSubgraph(sgId); sg && sg->parent_id == m_activeSubgraphId) {
+            subgraphsToGroup.push_back(sgId);
+        }
+    }
+    if (nodesToGroup.empty() && subgraphsToGroup.empty()) {
+        return kRootSubgraphId;
+    }
+
+    auto cmd = std::make_unique<GroupSubgraphCommand>(
+        m_activeSubgraphId, std::move(nodesToGroup), std::move(subgraphsToGroup));
+    GroupSubgraphCommand* rawCmd = cmd.get();
     executeCommand(std::move(cmd));
+
+    const uint64_t createdSgId = rawCmd->getCreatedSubgraphId();
+    if (createdSgId != kRootSubgraphId) {
+        selectCanvasItems({}, {createdSgId}, /*append=*/false);
+    }
+    return createdSgId;
+}
+
+bool FactoryNodeEditor::ungroupSelectedSubgraphs() {
+    if (!m_context || !m_graph) return false;
+    commitPendingEdits();
+    syncSelectionCache();
+
+    std::vector<uint64_t> subgraphsToUngroup;
+    for (uint64_t sgId : m_selectedSubgraphIds) {
+        if (const Subgraph* sg = m_graph->getSubgraph(sgId); sg && sg->parent_id == m_activeSubgraphId) {
+            subgraphsToUngroup.push_back(sgId);
+        }
+    }
+    if (subgraphsToUngroup.empty()) {
+        return false;
+    }
+
+    std::vector<uint64_t> ungroupedNodes;
+    std::vector<uint64_t> ungroupedSubgraphs;
+
+    if (subgraphsToUngroup.size() == 1) {
+        auto cmd = std::make_unique<UngroupSubgraphCommand>(subgraphsToUngroup[0]);
+        UngroupSubgraphCommand* rawCmd = cmd.get();
+        executeCommand(std::move(cmd));
+        ungroupedNodes = rawCmd->getUngroupedNodeIds();
+        ungroupedSubgraphs = rawCmd->getUngroupedSubgraphIds();
+    } else {
+        auto composite = std::make_unique<CompositeCommand>(
+            "Ungroup " + std::to_string(subgraphsToUngroup.size()) + " Subgraphs",
+            CommandFlags{false, true});
+        std::vector<UngroupSubgraphCommand*> rawCmds;
+        rawCmds.reserve(subgraphsToUngroup.size());
+        for (uint64_t sgId : subgraphsToUngroup) {
+            auto subCmd = std::make_unique<UngroupSubgraphCommand>(sgId);
+            rawCmds.push_back(subCmd.get());
+            composite->addCommand(std::move(subCmd));
+        }
+        executeCommand(std::move(composite));
+        for (UngroupSubgraphCommand* rawCmd : rawCmds) {
+            const auto& ns = rawCmd->getUngroupedNodeIds();
+            const auto& sgs = rawCmd->getUngroupedSubgraphIds();
+            ungroupedNodes.insert(ungroupedNodes.end(), ns.begin(), ns.end());
+            ungroupedSubgraphs.insert(ungroupedSubgraphs.end(), sgs.begin(), sgs.end());
+        }
+    }
+
+    selectCanvasItems(ungroupedNodes, ungroupedSubgraphs, /*append=*/false);
+    return true;
+}
+
+uint64_t FactoryNodeEditor::createEmptySubgraphAt(const Vec2& canvasPos) {
+    if (!m_graph) return kRootSubgraphId;
+    commitPendingEdits();
+    const std::string name = proposeSubgraphName(*m_graph, m_activeSubgraphId, {}, {});
+    auto cmd = std::make_unique<CreateSubgraphCommand>(name, m_activeSubgraphId, canvasPos);
+    CreateSubgraphCommand* rawCmd = cmd.get();
+    executeCommand(std::move(cmd));
+    const uint64_t createdSgId = rawCmd->getCreatedSubgraphId();
+    if (createdSgId != kRootSubgraphId) {
+        selectCanvasItems({}, {createdSgId}, /*append=*/false);
+    }
+    return createdSgId;
+}
+
+uint64_t FactoryNodeEditor::createEmptySubgraphAtViewportCenter() {
+    Vec2 centerCanvas{0.0f, 0.0f};
+    if (m_context) {
+        ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+        ed::SetCurrentEditor(m_context);
+        const ImVec2 screenCenter(m_windowPos.x + m_windowSize.x * 0.5f,
+                                  m_windowPos.y + m_windowSize.y * 0.5f);
+        const ImVec2 c = ed::ScreenToCanvas(screenCenter);
+        if (std::isfinite(c.x) && std::isfinite(c.y)) {
+            centerCanvas = Vec2{c.x, c.y};
+        }
+        ed::SetCurrentEditor(prevCtx);
+    }
+    return createEmptySubgraphAt(centerCanvas);
+}
+
+bool FactoryNodeEditor::moveSelectionToSubgraph(uint64_t targetSubgraphId) {
+    if (!m_context || !m_graph) return false;
+    syncSelectionCache();
+    return moveItemsToSubgraph(targetSubgraphId, m_selectedNodeIds, m_selectedSubgraphIds);
+}
+
+bool FactoryNodeEditor::moveItemsToSubgraph(
+    uint64_t targetSubgraphId,
+    const std::vector<uint64_t>& nodeIds,
+    const std::vector<uint64_t>& subgraphIds) {
+    if (!m_graph) return false;
+    if (targetSubgraphId != kRootSubgraphId && m_graph->getSubgraph(targetSubgraphId) == nullptr) {
+        return false;
+    }
+    commitPendingEdits();
+
+    std::vector<uint64_t> validNodes;
+    for (uint64_t nid : nodeIds) {
+        if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id != targetSubgraphId) {
+            validNodes.push_back(nid);
+        }
+    }
+    std::vector<uint64_t> validSgs;
+    for (uint64_t sgId : subgraphIds) {
+        const Subgraph* sg = m_graph->getSubgraph(sgId);
+        if (!sg || sg->parent_id == targetSubgraphId) continue;
+        if (sgId == targetSubgraphId || m_graph->isSubgraphDescendantOf(targetSubgraphId, sgId)) {
+            continue; // Prevent hierarchy cycle
+        }
+        validSgs.push_back(sgId);
+    }
+    if (validNodes.empty() && validSgs.empty()) {
+        return false;
+    }
+
+    auto cmd = std::make_unique<SetSubgraphMembershipCommand>(
+        targetSubgraphId, std::move(validNodes), std::move(validSgs));
+    SetSubgraphMembershipCommand* rawCmd = cmd.get();
+    executeCommand(std::move(cmd));
+    if (rawCmd->didMoveAnything() && m_context) {
+        ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+        ed::SetCurrentEditor(m_context);
+        ed::ClearSelection();
+        syncSelectionCache();
+        ed::SetCurrentEditor(prevCtx);
+        return true;
+    }
+    return false;
 }
 
 void FactoryNodeEditor::openMachineConstraintPopover(uint64_t nodeId, const ImVec2& anchorScreenPos) {
@@ -2238,6 +2445,18 @@ void FactoryNodeEditor::createConnectedVirtualTerminal(uint64_t fromPortId, cons
 
     const bool srcIsInput = m_graph->isInputPort(fromPortId);
     const NodeKind kind = srcIsInput ? NodeKind::ResourceSource : NodeKind::ResourceSink;
+    createConnectedVirtualTerminalForPorts(kind, srcPort->resource_key, {fromPortId}, canvasPos,
+                                           /*openRatePopover=*/false);
+}
+
+void FactoryNodeEditor::createConnectedVirtualTerminalForPorts(
+    NodeKind kind,
+    const std::string& resourceKey,
+    const std::vector<uint64_t>& targetPortIds,
+    const Vec2& canvasPos,
+    bool openRatePopover) {
+    if (!m_graph || resourceKey.empty()) return;
+
     const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
     const float cardW = (density == NodeDensity::Minimal)
         ? NodeLayoutMetrics::kTerminalWidthCompact
@@ -2251,14 +2470,167 @@ void FactoryNodeEditor::createConnectedVirtualTerminal(uint64_t fromPortId, cons
         nodePos.x -= cardW;
     }
 
-    auto cmd = std::make_unique<AddVirtualNodeCommand>(kind, srcPort->resource_key, fromPortId, nodePos);
+    const uint64_t primaryPort = targetPortIds.empty() ? static_cast<uint64_t>(-1) : targetPortIds.front();
+    std::vector<uint64_t> extraPorts;
+    if (targetPortIds.size() > 1) {
+        extraPorts.assign(targetPortIds.begin() + 1, targetPortIds.end());
+    }
+
+    auto cmd = std::make_unique<AddVirtualNodeCommand>(
+        kind, resourceKey, primaryPort, nodePos, std::string{}, m_activeSubgraphId, std::move(extraPorts));
     AddVirtualNodeCommand* rawCmd = cmd.get();
     executeCommand(std::move(cmd));
 
     const uint64_t createdNodeId = rawCmd->getCreatedNodeId();
+    const uint64_t createdPortId = rawCmd->getCreatedPortId();
     if (createdNodeId != static_cast<uint64_t>(-1)) {
         selectNodes({createdNodeId}, /*append=*/false);
     }
+    if (openRatePopover && createdPortId != static_cast<uint64_t>(-1)) {
+        openPinConstraintPopover(createdPortId, ImGui::GetMousePos());
+    }
+}
+
+std::optional<uint64_t> FactoryNodeEditor::hitTestSubgraphCardAtCanvasPos(const ImVec2& canvasPos) const {
+    if (!m_graph) return std::nullopt;
+    ensureCanvasViewFresh();
+    const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
+    std::optional<uint64_t> hitId;
+    for (const SubgraphCardView& card : m_cachedCanvasView.subgraph_cards) {
+        const Subgraph* sg = m_graph->getSubgraph(card.subgraph_id);
+        if (!sg) continue;
+        const NodeLayout layout = computeSubgraphCardLayout(card, density);
+        const float minX = sg->position.x;
+        const float minY = sg->position.y;
+        const float maxX = minX + layout.size.x;
+        const float maxY = minY + layout.size.y;
+        if (canvasPos.x >= minX && canvasPos.x <= maxX &&
+            canvasPos.y >= minY && canvasPos.y <= maxY) {
+            hitId = sg->id;
+        }
+    }
+    return hitId;
+}
+
+bool FactoryNodeEditor::hitTestNonSubgraphCardAtCanvasPos(const ImVec2& canvasPos) const {
+    if (!m_graph) return false;
+    ensureCanvasViewFresh();
+    const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
+    for (uint64_t nid : m_cachedCanvasView.direct_node_ids) {
+        const Node* n = m_graph->getNode(nid);
+        if (!n) continue;
+        const ImVec2 sz = resolveNodeSizeForBounds(*n, *m_graph);
+        if (canvasPos.x >= n->position.x && canvasPos.x <= n->position.x + sz.x &&
+            canvasPos.y >= n->position.y && canvasPos.y <= n->position.y + sz.y) {
+            return true;
+        }
+    }
+    for (const BoundaryPortalView& portal : m_cachedCanvasView.portals) {
+        const NodeLayout layout = computePortalCardLayout(portal, density);
+        if (canvasPos.x >= portal.position.x && canvasPos.x <= portal.position.x + layout.size.x &&
+            canvasPos.y >= portal.position.y && canvasPos.y <= portal.position.y + layout.size.y) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::unique_ptr<Command> FactoryNodeEditor::buildDeleteVisualLinkCommand(
+    const CrossingWaypointKey& key,
+    const VisualLinkView& vl) const {
+    if (!m_graph) return nullptr;
+    const CrossingWaypointData* wpData = m_graph->getCrossingWaypoints(key);
+
+    std::vector<std::pair<uint64_t, uint64_t>> connsToRemove;
+    connsToRemove.reserve(vl.connection_ids.size());
+    for (uint64_t cid : vl.connection_ids) {
+        if (const Connection* c = m_graph->getConnection(cid)) {
+            connsToRemove.emplace_back(c->from_port, c->to_port);
+        }
+    }
+    if (connsToRemove.empty() && !wpData) {
+        return nullptr;
+    }
+    if (connsToRemove.size() == 1 && !wpData) {
+        return std::make_unique<RemoveConnectionCommand>(connsToRemove[0].first, connsToRemove[0].second);
+    }
+
+    const std::string desc = (connsToRemove.size() > 1)
+        ? ("Disconnect " + std::to_string(connsToRemove.size()) + " crossing wires")
+        : "Disconnect crossing wire";
+    auto cmd = std::make_unique<CompositeCommand>(desc, CommandFlags{true, false});
+    for (const auto& [fromP, toP] : connsToRemove) {
+        cmd->addCommand(std::make_unique<RemoveConnectionCommand>(fromP, toP));
+    }
+    if (wpData) {
+        cmd->addCommand(std::make_unique<SetCrossingWaypointsCommand>(key, *wpData, std::nullopt));
+    }
+    return cmd;
+}
+
+std::unique_ptr<Command> FactoryNodeEditor::buildDisconnectPortalCommand(uint64_t peerPortId) const {
+    if (!m_graph || m_activeSubgraphId == kRootSubgraphId) return nullptr;
+    ensureCanvasViewFresh();
+    const BoundaryPortalView* portal = findCachedPortalView(peerPortId);
+    if (!portal) return nullptr;
+
+    auto cmd = std::make_unique<CompositeCommand>(
+        "Disconnect Portal: " + portal->peer_label, CommandFlags{true, true});
+    for (uint64_t cid : portal->connection_ids) {
+        if (const Connection* c = m_graph->getConnection(cid)) {
+            cmd->addCommand(std::make_unique<RemoveConnectionCommand>(c->from_port, c->to_port));
+        }
+    }
+    if (const Subgraph* activeSg = m_graph->getSubgraph(m_activeSubgraphId)) {
+        auto posIt = activeSg->portal_positions.find(peerPortId);
+        if (posIt != activeSg->portal_positions.end()) {
+            cmd->addCommand(std::make_unique<MovePortalCommand>(
+                m_activeSubgraphId, peerPortId, posIt->second, std::optional<Vec2>(std::nullopt)));
+        }
+    }
+    for (const VisualLinkView& vl : m_cachedCanvasView.visual_links) {
+        const bool touchesPortal =
+            (vl.key.from.kind == VisualEndpointKind::BoundaryPortal && vl.key.from.id == peerPortId) ||
+            (vl.key.to.kind == VisualEndpointKind::BoundaryPortal && vl.key.to.id == peerPortId);
+        if (!touchesPortal) continue;
+        if (const CrossingWaypointData* wpData = m_graph->getCrossingWaypoints(vl.key)) {
+            cmd->addCommand(std::make_unique<SetCrossingWaypointsCommand>(vl.key, *wpData, std::nullopt));
+        }
+    }
+    if (cmd->isEmpty()) return nullptr;
+    return cmd;
+}
+
+void FactoryNodeEditor::openSubgraphPortChooser(const SubgraphPortChooserState& state) {
+    m_portChooser = state;
+    m_portChooser.shouldOpen = true;
+    m_portChooser.searchBuf[0] = '\0';
+    m_portChooser.highlightRow = 0;
+    m_portChooser.focusSearchNextFrame = true;
+}
+
+void FactoryNodeEditor::selectCanvasItems(
+    const std::vector<uint64_t>& nodeIds,
+    const std::vector<uint64_t>& subgraphIds,
+    bool append) {
+    if (!m_context || !m_graph) return;
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
+    if (!append) {
+        ed::ClearSelection();
+    }
+    for (uint64_t nid : nodeIds) {
+        if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
+            ed::SelectNode(IdUtils::toNodeId(nid), /*append=*/true);
+        }
+    }
+    for (uint64_t sgId : subgraphIds) {
+        if (const Subgraph* sg = m_graph->getSubgraph(sgId); sg && sg->parent_id == m_activeSubgraphId) {
+            ed::SelectNode(IdUtils::toSubgraphNodeId(sgId), /*append=*/true);
+        }
+    }
+    syncSelectionCache();
+    ed::SetCurrentEditor(prevCtx);
 }
 
 void FactoryNodeEditor::showFlow() {
@@ -2424,6 +2796,11 @@ void FactoryNodeEditor::focusNode(uint64_t nodeId, bool zoomToFit) {
     if (!m_context || !m_graph) return;
     const Node* node = m_graph->getNode(nodeId);
     if (!node) return;
+    if (node->subgraph_id != m_activeSubgraphId) {
+        setActiveSubgraphId(node->subgraph_id);
+        node = m_graph->getNode(nodeId);
+        if (!node) return;
+    }
 
     ed::EditorContext* prevCtx = ed::GetCurrentEditor();
     ed::SetCurrentEditor(m_context);
@@ -2964,14 +3341,17 @@ void FactoryNodeEditor::drawNodes() {
         }
     }
 
-    // Active wire creation drag pin via public imgui-node-editor API (ADD-6)
+    // Active wire creation drag pin via public imgui-node-editor API (ADD-6 + Subgraphs spec §5.1)
     const ed::PinId activeCreateEdPin = ed::GetActiveCreatePin();
+    IdUtils::PinIdKind dragPinKind = IdUtils::PinIdKind::Unknown;
     uint64_t dragPinId = static_cast<uint64_t>(-1);
     uint64_t dragNodeId = static_cast<uint64_t>(-1);
+    uint64_t dragSourceSubgraphId = kRootSubgraphId;
     bool dragIsInput = false;
     std::string dragResourceKey;
     if (activeCreateEdPin != ed::PinId::Invalid) {
-        switch (IdUtils::classifyPinId(activeCreateEdPin)) {
+        dragPinKind = IdUtils::classifyPinId(activeCreateEdPin);
+        switch (dragPinKind) {
             case IdUtils::PinIdKind::RealPin: {
                 const uint64_t rawPinId = IdUtils::fromPinId(activeCreateEdPin);
                 if (const Port* dp = m_graph->getPort(rawPinId)) {
@@ -2985,19 +3365,32 @@ void FactoryNodeEditor::drawNodes() {
             }
             case IdUtils::PinIdKind::ProxyPin: {
                 if (const ProxyPinHandleKey* pk = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(activeCreateEdPin))) {
+                    dragPinId = static_cast<uint64_t>(-2); // Sentinel active drag ID for evaluatePinDragHighlight
+                    dragSourceSubgraphId = pk->subgraph_id;
+                    dragIsInput = !pk->is_output;
+                    dragResourceKey = pk->resource_key;
                     visibleSubgraphIds.insert(pk->subgraph_id);
                 }
                 break;
             }
             case IdUtils::PinIdKind::PortalPin: {
-                visiblePortalIds.insert(IdUtils::fromPortalPinId(activeCreateEdPin));
+                const uint64_t peerPortId = IdUtils::fromPortalPinId(activeCreateEdPin);
+                visiblePortalIds.insert(peerPortId);
+                if (const Port* dp = m_graph->getPort(peerPortId)) {
+                    dragPinId = dp->id;
+                    dragNodeId = dp->node_id;
+                    // On this canvas, an incoming portal (peer is output) presents an output pin,
+                    // and an outgoing portal (peer is input) presents an input pin — matching isInputPort(dp->id)!
+                    dragIsInput = m_graph->isInputPort(dp->id);
+                    dragResourceKey = dp->resource_key;
+                }
                 break;
             }
             case IdUtils::PinIdKind::Unknown:
                 break;
         }
     }
-    const bool isDraggingWire = (dragPinId != static_cast<uint64_t>(-1));
+    const bool isDraggingWire = !dragResourceKey.empty();
 
     if (m_selectedPortId != static_cast<uint64_t>(-1)) {
         if (auto* port = m_graph->getPort(m_selectedPortId)) {
@@ -4144,15 +4537,29 @@ void FactoryNodeEditor::drawNodes() {
 
         const ImVec4 accentCol = theme::resolveSubgraphAccentColor(pal, sg->accent_color);
         const bool effectivelyMuted = card->is_effectively_muted || card->all_descendants_muted;
-        const float cardBaseAlpha = effectivelyMuted ? 0.55f : 1.0f;
+
+        // Extended ADD-6 compatible-pin & card-body dimming for Subgraph Cards (Subgraphs spec §5.1)
+        const bool isDragSourceCard = isDraggingWire &&
+            (dragPinKind == IdUtils::PinIdKind::ProxyPin) &&
+            (sg->id == dragSourceSubgraphId);
+        const bool cardCanAcceptBodyDrop = isDraggingWire && !isDragSourceCard &&
+            subgraphHasCompatibleInnerPort(*m_graph, sg->id, dragResourceKey,
+                                           /*wantInput=*/!dragIsInput, /*excludeNodeId=*/dragNodeId);
+        const bool cardIsCompatibleForDrag = !isDraggingWire || isDragSourceCard || cardCanAcceptBodyDrop;
+        const float cardDragAlpha = cardIsCompatibleForDrag ? 1.0f : 0.55f;
+        const float cardMuteAlpha = effectivelyMuted ? 0.55f : 1.0f;
+        const float cardBaseAlpha = cardMuteAlpha * cardDragAlpha;
 
         ImVec4 cardBg = pal.subgraphBg;
         if (effectivelyMuted) {
             cardBg.w *= 0.55f;
         }
+        cardBg.w *= cardDragAlpha;
 
         ImVec4 cardBorder = pal.subgraphBorder;
-        if (card->health == SubgraphHealth::Error) {
+        if (cardCanAcceptBodyDrop) {
+            cardBorder = pal.pinCompatGlow;
+        } else if (card->health == SubgraphHealth::Error) {
             cardBorder = pal.statusError;
         } else if (card->health == SubgraphHealth::Bottleneck) {
             cardBorder = pal.statusBottleneck;
@@ -4167,6 +4574,7 @@ void FactoryNodeEditor::drawNodes() {
                 pal.subgraphBorder.z * 0.45f + accentCol.z * 0.55f,
                 1.0f);
         }
+        cardBorder.w *= cardDragAlpha;
 
         const ImU32 cardFillOpaqueU32 = ImGui::ColorConvertFloat4ToU32(ImVec4(cardBg.x, cardBg.y, cardBg.z, 1.0f));
         const ed::NodeId edSgNodeId = IdUtils::toSubgraphNodeId(sg->id);
@@ -4231,7 +4639,20 @@ void FactoryNodeEditor::drawNodes() {
             if (!useSimplifiedCardLod && dl) {
                 const Resource* resPtr = gameDataRef.findResource(pin.resource_key);
                 const PinVisualState vis = resolveProxyPinVisualState(pin);
-                const float pinAlpha = cardBaseAlpha;
+                PinDragHighlight proxyDragHL = PinDragHighlight::Neutral;
+                if (isDraggingWire) {
+                    if (edPin == activeCreateEdPin) {
+                        proxyDragHL = PinDragHighlight::SourcePin;
+                    } else if (cardCanAcceptBodyDrop &&
+                               pin.resource_key == dragResourceKey &&
+                               (pin.is_output == dragIsInput)) {
+                        proxyDragHL = PinDragHighlight::Compatible;
+                    } else {
+                        proxyDragHL = PinDragHighlight::Incompatible;
+                    }
+                }
+                const float pinAlpha = cardMuteAlpha *
+                    (proxyDragHL == PinDragHighlight::Incompatible ? 0.25f : 1.0f);
 
                 ImVec4 socketCol = pal.pinWiredNeutral;
                 if (vis.accent != PinStatusAccent::None) {
@@ -4244,6 +4665,13 @@ void FactoryNodeEditor::drawNodes() {
                             socketCol = kindCol;
                         }
                     }
+                }
+
+                if (proxyDragHL == PinDragHighlight::Compatible) {
+                    dl->AddCircleFilled(socketPos, NodeLayoutMetrics::kPinSocketRadius + 2.5f,
+                                        toU32Alpha(pal.pinCompatGlow, 0.24f), 16);
+                    dl->AddCircle(socketPos, NodeLayoutMetrics::kPinSocketRadius + 3.5f,
+                                  toU32Alpha(pal.pinCompatGlow, 0.95f), 18, 2.0f);
                 }
 
                 // 1. Outer edge socket
@@ -4579,12 +5007,40 @@ void FactoryNodeEditor::drawNodes() {
         if (!portal) continue;
 
         const NodeLayout layout = computePortalCardLayout(*portal, density);
-        const float portalAlpha = (portal->peer_muted || portal->aggregate_state == WireState::INACTIVE)
+        const bool portalPinIsInput = !portal->is_incoming;
+        const ed::PinId edPortalPin = IdUtils::toPortalPinId(portal->peer_port_id);
+        PinDragHighlight portalDragHL = PinDragHighlight::Neutral;
+        if (isDraggingWire) {
+            if (edPortalPin == activeCreateEdPin) {
+                portalDragHL = PinDragHighlight::SourcePin;
+            } else if (portal->resource_key == dragResourceKey && portalPinIsInput != dragIsInput) {
+                bool validCompat = false;
+                if (dragPinKind == IdUtils::PinIdKind::RealPin || dragPinKind == IdUtils::PinIdKind::PortalPin) {
+                    const uint64_t fromP = dragIsInput ? portal->peer_port_id : dragPinId;
+                    const uint64_t toP = dragIsInput ? dragPinId : portal->peer_port_id;
+                    validCompat = m_graph->isValidConnection(fromP, toP);
+                } else if (dragPinKind == IdUtils::PinIdKind::ProxyPin) {
+                    validCompat = subgraphHasCompatibleInnerPort(
+                        *m_graph, dragSourceSubgraphId, dragResourceKey,
+                        /*wantInput=*/dragIsInput, /*excludeNodeId=*/portal->peer_node_id);
+                }
+                portalDragHL = validCompat ? PinDragHighlight::Compatible : PinDragHighlight::Incompatible;
+            } else {
+                portalDragHL = PinDragHighlight::Incompatible;
+            }
+        }
+        const float portalMuteAlpha = (portal->peer_muted || portal->aggregate_state == WireState::INACTIVE)
             ? 0.55f
             : 1.0f;
-        const ImVec4 accentCol = (portal->aggregate_state == WireState::INVALID)
-            ? pal.statusError
-            : (portal->is_incoming ? pal.portalIncomingAccent : pal.portalOutgoingAccent);
+        const float portalDragAlpha = (portalDragHL == PinDragHighlight::Incompatible) ? 0.55f : 1.0f;
+        const float portalAlpha = portalMuteAlpha * portalDragAlpha;
+        const float portalPinAlpha = portalMuteAlpha *
+            (portalDragHL == PinDragHighlight::Incompatible ? 0.25f : 1.0f);
+        const ImVec4 accentCol = (portalDragHL == PinDragHighlight::Compatible)
+            ? pal.pinCompatGlow
+            : ((portal->aggregate_state == WireState::INVALID)
+                   ? pal.statusError
+                   : (portal->is_incoming ? pal.portalIncomingAccent : pal.portalOutgoingAccent));
         ImVec4 cardBg = pal.portalBg;
         cardBg.w *= portalAlpha;
         const ImU32 cardFillOpaqueU32 = ImGui::ColorConvertFloat4ToU32(ImVec4(cardBg.x, cardBg.y, cardBg.z, 1.0f));
@@ -4625,12 +5081,10 @@ void FactoryNodeEditor::drawNodes() {
         }
 
         // Single Boundary Portal Pin (output right for incoming left portal; input left for outgoing right portal)
-        const bool portalPinIsInput = !portal->is_incoming;
         const Rect* pinRectPtr = portalPinIsInput
             ? (!layout.inputPinRects.empty() ? &layout.inputPinRects.front() : nullptr)
             : (!layout.outputPinRects.empty() ? &layout.outputPinRects.front() : nullptr);
         if (pinRectPtr) {
-            const ed::PinId edPortalPin = IdUtils::toPortalPinId(portal->peer_port_id);
             const PinRowGeometry g = computePinRowGeometry(
                 *pinRectPtr, portalPinIsInput, layout.size.x, /*showLabel=*/false, /*hasGlyphSpace=*/false);
             const ImVec2 socketPos(cardOrigin.x + g.socketCenter.x, cardOrigin.y + g.socketCenter.y);
@@ -4642,9 +5096,15 @@ void FactoryNodeEditor::drawNodes() {
             ed::PinPivotRect(socketPos, socketPos);
 
             if (dl) {
+                if (portalDragHL == PinDragHighlight::Compatible) {
+                    dl->AddCircleFilled(socketPos, NodeLayoutMetrics::kPinSocketRadius + 2.5f,
+                                        toU32Alpha(pal.pinCompatGlow, 0.24f), 16);
+                    dl->AddCircle(socketPos, NodeLayoutMetrics::kPinSocketRadius + 3.5f,
+                                  toU32Alpha(pal.pinCompatGlow, 0.95f), 18, 2.0f);
+                }
                 ui_icons::drawPinSocket(
                     dl, socketPos, NodeLayoutMetrics::kPinSocketRadius, PinSocketShape::FilledCircle,
-                    toU32Alpha(accentCol, portalAlpha), cardFillOpaqueU32, 1.6f);
+                    toU32Alpha(accentCol, portalPinAlpha), cardFillOpaqueU32, 1.6f);
 
                 const ImVec2 frameMin(cardOrigin.x + g.iconFrameRect.min.x, cardOrigin.y + g.iconFrameRect.min.y);
                 const ImVec2 frameMax(cardOrigin.x + g.iconFrameRect.max.x, cardOrigin.y + g.iconFrameRect.max.y);
@@ -4652,19 +5112,19 @@ void FactoryNodeEditor::drawNodes() {
                 const ImVec2 iconMax(cardOrigin.x + g.iconInnerRect.max.x, cardOrigin.y + g.iconInnerRect.max.y);
                 const ImVec4 frameBgCol = pal.isDark ? ImVec4(0.11f, 0.11f, 0.13f, 0.80f)
                                                      : ImVec4(0.95f, 0.96f, 0.98f, 0.90f);
-                dl->AddRectFilled(frameMin, frameMax, toU32Alpha(frameBgCol, portalAlpha), 2.5f);
+                dl->AddRectFilled(frameMin, frameMax, toU32Alpha(frameBgCol, portalPinAlpha), 2.5f);
                 if (const Resource* resPtr = gameDataRef.findResource(portal->resource_key)) {
                     const ImTextureID resTex = IconCache::instance().getResourceIcon(m_iconPackageId, *resPtr);
-                    const ImU32 imgTint = IM_COL32(255, 255, 255, static_cast<int>(std::round(portalAlpha * 255.0f)));
+                    const ImU32 imgTint = IM_COL32(255, 255, 255, static_cast<int>(std::round(portalPinAlpha * 255.0f)));
                     dl->AddImage(resTex, iconMin, iconMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), imgTint);
                 } else {
                     const ImVec2 qSz = calcTextSize(uiFont, kCanvasUiFontSize, "?");
                     dl->AddText(uiFont, kCanvasUiFontSize,
                                 ImVec2(iconMin.x + (iconMax.x - iconMin.x - qSz.x) * 0.5f,
                                        iconMin.y + (iconMax.y - iconMin.y - qSz.y) * 0.5f),
-                                toU32Alpha(pal.statusError, portalAlpha), "?");
+                                toU32Alpha(pal.statusError, portalPinAlpha), "?");
                 }
-                dl->AddRect(frameMin, frameMax, toU32Alpha(accentCol, 0.70f * portalAlpha), 2.5f, 0, 1.0f);
+                dl->AddRect(frameMin, frameMax, toU32Alpha(accentCol, 0.70f * portalPinAlpha), 2.5f, 0, 1.0f);
             }
 
             ed::EndPin();
@@ -5175,16 +5635,166 @@ void FactoryNodeEditor::handleUserInteractions() {
         drawList->AddRectFilled(rectMin, rectMax, color, size.y * 0.15f);
         ImGui::TextUnformatted(label);
     };
-    // --- Handle new links being created interactively ---
+    // --- Handle new links being created interactively (Subgraphs spec §5.2) ---
+    auto resolveRealOrPortalPort = [&](ed::PinId pid) -> std::optional<uint64_t> {
+        const auto kind = IdUtils::classifyPinId(pid);
+        if (kind == IdUtils::PinIdKind::RealPin) {
+            return IdUtils::fromPinId(pid);
+        }
+        if (kind == IdUtils::PinIdKind::PortalPin) {
+            return IdUtils::fromPortalPinId(pid);
+        }
+        return std::nullopt;
+    };
+
+    auto handleRealToSubgraphDrop = [&](uint64_t realPortId,
+                                        uint64_t targetSgId,
+                                        bool showCardBodyHint) {
+        const Port* realPort = m_graph->getPort(realPortId);
+        const Subgraph* targetSg = m_graph->getSubgraph(targetSgId);
+        if (!realPort || realPort->resource_key.empty() || !targetSg) {
+            ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+            return;
+        }
+        const bool realIsInput = m_graph->isInputPort(realPortId);
+        const bool wantInnerInput = !realIsInput;
+        const auto candidates = collectCompatibleInnerPorts(
+            *m_graph, targetSgId, realPort->resource_key, wantInnerInput, realPortId);
+        if (candidates.empty()) {
+            if (showCardBodyHint) {
+                showLabel("No compatible ports", ImColor(72, 28, 28, 210));
+            }
+            ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+            return;
+        }
+
+        if (candidates.size() == 1) {
+            const CompatibleInnerPort& match = candidates[0];
+            const uint64_t fromP = realIsInput ? match.port_id : realPortId;
+            const uint64_t toP = realIsInput ? realPortId : match.port_id;
+            const bool exists = m_graph->connectionExists(fromP, toP);
+            const ImColor color = exists ? ImColor(255, 128, 128) : ImColor(128, 255, 128);
+            if (ed::AcceptNewItem(color, 1.2f)) {
+                if (exists) {
+                    executeCommand(std::make_unique<RemoveConnectionCommand>(fromP, toP));
+                } else {
+                    executeCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
+                }
+            } else if (exists) {
+                showLabel("- Remove Link", ImColor(48, 32, 32, 200));
+            } else {
+                const std::string lbl = showCardBodyHint
+                    ? (std::string(wantInnerInput ? "+ Connect into " : "+ Connect from ") + targetSg->name)
+                    : ("+ Connect to " + match.node_name);
+                showLabel(lbl.c_str(), ImColor(32, 45, 32, 200));
+            }
+            return;
+        }
+
+        const std::string lbl = showCardBodyHint
+            ? (std::string(wantInnerInput ? "+ Connect into " : "+ Connect from ") + targetSg->name +
+               " (" + std::to_string(candidates.size()) + ")")
+            : ("+ Choose Port (" + std::to_string(candidates.size()) + ")...");
+        if (ed::AcceptNewItem(ImColor(128, 255, 128), 1.2f)) {
+            SubgraphPortChooserState st;
+            st.mode = PortChooserMode::SingleTarget;
+            st.anchorScreenPos = ImGui::GetMousePos();
+            st.targetSubgraphId = targetSgId;
+            st.resourceKey = realPort->resource_key;
+            st.wantInput = wantInnerInput;
+            st.fixedPortId = realPortId;
+            st.fixedIsInput = realIsInput;
+            openSubgraphPortChooser(st);
+        } else {
+            showLabel(lbl.c_str(), ImColor(32, 45, 32, 200));
+        }
+    };
+
+    auto handleSubgraphToSubgraphDrop = [&](uint64_t outSgId,
+                                            uint64_t inSgId,
+                                            const std::string& resourceKey,
+                                            bool showCardBodyHint,
+                                            const std::string& hoveredSgName) {
+        if (outSgId == inSgId || resourceKey.empty() ||
+            !m_graph->getSubgraph(outSgId) || !m_graph->getSubgraph(inSgId)) {
+            ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+            return;
+        }
+        const auto outCands = collectCompatibleInnerPorts(*m_graph, outSgId, resourceKey, /*wantInput=*/false);
+        const auto inCands = collectCompatibleInnerPorts(*m_graph, inSgId, resourceKey, /*wantInput=*/true);
+        if (outCands.empty() || inCands.empty()) {
+            if (showCardBodyHint) {
+                showLabel("No compatible ports", ImColor(72, 28, 28, 210));
+            }
+            ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+            return;
+        }
+        if (outCands.size() == 1 && inCands.size() == 1) {
+            const uint64_t fromP = outCands[0].port_id;
+            const uint64_t toP = inCands[0].port_id;
+            const bool exists = m_graph->connectionExists(fromP, toP);
+            const ImColor color = exists ? ImColor(255, 128, 128) : ImColor(128, 255, 128);
+            if (ed::AcceptNewItem(color, 1.2f)) {
+                if (exists) {
+                    executeCommand(std::make_unique<RemoveConnectionCommand>(fromP, toP));
+                } else {
+                    executeCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
+                }
+            } else if (exists) {
+                showLabel("- Remove Link", ImColor(48, 32, 32, 200));
+            } else {
+                const std::string lbl = showCardBodyHint
+                    ? ("+ Connect with " + hoveredSgName)
+                    : "+ Create Link";
+                showLabel(lbl.c_str(), ImColor(32, 45, 32, 200));
+            }
+            return;
+        }
+
+        const std::string lbl = showCardBodyHint
+            ? ("+ Connect with " + hoveredSgName + "...")
+            : "+ Choose Ports...";
+        if (ed::AcceptNewItem(ImColor(128, 255, 128), 1.2f)) {
+            SubgraphPortChooserState st;
+            st.anchorScreenPos = ImGui::GetMousePos();
+            st.resourceKey = resourceKey;
+            if (outCands.size() == 1) {
+                st.mode = PortChooserMode::SingleTarget;
+                st.fixedPortId = outCands[0].port_id;
+                st.fixedIsInput = false;
+                st.targetSubgraphId = inSgId;
+                st.wantInput = true;
+            } else if (inCands.size() == 1) {
+                st.mode = PortChooserMode::SingleTarget;
+                st.fixedPortId = inCands[0].port_id;
+                st.fixedIsInput = true;
+                st.targetSubgraphId = outSgId;
+                st.wantInput = false;
+            } else {
+                st.mode = PortChooserMode::DualSubgraph;
+                st.outSubgraphId = outSgId;
+                st.inSubgraphId = inSgId;
+                st.dualStep = 0;
+                st.targetSubgraphId = outSgId;
+                st.wantInput = false;
+            }
+            openSubgraphPortChooser(st);
+        } else {
+            showLabel(lbl.c_str(), ImColor(32, 45, 32, 200));
+        }
+    };
+
     if (ed::BeginCreate()) {
         ed::PinId start, end;
         if (ed::QueryNewLink(&start, &end)) {
-            if (IdUtils::classifyPinId(start) != IdUtils::PinIdKind::RealPin ||
-                IdUtils::classifyPinId(end) != IdUtils::PinIdKind::RealPin) {
-                ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
-            } else {
-                uint64_t startId = IdUtils::fromPinId(start);
-                uint64_t endId = IdUtils::fromPinId(end);
+            const auto startKind = IdUtils::classifyPinId(start);
+            const auto endKind = IdUtils::classifyPinId(end);
+            const auto startReal = resolveRealOrPortalPort(start);
+            const auto endReal = resolveRealOrPortalPort(end);
+
+            if (startReal.has_value() && endReal.has_value()) {
+                uint64_t startId = *startReal;
+                uint64_t endId = *endReal;
 
                 m_selectedPortId = startId;
 
@@ -5192,12 +5802,11 @@ void FactoryNodeEditor::handleUserInteractions() {
                     std::swap(startId, endId); // Ensure start is always output
                 }
 
-                // ask the graph if the connection is valid (it knows which is input/output)
                 if (!m_graph->isValidConnection(startId, endId)) {
-                    ed::RejectNewItem(ImColor(255, 128, 128), 1.0f); // Reject with red color
+                    ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
                 } else {
                     const bool connectionExists = m_graph->connectionExists(startId, endId);
-                    const ImColor color = connectionExists ? ImColor(255,128,128) : ImColor(128,255,128);
+                    const ImColor color = connectionExists ? ImColor(255, 128, 128) : ImColor(128, 255, 128);
 
                     if (ed::AcceptNewItem(color, 1.0f)) {
                         if (connectionExists) {
@@ -5207,81 +5816,266 @@ void FactoryNodeEditor::handleUserInteractions() {
                         }
                     } else {
                         if (connectionExists) {
-                            showLabel("- Remove Link", ImColor(32, 45, 32, 180)); // Show label for removing link
+                            showLabel("- Remove Link", ImColor(32, 45, 32, 180));
                         } else {
-                            showLabel("+ Create Link", ImColor(32, 45, 32, 180)); // Show label for creating link
+                            showLabel("+ Create Link", ImColor(32, 45, 32, 180));
                         }
                     }
                 }
+            } else if ((startReal.has_value() && endKind == IdUtils::PinIdKind::ProxyPin) ||
+                       (endReal.has_value() && startKind == IdUtils::PinIdKind::ProxyPin)) {
+                const uint64_t realPortId = startReal.has_value() ? *startReal : *endReal;
+                const ed::PinId proxyEdPin = startReal.has_value() ? end : start;
+                const ProxyPinHandleKey* pk = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(proxyEdPin));
+                const Port* rp = m_graph->getPort(realPortId);
+                if (!pk || !rp || rp->resource_key != pk->resource_key ||
+                    pk->is_output != m_graph->isInputPort(realPortId)) {
+                    ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+                } else {
+                    handleRealToSubgraphDrop(realPortId, pk->subgraph_id, /*showCardBodyHint=*/false);
+                }
+            } else if (startKind == IdUtils::PinIdKind::ProxyPin && endKind == IdUtils::PinIdKind::ProxyPin) {
+                const ProxyPinHandleKey* pkA = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(start));
+                const ProxyPinHandleKey* pkB = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(end));
+                if (!pkA || !pkB || pkA->subgraph_id == pkB->subgraph_id ||
+                    pkA->is_output == pkB->is_output || pkA->resource_key != pkB->resource_key) {
+                    ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+                } else {
+                    const uint64_t outSg = pkA->is_output ? pkA->subgraph_id : pkB->subgraph_id;
+                    const uint64_t inSg = pkA->is_output ? pkB->subgraph_id : pkA->subgraph_id;
+                    handleSubgraphToSubgraphDrop(outSg, inSg, pkA->resource_key, /*showCardBodyHint=*/false, "");
+                }
+            } else {
+                ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
             }
         }
         if (ed::QueryNewNode(&start)) {
-            if (IdUtils::classifyPinId(start) != IdUtils::PinIdKind::RealPin) {
-                ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
-            } else {
-                const uint64_t startPortId = IdUtils::fromPinId(start);
+            const ImVec2 dropScreen = ImGui::GetMousePos();
+            const ImVec2 dropCanvas = ed::ScreenToCanvas(dropScreen);
+            const std::optional<uint64_t> hitSgId = hitTestSubgraphCardAtCanvasPos(dropCanvas);
+            const auto startKind = IdUtils::classifyPinId(start);
+            const auto startReal = resolveRealOrPortalPort(start);
+
+            if (hitSgId.has_value()) {
+                // Card-body drop onto a visible Subgraph Card (Subgraphs spec §5.2, S5)
+                const Subgraph* hitSg = m_graph->getSubgraph(*hitSgId);
+                if (!hitSg) {
+                    ed::RejectNewItem();
+                } else if (startReal.has_value()) {
+                    handleRealToSubgraphDrop(*startReal, *hitSgId, /*showCardBodyHint=*/true);
+                } else if (startKind == IdUtils::PinIdKind::ProxyPin) {
+                    const ProxyPinHandleKey* pk = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(start));
+                    if (!pk || pk->subgraph_id == *hitSgId) {
+                        ed::RejectNewItem();
+                    } else {
+                        const uint64_t outSg = pk->is_output ? pk->subgraph_id : *hitSgId;
+                        const uint64_t inSg = pk->is_output ? *hitSgId : pk->subgraph_id;
+                        handleSubgraphToSubgraphDrop(outSg, inSg, pk->resource_key,
+                                                     /*showCardBodyHint=*/true, hitSg->name);
+                    }
+                } else {
+                    ed::RejectNewItem();
+                }
+            } else if (hitTestNonSubgraphCardAtCanvasPos(dropCanvas)) {
+                // Releasing wire over a regular node or portal body silently cancels (no Recipe Picker)
+                ed::RejectNewItem();
+            } else if (startReal.has_value()) {
+                const uint64_t startPortId = *startReal;
                 m_selectedPortId = startPortId;
+                m_recipePickerProxyContext.reset();
                 const Port* startPort = m_graph->getPort(startPortId);
                 const bool shiftTerminal = ImGui::GetIO().KeyShift && startPort && !startPort->resource_key.empty();
                 if (shiftTerminal) {
                     const bool srcIsInput = m_graph->isInputPort(startPortId);
                     const std::string resName = getResourceDisplayName(m_graph->getGameData(), startPort->resource_key);
-                    const std::string hint = std::string(srcIsInput ? "+ Create " : "+ Create ") +
-                                             resName + (srcIsInput ? " Import" : " Export");
+                    const std::string hint = "+ Create " + resName + (srcIsInput ? " Import" : " Export");
                     showLabel(hint.c_str(), srcIsInput ? ImColor(24, 58, 72, 210) : ImColor(26, 62, 36, 210));
                     if (ed::AcceptNewItem(srcIsInput ? ImColor(56, 189, 248) : ImColor(63, 185, 80), 1.2f)) {
-                        const ImVec2 dropCanvas = ed::ScreenToCanvas(ImGui::GetMousePos());
                         createConnectedVirtualTerminal(startPortId, Vec2{dropCanvas.x, dropCanvas.y});
                     }
                 } else {
-                    showLabel("Create Node", ImColor(32, 45, 32, 180)); // Show label for creating node
+                    showLabel("Create Node", ImColor(32, 45, 32, 180));
                     if (ed::AcceptNewItem(ImColor(255, 255, 255), 0.7f)) {
                         ed::Suspend();
                         m_recipePicker.contextDismissed = false;
                         ImGui::OpenPopup("Create new node");
-                        m_storedPopupPosition = ImGui::GetMousePos();
+                        m_storedPopupPosition = dropScreen;
                         ed::Resume();
                     }
                 }
+            } else if (startKind == IdUtils::PinIdKind::ProxyPin) {
+                const ProxyPinHandleKey* pk = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(start));
+                if (!pk || pk->resource_key.empty()) {
+                    ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+                } else {
+                    const bool proxyIsInput = !pk->is_output;
+                    const auto innerCands = collectCompatibleInnerPorts(
+                        *m_graph, pk->subgraph_id, pk->resource_key, /*wantInput=*/proxyIsInput);
+                    if (innerCands.empty()) {
+                        ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
+                    } else if (ImGui::GetIO().KeyShift) {
+                        const std::string resName = getResourceDisplayName(m_graph->getGameData(), pk->resource_key);
+                        const std::string hint = "+ Create " + resName + (proxyIsInput ? " Import" : " Export");
+                        showLabel(hint.c_str(), proxyIsInput ? ImColor(24, 58, 72, 210) : ImColor(26, 62, 36, 210));
+                        if (ed::AcceptNewItem(proxyIsInput ? ImColor(56, 189, 248) : ImColor(63, 185, 80), 1.2f)) {
+                            const NodeKind kind = proxyIsInput ? NodeKind::ResourceSource : NodeKind::ResourceSink;
+                            if (innerCands.size() == 1) {
+                                createConnectedVirtualTerminalForPorts(
+                                    kind, pk->resource_key, {innerCands[0].port_id},
+                                    Vec2{dropCanvas.x, dropCanvas.y}, /*openRatePopover=*/true);
+                            } else {
+                                SubgraphPortChooserState st;
+                                st.mode = PortChooserMode::CreateVirtualTerminal;
+                                st.anchorScreenPos = dropScreen;
+                                st.targetSubgraphId = pk->subgraph_id;
+                                st.resourceKey = pk->resource_key;
+                                st.wantInput = proxyIsInput;
+                                st.pendingNodeCanvasPos = Vec2{dropCanvas.x, dropCanvas.y};
+                                st.pendingTerminalKind = kind;
+                                openSubgraphPortChooser(st);
+                            }
+                        }
+                    } else {
+                        showLabel("Create Node", ImColor(32, 45, 32, 180));
+                        if (ed::AcceptNewItem(ImColor(255, 255, 255), 0.7f)) {
+                            ed::Suspend();
+                            m_selectedPortId = static_cast<uint64_t>(-1);
+                            m_recipePickerProxyContext = *pk;
+                            m_recipePicker.contextDismissed = false;
+                            ImGui::OpenPopup("Create new node");
+                            m_storedPopupPosition = dropScreen;
+                            ed::Resume();
+                        }
+                    }
+                }
+            } else {
+                ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
             }
         }
-
     }
     ed::EndCreate();
 
     if (ed::BeginDelete()) {
-        // Collect all deletions first
+        // Collect all deletions first across all 5 canvas item kinds (Subgraphs spec §5.5, §6.3, S11)
         std::vector<uint64_t> nodesToDelete;
-        std::vector<uint64_t> linksToDelete;
+        std::vector<uint64_t> subgraphsToDelete;
+        std::vector<uint64_t> portalsToDelete;
+        std::vector<uint64_t> realLinksToDelete;
+        std::vector<CrossingWaypointKey> visualLinksToDelete;
 
         ed::NodeId nodeId = 0;
         while (ed::QueryDeletedNode(&nodeId)) {
-            if (IdUtils::classifyNodeId(nodeId) == IdUtils::NodeIdKind::RealNode && ed::AcceptDeletedItem()) {
+            const auto kind = IdUtils::classifyNodeId(nodeId);
+            if (kind == IdUtils::NodeIdKind::RealNode && ed::AcceptDeletedItem()) {
                 nodesToDelete.push_back(IdUtils::fromNodeId(nodeId));
+            } else if (kind == IdUtils::NodeIdKind::SubgraphCard && ed::AcceptDeletedItem()) {
+                subgraphsToDelete.push_back(IdUtils::fromSubgraphNodeId(nodeId));
+            } else if (kind == IdUtils::NodeIdKind::BoundaryPortal && ed::AcceptDeletedItem()) {
+                portalsToDelete.push_back(IdUtils::fromPortalNodeId(nodeId));
             }
         }
 
         ed::LinkId linkId = 0;
         while (ed::QueryDeletedLink(&linkId)) {
-            if (IdUtils::classifyLinkId(linkId) == IdUtils::LinkIdKind::RealLink && ed::AcceptDeletedItem()) {
-                linksToDelete.push_back(IdUtils::fromLinkId(linkId));
+            const auto kind = IdUtils::classifyLinkId(linkId);
+            if (kind == IdUtils::LinkIdKind::RealLink && ed::AcceptDeletedItem()) {
+                realLinksToDelete.push_back(IdUtils::fromLinkId(linkId));
+            } else if (kind == IdUtils::LinkIdKind::VisualLink && ed::AcceptDeletedItem()) {
+                if (const CrossingWaypointKey* key = m_subgraphHandles.findVisualLink(IdUtils::fromVisualLinkId(linkId))) {
+                    visualLinksToDelete.push_back(*key);
+                }
             }
         }
 
-        if (!linksToDelete.empty() || !nodesToDelete.empty()) {
-            auto cmd = std::make_unique<CompositeCommand>("Delete operation");
-            for (uint64_t id : linksToDelete) {
-                auto connection = m_graph->getConnection(id);
-                if (connection != nullptr) {
-                    cmd->addCommand(std::make_unique<RemoveConnectionCommand>(connection->from_port, connection->to_port));
+        if (!realLinksToDelete.empty() || !visualLinksToDelete.empty() ||
+            !nodesToDelete.empty() || !subgraphsToDelete.empty() || !portalsToDelete.empty()) {
+            ensureCanvasViewFresh();
+
+            // Deduplicate doomed nodes & subgraphs so connections/waypoints are never removed twice
+            std::unordered_set<uint64_t> doomedSubgraphSet(subgraphsToDelete.begin(), subgraphsToDelete.end());
+            std::unordered_set<uint64_t> doomedNodeSet(nodesToDelete.begin(), nodesToDelete.end());
+            for (uint64_t sgId : subgraphsToDelete) {
+                for (uint64_t descSg : m_graph->collectSubgraphDescendantSubgraphs(sgId)) {
+                    doomedSubgraphSet.insert(descSg);
+                }
+                for (uint64_t descNode : m_graph->collectSubgraphDescendantNodes(sgId)) {
+                    doomedNodeSet.insert(descNode);
                 }
             }
 
+            std::unordered_set<uint64_t> scheduledConnIds;
+            std::unordered_set<CrossingWaypointKey> scheduledWpKeys;
+            auto cmd = std::make_unique<CompositeCommand>("Delete Selection", CommandFlags{true, true});
+
+            auto scheduleConnIfAlive = [&](uint64_t cid) {
+                if (!scheduledConnIds.insert(cid).second) return;
+                const Connection* c = m_graph->getConnection(cid);
+                if (!c) return;
+                const Port* fp = m_graph->getPort(c->from_port);
+                const Port* tp = m_graph->getPort(c->to_port);
+                if ((fp && doomedNodeSet.count(fp->node_id) > 0) ||
+                    (tp && doomedNodeSet.count(tp->node_id) > 0)) {
+                    return; // Removed and snapshotted by RemoveNodeCommand / DeleteSubgraphCommand
+                }
+                cmd->addCommand(std::make_unique<RemoveConnectionCommand>(c->from_port, c->to_port));
+            };
+
+            auto scheduleCrossingWpClearIfAlive = [&](const CrossingWaypointKey& key) {
+                if (!scheduledWpKeys.insert(key).second) return;
+                const bool touchesDoomedSg =
+                    (key.from.kind == VisualEndpointKind::SubgraphProxyPin && doomedSubgraphSet.count(key.from.id) > 0) ||
+                    (key.to.kind == VisualEndpointKind::SubgraphProxyPin && doomedSubgraphSet.count(key.to.id) > 0);
+                if (touchesDoomedSg) {
+                    return; // Removed and snapshotted by DeleteSubgraphCommand
+                }
+                if (const CrossingWaypointData* wpData = m_graph->getCrossingWaypoints(key)) {
+                    cmd->addCommand(std::make_unique<SetCrossingWaypointsCommand>(key, *wpData, std::nullopt));
+                }
+            };
+
+            for (uint64_t cid : realLinksToDelete) {
+                scheduleConnIfAlive(cid);
+            }
+            for (const CrossingWaypointKey& key : visualLinksToDelete) {
+                if (const VisualLinkView* vl = findCachedVisualLinkView(key)) {
+                    for (uint64_t cid : vl->connection_ids) {
+                        scheduleConnIfAlive(cid);
+                    }
+                }
+                scheduleCrossingWpClearIfAlive(key);
+            }
+            for (uint64_t peerPortId : portalsToDelete) {
+                if (const BoundaryPortalView* portal = findCachedPortalView(peerPortId)) {
+                    for (uint64_t cid : portal->connection_ids) {
+                        scheduleConnIfAlive(cid);
+                    }
+                }
+                if (const Subgraph* activeSg = m_graph->getSubgraph(m_activeSubgraphId)) {
+                    auto posIt = activeSg->portal_positions.find(peerPortId);
+                    if (posIt != activeSg->portal_positions.end()) {
+                        cmd->addCommand(std::make_unique<MovePortalCommand>(
+                            m_activeSubgraphId, peerPortId, posIt->second, std::optional<Vec2>(std::nullopt)));
+                    }
+                }
+                for (const VisualLinkView& vl : m_cachedCanvasView.visual_links) {
+                    const bool touchesPortal =
+                        (vl.key.from.kind == VisualEndpointKind::BoundaryPortal && vl.key.from.id == peerPortId) ||
+                        (vl.key.to.kind == VisualEndpointKind::BoundaryPortal && vl.key.to.id == peerPortId);
+                    if (touchesPortal) {
+                        scheduleCrossingWpClearIfAlive(vl.key);
+                    }
+                }
+            }
             for (uint64_t id : nodesToDelete) {
                 cmd->addCommand(std::make_unique<RemoveNodeCommand>(id));
             }
+            for (uint64_t sgId : subgraphsToDelete) {
+                cmd->addCommand(std::make_unique<DeleteSubgraphCommand>(sgId));
+            }
 
-            executeCommand(std::move(cmd));
+            if (!cmd->isEmpty()) {
+                executeCommand(std::move(cmd));
+            }
         }
     }
     ed::EndDelete();
@@ -5294,27 +6088,72 @@ void FactoryNodeEditor::handleContextMenus() {
         (void)ed::ShowNodeContextMenu(&ignoredNodeId);
         m_suppressNodeContextMenuThisFrame = false;
     } else if (ed::ShowNodeContextMenu(&m_contextNodeId)) {
-        if (IdUtils::classifyNodeId(m_contextNodeId) == IdUtils::NodeIdKind::RealNode) {
+        const auto nodeKind = IdUtils::classifyNodeId(m_contextNodeId);
+        if (nodeKind == IdUtils::NodeIdKind::RealNode) {
             commitActiveParamEdit();
             ImGui::OpenPopup("Node Context Menu");
             m_isNodeContextMenuInitialized = false;
+        } else if (nodeKind == IdUtils::NodeIdKind::SubgraphCard) {
+            commitPendingEdits();
+            ImGui::OpenPopup("Subgraph Context Menu");
+        } else if (nodeKind == IdUtils::NodeIdKind::BoundaryPortal) {
+            commitPendingEdits();
+            ImGui::OpenPopup("Portal Context Menu");
         }
     }
+    auto openProxyPinAction = [&](ed::PinId proxyEdPin) {
+        const ProxyPinHandleKey* pk = m_subgraphHandles.findProxyPin(IdUtils::fromProxyPinId(proxyEdPin));
+        if (!pk) return;
+        ensureCanvasViewFresh();
+        const SubgraphCardView* card = findCachedSubgraphCardView(pk->subgraph_id);
+        if (!card) return;
+        const auto& pinVec = pk->is_output ? card->output_pins : card->input_pins;
+        const ProxyPinView* foundPin = nullptr;
+        for (const ProxyPinView& pv : pinVec) {
+            if (pv.resource_key == pk->resource_key) {
+                foundPin = &pv;
+                break;
+            }
+        }
+        if (!foundPin || foundPin->underlying_port_ids.empty()) return;
+        commitActivePinConstraintEdit();
+        if (foundPin->underlying_port_ids.size() == 1) {
+            m_contextPinId = IdUtils::toPinId(foundPin->underlying_port_ids[0]);
+            m_contextPinProxyOrigin = *pk;
+            ImGui::OpenPopup("Pin Context Menu");
+            m_isContextMenuInitialized = false;
+        } else {
+            m_contextProxyPinKey = *pk;
+            m_proxyPinPopoverPos = ImGui::GetMousePos();
+            m_openProxyPinPopoverDeferred = true;
+            m_proxyPinMathSessions.clear();
+            m_proxyPinEditBuffers.clear();
+        }
+    };
     ed::PinId clickedPinId = 0;
     if (ed::ShowPinContextMenu(&clickedPinId)) {
-        if (IdUtils::classifyPinId(clickedPinId) == IdUtils::PinIdKind::RealPin) {
+        const auto pinKind = IdUtils::classifyPinId(clickedPinId);
+        if (pinKind == IdUtils::PinIdKind::RealPin) {
             commitActivePinConstraintEdit();
             m_contextPinId = clickedPinId;
+            m_contextPinProxyOrigin.reset();
             ImGui::OpenPopup("Pin Context Menu");
             m_isContextMenuInitialized = false;
+        } else if (pinKind == IdUtils::PinIdKind::ProxyPin) {
+            openProxyPinAction(clickedPinId);
         }
     } else if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
-        if (ed::PinId dblPin = ed::GetDoubleClickedPin();
-            dblPin != ed::PinId::Invalid && IdUtils::classifyPinId(dblPin) == IdUtils::PinIdKind::RealPin) {
-            commitActivePinConstraintEdit();
-            m_contextPinId = dblPin;
-            ImGui::OpenPopup("Pin Context Menu");
-            m_isContextMenuInitialized = false;
+        if (ed::PinId dblPin = ed::GetDoubleClickedPin(); dblPin != ed::PinId::Invalid) {
+            const auto pinKind = IdUtils::classifyPinId(dblPin);
+            if (pinKind == IdUtils::PinIdKind::RealPin) {
+                commitActivePinConstraintEdit();
+                m_contextPinId = dblPin;
+                m_contextPinProxyOrigin.reset();
+                ImGui::OpenPopup("Pin Context Menu");
+                m_isContextMenuInitialized = false;
+            } else if (pinKind == IdUtils::PinIdKind::ProxyPin) {
+                openProxyPinAction(dblPin);
+            }
         }
     }
     if (ed::ShowWaypointContextMenu(&m_contextWaypointLinkId, &m_contextWaypointIndex)) {
@@ -5331,6 +6170,7 @@ void FactoryNodeEditor::handleContextMenus() {
         ImGui::OpenPopup("Create new node");
         m_storedPopupPosition = ImGui::GetMousePos();
         m_selectedPortId = static_cast<uint64_t>(-1);
+        m_recipePickerProxyContext.reset();
         ed::Resume();
     }
 }
@@ -5422,6 +6262,21 @@ void FactoryNodeEditor::handlePopups() {
                     executeCommand(std::make_unique<RemoveNodeCommand>(doomedId));
                     node = nullptr;
                 }
+                if (node) {
+                    const bool inSelection = std::find(m_selectedNodeIds.begin(), m_selectedNodeIds.end(), node->id) != m_selectedNodeIds.end();
+                    const std::vector<uint64_t> actNodes = inSelection ? m_selectedNodeIds : std::vector<uint64_t>{node->id};
+                    const std::vector<uint64_t> actSgs = inSelection ? m_selectedSubgraphIds : std::vector<uint64_t>{};
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Group into Subgraph", "Ctrl+G")) {
+                        selectCanvasItems(actNodes, actSgs, /*append=*/false);
+                        groupSelectedIntoSubgraph();
+                        node = nullptr;
+                    }
+                    if (node) {
+                        drawMoveToSubgraphMenuItems(actNodes, actSgs);
+                        node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
+                    }
+                }
                 if (showDebug && node) {
                     ImGui::Separator();
                     ImGui::TextDisabled("Debug Info");
@@ -5504,6 +6359,21 @@ void FactoryNodeEditor::handlePopups() {
                 node = nullptr;
             }
 
+            if (node) {
+                const bool inSelection = std::find(m_selectedNodeIds.begin(), m_selectedNodeIds.end(), node->id) != m_selectedNodeIds.end();
+                const std::vector<uint64_t> actNodes = inSelection ? m_selectedNodeIds : std::vector<uint64_t>{node->id};
+                const std::vector<uint64_t> actSgs = inSelection ? m_selectedSubgraphIds : std::vector<uint64_t>{};
+                ImGui::Separator();
+                if (ImGui::MenuItem("Group into Subgraph", "Ctrl+G")) {
+                    selectCanvasItems(actNodes, actSgs, /*append=*/false);
+                    groupSelectedIntoSubgraph();
+                    node = nullptr;
+                }
+                if (node) {
+                    drawMoveToSubgraphMenuItems(actNodes, actSgs);
+                }
+            }
+
             node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
             if (showDebug && node) {
                 ImGui::Separator();
@@ -5518,6 +6388,137 @@ void FactoryNodeEditor::handlePopups() {
     } else if (m_isNodeContextMenuInitialized) {
         commitActiveParamEdit();
         m_isNodeContextMenuInitialized = false;
+    }
+
+    if (ImGui::BeginPopup("Subgraph Context Menu")) {
+        const uint64_t sgId = (IdUtils::classifyNodeId(m_contextNodeId) == IdUtils::NodeIdKind::SubgraphCard)
+            ? IdUtils::fromSubgraphNodeId(m_contextNodeId)
+            : kRootSubgraphId;
+        const Subgraph* sg = (sgId != kRootSubgraphId) ? m_graph->getSubgraph(sgId) : nullptr;
+        ensureCanvasViewFresh();
+        const SubgraphCardView* card = sg ? findCachedSubgraphCardView(sg->id) : nullptr;
+        if (sg) {
+            if (card && card->resolved_icon_kind == SubgraphIconKind::Resource) {
+                if (const Resource* res = gameData.findResource(card->resolved_icon_id)) {
+                    ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                 ImVec2(fontSize, fontSize));
+                    ImGui::SameLine();
+                }
+            } else if (card && card->resolved_icon_kind == SubgraphIconKind::Machine) {
+                if (const Machine* mach = gameData.findMachine(card->resolved_icon_id)) {
+                    ImGui::Image(IconCache::instance().getMachineIcon(m_iconPackageId, *mach),
+                                 ImVec2(fontSize, fontSize));
+                    ImGui::SameLine();
+                }
+            }
+            ImGui::TextUnformatted(sg->name.empty() ? "Subgraph" : sg->name.c_str());
+            if (sg->muted || m_graph->isSubgraphEffectivelyMuted(sg->id)) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("[MUTED]");
+            }
+            ImGui::Separator();
+
+            if (ImGui::MenuItem("Step Into", "E")) {
+                const uint64_t enterId = sg->id;
+                ImGui::CloseCurrentPopup();
+                setActiveSubgraphId(enterId);
+                sg = nullptr;
+            }
+            if (sg) {
+                const bool inSelection = std::find(m_selectedSubgraphIds.begin(), m_selectedSubgraphIds.end(), sg->id) != m_selectedSubgraphIds.end();
+                const std::vector<uint64_t> actNodes = inSelection ? m_selectedNodeIds : std::vector<uint64_t>{};
+                const std::vector<uint64_t> actSgs = inSelection ? m_selectedSubgraphIds : std::vector<uint64_t>{sg->id};
+
+                if (ImGui::MenuItem("Ungroup Subgraph", "Ctrl+Shift+G")) {
+                    selectCanvasItems({}, {sg->id}, /*append=*/false);
+                    ungroupSelectedSubgraphs();
+                    sg = nullptr;
+                }
+                if (sg && (actNodes.size() + actSgs.size() > 1 || true)) {
+                    if (ImGui::MenuItem("Group into Subgraph", "Ctrl+G")) {
+                        selectCanvasItems(actNodes, actSgs, /*append=*/false);
+                        groupSelectedIntoSubgraph();
+                        sg = nullptr;
+                    }
+                }
+                if (sg) {
+                    drawMoveToSubgraphMenuItems(actNodes, actSgs);
+                    sg = m_graph->getSubgraph(sgId);
+                }
+            }
+            if (sg) {
+                ImGui::Separator();
+                bool hideUnwired = sg->hide_unwired_pins;
+                if (ImGui::MenuItem("Hide Unwired Pins", nullptr, hideUnwired)) {
+                    executeCommand(SetSubgraphStyleCommand::hideUnwiredPins(sg->id, hideUnwired, !hideUnwired));
+                    sg = m_graph->getSubgraph(sgId);
+                }
+            }
+            if (sg) {
+                if (ImGui::MenuItem(sg->muted ? "Unmute Subgraph" : "Mute Subgraph", "M")) {
+                    executeCommand(std::make_unique<ToggleSubgraphMutedCommand>(sg->id, sg->muted, !sg->muted));
+                    sg = m_graph->getSubgraph(sgId);
+                }
+                if (ImGui::MenuItem("Delete Subgraph", "Del")) {
+                    const uint64_t doomedSg = sg->id;
+                    executeCommand(std::make_unique<DeleteSubgraphCommand>(doomedSg));
+                    sg = nullptr;
+                }
+            }
+            if (showDebug && sg) {
+                ImGui::Separator();
+                ImGui::TextDisabled("Debug Info");
+                ImGui::Text("Subgraph ID: %" PRIu64, sg->id);
+                ImGui::Text("Parent ID: %" PRIu64, sg->parent_id);
+                if (card) {
+                    ImGui::Text("Nodes: %zu (%zu terminals), Subgraphs: %zu",
+                                card->total_recipe_nodes, card->total_virtual_terminals, card->total_nested_subgraphs);
+                }
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    if (ImGui::BeginPopup("Portal Context Menu")) {
+        const uint64_t peerPortId = (IdUtils::classifyNodeId(m_contextNodeId) == IdUtils::NodeIdKind::BoundaryPortal)
+            ? IdUtils::fromPortalNodeId(m_contextNodeId)
+            : static_cast<uint64_t>(-1);
+        ensureCanvasViewFresh();
+        const BoundaryPortalView* portal = (peerPortId != static_cast<uint64_t>(-1))
+            ? findCachedPortalView(peerPortId)
+            : nullptr;
+        if (portal) {
+            if (const Resource* res = gameData.findResource(portal->resource_key)) {
+                ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                             ImVec2(fontSize, fontSize));
+                ImGui::SameLine();
+            }
+            ImGui::Text("Portal: %s", portal->peer_label.c_str());
+            ImGui::SameLine();
+            ImGui::TextDisabled(portal->is_incoming ? "(Incoming)" : "(Outgoing)");
+            {
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                const std::string rateStr = "Total Rate: " +
+                    formatResourceValueWithUnit(*m_graph, portal->resource_key, portal->total_rate);
+                ImGui::TextDisabled("%s", rateStr.c_str());
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Go to Peer Node", "E")) {
+                const uint64_t targetNodeId = portal->peer_node_id;
+                ImGui::CloseCurrentPopup();
+                focusNode(targetNodeId, /*zoomToFit=*/false);
+            }
+            char discLbl[96];
+            std::snprintf(discLbl, sizeof(discLbl), "Disconnect Portal (%zu %s)",
+                          portal->connection_ids.size(),
+                          portal->connection_ids.size() == 1 ? "wire" : "wires");
+            if (ImGui::MenuItem(discLbl, "Del")) {
+                if (auto cmd = buildDisconnectPortalCommand(peerPortId)) {
+                    executeCommand(std::move(cmd));
+                }
+            }
+        }
+        ImGui::EndPopup();
     }
     if (ImGui::BeginPopup("Machine Constraint Popover")) {
         auto node = m_graph->getNode(m_machineConstraintNodeId);
@@ -5767,6 +6768,30 @@ void FactoryNodeEditor::handlePopups() {
             ImGui::SameLine();
             ImGui::TextDisabled(m_graph->isInputPort(port->id) ? "(Input)" : "(Output)");
 
+            // When opened on a 1:1 Subgraph Proxy Pin (or for a port inside a child subgraph),
+            // show inner node provenance + quick "Go to Node" jump button (Subgraphs spec §5.4, S8)
+            if (const Node* ownerNode = m_graph->getNode(port->node_id);
+                ownerNode && ownerNode->subgraph_id != m_activeSubgraphId) {
+                const std::string sgPath = m_graph->formatSubgraphPath(ownerNode->subgraph_id, " / ");
+                const std::string locText = sgPath.empty()
+                    ? ownerNode->name
+                    : (sgPath + " / " + ownerNode->name);
+                ImGui::TextDisabled("In: %s", locText.c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Go to Node##pin_ctx_goto_node")) {
+                    const uint64_t jumpNodeId = ownerNode->id;
+                    commitActivePinConstraintEdit();
+                    m_isContextMenuInitialized = false;
+                    m_pinMathSession.clear();
+                    m_contextPinProxyOrigin.reset();
+                    ImGui::CloseCurrentPopup();
+                    focusNode(jumpNodeId, /*zoomToFit=*/false);
+                    ImGui::EndPopup();
+                    ed::Resume();
+                    return;
+                }
+            }
+
             ImGui::Separator();
 
             const std::string rateSuffix = m_graph->formatResourceRateSuffix(port->resource_key);
@@ -5966,6 +6991,43 @@ void FactoryNodeEditor::handlePopups() {
             }
 
 
+            if (m_contextPinProxyOrigin.has_value()) {
+                ensureCanvasViewFresh();
+                if (const SubgraphCardView* card = findCachedSubgraphCardView(m_contextPinProxyOrigin->subgraph_id)) {
+                    const auto& pinVec = m_contextPinProxyOrigin->is_output ? card->output_pins : card->input_pins;
+                    for (const ProxyPinView& pv : pinVec) {
+                        if (pv.resource_key == m_contextPinProxyOrigin->resource_key &&
+                            !pv.crossing_connection_ids.empty()) {
+                            ImGui::Separator();
+                            char discLbl[96];
+                            std::snprintf(discLbl, sizeof(discLbl), "Disconnect Crossing Wires (%zu)",
+                                          pv.crossing_connection_ids.size());
+                            if (ImGui::MenuItem(discLbl)) {
+                                auto cmd = std::make_unique<CompositeCommand>(
+                                    "Disconnect Crossing Wires", CommandFlags{true, false});
+                                for (uint64_t cid : pv.crossing_connection_ids) {
+                                    if (const Connection* c = m_graph->getConnection(cid)) {
+                                        cmd->addCommand(std::make_unique<RemoveConnectionCommand>(c->from_port, c->to_port));
+                                    }
+                                }
+                                if (!cmd->isEmpty()) {
+                                    commitActivePinConstraintEdit();
+                                    m_isContextMenuInitialized = false;
+                                    m_pinMathSession.clear();
+                                    m_contextPinProxyOrigin.reset();
+                                    executeCommand(std::move(cmd));
+                                    ImGui::CloseCurrentPopup();
+                                    ImGui::EndPopup();
+                                    ed::Resume();
+                                    return;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
             if (showDebug) {
                 ImGui::Separator();
                 ImGui::TextDisabled("Debug Info");
@@ -5993,6 +7055,7 @@ void FactoryNodeEditor::handlePopups() {
         }
         m_isContextMenuInitialized = false;
         m_pinMathSession.clear();
+        m_contextPinProxyOrigin.reset();
     }
 
     if (ImGui::BeginPopup("Waypoint Context Menu")) {
@@ -6066,6 +7129,19 @@ void FactoryNodeEditor::handlePopups() {
                         const std::optional<CrossingWaypointData> oldData = *wpData;
                         executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, std::nullopt));
                         ed::ClearSelectedWaypoint();
+                    }
+                    ImGui::Separator();
+                    char delLbl[64];
+                    if (vl->connection_ids.size() > 1) {
+                        std::snprintf(delLbl, sizeof(delLbl), "Delete All %zu Links", vl->connection_ids.size());
+                    } else {
+                        std::snprintf(delLbl, sizeof(delLbl), "Delete Link");
+                    }
+                    if (ImGui::MenuItem(delLbl)) {
+                        if (auto cmd = buildDeleteVisualLinkCommand(*key, *vl)) {
+                            executeCommand(std::move(cmd));
+                            ed::ClearSelectedWaypoint();
+                        }
                     }
                 }
             }
@@ -6174,14 +7250,720 @@ void FactoryNodeEditor::handlePopups() {
                         executeCommand(std::make_unique<SetCrossingWaypointsCommand>(*key, oldData, std::nullopt));
                         ed::ClearSelectedWaypoint();
                     }
+
+                    ImGui::Separator();
+                    if (vl->connection_ids.size() <= 1) {
+                        if (ImGui::MenuItem("Delete Link")) {
+                            if (auto cmd = buildDeleteVisualLinkCommand(*key, *vl)) {
+                                executeCommand(std::move(cmd));
+                                vl = nullptr;
+                            }
+                        }
+                    } else {
+                        char delAllLbl[64];
+                        std::snprintf(delAllLbl, sizeof(delAllLbl), "Delete All %zu Links", vl->connection_ids.size());
+                        if (ImGui::MenuItem(delAllLbl)) {
+                            if (auto cmd = buildDeleteVisualLinkCommand(*key, *vl)) {
+                                executeCommand(std::move(cmd));
+                                vl = nullptr;
+                            }
+                        }
+                        if (vl) {
+                            ImGui::Separator();
+                            ImGui::TextDisabled("Underlying Wires (%zu):", vl->connection_ids.size());
+                            const std::vector<uint64_t> wireIds = vl->connection_ids;
+                            for (uint64_t cid : wireIds) {
+                                const Connection* c = m_graph->getConnection(cid);
+                                if (!c) continue;
+                                const Port* fp = m_graph->getPort(c->from_port);
+                                const Port* tp = m_graph->getPort(c->to_port);
+                                const Node* fn = fp ? m_graph->getNode(fp->node_id) : nullptr;
+                                const Node* tn = tp ? m_graph->getNode(tp->node_id) : nullptr;
+                                const std::string fromName = fn ? fn->name : ("Node #" + std::to_string(fp ? fp->node_id : 0));
+                                const std::string toName = tn ? tn->name : ("Node #" + std::to_string(tp ? tp->node_id : 0));
+                                const std::string rateStr = formatResourceValueWithUnit(*m_graph, c->resource_key, c->rate);
+
+                                ImGui::PushID(static_cast<int>(cid));
+                                ImGui::Text("%s -> %s", fromName.c_str(), toName.c_str());
+                                ImGui::SameLine();
+                                {
+                                    ScopedFont mf(FontRegistry::resolveMathFont());
+                                    ImGui::TextDisabled("(%s)", rateStr.c_str());
+                                }
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton("Disconnect")) {
+                                    executeCommand(std::make_unique<RemoveConnectionCommand>(c->from_port, c->to_port));
+                                    ImGui::PopID();
+                                    break;
+                                }
+                                uint64_t jumpTarget = static_cast<uint64_t>(-1);
+                                if (fn && fn->subgraph_id != m_activeSubgraphId) {
+                                    jumpTarget = fn->id;
+                                } else if (tn && tn->subgraph_id != m_activeSubgraphId) {
+                                    jumpTarget = tn->id;
+                                }
+                                if (jumpTarget != static_cast<uint64_t>(-1)) {
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("Jump")) {
+                                        ImGui::PopID();
+                                        ImGui::CloseCurrentPopup();
+                                        focusNode(jumpTarget, /*zoomToFit=*/false);
+                                        break;
+                                    }
+                                }
+                                ImGui::PopID();
+                            }
+                        }
+                    }
                 }
             }
         }
         ImGui::EndPopup();
     }
 
+    drawProxyPinMultiPortPopover();
+    drawSubgraphPortChooserPopup();
     drawRecipePickerPopup();
     ed::Resume();
+}
+
+void FactoryNodeEditor::drawMoveToSubgraphMenuItems(
+    const std::vector<uint64_t>& nodeIds,
+    const std::vector<uint64_t>& subgraphIds) {
+    if (!m_graph || (nodeIds.empty() && subgraphIds.empty())) return;
+
+    // 1. "Move to Parent (<ParentName>)" when inside a non-Root subgraph (Subgraphs spec §6.2, S10)
+    if (m_activeSubgraphId != kRootSubgraphId) {
+        if (const Subgraph* curSg = m_graph->getSubgraph(m_activeSubgraphId)) {
+            const uint64_t parentId = curSg->parent_id;
+            std::string parentName = "Root";
+            if (parentId != kRootSubgraphId) {
+                if (const Subgraph* pSg = m_graph->getSubgraph(parentId)) {
+                    parentName = pSg->name.empty() ? ("Subgraph " + std::to_string(parentId)) : pSg->name;
+                }
+            }
+            const std::string lbl = "Move to Parent (" + parentName + ")";
+            if (ImGui::MenuItem(lbl.c_str())) {
+                moveItemsToSubgraph(parentId, nodeIds, subgraphIds);
+                return;
+            }
+        }
+    }
+
+    // 2. "Move to Subgraph >" indented hierarchy submenu excluding active scope, selected subgraphs & descendants
+    auto isTargetAllowed = [&](uint64_t candidateSgId) -> bool {
+        if (candidateSgId == m_activeSubgraphId) return false;
+        for (uint64_t selSg : subgraphIds) {
+            if (candidateSgId == selSg || m_graph->isSubgraphDescendantOf(candidateSgId, selSg)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    struct TargetEntry {
+        uint64_t id = kRootSubgraphId;
+        std::string label;
+        bool selectable = false;
+    };
+    std::vector<TargetEntry> targets;
+    if (m_activeSubgraphId != kRootSubgraphId) {
+        targets.push_back(TargetEntry{kRootSubgraphId, "Root", true});
+    }
+
+    std::function<void(uint64_t, int)> collectTree = [&](uint64_t parentId, int depth) {
+        std::vector<uint64_t> children = m_graph->getDirectChildSubgraphs(parentId);
+        std::sort(children.begin(), children.end(), [&](uint64_t a, uint64_t b) {
+            const Subgraph* sa = m_graph->getSubgraph(a);
+            const Subgraph* sb = m_graph->getSubgraph(b);
+            const std::string na = sa ? sa->name : "";
+            const std::string nb = sb ? sb->name : "";
+            if (na != nb) return naturalLess(na, nb);
+            return a < b;
+        });
+        for (uint64_t cid : children) {
+            const Subgraph* sg = m_graph->getSubgraph(cid);
+            if (!sg) continue;
+            // Skip entire subtree of any selected subgraph (moving a subgraph into itself or descendant is cyclic)
+            bool isSelectedOrDesc = false;
+            for (uint64_t selSg : subgraphIds) {
+                if (cid == selSg || m_graph->isSubgraphDescendantOf(cid, selSg)) {
+                    isSelectedOrDesc = true;
+                    break;
+                }
+            }
+            if (isSelectedOrDesc) continue;
+
+            std::string indent(static_cast<size_t>(depth) * 2u, ' ');
+            const std::string dispName = sg->name.empty() ? ("Subgraph " + std::to_string(cid)) : sg->name;
+            targets.push_back(TargetEntry{cid, indent + dispName, isTargetAllowed(cid)});
+            collectTree(cid, depth + 1);
+        }
+    };
+    collectTree(kRootSubgraphId, (m_activeSubgraphId != kRootSubgraphId) ? 1 : 0);
+
+    bool hasAnySelectable = false;
+    for (const auto& t : targets) {
+        if (t.selectable) {
+            hasAnySelectable = true;
+            break;
+        }
+    }
+    if (hasAnySelectable && ImGui::BeginMenu("Move to Subgraph")) {
+        for (const auto& t : targets) {
+            ImGui::PushID(static_cast<int>(t.id));
+            if (t.selectable) {
+                if (ImGui::MenuItem(t.label.c_str())) {
+                    moveItemsToSubgraph(t.id, nodeIds, subgraphIds);
+                    ImGui::PopID();
+                    break;
+                }
+            } else {
+                ImGui::BeginDisabled(true);
+                ImGui::MenuItem((t.label + " (current)").c_str());
+                ImGui::EndDisabled();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndMenu();
+    }
+}
+
+void FactoryNodeEditor::drawProxyPinMultiPortPopover() {
+    if (m_openProxyPinPopoverDeferred) {
+        m_openProxyPinPopoverDeferred = false;
+        ImGui::SetNextWindowPos(m_proxyPinPopoverPos, ImGuiCond_Appearing);
+        ImGui::OpenPopup("##ProxyPinPopover");
+    }
+
+    if (!ImGui::BeginPopup("##ProxyPinPopover")) {
+        if (m_proxyPinPopoverOpen) {
+            m_proxyPinPopoverOpen = false;
+            m_proxyPinMathSessions.clear();
+            m_proxyPinEditBuffers.clear();
+        }
+        return;
+    }
+    m_proxyPinPopoverOpen = true;
+
+    ensureCanvasViewFresh();
+    const Subgraph* sg = m_graph->getSubgraph(m_contextProxyPinKey.subgraph_id);
+    const SubgraphCardView* card = sg ? findCachedSubgraphCardView(sg->id) : nullptr;
+    const ProxyPinView* pinView = nullptr;
+    if (card) {
+        const auto& vec = m_contextProxyPinKey.is_output ? card->output_pins : card->input_pins;
+        for (const ProxyPinView& pv : vec) {
+            if (pv.resource_key == m_contextProxyPinKey.resource_key) {
+                pinView = &pv;
+                break;
+            }
+        }
+    }
+    if (!sg || !pinView || pinView->underlying_port_ids.empty()) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    const auto& gameData = m_graph->getGameData();
+    const float iconSz = ImGui::GetFontSize();
+    if (const Resource* res = gameData.findResource(pinView->resource_key)) {
+        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res), ImVec2(iconSz, iconSz));
+        ImGui::SameLine();
+        ImGui::Text("%s", res->name.c_str());
+    } else {
+        ImGui::Text("%s", pinView->resource_key.c_str());
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%s · %zu ports in %s)",
+                        pinView->is_output ? "Output" : "Input",
+                        pinView->underlying_port_ids.size(),
+                        sg->name.c_str());
+    ImGui::Separator();
+
+    const std::string rateSuffix = m_graph->formatResourceRateSuffix(pinView->resource_key);
+    const auto siSpec = resourceSiUnitSpec(gameData, pinView->resource_key);
+    const std::vector<uint64_t> portIds = pinView->underlying_port_ids;
+    const std::vector<uint64_t> crossingIds = pinView->crossing_connection_ids;
+
+    if (ImGui::BeginTable("##proxy_pin_ports_tbl", 4,
+                          ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_PadOuterX)) {
+        ImGui::TableSetupColumn("Node", ImGuiTableColumnFlags_WidthFixed, 170.0f);
+        ImGui::TableSetupColumn("Rate", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableSetupColumn("Constraint", ImGuiTableColumnFlags_WidthFixed, 185.0f);
+        ImGui::TableSetupColumn("Go", ImGuiTableColumnFlags_WidthFixed, 44.0f);
+        ImGui::TableHeadersRow();
+
+        for (uint64_t pid : portIds) {
+            const Port* port = m_graph->getPort(pid);
+            const Node* owner = port ? m_graph->getNode(port->node_id) : nullptr;
+            if (!port || !owner) continue;
+
+            ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(pid));
+
+            // Col 0: Node Name + relative path
+            ImGui::TableSetColumnIndex(0);
+            const std::string sgPath = m_graph->formatSubgraphPath(owner->subgraph_id, " / ");
+            ImGui::TextUnformatted(owner->name.c_str());
+            if (ImGui::IsItemHovered() && !sgPath.empty()) {
+                ImGui::SetTooltip("%s / %s", sgPath.c_str(), owner->name.c_str());
+            }
+
+            // Col 1: Current Rate
+            ImGui::TableSetColumnIndex(1);
+            {
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                const std::string rStr = formatResourceValueWithUnit(*m_graph, port->resource_key, port->rate);
+                ImGui::TextUnformatted(rStr.c_str());
+            }
+
+            // Col 2: Inline MathInput + compact Mode cycle/combo
+            ImGui::TableSetColumnIndex(2);
+            auto& session = m_proxyPinMathSessions[pid];
+            auto& editBuf = m_proxyPinEditBuffers[pid];
+            if (!session.edited) {
+                editBuf = m_graph->getPortConstraintEditExpr(pid);
+            }
+            char tmpBuf[128];
+            std::snprintf(tmpBuf, sizeof(tmpBuf), "%s", editBuf.c_str());
+
+            MathInputConfig mcfg;
+            mcfg.label = "##proxy_rate";
+            mcfg.width = 112.0f;
+            mcfg.stored_formula = port->constraint_expr;
+            mcfg.edit_formula = editBuf;
+            mcfg.stored_error = port->constraint_expr_error;
+            mcfg.preview_unit_suffix = rateSuffix;
+            mcfg.eval_options.si_unit = siSpec;
+            mcfg.eval_options.allow_negative = false;
+            mcfg.display_precision = m_graph->getDisplayPrecision();
+            mcfg.allow_empty = true;
+            mcfg.show_inline_preview = true;
+            mcfg.always_edit_mode = true;
+            mcfg.use_external_buffer = true;
+            mcfg.external_buf = tmpBuf;
+            mcfg.external_buf_size = sizeof(tmpBuf);
+
+            MathInputResult mres = drawMathInput(session, mcfg);
+            if (mres.text_changed) {
+                editBuf = tmpBuf;
+            }
+            if (mres.cancelled) {
+                editBuf = m_graph->getPortConstraintEditExpr(pid);
+                session.clear();
+            } else if (mres.committed) {
+                if (mres.valid) {
+                    const std::string newExpr = mres.current_text;
+                    const gamedata::RateUnit activeUnit = m_graph->getRateUnit();
+                    if (newExpr != port->constraint_expr || activeUnit != port->constraint_expr_unit) {
+                        executeCommand(std::make_unique<SetPortConstraintCommand>(
+                            pid, port->constraint_expr, port->constraint_expr_unit, newExpr, activeUnit));
+                    }
+                    editBuf = m_graph->getPortConstraintEditExpr(pid);
+                    session.clear();
+                } else {
+                    editBuf = m_graph->getPortConstraintEditExpr(pid);
+                    session.clear();
+                }
+            }
+
+            // Re-fetch port after possible command execution
+            port = m_graph->getPort(pid);
+            if (port) {
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::SetNextItemWidth(64.0f);
+                const char* modeShort = "Auto";
+                switch (port->constraint_mode) {
+                    case ConstraintMode::AUTO:   modeShort = "Auto"; break;
+                    case ConstraintMode::LIMIT:  modeShort = "Limit"; break;
+                    case ConstraintMode::TARGET: modeShort = "Target"; break;
+                    case ConstraintMode::PUSH:   modeShort = "Push"; break;
+                }
+                if (ImGui::BeginCombo("##mode", modeShort, ImGuiComboFlags_NoArrowButton)) {
+                    auto modeItem = [&](const char* lbl, ConstraintMode m) {
+                        const bool sel = (port->constraint_mode == m);
+                        if (ImGui::Selectable(lbl, sel) && !sel) {
+                            executeCommand(std::make_unique<SetPortConstraintModeCommand>(
+                                pid, port->constraint_mode, m));
+                        }
+                    };
+                    modeItem("Auto", ConstraintMode::AUTO);
+                    modeItem("Limit", ConstraintMode::LIMIT);
+                    modeItem("Target", ConstraintMode::TARGET);
+                    modeItem("Push", ConstraintMode::PUSH);
+                    ImGui::EndCombo();
+                }
+            }
+
+            // Col 3: Jump button
+            ImGui::TableSetColumnIndex(3);
+            if (ImGui::SmallButton("Go")) {
+                const uint64_t jumpNodeId = owner->id;
+                ImGui::PopID();
+                ImGui::CloseCurrentPopup();
+                focusNode(jumpNodeId, /*zoomToFit=*/false);
+                ImGui::EndTable();
+                ImGui::EndPopup();
+                return;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Jump to %s", owner->name.c_str());
+            }
+
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    if (!crossingIds.empty()) {
+        ImGui::Separator();
+        char discLbl[96];
+        std::snprintf(discLbl, sizeof(discLbl), "Disconnect Crossing Wires (%zu)", crossingIds.size());
+        if (ImGui::MenuItem(discLbl)) {
+            auto cmd = std::make_unique<CompositeCommand>("Disconnect Crossing Wires", CommandFlags{true, false});
+            for (uint64_t cid : crossingIds) {
+                if (const Connection* c = m_graph->getConnection(cid)) {
+                    cmd->addCommand(std::make_unique<RemoveConnectionCommand>(c->from_port, c->to_port));
+                }
+            }
+            if (!cmd->isEmpty()) {
+                executeCommand(std::move(cmd));
+                ImGui::CloseCurrentPopup();
+            }
+        }
+    }
+
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+        !ImGui::IsAnyItemActive() &&
+        ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        ImGui::CloseCurrentPopup();
+    }
+
+    ImGui::EndPopup();
+}
+
+void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
+    if (m_portChooser.shouldOpen) {
+        m_portChooser.shouldOpen = false;
+        ImGui::SetNextWindowPos(m_portChooser.anchorScreenPos, ImGuiCond_Appearing);
+        ImGui::OpenPopup("##SubgraphPortChooser");
+    }
+
+    if (!ImGui::BeginPopup("##SubgraphPortChooser")) {
+        m_portChooser.open = false;
+        return;
+    }
+    m_portChooser.open = true;
+
+    const Subgraph* targetSg = m_graph->getSubgraph(m_portChooser.targetSubgraphId);
+    if (!targetSg || m_portChooser.resourceKey.empty()) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    const uint64_t excludePort =
+        (m_portChooser.mode == PortChooserMode::SingleTarget)
+            ? m_portChooser.fixedPortId
+            : ((m_portChooser.mode == PortChooserMode::DualSubgraph && m_portChooser.dualStep == 1)
+                   ? m_portChooser.chosenOutPortId
+                   : static_cast<uint64_t>(-1));
+
+    const auto allCandidates = collectCompatibleInnerPorts(
+        *m_graph, m_portChooser.targetSubgraphId, m_portChooser.resourceKey,
+        m_portChooser.wantInput, excludePort);
+
+    if (allCandidates.empty()) {
+        ImGui::TextDisabled("No compatible inner ports available.");
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+
+    const auto& gameData = m_graph->getGameData();
+    const float fontSize = ImGui::GetFontSize();
+    const std::string resName = getResourceDisplayName(gameData, m_portChooser.resourceKey);
+
+    if (const Resource* res = gameData.findResource(m_portChooser.resourceKey)) {
+        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res), ImVec2(fontSize, fontSize));
+        ImGui::SameLine();
+    }
+    if (m_portChooser.mode == PortChooserMode::DualSubgraph) {
+        ImGui::Text("Step %d/2: %s %s %s",
+                    m_portChooser.dualStep + 1,
+                    m_portChooser.wantInput ? "Connect" : "Pick",
+                    resName.c_str(),
+                    m_portChooser.wantInput ? ("into " + targetSg->name).c_str()
+                                            : ("from " + targetSg->name).c_str());
+    } else {
+        ImGui::Text("Connect %s %s %s",
+                    resName.c_str(),
+                    m_portChooser.wantInput ? "into" : "from",
+                    targetSg->name.c_str());
+    }
+    ImGui::Separator();
+
+    // Optional search filter box shown automatically when > 8 candidate ports (§5.3)
+    const bool showSearch = allCandidates.size() > 8;
+    if (showSearch) {
+        if (m_portChooser.focusSearchNextFrame) {
+            ImGui::SetKeyboardFocusHere();
+            m_portChooser.focusSearchNextFrame = false;
+        }
+        ImGui::SetNextItemWidth(280.0f);
+        ImGui::InputTextWithHint("##chooser_filter", "Filter ports...",
+                                 m_portChooser.searchBuf, sizeof(m_portChooser.searchBuf));
+        ImGui::Separator();
+    }
+
+    std::string filterLower;
+    if (m_portChooser.searchBuf[0] != '\0') {
+        filterLower = gamedata::RecipeSearchIndex::toAsciiLower(m_portChooser.searchBuf);
+    }
+
+    std::vector<const CompatibleInnerPort*> filtered;
+    filtered.reserve(allCandidates.size());
+    std::vector<uint64_t> unwiredConnectablePortIds;
+    for (const CompatibleInnerPort& c : allCandidates) {
+        if (!filterLower.empty()) {
+            const std::string hay = gamedata::RecipeSearchIndex::toAsciiLower(
+                c.relative_path.empty() ? c.node_name : (c.relative_path + " / " + c.node_name));
+            if (hay.find(filterLower) == std::string::npos) {
+                continue;
+            }
+        }
+        filtered.push_back(&c);
+        if (c.is_unwired && !c.already_connected_to_exclude) {
+            unwiredConnectablePortIds.push_back(c.port_id);
+        }
+    }
+
+    // Helper to execute chosen port(s) according to chooser mode
+    auto commitChosenPorts = [&](const std::vector<uint64_t>& chosenPortIds) {
+        if (chosenPortIds.empty()) return;
+        switch (m_portChooser.mode) {
+            case PortChooserMode::SingleTarget: {
+                if (chosenPortIds.size() == 1) {
+                    const uint64_t pid = chosenPortIds[0];
+                    const uint64_t fromP = m_portChooser.fixedIsInput ? pid : m_portChooser.fixedPortId;
+                    const uint64_t toP = m_portChooser.fixedIsInput ? m_portChooser.fixedPortId : pid;
+                    if (m_graph->isValidConnection(fromP, toP) && !m_graph->connectionExists(fromP, toP)) {
+                        executeCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
+                    }
+                } else {
+                    auto cmd = std::make_unique<CompositeCommand>(
+                        "Connect " + std::to_string(chosenPortIds.size()) + " ports", CommandFlags{true, false});
+                    for (uint64_t pid : chosenPortIds) {
+                        const uint64_t fromP = m_portChooser.fixedIsInput ? pid : m_portChooser.fixedPortId;
+                        const uint64_t toP = m_portChooser.fixedIsInput ? m_portChooser.fixedPortId : pid;
+                        if (m_graph->isValidConnection(fromP, toP) && !m_graph->connectionExists(fromP, toP)) {
+                            cmd->addCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
+                        }
+                    }
+                    if (!cmd->isEmpty()) {
+                        executeCommand(std::move(cmd));
+                    }
+                }
+                ImGui::CloseCurrentPopup();
+                break;
+            }
+            case PortChooserMode::DualSubgraph: {
+                if (m_portChooser.dualStep == 0) {
+                    // Advance to step 2 (pick input port(s) in inSubgraphId)
+                    m_portChooser.chosenOutPortId = chosenPortIds[0];
+                    m_portChooser.dualStep = 1;
+                    m_portChooser.targetSubgraphId = m_portChooser.inSubgraphId;
+                    m_portChooser.wantInput = true;
+                    m_portChooser.searchBuf[0] = '\0';
+                    m_portChooser.highlightRow = 0;
+                    m_portChooser.focusSearchNextFrame = true;
+                } else {
+                    if (chosenPortIds.size() == 1) {
+                        const uint64_t fromP = m_portChooser.chosenOutPortId;
+                        const uint64_t toP = chosenPortIds[0];
+                        if (m_graph->isValidConnection(fromP, toP) && !m_graph->connectionExists(fromP, toP)) {
+                            executeCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
+                        }
+                    } else {
+                        auto cmd = std::make_unique<CompositeCommand>(
+                            "Connect " + std::to_string(chosenPortIds.size()) + " ports", CommandFlags{true, false});
+                        for (uint64_t pid : chosenPortIds) {
+                            if (m_graph->isValidConnection(m_portChooser.chosenOutPortId, pid) &&
+                                !m_graph->connectionExists(m_portChooser.chosenOutPortId, pid)) {
+                                cmd->addCommand(std::make_unique<AddConnectionCommand>(m_portChooser.chosenOutPortId, pid));
+                            }
+                        }
+                        if (!cmd->isEmpty()) {
+                            executeCommand(std::move(cmd));
+                        }
+                    }
+                    ImGui::CloseCurrentPopup();
+                }
+                break;
+            }
+            case PortChooserMode::CreateRecipeNode: {
+                const uint64_t primary = chosenPortIds.front();
+                std::vector<uint64_t> extra(chosenPortIds.begin() + 1, chosenPortIds.end());
+                executeCommand(std::make_unique<AddNodeCommand>(
+                    m_portChooser.pendingRecipeName,
+                    m_portChooser.pendingRecipeId,
+                    primary,
+                    m_portChooser.pendingNodeCanvasPos,
+                    m_portChooser.pendingMachineId,
+                    m_activeSubgraphId,
+                    std::move(extra)));
+                ImGui::CloseCurrentPopup();
+                break;
+            }
+            case PortChooserMode::CreateVirtualTerminal: {
+                createConnectedVirtualTerminalForPorts(
+                    m_portChooser.pendingTerminalKind,
+                    m_portChooser.resourceKey,
+                    chosenPortIds,
+                    m_portChooser.pendingNodeCanvasPos,
+                    /*openRatePopover=*/true);
+                ImGui::CloseCurrentPopup();
+                break;
+            }
+        }
+    };
+
+    // Keyboard navigation: Up / Down / Enter / Esc (§5.3)
+    const int rowCount = static_cast<int>(filtered.size());
+    if (rowCount > 0) {
+        m_portChooser.highlightRow = std::clamp(m_portChooser.highlightRow, 0, rowCount - 1);
+        if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+            if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
+                for (int step = 1; step <= rowCount; ++step) {
+                    const int idx = (m_portChooser.highlightRow + step) % rowCount;
+                    if (!filtered[static_cast<size_t>(idx)]->already_connected_to_exclude) {
+                        m_portChooser.highlightRow = idx;
+                        break;
+                    }
+                }
+            } else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
+                for (int step = 1; step <= rowCount; ++step) {
+                    const int idx = (m_portChooser.highlightRow - step + rowCount) % rowCount;
+                    if (!filtered[static_cast<size_t>(idx)]->already_connected_to_exclude) {
+                        m_portChooser.highlightRow = idx;
+                        break;
+                    }
+                }
+            } else if (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) {
+                const CompatibleInnerPort* sel = filtered[static_cast<size_t>(m_portChooser.highlightRow)];
+                if (sel && !sel->already_connected_to_exclude) {
+                    commitChosenPorts({sel->port_id});
+                }
+            } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+    } else if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+               ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        ImGui::CloseCurrentPopup();
+    }
+
+    // Scrollable candidate list
+    const float listMaxH = std::min(280.0f, std::max(40.0f, static_cast<float>(filtered.size()) * (ImGui::GetFrameHeight() + 2.0f) + 8.0f));
+    if (ImGui::BeginChild("##port_chooser_list", ImVec2(320.0f, listMaxH), false)) {
+        if (filtered.empty()) {
+            ImGui::TextDisabled("No matching ports.");
+        }
+        for (int i = 0; i < rowCount; ++i) {
+            const CompatibleInnerPort& c = *filtered[static_cast<size_t>(i)];
+            const Node* n = m_graph->getNode(c.node_id);
+            const bool isDisabled = c.already_connected_to_exclude;
+            const bool isHighlighted = (i == m_portChooser.highlightRow && !isDisabled);
+
+            ImGui::PushID(static_cast<int>(c.port_id));
+            ImGui::BeginDisabled(isDisabled);
+
+            // Row selectable
+            const std::string displayTitle = c.relative_path.empty()
+                ? c.node_name
+                : (c.relative_path + " / " + c.node_name);
+            const std::string rightTag = isDisabled
+                ? "(Connected)"
+                : (c.is_unwired
+                       ? "Unwired"
+                       : formatResourceValueWithUnit(*m_graph, m_portChooser.resourceKey, c.current_rate));
+
+            const float rowH = std::max(ImGui::GetFrameHeight(), fontSize + 4.0f);
+            if (ImGui::Selectable("##row", isHighlighted, ImGuiSelectableFlags_DontClosePopups, ImVec2(0.0f, rowH))) {
+                m_portChooser.highlightRow = i;
+                commitChosenPorts({c.port_id});
+            }
+            if (ImGui::IsItemHovered() && !isDisabled) {
+                m_portChooser.highlightRow = i;
+            }
+
+            // Draw icon + name + right badge via draw list inside the selectable rect (no SetCursorPos side effects)
+            const ImVec2 rMin = ImGui::GetItemRectMin();
+            const ImVec2 rMax = ImGui::GetItemRectMax();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float midY = (rMin.y + rMax.y) * 0.5f;
+            float curX = rMin.x + 4.0f;
+            const ImU32 iconTint = isDisabled ? IM_COL32(255, 255, 255, 110) : IM_COL32(255, 255, 255, 255);
+            if (n) {
+                if (n->isVirtualTerminal()) {
+                    if (const Resource* res = gameData.findResource(n->virtual_resource_key)) {
+                        dl->AddImage(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                     ImVec2(curX, midY - fontSize * 0.5f),
+                                     ImVec2(curX + fontSize, midY + fontSize * 0.5f),
+                                     ImVec2(0, 0), ImVec2(1, 1), iconTint);
+                        curX += fontSize + 5.0f;
+                    }
+                } else if (const Machine* mach = gameData.findMachine(n->machine_key)) {
+                    const std::string variantId = resolveNodeMachineVariantIconId(*m_graph, *n);
+                    ImTextureID tex = variantId.empty()
+                        ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach)
+                        : IconCache::instance().getMachineIcon(m_iconPackageId, *mach, variantId);
+                    dl->AddImage(tex,
+                                 ImVec2(curX, midY - fontSize * 0.5f),
+                                 ImVec2(curX + fontSize, midY + fontSize * 0.5f),
+                                 ImVec2(0, 0), ImVec2(1, 1), iconTint);
+                    curX += fontSize + 5.0f;
+                }
+            }
+
+            const ImVec2 rightSz = ImGui::CalcTextSize(rightTag.c_str());
+            const float rightX = std::max(curX + 6.0f, rMax.x - rightSz.x - 6.0f);
+            const ImU32 nameCol = isDisabled ? ImGui::GetColorU32(ImGuiCol_TextDisabled)
+                                             : ImGui::GetColorU32(ImGuiCol_Text);
+            const ImVec2 nameSz = ImGui::CalcTextSize(displayTitle.c_str());
+            dl->PushClipRect(ImVec2(curX, rMin.y), ImVec2(std::max(curX, rightX - 6.0f), rMax.y), true);
+            dl->AddText(ImVec2(curX, midY - nameSz.y * 0.5f), nameCol, displayTitle.c_str());
+            dl->PopClipRect();
+
+            ImU32 badgeCol = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+            if (!isDisabled && c.is_unwired) {
+                badgeCol = ImGui::ColorConvertFloat4ToU32(theme::getActiveThemePalette().pinUnconnectedOutput);
+            }
+            dl->AddText(ImVec2(rightX, midY - rightSz.y * 0.5f), badgeCol, rightTag.c_str());
+
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+
+    // Footer quick-action when >= 2 unwired candidate ports exist (except step 0 of DualSubgraph)
+    const bool allowConnectAll =
+        unwiredConnectablePortIds.size() >= 2 &&
+        !(m_portChooser.mode == PortChooserMode::DualSubgraph && m_portChooser.dualStep == 0);
+    if (allowConnectAll) {
+        ImGui::Separator();
+        char btnLbl[64];
+        std::snprintf(btnLbl, sizeof(btnLbl), "Connect All Unwired (%zu)", unwiredConnectablePortIds.size());
+        if (ImGui::Button(btnLbl, ImVec2(-FLT_MIN, 0.0f))) {
+            commitChosenPorts(unwiredConnectablePortIds);
+        }
+    }
+
+    ImGui::EndPopup();
 }
 
 std::string FactoryNodeEditor::resolveSelectedPickerMachineId(const Recipe& recipe) const {
@@ -6316,9 +8098,41 @@ void FactoryNodeEditor::confirmRecipeSelection(
     }
 
     const std::string selectedMachineId = resolveSelectedPickerMachineId(recipe);
-    executeCommand(std::make_unique<AddNodeCommand>(
-        recipe.name, recipe.id, fromPort, Vec2{nodePos.x, nodePos.y}, selectedMachineId));
+    const std::optional<ProxyPinHandleKey> proxyCtx =
+        hasActiveContext ? m_recipePickerProxyContext : std::nullopt;
     m_selectedPortId = static_cast<uint64_t>(-1);
+    m_recipePickerProxyContext.reset();
+
+    if (proxyCtx.has_value()) {
+        const auto innerCands = collectCompatibleInnerPorts(
+            *m_graph, proxyCtx->subgraph_id, proxyCtx->resource_key, /*wantInput=*/!proxyCtx->is_output);
+        if (innerCands.size() == 1) {
+            executeCommand(std::make_unique<AddNodeCommand>(
+                recipe.name, recipe.id, innerCands[0].port_id,
+                Vec2{nodePos.x, nodePos.y}, selectedMachineId, m_activeSubgraphId));
+        } else if (innerCands.size() > 1) {
+            SubgraphPortChooserState st;
+            st.mode = PortChooserMode::CreateRecipeNode;
+            st.anchorScreenPos = m_storedPopupPosition;
+            st.targetSubgraphId = proxyCtx->subgraph_id;
+            st.resourceKey = proxyCtx->resource_key;
+            st.wantInput = !proxyCtx->is_output;
+            st.pendingNodeCanvasPos = Vec2{nodePos.x, nodePos.y};
+            st.pendingRecipeName = recipe.name;
+            st.pendingRecipeId = recipe.id;
+            st.pendingMachineId = selectedMachineId;
+            openSubgraphPortChooser(st);
+        } else {
+            executeCommand(std::make_unique<AddNodeCommand>(
+                recipe.name, recipe.id, static_cast<uint64_t>(-1),
+                Vec2{nodePos.x, nodePos.y}, selectedMachineId, m_activeSubgraphId));
+        }
+        ImGui::CloseCurrentPopup();
+        return;
+    }
+
+    executeCommand(std::make_unique<AddNodeCommand>(
+        recipe.name, recipe.id, fromPort, Vec2{nodePos.x, nodePos.y}, selectedMachineId, m_activeSubgraphId));
     ImGui::CloseCurrentPopup();
 }
 
@@ -6373,6 +8187,7 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
         }
         if (!isCreatingItem) {
             m_selectedPortId = static_cast<uint64_t>(-1);
+            m_recipePickerProxyContext.reset();
         }
         return;
     }
@@ -6380,18 +8195,21 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
     m_recipePickerOpen = true;
     m_recipePicker.popupSize = ImGui::GetWindowSize();
 
-    // Resolve optional pin-drag context before initializing popup state on open.
+    // Resolve optional pin-drag context (real/portal pin OR subgraph proxy pin) before initializing popup state.
     std::string portResourceKey;
     bool portIsInput = false;
-    bool hasActiveContext =
-        !m_recipePicker.contextDismissed &&
-        (m_selectedPortId != static_cast<uint64_t>(-1));
-    if (hasActiveContext) {
-        if (const Port* p = m_graph->getPort(m_selectedPortId)) {
-            portResourceKey = p->resource_key;
-            portIsInput = m_graph->isInputPort(m_selectedPortId);
-        } else {
-            hasActiveContext = false;
+    bool hasActiveContext = false;
+    if (!m_recipePicker.contextDismissed) {
+        if (m_selectedPortId != static_cast<uint64_t>(-1)) {
+            if (const Port* p = m_graph->getPort(m_selectedPortId)) {
+                portResourceKey = p->resource_key;
+                portIsInput = m_graph->isInputPort(m_selectedPortId);
+                hasActiveContext = !portResourceKey.empty();
+            }
+        } else if (m_recipePickerProxyContext.has_value()) {
+            portResourceKey = m_recipePickerProxyContext->resource_key;
+            portIsInput = !m_recipePickerProxyContext->is_output;
+            hasActiveContext = !portResourceKey.empty();
         }
     }
 
@@ -6533,6 +8351,10 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
         float contextChipW = 0.0f;
         std::string contextChipLabel;
         const Resource* contextRes = nullptr;
+        const char* kNewSubgraphBtnLabel = "+ Subgraph";
+        const float newSgBtnW = !hasActiveContext
+            ? (ImGui::CalcTextSize(kNewSubgraphBtnLabel).x + ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetStyle().ItemSpacing.x)
+            : 0.0f;
         if (hasActiveContext) {
             contextRes = gameData.findResource(portResourceKey);
             const std::string resName = contextRes ? contextRes->name : portResourceKey;
@@ -6542,7 +8364,7 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
 
         const float searchW = std::max(
             140.0f,
-            ImGui::GetContentRegionAvail().x - clearBtnW - contextChipW - countW - ImGui::GetStyle().ItemSpacing.x);
+            ImGui::GetContentRegionAvail().x - clearBtnW - contextChipW - newSgBtnW - countW - ImGui::GetStyle().ItemSpacing.x);
 
         if (m_recipePicker.focusSearchNextFrame) {
             ImGui::SetKeyboardFocusHere();
@@ -6623,6 +8445,18 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
             ImGui::PopItemFlag();
             if (ImGui::IsItemHovered()) {
                 hoveredTooltip = "Filtering by dragged pin resource. Click to clear and browse all recipes.";
+            }
+        } else {
+            ImGui::SameLine();
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            if (ImGui::Button(kNewSubgraphBtnLabel, ImVec2(0.0f, frameH))) {
+                const ImVec2 dropCanvas = ed::ScreenToCanvas(m_storedPopupPosition);
+                createEmptySubgraphAt(Vec2{dropCanvas.x, dropCanvas.y});
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopItemFlag();
+            if (ImGui::IsItemHovered()) {
+                hoveredTooltip = "Create an empty Subgraph container at this canvas location";
             }
         }
 

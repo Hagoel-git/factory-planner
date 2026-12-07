@@ -1426,6 +1426,19 @@ void Application::drawMenuBar() {
                 toggleMuteActiveEditor();
             }
             ImGui::Separator();
+            if (ImGui::MenuItem("New Subgraph", nullptr, false, hasOpenProjects)) {
+                VLOG(1) << "Menu: New Subgraph selected.";
+                createNewSubgraphActiveEditor();
+            }
+            if (ImGui::MenuItem("Group into Subgraph", "Ctrl+G", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Group into Subgraph selected.";
+                groupSelectedActiveEditor();
+            }
+            if (ImGui::MenuItem("Ungroup Subgraph", "Ctrl+Shift+G", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Ungroup Subgraph selected.";
+                ungroupSelectedActiveEditor();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Find Node...", "Ctrl+F", false, hasOpenProjects)) {
                 VLOG(1) << "Menu: Find Node selected.";
                 m_showExplorer = true;
@@ -1711,6 +1724,16 @@ void Application::handleShortcuts() {
             if (ImGui::IsKeyPressed(ImGuiKey_A)) {
                 VLOG(1) << "Shortcut: Ctrl+A pressed, selecting all in active editor.";
                 selectAllActiveEditor();
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_G) &&
+                !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+                if (io.KeyShift) {
+                    VLOG(1) << "Shortcut: Ctrl+Shift+G pressed, ungrouping selected subgraphs.";
+                    ungroupSelectedActiveEditor();
+                } else {
+                    VLOG(1) << "Shortcut: Ctrl+G pressed, grouping selection into subgraph.";
+                    groupSelectedActiveEditor();
+                }
             }
             if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
                 VLOG(1) << "Shortcut: Ctrl+0 pressed, resetting zoom to 100% in active editor.";
@@ -2701,6 +2724,42 @@ void Application::toggleMuteActiveEditor() {
     if (editor) {
         ed::SetCurrentEditor(editor->getContext());
         editor->toggleMuteSelectedNodes();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::groupSelectedActiveEditor() {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->groupSelectedIntoSubgraph();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::ungroupSelectedActiveEditor() {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->ungroupSelectedSubgraphs();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::createNewSubgraphActiveEditor() {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->createEmptySubgraphAtViewportCenter();
         ed::SetCurrentEditor(nullptr);
     }
 }

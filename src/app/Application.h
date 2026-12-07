@@ -194,6 +194,9 @@ private:
     void selectAllActiveEditor();
 
     void toggleMuteActiveEditor();
+    void groupSelectedActiveEditor();
+    void ungroupSelectedActiveEditor();
+    void createNewSubgraphActiveEditor();
 
     void showFlowActiveEditor();
 

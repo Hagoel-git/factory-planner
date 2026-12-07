@@ -58,32 +58,42 @@ void AddNodeCommand::execute(FactoryGraph& graph) {
         graph.setNodePosition(newNodeId, position);
 
         connectionData = Connection(-1, -1, -1, "");
-        if (fromPort != static_cast<uint64_t>(-1)) {
-            Port* fromPortPtr = graph.getPort(fromPort);
-            if (fromPortPtr) {
-                bool fromInput = graph.isInputPort(fromPortPtr->id);
-                Node* newNodePtr = graph.getNode(newNodeId);
-                if (newNodePtr) {
-                    const auto& ports_on_new_node = fromInput
-                                                        ? newNodePtr->output_ports
-                                                        : newNodePtr->input_ports;
-                    for (uint64_t new_port_id : ports_on_new_node) {
-                        Port* newPortPtr = graph.getPort(new_port_id);
-                        if (newPortPtr && newPortPtr->active &&
-                            newPortPtr->resource_key == fromPortPtr->resource_key) {
-                            uint64_t source_id = fromInput ? new_port_id : fromPort;
-                            uint64_t target_id = fromInput ? fromPort : new_port_id;
-                            uint64_t newConnId = graph.addConnection(source_id, target_id);
-                            if (newConnId != static_cast<uint64_t>(-1)) {
-                                auto conn = graph.getConnection(newConnId);
-                                if (conn) {
+        extraConnectionsData.clear();
+        auto connectToTargetPort = [&](uint64_t targetPortId, bool isPrimary) {
+            if (targetPortId == static_cast<uint64_t>(-1)) return;
+            Port* targetPortPtr = graph.getPort(targetPortId);
+            Node* newNodePtr = graph.getNode(newNodeId);
+            if (!targetPortPtr || !newNodePtr) return;
+            const bool targetIsInput = graph.isInputPort(targetPortPtr->id);
+            const auto& portsOnNewNode = targetIsInput
+                                             ? newNodePtr->output_ports
+                                             : newNodePtr->input_ports;
+            for (uint64_t new_port_id : portsOnNewNode) {
+                Port* newPortPtr = graph.getPort(new_port_id);
+                if (newPortPtr && newPortPtr->active &&
+                    newPortPtr->resource_key == targetPortPtr->resource_key) {
+                    const uint64_t source_id = targetIsInput ? new_port_id : targetPortId;
+                    const uint64_t target_id = targetIsInput ? targetPortId : new_port_id;
+                    if (!graph.connectionExists(source_id, target_id)) {
+                        const uint64_t newConnId = graph.addConnection(source_id, target_id);
+                        if (newConnId != static_cast<uint64_t>(-1)) {
+                            if (auto conn = graph.getConnection(newConnId)) {
+                                if (isPrimary) {
                                     connectionData = *conn;
+                                } else {
+                                    extraConnectionsData.push_back(*conn);
                                 }
                             }
-                            break;
                         }
                     }
+                    break;
                 }
+            }
+        };
+        connectToTargetPort(fromPort, /*isPrimary=*/true);
+        for (uint64_t extraPid : extraConnectPorts) {
+            if (extraPid != fromPort) {
+                connectToTargetPort(extraPid, /*isPrimary=*/false);
             }
         }
         auto node = graph.getNode(newNodeId);
@@ -109,6 +119,12 @@ void AddNodeCommand::execute(FactoryGraph& graph) {
             connectionData.to_port != static_cast<uint64_t>(-1)) {
             graph.restoreConnection(connectionData);
         }
+        for (const Connection& extraConn : extraConnectionsData) {
+            if (extraConn.from_port != static_cast<uint64_t>(-1) &&
+                extraConn.to_port != static_cast<uint64_t>(-1)) {
+                graph.restoreConnection(extraConn);
+            }
+        }
     }
 }
 
@@ -129,25 +145,38 @@ void AddVirtualNodeCommand::execute(FactoryGraph& graph) {
         graph.setNodePosition(newNodeId, position);
 
         connectionData = Connection(-1, -1, -1, "");
-        if (fromPort != static_cast<uint64_t>(-1)) {
-            Port* fromPortPtr = graph.getPort(fromPort);
+        extraConnectionsData.clear();
+        auto connectToTargetPort = [&](uint64_t targetPortId, bool isPrimary) {
+            if (targetPortId == static_cast<uint64_t>(-1)) return;
+            Port* targetPortPtr = graph.getPort(targetPortId);
             Node* newNodePtr = graph.getNode(newNodeId);
-            if (fromPortPtr && newNodePtr) {
-                const bool fromInput = graph.isInputPort(fromPortPtr->id);
-                const auto& portsOnNewNode = (kind == NodeKind::ResourceSource)
-                                                 ? newNodePtr->output_ports
-                                                 : newNodePtr->input_ports;
-                if (!portsOnNewNode.empty()) {
-                    const uint64_t newPortId = portsOnNewNode.front();
-                    const uint64_t sourceId = fromInput ? newPortId : fromPort;
-                    const uint64_t targetId = fromInput ? fromPort : newPortId;
+            if (!targetPortPtr || !newNodePtr) return;
+            const bool targetIsInput = graph.isInputPort(targetPortPtr->id);
+            const auto& portsOnNewNode = (kind == NodeKind::ResourceSource)
+                                             ? newNodePtr->output_ports
+                                             : newNodePtr->input_ports;
+            if (!portsOnNewNode.empty()) {
+                const uint64_t newPortId = portsOnNewNode.front();
+                const uint64_t sourceId = targetIsInput ? newPortId : targetPortId;
+                const uint64_t targetId = targetIsInput ? targetPortId : newPortId;
+                if (!graph.connectionExists(sourceId, targetId)) {
                     const uint64_t newConnId = graph.addConnection(sourceId, targetId);
                     if (newConnId != static_cast<uint64_t>(-1)) {
                         if (Connection* conn = graph.getConnection(newConnId)) {
-                            connectionData = *conn;
+                            if (isPrimary) {
+                                connectionData = *conn;
+                            } else {
+                                extraConnectionsData.push_back(*conn);
+                            }
                         }
                     }
                 }
+            }
+        };
+        connectToTargetPort(fromPort, /*isPrimary=*/true);
+        for (uint64_t extraPid : extraConnectPorts) {
+            if (extraPid != fromPort) {
+                connectToTargetPort(extraPid, /*isPrimary=*/false);
             }
         }
 
@@ -172,6 +201,12 @@ void AddVirtualNodeCommand::execute(FactoryGraph& graph) {
         if (connectionData.from_port != static_cast<uint64_t>(-1) &&
             connectionData.to_port != static_cast<uint64_t>(-1)) {
             graph.restoreConnection(connectionData);
+        }
+        for (const Connection& extraConn : extraConnectionsData) {
+            if (extraConn.from_port != static_cast<uint64_t>(-1) &&
+                extraConn.to_port != static_cast<uint64_t>(-1)) {
+                graph.restoreConnection(extraConn);
+            }
         }
     }
 }
@@ -2295,7 +2330,11 @@ void MoveSubgraphCommand::undo(FactoryGraph& graph) {
 }
 
 void MovePortalCommand::execute(FactoryGraph& graph) {
-    graph.setSubgraphPortalPosition(m_subgraphId, m_peerPortId, m_newPosition);
+    if (m_newPosition.has_value()) {
+        graph.setSubgraphPortalPosition(m_subgraphId, m_peerPortId, *m_newPosition);
+    } else {
+        graph.eraseSubgraphPortalPosition(m_subgraphId, m_peerPortId);
+    }
 }
 
 void MovePortalCommand::undo(FactoryGraph& graph) {
