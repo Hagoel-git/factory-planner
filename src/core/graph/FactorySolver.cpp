@@ -88,7 +88,7 @@ void FactorySolver::clearComponentSolverState() {
 }
 
 bool FactorySolver::isNodeActiveInSolver(const FactoryGraph& factory_graph, const Node& node) {
-    if (node.is_unresolved || node.muted) return false;
+    if (node.is_unresolved || factory_graph.isNodeEffectivelyMuted(node.id)) return false;
     const gamedata::NodeEval* eval = factory_graph.getNodeEval(node.id);
     if (eval && eval->status == gamedata::EvalStatus::ERROR) {
         return false;

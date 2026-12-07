@@ -223,6 +223,7 @@ set(FACTORY_PLANNER_LIB_SRC
 
         src/core/graph/Connection.h
         src/core/graph/Port.h
+        src/core/graph/Subgraph.h
         src/core/graph/Node.h
         src/core/graph/NodeLayout.h
         src/core/graph/NodeLayout.cpp

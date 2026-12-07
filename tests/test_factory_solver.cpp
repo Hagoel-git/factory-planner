@@ -3688,6 +3688,415 @@ TEST_F(FactorySolverTest, BottleneckAttribution_PortCapMachineCapNoOverflowAndCl
     }
 }
 
+// ============================================================================
+// Subgraphs Task S.1: Mandatory Solver Invariants (INV-SOLVE-1 .. INV-SOLVE-4)
+// ============================================================================
+
+namespace {
+
+gamedata::GamePackage makeSubgraphSolverTestPackage() {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_solver_inv", "name": "Subgraph Solver Invariance" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "bauxite", "name": "Bauxite" },
+        { "id": "water", "name": "Water" },
+        { "id": "coal", "name": "Coal" },
+        { "id": "alumina", "name": "Alumina Solution" },
+        { "id": "silica", "name": "Silica" },
+        { "id": "scrap", "name": "Aluminum Scrap" },
+        { "id": "ingot", "name": "Aluminum Ingot" }
+      ],
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals", "body"] }
+      },
+      "profiles": {
+        "powered": {
+          "metrics": { "power": { "value": "node.machines * 15.0" } }
+        }
+      },
+      "machines": [
+        { "id": "extractor", "name": "Extractor", "profile": "powered" },
+        { "id": "refinery", "name": "Refinery", "profile": "powered" },
+        { "id": "foundry", "name": "Foundry", "profile": "powered" }
+      ],
+      "recipes": [
+        { "id": "mine_bauxite", "name": "Mine Bauxite", "time": 1.0, "machines": ["extractor"],
+          "in": [], "out": [["bauxite", 10.0]] },
+        { "id": "pump_water", "name": "Pump Water", "time": 1.0, "machines": ["extractor"],
+          "in": [], "out": [["water", 10.0]] },
+        { "id": "mine_coal", "name": "Mine Coal", "time": 1.0, "machines": ["extractor"],
+          "in": [], "out": [["coal", 10.0]] },
+        { "id": "make_alumina", "name": "Alumina", "time": 2.0, "machines": ["refinery"],
+          "in": [["bauxite", 12.0], ["water", 18.0]], "out": [["alumina", 12.0], ["silica", 5.0]] },
+        { "id": "make_scrap", "name": "Scrap", "time": 1.0, "machines": ["refinery"],
+          "in": [["alumina", 4.0], ["coal", 2.0]], "out": [["scrap", 6.0], ["water", 2.0]] },
+        { "id": "smelt_ingot", "name": "Ingot", "time": 1.0, "machines": ["foundry"],
+          "in": [["scrap", 6.0], ["silica", 5.0]], "out": [["ingot", 4.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    const bool ok = gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report);
+    EXPECT_TRUE(ok) << (report.errors.empty() ? "" : report.errors.front().formatted);
+    return pkg;
+}
+
+struct SolverSnapshot {
+    std::unordered_map<uint64_t, double> nodeMachines;
+    std::unordered_map<uint64_t, double> nodeCrafts;
+    std::unordered_map<uint64_t, double> nodePower;
+    std::unordered_map<uint64_t, double> portRates;
+    std::unordered_map<uint64_t, double> portExcess;
+    std::unordered_map<uint64_t, double> connRates;
+    double totalPower = 0.0;
+    size_t totalPowerContributors = 0;
+};
+
+SolverSnapshot captureSnapshot(const FactoryGraph& g, const FactorySolver& s) {
+    SolverSnapshot snap;
+    for (const Node& n : g.getNodes()) {
+        snap.nodeMachines[n.id] = n.machine_count;
+        snap.nodeCrafts[n.id] = n.crafts;
+        if (const auto* nm = s.getNodeMetrics(n.id)) {
+            if (const auto* pw = nm->findMetric("power")) {
+                snap.nodePower[n.id] = pw->value;
+            }
+        }
+    }
+    for (const Port& p : g.getPorts()) {
+        snap.portRates[p.id] = p.rate;
+        snap.portExcess[p.id] = p.excess_rate;
+    }
+    for (const Connection& c : g.getConnections()) {
+        snap.connRates[c.id] = c.rate;
+    }
+    for (const auto& mt : s.getTotals()) {
+        if (mt.metric_id == "power") {
+            snap.totalPower = mt.value;
+            snap.totalPowerContributors = mt.contributing_nodes;
+        }
+    }
+    return snap;
+}
+
+void expectSnapshotsEqual(const SolverSnapshot& a, const SolverSnapshot& b, const char* context) {
+    ASSERT_EQ(a.nodeMachines.size(), b.nodeMachines.size()) << context;
+    for (const auto& [id, val] : a.nodeMachines) {
+        ASSERT_TRUE(b.nodeMachines.contains(id)) << context << " node=" << id;
+        EXPECT_NEAR(val, b.nodeMachines.at(id), 1e-9) << context << " node machines=" << id;
+        EXPECT_NEAR(a.nodeCrafts.at(id), b.nodeCrafts.at(id), 1e-9) << context << " node crafts=" << id;
+        const double powA = a.nodePower.contains(id) ? a.nodePower.at(id) : 0.0;
+        const double powB = b.nodePower.contains(id) ? b.nodePower.at(id) : 0.0;
+        EXPECT_NEAR(powA, powB, 1e-9) << context << " node power=" << id;
+    }
+    ASSERT_EQ(a.portRates.size(), b.portRates.size()) << context;
+    for (const auto& [id, val] : a.portRates) {
+        ASSERT_TRUE(b.portRates.contains(id)) << context << " port=" << id;
+        EXPECT_NEAR(val, b.portRates.at(id), 1e-9) << context << " port rate=" << id;
+        EXPECT_NEAR(a.portExcess.at(id), b.portExcess.at(id), 1e-9) << context << " port excess=" << id;
+    }
+    ASSERT_EQ(a.connRates.size(), b.connRates.size()) << context;
+    for (const auto& [id, val] : a.connRates) {
+        ASSERT_TRUE(b.connRates.contains(id)) << context << " conn=" << id;
+        EXPECT_NEAR(val, b.connRates.at(id), 1e-9) << context << " conn rate=" << id;
+    }
+    EXPECT_NEAR(a.totalPower, b.totalPower, 1e-9) << context;
+    EXPECT_EQ(a.totalPowerContributors, b.totalPowerContributors) << context;
+}
+
+} // namespace
+
+TEST_F(FactorySolverTest, Subgraph_INV_SOLVE_1_GroupingInvariance) {
+    // Complex multi-goal + byproduct + closed water feedback cycle graph.
+    const auto pkg = makeSubgraphSolverTestPackage();
+    FactoryGraph g(pkg);
+
+    const uint64_t nBaux = g.addNode("Bauxite", "mine_bauxite");
+    const uint64_t nWater = g.addNode("FreshWater", "pump_water");
+    const uint64_t nCoal = g.addNode("Coal", "mine_coal");
+    const uint64_t nAlumina = g.addNode("Alumina", "make_alumina");
+    const uint64_t nScrap = g.addNode("Scrap", "make_scrap");
+    const uint64_t nIngotA = g.addNode("IngotA", "smelt_ingot");
+    const uint64_t nIngotB = g.addNode("IngotB", "smelt_ingot");
+
+    g.addConnection(g.getPortBySlot(nBaux, "out:0")->id, g.getPortBySlot(nAlumina, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nWater, "out:0")->id, g.getPortBySlot(nAlumina, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nAlumina, "out:0")->id, g.getPortBySlot(nScrap, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nCoal, "out:0")->id, g.getPortBySlot(nScrap, "in:1")->id);
+    // Recycled water loop
+    g.addConnection(g.getPortBySlot(nScrap, "out:1")->id, g.getPortBySlot(nAlumina, "in:1")->id);
+    // Fan-out scrap & silica to two multi-goal foundries
+    g.addConnection(g.getPortBySlot(nScrap, "out:0")->id, g.getPortBySlot(nIngotA, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nScrap, "out:0")->id, g.getPortBySlot(nIngotB, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nAlumina, "out:1")->id, g.getPortBySlot(nIngotA, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nAlumina, "out:1")->id, g.getPortBySlot(nIngotB, "in:1")->id);
+
+    g.setPortConstraint(g.getPortBySlot(nIngotA, "out:0")->id, 12.0, ConstraintMode::TARGET);
+    g.setPortConstraint(g.getPortBySlot(nIngotB, "out:0")->id, 8.0, ConstraintMode::TARGET);
+    g.setNodeMachineConstraint(nBaux, 10.0, ConstraintMode::LIMIT);
+
+    FactorySolver s1;
+    ASSERT_EQ(s1.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    const SolverSnapshot flatSnap = captureSnapshot(g, s1);
+    ASSERT_GT(flatSnap.totalPower, 0.0);
+
+    // Group into nested multi-level subgraphs (splitting the feedback cycle across nested boundaries)
+    const uint64_t sgOuter = g.addSubgraph("AluminumPlant");
+    const uint64_t sgRefining = g.addSubgraph("Refining", sgOuter);
+    const uint64_t sgRecycling = g.addSubgraph("ScrapLoop", sgRefining);
+    const uint64_t sgSmelting = g.addSubgraph("Smelting", kRootSubgraphId);
+
+    ASSERT_TRUE(g.setNodeSubgraph(nBaux, sgOuter));
+    ASSERT_TRUE(g.setNodeSubgraph(nWater, sgOuter));
+    ASSERT_TRUE(g.setNodeSubgraph(nAlumina, sgRefining));
+    ASSERT_TRUE(g.setNodeSubgraph(nScrap, sgRecycling));
+    ASSERT_TRUE(g.setNodeSubgraph(nCoal, sgRecycling));
+    ASSERT_TRUE(g.setNodeSubgraph(nIngotA, sgSmelting));
+    // Leave nIngotB at Root so sibling & root crossings all coexist
+
+    FactorySolver s2;
+    ASSERT_EQ(s2.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    const SolverSnapshot groupedSnap = captureSnapshot(g, s2);
+
+    expectSnapshotsEqual(flatSnap, groupedSnap, "INV-SOLVE-1 grouping invariance");
+}
+
+TEST_F(FactorySolverTest, Subgraph_INV_SOLVE_2_UngroupingInvariance_UnmutedAndMuted) {
+    const auto pkg = makeSubgraphSolverTestPackage();
+    FactoryGraph g(pkg);
+
+    const uint64_t nBaux = g.addNode("Bauxite", "mine_bauxite");
+    const uint64_t nWater = g.addNode("Water", "pump_water");
+    const uint64_t nCoal = g.addNode("Coal", "mine_coal");
+    const uint64_t nAlumina = g.addNode("Alumina", "make_alumina");
+    const uint64_t nScrap = g.addNode("Scrap", "make_scrap");
+    const uint64_t nIngot = g.addNode("Ingot", "smelt_ingot");
+
+    g.addConnection(g.getPortBySlot(nBaux, "out:0")->id, g.getPortBySlot(nAlumina, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nWater, "out:0")->id, g.getPortBySlot(nAlumina, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nAlumina, "out:0")->id, g.getPortBySlot(nScrap, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nCoal, "out:0")->id, g.getPortBySlot(nScrap, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nScrap, "out:0")->id, g.getPortBySlot(nIngot, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nAlumina, "out:1")->id, g.getPortBySlot(nIngot, "in:1")->id);
+    g.setPortConstraint(g.getPortBySlot(nIngot, "out:0")->id, 16.0, ConstraintMode::TARGET);
+    g.setPortConstraint(g.getPortBySlot(nBaux, "out:0")->id, 30.0, ConstraintMode::LIMIT);
+
+    const uint64_t sgOuter = g.addSubgraph("Outer");
+    const uint64_t sgInner = g.addSubgraph("Inner", sgOuter);
+    ASSERT_TRUE(g.setNodeSubgraph(nAlumina, sgOuter));
+    ASSERT_TRUE(g.setNodeSubgraph(nScrap, sgInner));
+
+    // A. Ungrouping an unmuted subgraph preserves exact solution
+    {
+        FactorySolver sBefore;
+        ASSERT_EQ(sBefore.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+        const SolverSnapshot beforeSnap = captureSnapshot(g, sBefore);
+
+        const uint64_t parentId = g.getSubgraph(sgOuter)->parent_id;
+        for (uint64_t nid : g.getDirectChildNodes(sgOuter)) {
+            ASSERT_TRUE(g.setNodeSubgraph(nid, parentId));
+        }
+        for (uint64_t cid : g.getDirectChildSubgraphs(sgOuter)) {
+            ASSERT_TRUE(g.setSubgraphParent(cid, parentId));
+        }
+        ASSERT_TRUE(g.removeSubgraph(sgOuter));
+
+        FactorySolver sAfter;
+        ASSERT_EQ(sAfter.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+        const SolverSnapshot afterSnap = captureSnapshot(g, sAfter);
+        expectSnapshotsEqual(beforeSnap, afterSnap, "INV-SOLVE-2 unmuted ungroup");
+    }
+
+    // B. Ungrouping a MUTED subgraph with mute bake preserves exact solution
+    {
+        const uint64_t sgMutedOuter = g.addSubgraph("MutedOuter");
+        ASSERT_TRUE(g.setNodeSubgraph(nAlumina, sgMutedOuter));
+        ASSERT_TRUE(g.setSubgraphParent(sgInner, sgMutedOuter));
+        ASSERT_TRUE(g.setSubgraphMuted(sgMutedOuter, true));
+
+        FactorySolver sBefore;
+        ASSERT_EQ(sBefore.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+        const SolverSnapshot beforeSnap = captureSnapshot(g, sBefore);
+        EXPECT_DOUBLE_EQ(g.getNode(nAlumina)->machine_count, 0.0);
+        EXPECT_DOUBLE_EQ(g.getNode(nScrap)->machine_count, 0.0);
+
+        // Perform ungroup with mute bake per S9 / INV-SOLVE-2
+        const Subgraph* sg = g.getSubgraph(sgMutedOuter);
+        const uint64_t parentId = sg->parent_id;
+        const bool wasMuted = sg->muted;
+        const auto childNodes = g.getDirectChildNodes(sgMutedOuter);
+        const auto childSgs = g.getDirectChildSubgraphs(sgMutedOuter);
+        for (uint64_t nid : childNodes) {
+            ASSERT_TRUE(g.setNodeSubgraph(nid, parentId));
+            if (wasMuted) ASSERT_TRUE(g.setNodeMuted(nid, true));
+        }
+        for (uint64_t cid : childSgs) {
+            ASSERT_TRUE(g.setSubgraphParent(cid, parentId));
+            if (wasMuted) ASSERT_TRUE(g.setSubgraphMuted(cid, true));
+        }
+        ASSERT_TRUE(g.removeSubgraph(sgMutedOuter));
+
+        FactorySolver sAfter;
+        ASSERT_EQ(sAfter.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+        const SolverSnapshot afterSnap = captureSnapshot(g, sAfter);
+        expectSnapshotsEqual(beforeSnap, afterSnap, "INV-SOLVE-2 muted ungroup with bake");
+    }
+}
+
+TEST_F(FactorySolverTest, Subgraph_INV_SOLVE_3_InheritedMuteDeleteEquivalence) {
+    const auto pkg = makeSubgraphSolverTestPackage();
+
+    auto buildScenario = [&]() {
+        auto g = std::make_unique<FactoryGraph>(pkg);
+        const uint64_t nBauxA = g->addNode("BauxA", "mine_bauxite");
+        const uint64_t nBauxB = g->addNode("BauxB", "mine_bauxite");
+        const uint64_t nWater = g->addNode("Water", "pump_water");
+        const uint64_t nCoal = g->addNode("Coal", "mine_coal");
+        const uint64_t nAluminaA = g->addNode("AluminaA", "make_alumina");
+        const uint64_t nAluminaB = g->addNode("AluminaB", "make_alumina");
+        const uint64_t nScrap = g->addNode("Scrap", "make_scrap");
+
+        g->addConnection(g->getPortBySlot(nBauxA, "out:0")->id, g->getPortBySlot(nAluminaA, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nBauxB, "out:0")->id, g->getPortBySlot(nAluminaB, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nWater, "out:0")->id, g->getPortBySlot(nAluminaA, "in:1")->id);
+        g->addConnection(g->getPortBySlot(nWater, "out:0")->id, g->getPortBySlot(nAluminaB, "in:1")->id);
+        g->addConnection(g->getPortBySlot(nAluminaA, "out:0")->id, g->getPortBySlot(nScrap, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nAluminaB, "out:0")->id, g->getPortBySlot(nScrap, "in:0")->id);
+        g->addConnection(g->getPortBySlot(nCoal, "out:0")->id, g->getPortBySlot(nScrap, "in:1")->id);
+
+        g->setNodeMachineConstraint(nAluminaA, 1.0, ConstraintMode::LIMIT);
+        g->setPortConstraint(g->getPortBySlot(nScrap, "out:0")->id, 24.0, ConstraintMode::TARGET);
+
+        const uint64_t sgOuter = g->addSubgraph("BranchA");
+        const uint64_t sgInner = g->addSubgraph("BranchAInner", sgOuter);
+        g->setNodeSubgraph(nBauxA, sgOuter);
+        g->setNodeSubgraph(nAluminaA, sgInner);
+
+        return std::tuple{
+            std::move(g),
+            sgOuter,
+            std::vector<uint64_t>{nBauxA, nBauxB, nWater, nCoal, nAluminaA, nAluminaB, nScrap}
+        };
+    };
+
+    auto [gMuted, sgOuterMuted, idsMuted] = buildScenario();
+    auto [gDeleted, sgOuterDeleted, idsDeleted] = buildScenario();
+
+    // Mute sgOuter in gMuted; delete all descendant nodes of sgOuter in gDeleted
+    ASSERT_TRUE(gMuted->setSubgraphMuted(sgOuterMuted, true));
+    const std::vector<uint64_t> descNodes = gDeleted->collectSubgraphDescendantNodes(sgOuterDeleted);
+    ASSERT_EQ(descNodes.size(), 2u); // nBauxA and nAluminaA
+    for (uint64_t nid : descNodes) {
+        ASSERT_TRUE(gDeleted->removeNode(nid));
+    }
+
+    FactorySolver sMuted;
+    FactorySolver sDeleted;
+    ASSERT_EQ(sMuted.solve(*gMuted).status, FactorySolver::SolverResultStatus::SUCCESS);
+    ASSERT_EQ(sDeleted.solve(*gDeleted).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    // Every descendant node in muted subgraph is strictly zeroed and incident wires are INACTIVE
+    for (uint64_t nid : gMuted->collectSubgraphDescendantNodes(sgOuterMuted)) {
+        const Node* n = gMuted->getNode(nid);
+        ASSERT_NE(n, nullptr);
+        EXPECT_DOUBLE_EQ(n->machine_count, 0.0);
+        EXPECT_DOUBLE_EQ(n->crafts, 0.0);
+        for (uint64_t pid : n->input_ports) {
+            EXPECT_DOUBLE_EQ(gMuted->getPort(pid)->rate, 0.0);
+            for (const Connection* c : gMuted->getConnectionsForPort(pid)) {
+                EXPECT_EQ(c->state, WireState::INACTIVE);
+                EXPECT_DOUBLE_EQ(c->rate, 0.0);
+            }
+        }
+        for (uint64_t pid : n->output_ports) {
+            EXPECT_DOUBLE_EQ(gMuted->getPort(pid)->rate, 0.0);
+            EXPECT_DOUBLE_EQ(gMuted->getPort(pid)->excess_rate, 0.0);
+            for (const Connection* c : gMuted->getConnectionsForPort(pid)) {
+                EXPECT_EQ(c->state, WireState::INACTIVE);
+                EXPECT_DOUBLE_EQ(c->rate, 0.0);
+            }
+        }
+    }
+
+    // Outside nodes, ports, and project totals match the deleted-subtree graph identically
+    for (size_t i = 0; i < idsMuted.size(); ++i) {
+        if (gMuted->isNodeInSubgraphSubtree(idsMuted[i], sgOuterMuted)) continue;
+        const Node* nm = gMuted->getNode(idsMuted[i]);
+        const Node* nd = gDeleted->getNode(idsDeleted[i]);
+        ASSERT_NE(nm, nullptr);
+        ASSERT_NE(nd, nullptr);
+        EXPECT_NEAR(nm->machine_count, nd->machine_count, 1e-9) << "node=" << nm->name;
+        EXPECT_NEAR(nm->crafts, nd->crafts, 1e-9) << "node=" << nm->name;
+        for (size_t pi = 0; pi < nm->input_ports.size(); ++pi) {
+            EXPECT_NEAR(gMuted->getPort(nm->input_ports[pi])->rate,
+                        gDeleted->getPort(nd->input_ports[pi])->rate, 1e-9);
+        }
+        for (size_t pi = 0; pi < nm->output_ports.size(); ++pi) {
+            EXPECT_NEAR(gMuted->getPort(nm->output_ports[pi])->rate,
+                        gDeleted->getPort(nd->output_ports[pi])->rate, 1e-9);
+            EXPECT_NEAR(gMuted->getPort(nm->output_ports[pi])->excess_rate,
+                        gDeleted->getPort(nd->output_ports[pi])->excess_rate, 1e-9);
+        }
+    }
+    ASSERT_EQ(sMuted.getTotals().size(), sDeleted.getTotals().size());
+    for (size_t ti = 0; ti < sMuted.getTotals().size(); ++ti) {
+        EXPECT_NEAR(sMuted.getTotals()[ti].value, sDeleted.getTotals()[ti].value, 1e-9);
+        EXPECT_EQ(sMuted.getTotals()[ti].contributing_nodes, sDeleted.getTotals()[ti].contributing_nodes);
+    }
+}
+
+TEST_F(FactorySolverTest, Subgraph_INV_SOLVE_4_InnerMutePreservation) {
+    const auto pkg = makeSubgraphSolverTestPackage();
+    FactoryGraph g(pkg);
+
+    const uint64_t nBauxA = g.addNode("BauxA", "mine_bauxite");
+    const uint64_t nBauxB = g.addNode("BauxB", "mine_bauxite");
+    const uint64_t nWater = g.addNode("Water", "pump_water");
+    const uint64_t nAlumina = g.addNode("Alumina", "make_alumina");
+
+    g.addConnection(g.getPortBySlot(nBauxA, "out:0")->id, g.getPortBySlot(nAlumina, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nBauxB, "out:0")->id, g.getPortBySlot(nAlumina, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nWater, "out:0")->id, g.getPortBySlot(nAlumina, "in:1")->id);
+    g.setPortConstraint(g.getPortBySlot(nAlumina, "out:0")->id, 12.0, ConstraintMode::TARGET);
+
+    const uint64_t sg = g.addSubgraph("Mining");
+    ASSERT_TRUE(g.setNodeSubgraph(nBauxA, sg));
+    ASSERT_TRUE(g.setNodeSubgraph(nBauxB, sg));
+
+    // Pre-mute nBauxA individually, leave sibling nBauxB unmuted
+    ASSERT_TRUE(g.setNodeMuted(nBauxA, true));
+    ASSERT_FALSE(g.getNode(nBauxB)->muted);
+
+    FactorySolver s;
+    ASSERT_EQ(s.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    const double baselineBMachines = g.getNode(nBauxB)->machine_count;
+    ASSERT_GT(baselineBMachines, 0.0);
+    EXPECT_DOUBLE_EQ(g.getNode(nBauxA)->machine_count, 0.0);
+
+    // Mute parent subgraph -> both A and B become inactive
+    ASSERT_TRUE(g.setSubgraphMuted(sg, true));
+    ASSERT_EQ(s.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_DOUBLE_EQ(g.getNode(nBauxA)->machine_count, 0.0);
+    EXPECT_DOUBLE_EQ(g.getNode(nBauxB)->machine_count, 0.0);
+    EXPECT_TRUE(g.getNode(nBauxA)->muted);
+    EXPECT_FALSE(g.getNode(nBauxB)->muted);
+
+    // Unmute parent subgraph -> A stays individually muted (0), B resumes exact baseline
+    ASSERT_TRUE(g.setSubgraphMuted(sg, false));
+    EXPECT_TRUE(g.getNode(nBauxA)->muted);
+    EXPECT_FALSE(g.getNode(nBauxB)->muted);
+    EXPECT_TRUE(g.isNodeEffectivelyMuted(nBauxA));
+    EXPECT_FALSE(g.isNodeEffectivelyMuted(nBauxB));
+
+    ASSERT_EQ(s.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_DOUBLE_EQ(g.getNode(nBauxA)->machine_count, 0.0);
+    EXPECT_NEAR(g.getNode(nBauxB)->machine_count, baselineBMachines, 1e-9);
+}
+
+
 
 
 

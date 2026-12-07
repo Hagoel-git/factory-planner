@@ -14,6 +14,7 @@
 #include "Connection.h"
 #include "Node.h"
 #include "Port.h"
+#include "Subgraph.h"
 #include "common/NumberFormat.h"
 #include "core/data/GameData.h"
 #include "core/data/GameDataLoader.h"
@@ -177,6 +178,51 @@ public:
     bool setNodeMachineConstraintMode(uint64_t node_id, ConstraintMode mode);
     bool setNodeMuted(uint64_t node_id, bool muted);
 
+    // ---- Subgraph CRUD, properties, routing & hierarchy queries (Task S.1) ----
+    uint64_t addSubgraph(std::string name,
+                         uint64_t parent_id = kRootSubgraphId,
+                         const Vec2& pos = {0.0f, 0.0f},
+                         std::optional<uint64_t> preassigned_id = std::nullopt);
+    void restoreSubgraph(const Subgraph& subgraph);
+    bool removeSubgraph(uint64_t subgraph_id);
+    Subgraph* getSubgraph(uint64_t id);
+    const Subgraph* getSubgraph(uint64_t id) const;
+    [[nodiscard]] const std::vector<Subgraph>& getSubgraphs() const;
+
+    uint64_t getActiveSubgraphId() const { return m_activeSubgraphId; }
+    bool setActiveSubgraphId(uint64_t subgraph_id);
+
+    bool setNodeSubgraph(uint64_t node_id, uint64_t target_subgraph_id);
+    bool setSubgraphParent(uint64_t subgraph_id, uint64_t new_parent_id);
+    bool setSubgraphPosition(uint64_t subgraph_id, const Vec2& pos);
+    bool setSubgraphName(uint64_t subgraph_id, std::string name);
+    bool setSubgraphMuted(uint64_t subgraph_id, bool muted);
+    bool setSubgraphAccentColor(uint64_t subgraph_id, std::string color);
+    bool setSubgraphIcon(uint64_t subgraph_id, SubgraphIconSpec icon);
+    bool setSubgraphHideUnwiredPins(uint64_t subgraph_id, bool hide);
+    bool setSubgraphCamera(uint64_t subgraph_id, const SubgraphCamera& cam);
+    bool setSubgraphPortalPosition(uint64_t subgraph_id, uint64_t peer_port_id, const Vec2& pos);
+    bool eraseSubgraphPortalPosition(uint64_t subgraph_id, uint64_t peer_port_id);
+
+    const CrossingWaypointData* getCrossingWaypoints(const CrossingWaypointKey& key) const;
+    [[nodiscard]] const std::unordered_map<CrossingWaypointKey, CrossingWaypointData>& getAllCrossingWaypoints() const;
+    void setCrossingWaypoints(const CrossingWaypointKey& key, CrossingWaypointData data);
+    bool clearCrossingWaypoints(const CrossingWaypointKey& key);
+    void pruneOrphanedRoutingData();
+
+    bool isSubgraphEffectivelyMuted(uint64_t subgraph_id) const;
+    bool isNodeEffectivelyMuted(uint64_t node_id) const;
+    // Returns the nearest muted subgraph along [subgraph_id -> parent -> ... -> Root] (inclusive of subgraph_id).
+    std::optional<uint64_t> getEffectiveMutingAncestor(uint64_t subgraph_id) const;
+    bool isSubgraphDescendantOf(uint64_t candidate_id, uint64_t ancestor_id) const;
+    bool isNodeInSubgraphSubtree(uint64_t node_id, uint64_t subgraph_id) const;
+    std::vector<uint64_t> getSubgraphPath(uint64_t subgraph_id) const;
+    std::string formatSubgraphPath(uint64_t subgraph_id, std::string_view sep = " / ") const;
+    std::vector<uint64_t> collectSubgraphDescendantNodes(uint64_t subgraph_id) const;
+    std::vector<uint64_t> collectSubgraphDescendantSubgraphs(uint64_t subgraph_id) const;
+    std::vector<uint64_t> getDirectChildNodes(uint64_t subgraph_id) const;
+    std::vector<uint64_t> getDirectChildSubgraphs(uint64_t subgraph_id) const;
+
     std::vector<FormulaProblem> collectFormulaProblems() const;
 
     void setMachinePreferred(const std::string& machineKey, bool preferred);
@@ -261,25 +307,32 @@ private:
     std::vector<Node> m_nodes;
     std::vector<Port> m_ports;
     std::vector<Connection> m_connections;
+    std::vector<Subgraph> m_subgraphs;
 
     // Hash maps for O(1) lookups
     std::unordered_map<uint64_t, size_t> m_nodeIdToIndex;
     std::unordered_map<uint64_t, size_t> m_portIdToIndex;
     std::unordered_map<uint64_t, size_t> m_connectionIdToIndex;
+    std::unordered_map<uint64_t, size_t> m_subgraphIdToIndex;
 
     std::unordered_multimap<uint64_t, uint64_t> m_connectionsByPort;
+    std::unordered_map<CrossingWaypointKey, CrossingWaypointData> m_crossingWaypoints;
     std::vector<std::string> m_preferredMachines;
 
     uint64_t m_nextNodeId = 0;
     uint64_t m_nextPortId = 0;
     uint64_t m_nextConnectionId = 0;
+    uint64_t m_nextSubgraphId = 1; // 0 is reserved for kRootSubgraphId
+    uint64_t m_activeSubgraphId = kRootSubgraphId;
 
     void addNodeToIndex(uint64_t id, size_t index) { m_nodeIdToIndex[id] = index; }
     void addPortToIndex(uint64_t id, size_t index) { m_portIdToIndex[id] = index; }
     void addConnectionToIndex(uint64_t id, size_t index) { m_connectionIdToIndex[id] = index; }
+    void addSubgraphToIndex(uint64_t id, size_t index) { m_subgraphIdToIndex[id] = index; }
     void removeNodeFromIndex(uint64_t id) { m_nodeIdToIndex.erase(id); }
     void removePortFromIndex(uint64_t id) { m_portIdToIndex.erase(id); }
     void removeConnectionFromIndex(uint64_t id) { m_connectionIdToIndex.erase(id); }
+    void removeSubgraphFromIndex(uint64_t id) { m_subgraphIdToIndex.erase(id); }
 
     void refreshResolvedGlobals();
     void recomputePortConstraintCache(Port& port) const;
@@ -292,6 +345,8 @@ private:
     nlohmann::json serializePortConstraints(const Node& node) const;
     nlohmann::json serializePortConstraintModes(const Node& node) const;
 
+    void deserializeSubgraphs(const nlohmann::json& j);
+    void deserializeCrossingWaypoints(const nlohmann::json& j);
     void deserializeNode(const nlohmann::json& node_json, const GameData& game_data);
     void applyStoredPortConstraints(Port& p, const std::string& originalIdStr,
                                     const nlohmann::json& constraints,

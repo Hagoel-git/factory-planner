@@ -3,11 +3,129 @@
 #include "core/graph/NodeLayout.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <queue>
 #include <unordered_set>
 #include <utility>
 #include <absl/log/log.h>
+
+namespace {
+
+std::optional<uint64_t> parseNonNegativeUint64(const nlohmann::json& val) {
+    if (val.is_number_unsigned()) {
+        return val.get<uint64_t>();
+    }
+    if (val.is_number_integer()) {
+        const int64_t signedVal = val.get<int64_t>();
+        if (signedVal >= 0) {
+            return static_cast<uint64_t>(signedVal);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<uint64_t> parseStrictUint64Key(const std::string& key) {
+    if (key.empty() || key[0] < '0' || key[0] > '9') {
+        return std::nullopt;
+    }
+    uint64_t value = 0;
+    const char* begin = key.data();
+    const char* end = begin + key.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+CrossingWaypointData sanitizeCrossingWaypointData(CrossingWaypointData data) {
+    std::vector<Vec2> sanitized;
+    sanitized.reserve(data.waypoints.size());
+    std::optional<size_t> remappedLabel;
+    for (size_t i = 0; i < data.waypoints.size(); ++i) {
+        if (data.waypoints[i].isFinite()) {
+            if (data.label_waypoint_index.has_value() && *data.label_waypoint_index == i) {
+                remappedLabel = sanitized.size();
+            }
+            sanitized.push_back(data.waypoints[i]);
+        }
+    }
+    data.waypoints = std::move(sanitized);
+    data.label_waypoint_index = remappedLabel;
+    return data;
+}
+
+nlohmann::json serializeVisualEndpointKey(const VisualEndpointKey& ep, bool defaultIsOutput) {
+    nlohmann::json out = nlohmann::json::object();
+    out["kind"] = visualEndpointKindToString(ep.kind);
+    out["id"] = ep.id;
+    if (ep.kind == VisualEndpointKind::SubgraphProxyPin) {
+        out["resource"] = ep.resource_key;
+        out["output"] = ep.is_output;
+    } else if (ep.is_output != defaultIsOutput) {
+        out["output"] = ep.is_output;
+    }
+    return out;
+}
+
+std::optional<VisualEndpointKey> deserializeVisualEndpointKey(
+    const nlohmann::json& epJson,
+    bool defaultIsOutput,
+    const GameData& gameData) {
+    if (!epJson.is_object()) {
+        return std::nullopt;
+    }
+    if (!epJson.contains("kind") || !epJson["kind"].is_string()) {
+        return std::nullopt;
+    }
+    const auto kind = visualEndpointKindFromString(epJson["kind"].get<std::string>());
+    if (!kind.has_value()) {
+        return std::nullopt;
+    }
+    if (!epJson.contains("id")) {
+        return std::nullopt;
+    }
+    const auto id = parseNonNegativeUint64(epJson["id"]);
+    if (!id.has_value()) {
+        return std::nullopt;
+    }
+
+    VisualEndpointKey ep;
+    ep.kind = *kind;
+    ep.id = *id;
+    ep.is_output = (epJson.contains("output") && epJson["output"].is_boolean())
+        ? epJson["output"].get<bool>()
+        : defaultIsOutput;
+
+    if (ep.kind == VisualEndpointKind::SubgraphProxyPin) {
+        if (!epJson.contains("resource") || !epJson["resource"].is_string()) {
+            return std::nullopt;
+        }
+        const std::string rawRes = epJson["resource"].get<std::string>();
+        const std::string resolvedRes = rawRes.empty() ? std::string{} : gameData.resolveResourceId(rawRes);
+        ep.resource_key = resolvedRes.empty() ? rawRes : resolvedRes;
+    }
+    return ep;
+}
+
+bool visualEndpointLess(const VisualEndpointKey& a, const VisualEndpointKey& b) {
+    if (a.kind != b.kind) return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind);
+    if (a.id != b.id) return a.id < b.id;
+    if (a.resource_key != b.resource_key) return a.resource_key < b.resource_key;
+    return a.is_output < b.is_output;
+}
+
+bool crossingWaypointKeyLess(const CrossingWaypointKey& a, const CrossingWaypointKey& b) {
+    if (a.canvas_subgraph_id != b.canvas_subgraph_id) {
+        return a.canvas_subgraph_id < b.canvas_subgraph_id;
+    }
+    if (a.from != b.from) return visualEndpointLess(a.from, b.from);
+    return visualEndpointLess(a.to, b.to);
+}
+
+} // namespace
 
 uint64_t FactoryGraph::addNode(const std::string& name, std::string recipe_key, std::string machine_key) {
     uint64_t id = m_nextNodeId++;
@@ -462,10 +580,13 @@ void FactoryGraph::clear() {
     m_nodes.clear();
     m_ports.clear();
     m_connections.clear();
+    m_subgraphs.clear();
     m_nodeIdToIndex.clear();
     m_portIdToIndex.clear();
     m_connectionIdToIndex.clear();
+    m_subgraphIdToIndex.clear();
     m_connectionsByPort.clear();
+    m_crossingWaypoints.clear();
     m_preferredMachines.clear();
     m_globals.clear();
     m_globalExprs.clear();
@@ -483,6 +604,8 @@ void FactoryGraph::clear() {
     m_nextPortId = 0;
     m_nextNodeId = 0;
     m_nextConnectionId = 0;
+    m_nextSubgraphId = 1;
+    m_activeSubgraphId = kRootSubgraphId;
     ++m_topologyGen;
     VLOG(3) << "Cleared FactoryGraph.";
 }
@@ -734,7 +857,8 @@ void FactoryGraph::updateWireStates() {
             conn.state = WireState::INVALID;
             continue;
         }
-        if (fromNode->muted || toNode->muted || !fromPort->active || !toPort->active) {
+        if (isNodeEffectivelyMuted(fromNode->id) || isNodeEffectivelyMuted(toNode->id) ||
+            !fromPort->active || !toPort->active) {
             conn.state = WireState::INACTIVE;
             continue;
         }
@@ -1584,6 +1708,616 @@ bool FactoryGraph::setNodeMuted(uint64_t node_id, bool muted) {
     return true;
 }
 
+uint64_t FactoryGraph::addSubgraph(std::string name,
+                                   uint64_t parent_id,
+                                   const Vec2& pos,
+                                   std::optional<uint64_t> preassigned_id) {
+    if (parent_id != kRootSubgraphId && getSubgraph(parent_id) == nullptr) {
+        LOG(WARNING) << "Cannot add subgraph '" << name << "': parent subgraph " << parent_id << " does not exist.";
+        return kRootSubgraphId;
+    }
+
+    uint64_t id = kRootSubgraphId;
+    if (preassigned_id.has_value() &&
+        *preassigned_id != kRootSubgraphId &&
+        m_subgraphIdToIndex.find(*preassigned_id) == m_subgraphIdToIndex.end()) {
+        id = *preassigned_id;
+        if (id >= m_nextSubgraphId) {
+            m_nextSubgraphId = id + 1;
+        }
+    } else {
+        if (m_nextSubgraphId == kRootSubgraphId) {
+            m_nextSubgraphId = 1;
+        }
+        while (m_subgraphIdToIndex.find(m_nextSubgraphId) != m_subgraphIdToIndex.end()) {
+            ++m_nextSubgraphId;
+        }
+        id = m_nextSubgraphId++;
+    }
+
+    Subgraph sg;
+    sg.id = id;
+    sg.name = std::move(name);
+    sg.parent_id = parent_id;
+    sg.position = pos.isFinite() ? pos : Vec2{0.0f, 0.0f};
+
+    const size_t index = m_subgraphs.size();
+    m_subgraphs.push_back(std::move(sg));
+    addSubgraphToIndex(id, index);
+    ++m_topologyGen;
+    VLOG(3) << "Added subgraph: " << m_subgraphs[index].name << " (ID: " << id
+            << ", parent: " << parent_id << ")";
+    return id;
+}
+
+void FactoryGraph::restoreSubgraph(const Subgraph& subgraph) {
+    if (subgraph.id == kRootSubgraphId) {
+        LOG(ERROR) << "Cannot restore subgraph with reserved Root ID 0.";
+        return;
+    }
+
+    Subgraph copy = subgraph;
+    if (!copy.position.isFinite()) {
+        copy.position = Vec2{0.0f, 0.0f};
+    }
+    if (!copy.camera.scroll.isFinite()) {
+        copy.camera.scroll = Vec2{0.0f, 0.0f};
+    }
+    if (!std::isfinite(copy.camera.zoom) || copy.camera.zoom <= 0.0f) {
+        copy.camera.zoom = 1.0f;
+    }
+    if (copy.icon.kind == SubgraphIconKind::Auto) {
+        copy.icon.id.clear();
+    }
+
+    if (copy.id >= m_nextSubgraphId) {
+        m_nextSubgraphId = copy.id + 1;
+    }
+
+    auto it = m_subgraphIdToIndex.find(copy.id);
+    if (it != m_subgraphIdToIndex.end()) {
+        m_subgraphs[it->second] = std::move(copy);
+    } else {
+        const size_t index = m_subgraphs.size();
+        m_subgraphs.push_back(std::move(copy));
+        addSubgraphToIndex(subgraph.id, index);
+    }
+
+    updateWireStates();
+    ++m_topologyGen;
+    VLOG(3) << "Restored subgraph: " << subgraph.name << " (ID: " << subgraph.id << ")";
+}
+
+bool FactoryGraph::removeSubgraph(uint64_t subgraph_id) {
+    if (subgraph_id == kRootSubgraphId) {
+        return false;
+    }
+    auto map_it = m_subgraphIdToIndex.find(subgraph_id);
+    if (map_it == m_subgraphIdToIndex.end()) {
+        return false;
+    }
+
+    const size_t index = map_it->second;
+    const uint64_t fallbackParent = m_subgraphs[index].parent_id;
+
+    const size_t last_index = m_subgraphs.size() - 1;
+    if (index != last_index) {
+        std::swap(m_subgraphs[index], m_subgraphs[last_index]);
+        const uint64_t swapped_id = m_subgraphs[index].id;
+        m_subgraphIdToIndex[swapped_id] = index;
+    }
+
+    removeSubgraphFromIndex(subgraph_id);
+    m_subgraphs.pop_back();
+
+    if (m_activeSubgraphId == subgraph_id) {
+        m_activeSubgraphId = (fallbackParent == kRootSubgraphId || getSubgraph(fallbackParent) != nullptr)
+            ? fallbackParent
+            : kRootSubgraphId;
+    }
+
+    updateWireStates();
+    ++m_topologyGen;
+    VLOG(3) << "Removed subgraph ID: " << subgraph_id;
+    return true;
+}
+
+Subgraph* FactoryGraph::getSubgraph(uint64_t id) {
+    if (id == kRootSubgraphId) {
+        return nullptr;
+    }
+    auto it = m_subgraphIdToIndex.find(id);
+    return (it != m_subgraphIdToIndex.end()) ? &m_subgraphs[it->second] : nullptr;
+}
+
+const Subgraph* FactoryGraph::getSubgraph(uint64_t id) const {
+    if (id == kRootSubgraphId) {
+        return nullptr;
+    }
+    auto it = m_subgraphIdToIndex.find(id);
+    return (it != m_subgraphIdToIndex.end()) ? &m_subgraphs[it->second] : nullptr;
+}
+
+const std::vector<Subgraph>& FactoryGraph::getSubgraphs() const {
+    return m_subgraphs;
+}
+
+bool FactoryGraph::setActiveSubgraphId(uint64_t subgraph_id) {
+    if (subgraph_id != kRootSubgraphId && getSubgraph(subgraph_id) == nullptr) {
+        return false;
+    }
+    m_activeSubgraphId = subgraph_id;
+    return true;
+}
+
+bool FactoryGraph::setNodeSubgraph(uint64_t node_id, uint64_t target_subgraph_id) {
+    Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    if (target_subgraph_id != kRootSubgraphId && getSubgraph(target_subgraph_id) == nullptr) {
+        return false;
+    }
+    if (node->subgraph_id != target_subgraph_id) {
+        const bool wasMuted = isNodeEffectivelyMuted(node_id);
+        node->subgraph_id = target_subgraph_id;
+        const bool nowMuted = isNodeEffectivelyMuted(node_id);
+        if (wasMuted != nowMuted) {
+            updateWireStates();
+        }
+        ++m_topologyGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphParent(uint64_t subgraph_id, uint64_t new_parent_id) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    if (new_parent_id != kRootSubgraphId && getSubgraph(new_parent_id) == nullptr) {
+        return false;
+    }
+    if (new_parent_id == subgraph_id || isSubgraphDescendantOf(new_parent_id, subgraph_id)) {
+        return false;
+    }
+    if (sg->parent_id != new_parent_id) {
+        const bool wasMuted = isSubgraphEffectivelyMuted(subgraph_id);
+        sg->parent_id = new_parent_id;
+        const bool nowMuted = isSubgraphEffectivelyMuted(subgraph_id);
+        if (wasMuted != nowMuted) {
+            updateWireStates();
+        }
+        ++m_topologyGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphPosition(uint64_t subgraph_id, const Vec2& pos) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    const Vec2 sanitized = pos.isFinite() ? pos : Vec2{0.0f, 0.0f};
+    if (sg->position != sanitized) {
+        sg->position = sanitized;
+        ++m_geometryGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphName(uint64_t subgraph_id, std::string name) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    if (sg->name != name) {
+        sg->name = std::move(name);
+        ++m_topologyGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphMuted(uint64_t subgraph_id, bool muted) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    if (sg->muted != muted) {
+        sg->muted = muted;
+        updateWireStates();
+        ++m_topologyGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphAccentColor(uint64_t subgraph_id, std::string color) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    if (sg->accent_color != color) {
+        sg->accent_color = std::move(color);
+        ++m_geometryGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphIcon(uint64_t subgraph_id, SubgraphIconSpec icon) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    if (icon.kind == SubgraphIconKind::Auto) {
+        icon.id.clear();
+    }
+    if (sg->icon != icon) {
+        sg->icon = std::move(icon);
+        ++m_geometryGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphHideUnwiredPins(uint64_t subgraph_id, bool hide) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    if (sg->hide_unwired_pins != hide) {
+        sg->hide_unwired_pins = hide;
+        ++m_topologyGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::setSubgraphCamera(uint64_t subgraph_id, const SubgraphCamera& cam) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    SubgraphCamera sanitized = cam;
+    if (!sanitized.scroll.isFinite()) {
+        sanitized.scroll = Vec2{0.0f, 0.0f};
+    }
+    if (!std::isfinite(sanitized.zoom) || sanitized.zoom <= 0.0f) {
+        sanitized.zoom = 1.0f;
+    }
+    sg->camera = sanitized;
+    return true;
+}
+
+bool FactoryGraph::setSubgraphPortalPosition(uint64_t subgraph_id, uint64_t peer_port_id, const Vec2& pos) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    const Vec2 sanitized = pos.isFinite() ? pos : Vec2{0.0f, 0.0f};
+    auto it = sg->portal_positions.find(peer_port_id);
+    if (it == sg->portal_positions.end() || it->second != sanitized) {
+        sg->portal_positions[peer_port_id] = sanitized;
+        ++m_geometryGen;
+    }
+    return true;
+}
+
+bool FactoryGraph::eraseSubgraphPortalPosition(uint64_t subgraph_id, uint64_t peer_port_id) {
+    Subgraph* sg = getSubgraph(subgraph_id);
+    if (!sg) {
+        return false;
+    }
+    if (sg->portal_positions.erase(peer_port_id) > 0) {
+        ++m_geometryGen;
+        return true;
+    }
+    return false;
+}
+
+const CrossingWaypointData* FactoryGraph::getCrossingWaypoints(const CrossingWaypointKey& key) const {
+    auto it = m_crossingWaypoints.find(key);
+    return (it != m_crossingWaypoints.end()) ? &it->second : nullptr;
+}
+
+const std::unordered_map<CrossingWaypointKey, CrossingWaypointData>& FactoryGraph::getAllCrossingWaypoints() const {
+    return m_crossingWaypoints;
+}
+
+void FactoryGraph::setCrossingWaypoints(const CrossingWaypointKey& key, CrossingWaypointData data) {
+    CrossingWaypointData sanitized = sanitizeCrossingWaypointData(std::move(data));
+    if (sanitized.waypoints.empty()) {
+        if (m_crossingWaypoints.erase(key) > 0) {
+            ++m_geometryGen;
+        }
+        return;
+    }
+    m_crossingWaypoints[key] = std::move(sanitized);
+    ++m_geometryGen;
+}
+
+bool FactoryGraph::clearCrossingWaypoints(const CrossingWaypointKey& key) {
+    if (m_crossingWaypoints.erase(key) > 0) {
+        ++m_geometryGen;
+        return true;
+    }
+    return false;
+}
+
+void FactoryGraph::pruneOrphanedRoutingData() {
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> validPortalsBySubgraph;
+    std::unordered_set<CrossingWaypointKey> validCrossingKeys;
+
+    for (const Connection& conn : m_connections) {
+        const Port* fromPort = getPort(conn.from_port);
+        const Port* toPort = getPort(conn.to_port);
+        if (!fromPort || !toPort) continue;
+        const Node* fromNode = getNode(fromPort->node_id);
+        const Node* toNode = getNode(toPort->node_id);
+        if (!fromNode || !toNode) continue;
+
+        if (fromNode->subgraph_id == toNode->subgraph_id) {
+            continue;
+        }
+
+        const std::vector<uint64_t> fromChain = getSubgraphPath(fromNode->subgraph_id);
+        const std::vector<uint64_t> toChain = getSubgraphPath(toNode->subgraph_id);
+        size_t lcaIdx = 0;
+        const size_t minLen = std::min(fromChain.size(), toChain.size());
+        while (lcaIdx + 1 < minLen && fromChain[lcaIdx + 1] == toChain[lcaIdx + 1]) {
+            ++lcaIdx;
+        }
+
+        // Crossing link on the LCA canvas
+        {
+            VisualEndpointKey lcaFrom = (lcaIdx + 1 == fromChain.size())
+                ? VisualEndpointKey{VisualEndpointKind::RealPort, fromPort->id, "", true}
+                : VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, fromChain[lcaIdx + 1], fromPort->resource_key, true};
+            VisualEndpointKey lcaTo = (lcaIdx + 1 == toChain.size())
+                ? VisualEndpointKey{VisualEndpointKind::RealPort, toPort->id, "", false}
+                : VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, toChain[lcaIdx + 1], toPort->resource_key, false};
+            validCrossingKeys.insert(CrossingWaypointKey{fromChain[lcaIdx], std::move(lcaFrom), std::move(lcaTo)});
+        }
+
+        // Strict descendant canvases on the source branch (outgoing portals to toPort)
+        for (size_t k = lcaIdx + 1; k < fromChain.size(); ++k) {
+            const uint64_t canvasSg = fromChain[k];
+            validPortalsBySubgraph[canvasSg].insert(toPort->id);
+            VisualEndpointKey fromEp = (k + 1 == fromChain.size())
+                ? VisualEndpointKey{VisualEndpointKind::RealPort, fromPort->id, "", true}
+                : VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, fromChain[k + 1], fromPort->resource_key, true};
+            VisualEndpointKey toEp{VisualEndpointKind::BoundaryPortal, toPort->id, "", false};
+            validCrossingKeys.insert(CrossingWaypointKey{canvasSg, std::move(fromEp), std::move(toEp)});
+        }
+
+        // Strict descendant canvases on the target branch (incoming portals from fromPort)
+        for (size_t k = lcaIdx + 1; k < toChain.size(); ++k) {
+            const uint64_t canvasSg = toChain[k];
+            validPortalsBySubgraph[canvasSg].insert(fromPort->id);
+            VisualEndpointKey fromEp{VisualEndpointKind::BoundaryPortal, fromPort->id, "", true};
+            VisualEndpointKey toEp = (k + 1 == toChain.size())
+                ? VisualEndpointKey{VisualEndpointKind::RealPort, toPort->id, "", false}
+                : VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, toChain[k + 1], toPort->resource_key, false};
+            validCrossingKeys.insert(CrossingWaypointKey{canvasSg, std::move(fromEp), std::move(toEp)});
+        }
+    }
+
+    bool prunedAny = false;
+
+    for (Subgraph& sg : m_subgraphs) {
+        if (sg.portal_positions.empty()) continue;
+        const auto validIt = validPortalsBySubgraph.find(sg.id);
+        if (validIt == validPortalsBySubgraph.end()) {
+            sg.portal_positions.clear();
+            prunedAny = true;
+            continue;
+        }
+        const auto& validPorts = validIt->second;
+        for (auto it = sg.portal_positions.begin(); it != sg.portal_positions.end(); ) {
+            if (validPorts.find(it->first) == validPorts.end()) {
+                it = sg.portal_positions.erase(it);
+                prunedAny = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (auto it = m_crossingWaypoints.begin(); it != m_crossingWaypoints.end(); ) {
+        if (validCrossingKeys.find(it->first) == validCrossingKeys.end()) {
+            it = m_crossingWaypoints.erase(it);
+            prunedAny = true;
+        } else {
+            ++it;
+        }
+    }
+
+    if (prunedAny) {
+        ++m_geometryGen;
+    }
+}
+
+bool FactoryGraph::isSubgraphEffectivelyMuted(uint64_t subgraph_id) const {
+    return getEffectiveMutingAncestor(subgraph_id).has_value();
+}
+
+bool FactoryGraph::isNodeEffectivelyMuted(uint64_t node_id) const {
+    const Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    return node->muted || isSubgraphEffectivelyMuted(node->subgraph_id);
+}
+
+std::optional<uint64_t> FactoryGraph::getEffectiveMutingAncestor(uint64_t subgraph_id) const {
+    uint64_t cur = subgraph_id;
+    const size_t maxSteps = m_subgraphs.size() + 1;
+    for (size_t step = 0; cur != kRootSubgraphId && step < maxSteps; ++step) {
+        const Subgraph* sg = getSubgraph(cur);
+        if (!sg) {
+            break;
+        }
+        if (sg->muted) {
+            return cur;
+        }
+        cur = sg->parent_id;
+    }
+    return std::nullopt;
+}
+
+bool FactoryGraph::isSubgraphDescendantOf(uint64_t candidate_id, uint64_t ancestor_id) const {
+    if (candidate_id == ancestor_id) {
+        return candidate_id == kRootSubgraphId || getSubgraph(candidate_id) != nullptr;
+    }
+    uint64_t cur = candidate_id;
+    const size_t maxSteps = m_subgraphs.size() + 1;
+    for (size_t step = 0; cur != kRootSubgraphId && step < maxSteps; ++step) {
+        const Subgraph* sg = getSubgraph(cur);
+        if (!sg) {
+            return false;
+        }
+        if (sg->parent_id == ancestor_id) {
+            return true;
+        }
+        cur = sg->parent_id;
+    }
+    return false;
+}
+
+bool FactoryGraph::isNodeInSubgraphSubtree(uint64_t node_id, uint64_t subgraph_id) const {
+    const Node* node = getNode(node_id);
+    if (!node) {
+        return false;
+    }
+    if (subgraph_id == kRootSubgraphId) {
+        return true;
+    }
+    return isSubgraphDescendantOf(node->subgraph_id, subgraph_id);
+}
+
+std::vector<uint64_t> FactoryGraph::getSubgraphPath(uint64_t subgraph_id) const {
+    if (subgraph_id == kRootSubgraphId || getSubgraph(subgraph_id) == nullptr) {
+        return {kRootSubgraphId};
+    }
+
+    std::vector<uint64_t> reversedPath;
+    std::unordered_set<uint64_t> visited;
+    uint64_t cur = subgraph_id;
+    const size_t maxSteps = m_subgraphs.size() + 1;
+    for (size_t step = 0; cur != kRootSubgraphId && step < maxSteps; ++step) {
+        if (!visited.insert(cur).second) {
+            break;
+        }
+        const Subgraph* sg = getSubgraph(cur);
+        if (!sg) {
+            break;
+        }
+        reversedPath.push_back(cur);
+        cur = sg->parent_id;
+    }
+    reversedPath.push_back(kRootSubgraphId);
+    std::reverse(reversedPath.begin(), reversedPath.end());
+    return reversedPath;
+}
+
+std::string FactoryGraph::formatSubgraphPath(uint64_t subgraph_id, std::string_view sep) const {
+    if (subgraph_id == kRootSubgraphId) {
+        return {};
+    }
+    const std::vector<uint64_t> path = getSubgraphPath(subgraph_id);
+    std::string out;
+    for (size_t i = 1; i < path.size(); ++i) {
+        const Subgraph* sg = getSubgraph(path[i]);
+        if (!sg) continue;
+        if (!out.empty()) {
+            out.append(sep);
+        }
+        out += sg->name.empty() ? ("Subgraph #" + std::to_string(sg->id)) : sg->name;
+    }
+    return out;
+}
+
+std::vector<uint64_t> FactoryGraph::collectSubgraphDescendantNodes(uint64_t subgraph_id) const {
+    std::vector<uint64_t> out;
+    if (subgraph_id == kRootSubgraphId) {
+        out.reserve(m_nodes.size());
+        for (const Node& n : m_nodes) {
+            out.push_back(n.id);
+        }
+    } else {
+        if (getSubgraph(subgraph_id) == nullptr) {
+            return out;
+        }
+        const std::vector<uint64_t> descSgs = collectSubgraphDescendantSubgraphs(subgraph_id);
+        std::unordered_set<uint64_t> subtreeSgs;
+        subtreeSgs.reserve(descSgs.size() + 1);
+        subtreeSgs.insert(subgraph_id);
+        subtreeSgs.insert(descSgs.begin(), descSgs.end());
+        for (const Node& n : m_nodes) {
+            if (subtreeSgs.find(n.subgraph_id) != subtreeSgs.end()) {
+                out.push_back(n.id);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<uint64_t> FactoryGraph::collectSubgraphDescendantSubgraphs(uint64_t subgraph_id) const {
+    std::vector<uint64_t> out;
+    if (subgraph_id != kRootSubgraphId && getSubgraph(subgraph_id) == nullptr) {
+        return out;
+    }
+
+    std::unordered_map<uint64_t, std::vector<uint64_t>> childrenByParent;
+    childrenByParent.reserve(m_subgraphs.size());
+    for (const Subgraph& sg : m_subgraphs) {
+        childrenByParent[sg.parent_id].push_back(sg.id);
+    }
+    for (auto& [_, children] : childrenByParent) {
+        std::sort(children.begin(), children.end());
+    }
+
+    std::queue<uint64_t> q;
+    std::unordered_set<uint64_t> visited;
+    visited.insert(subgraph_id);
+    q.push(subgraph_id);
+
+    while (!q.empty()) {
+        const uint64_t cur = q.front();
+        q.pop();
+        auto it = childrenByParent.find(cur);
+        if (it == childrenByParent.end()) continue;
+        for (uint64_t childId : it->second) {
+            if (visited.insert(childId).second) {
+                out.push_back(childId);
+                q.push(childId);
+            }
+        }
+    }
+
+    return out;
+}
+
+std::vector<uint64_t> FactoryGraph::getDirectChildNodes(uint64_t subgraph_id) const {
+    std::vector<uint64_t> out;
+    for (const Node& n : m_nodes) {
+        if (n.subgraph_id == subgraph_id) {
+            out.push_back(n.id);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<uint64_t> FactoryGraph::getDirectChildSubgraphs(uint64_t subgraph_id) const {
+    std::vector<uint64_t> out;
+    for (const Subgraph& sg : m_subgraphs) {
+        if (sg.parent_id == subgraph_id) {
+            out.push_back(sg.id);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 std::vector<FormulaProblem> FactoryGraph::collectFormulaProblems() const {
     std::vector<FormulaProblem> problems;
 
@@ -1755,11 +2489,75 @@ nlohmann::json FactoryGraph::serialize() const {
     }
     j["globals"] = std::move(globalsJson);
 
+    if (!m_subgraphs.empty()) {
+        j["active_subgraph_id"] = m_activeSubgraphId;
+        j["next_subgraph_id"] = m_nextSubgraphId;
+
+        std::vector<const Subgraph*> sortedSubgraphs;
+        sortedSubgraphs.reserve(m_subgraphs.size());
+        for (const Subgraph& sg : m_subgraphs) {
+            sortedSubgraphs.push_back(&sg);
+        }
+        std::sort(sortedSubgraphs.begin(), sortedSubgraphs.end(),
+                  [](const Subgraph* a, const Subgraph* b) { return a->id < b->id; });
+
+        nlohmann::json sgsJson = nlohmann::json::array();
+        for (const Subgraph* sg : sortedSubgraphs) {
+            nlohmann::json sgJson = nlohmann::json::object();
+            sgJson["id"] = sg->id;
+            sgJson["name"] = sg->name;
+            sgJson["parent_id"] = sg->parent_id;
+            const Vec2 pos = sg->position.isFinite() ? sg->position : Vec2{0.0f, 0.0f};
+            sgJson["pos"] = nlohmann::json::array({pos.x, pos.y});
+            if (sg->muted) {
+                sgJson["muted"] = true;
+            }
+            if (sg->hide_unwired_pins) {
+                sgJson["hide_unwired_pins"] = true;
+            }
+            if (!sg->accent_color.empty()) {
+                sgJson["accent_color"] = sg->accent_color;
+            }
+            if (sg->icon.kind != SubgraphIconKind::Auto && !sg->icon.id.empty()) {
+                sgJson["icon"] = {
+                    {"kind", subgraphIconKindToString(sg->icon.kind)},
+                    {"id", sg->icon.id}
+                };
+            }
+            if (sg->camera.initialized) {
+                const Vec2 scroll = sg->camera.scroll.isFinite() ? sg->camera.scroll : Vec2{0.0f, 0.0f};
+                const float zoom = (std::isfinite(sg->camera.zoom) && sg->camera.zoom > 0.0f) ? sg->camera.zoom : 1.0f;
+                sgJson["camera"] = {
+                    {"scroll", nlohmann::json::array({scroll.x, scroll.y})},
+                    {"zoom", zoom}
+                };
+            }
+            if (!sg->portal_positions.empty()) {
+                nlohmann::json portalsJson = nlohmann::json::object();
+                for (const auto& [peerPortId, portalPos] : sg->portal_positions) {
+                    if (portalPos.isFinite()) {
+                        portalsJson[std::to_string(peerPortId)] = nlohmann::json::array({portalPos.x, portalPos.y});
+                    }
+                }
+                if (!portalsJson.empty()) {
+                    sgJson["portal_positions"] = std::move(portalsJson);
+                }
+            }
+            sgsJson.push_back(std::move(sgJson));
+        }
+        j["subgraphs"] = std::move(sgsJson);
+    }
+
     j["nodes"] = nlohmann::json::array();
     for (const auto& node : m_nodes) {
         if (node.is_unresolved && node.unresolved_json.is_object() && !node.unresolved_json.empty()) {
             nlohmann::json node_json = node.unresolved_json;
             node_json["id"] = node.id;
+            if (node.subgraph_id != kRootSubgraphId) {
+                node_json["subgraph_id"] = node.subgraph_id;
+            } else {
+                node_json.erase("subgraph_id");
+            }
             node_json["pos"] = nlohmann::json::array({node.position.x, node.position.y});
             node_json.erase("size");
             if (!node.machine_constraint_expr.empty()) {
@@ -1791,6 +2589,9 @@ nlohmann::json FactoryGraph::serialize() const {
         if (node.isVirtualTerminal()) {
             nlohmann::json node_json;
             node_json["id"] = node.id;
+            if (node.subgraph_id != kRootSubgraphId) {
+                node_json["subgraph_id"] = node.subgraph_id;
+            }
             node_json["kind"] = nodeKindToString(node.kind);
             node_json["resource"] = node.virtual_resource_key;
             node_json["name"] = node.name;
@@ -1825,6 +2626,9 @@ nlohmann::json FactoryGraph::serialize() const {
 
         nlohmann::json node_json;
         node_json["id"] = node.id;
+        if (node.subgraph_id != kRootSubgraphId) {
+            node_json["subgraph_id"] = node.subgraph_id;
+        }
         node_json["name"] = node.name;
         node_json["recipe"] = node.selected_recipe_key;
         node_json["machine"] = node.machine_key;
@@ -1928,6 +2732,45 @@ nlohmann::json FactoryGraph::serialize() const {
             }
         }
         j["connections"].push_back(std::move(conn_json));
+    }
+
+    if (!m_subgraphs.empty() && !m_crossingWaypoints.empty()) {
+        std::vector<std::pair<const CrossingWaypointKey*, const CrossingWaypointData*>> sortedCw;
+        sortedCw.reserve(m_crossingWaypoints.size());
+        for (const auto& [k, v] : m_crossingWaypoints) {
+            sortedCw.emplace_back(&k, &v);
+        }
+        std::sort(sortedCw.begin(), sortedCw.end(),
+                  [](const auto& a, const auto& b) { return crossingWaypointKeyLess(*a.first, *b.first); });
+
+        nlohmann::json cwJson = nlohmann::json::array();
+        for (const auto& [keyPtr, dataPtr] : sortedCw) {
+            nlohmann::json wps = nlohmann::json::array();
+            std::optional<size_t> serializedLabelIdx;
+            for (size_t i = 0; i < dataPtr->waypoints.size(); ++i) {
+                const Vec2& wp = dataPtr->waypoints[i];
+                if (wp.isFinite()) {
+                    if (dataPtr->label_waypoint_index.has_value() && *dataPtr->label_waypoint_index == i) {
+                        serializedLabelIdx = wps.size();
+                    }
+                    wps.push_back(nlohmann::json::array({wp.x, wp.y}));
+                }
+            }
+            if (wps.empty()) continue;
+
+            nlohmann::json entry = nlohmann::json::object();
+            entry["canvas"] = keyPtr->canvas_subgraph_id;
+            entry["from"] = serializeVisualEndpointKey(keyPtr->from, true);
+            entry["to"] = serializeVisualEndpointKey(keyPtr->to, false);
+            entry["waypoints"] = std::move(wps);
+            if (serializedLabelIdx.has_value()) {
+                entry["label_waypoint"] = *serializedLabelIdx;
+            }
+            cwJson.push_back(std::move(entry));
+        }
+        if (!cwJson.empty()) {
+            j["crossing_waypoints"] = std::move(cwJson);
+        }
     }
 
     j["preferred_machines"] = m_preferredMachines;
@@ -2119,9 +2962,29 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, std::shared_ptr<const Ga
     if (j.contains("next_node_id") && j["next_node_id"].is_number()) m_nextNodeId = j.value("next_node_id", 0ULL);
     if (j.contains("next_connection_id") && j["next_connection_id"].is_number()) m_nextConnectionId = j.value("next_connection_id", 0ULL);
     if (j.contains("next_port_id") && j["next_port_id"].is_number()) m_nextPortId = j.value("next_port_id", 0ULL);
+    if (j.contains("next_subgraph_id")) {
+        if (auto nextSgId = parseNonNegativeUint64(j["next_subgraph_id"]); nextSgId.has_value()) {
+            m_nextSubgraphId = std::max<uint64_t>(1, *nextSgId);
+        }
+    }
 
     if (j.contains("preferred_machines") && j["preferred_machines"].is_array()) {
         m_preferredMachines = j["preferred_machines"].get<std::vector<std::string>>();
+    }
+
+    deserializeSubgraphs(j);
+
+    if (j.contains("active_subgraph_id")) {
+        const auto parsedActive = parseNonNegativeUint64(j["active_subgraph_id"]);
+        if (parsedActive.has_value() &&
+            (*parsedActive == kRootSubgraphId || getSubgraph(*parsedActive) != nullptr)) {
+            m_activeSubgraphId = *parsedActive;
+        } else {
+            m_activeSubgraphId = kRootSubgraphId;
+            std::string warnMsg = "Saved active_subgraph_id is invalid or missing; reset to Root.";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+        }
     }
 
     if (j.contains("nodes") && j["nodes"].is_array()) {
@@ -2137,10 +3000,261 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, std::shared_ptr<const Ga
     }
 
     evaluateAllNodes();
+    deserializeCrossingWaypoints(j);
+    pruneOrphanedRoutingData();
     ++m_topologyGen;
 
     VLOG(3) << "Deserialized FactoryGraph.";
     return true;
+}
+
+void FactoryGraph::deserializeSubgraphs(const nlohmann::json& j) {
+    if (!j.contains("subgraphs") || !j["subgraphs"].is_array()) {
+        return;
+    }
+
+    for (const auto& sgJson : j["subgraphs"]) {
+        if (!sgJson.is_object()) {
+            std::string warnMsg = "Skipping malformed non-object entry in 'subgraphs'.";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+            continue;
+        }
+
+        const auto parsedId = sgJson.contains("id") ? parseNonNegativeUint64(sgJson["id"]) : std::nullopt;
+        if (!parsedId.has_value() || *parsedId == kRootSubgraphId) {
+            std::string warnMsg = "Skipping subgraph entry with missing, invalid, or reserved ID 0.";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+            continue;
+        }
+
+        const uint64_t sgId = *parsedId;
+        if (m_subgraphIdToIndex.find(sgId) != m_subgraphIdToIndex.end()) {
+            std::string warnMsg = "Skipping duplicate subgraph ID " + std::to_string(sgId) + ".";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+            continue;
+        }
+
+        Subgraph sg;
+        sg.id = sgId;
+        if (sgJson.contains("name") && sgJson["name"].is_string()) {
+            sg.name = sgJson["name"].get<std::string>();
+        }
+        if (sgJson.contains("parent_id")) {
+            if (auto parentId = parseNonNegativeUint64(sgJson["parent_id"]); parentId.has_value()) {
+                sg.parent_id = *parentId;
+            } else {
+                sg.parent_id = kRootSubgraphId;
+                std::string warnMsg = "Subgraph " + std::to_string(sgId) +
+                                      " has invalid parent_id; re-parented to Root.";
+                LOG(WARNING) << warnMsg;
+                m_loadWarnings.push_back(std::move(warnMsg));
+            }
+        }
+        if (sgJson.contains("pos") && sgJson["pos"].is_array() && sgJson["pos"].size() >= 2 &&
+            sgJson["pos"][0].is_number() && sgJson["pos"][1].is_number()) {
+            const float x = sgJson["pos"][0].get<float>();
+            const float y = sgJson["pos"][1].get<float>();
+            if (std::isfinite(x) && std::isfinite(y)) {
+                sg.position = Vec2{x, y};
+            }
+        }
+        if (sgJson.contains("muted") && sgJson["muted"].is_boolean()) {
+            sg.muted = sgJson["muted"].get<bool>();
+        }
+        if (sgJson.contains("hide_unwired_pins") && sgJson["hide_unwired_pins"].is_boolean()) {
+            sg.hide_unwired_pins = sgJson["hide_unwired_pins"].get<bool>();
+        }
+        if (sgJson.contains("accent_color") && sgJson["accent_color"].is_string()) {
+            sg.accent_color = sgJson["accent_color"].get<std::string>();
+        }
+        if (sgJson.contains("icon") && sgJson["icon"].is_object()) {
+            const auto& iconJson = sgJson["icon"];
+            const SubgraphIconKind kind = (iconJson.contains("kind") && iconJson["kind"].is_string())
+                ? subgraphIconKindFromString(iconJson["kind"].get<std::string>())
+                : SubgraphIconKind::Auto;
+            if (kind != SubgraphIconKind::Auto && iconJson.contains("id") && iconJson["id"].is_string()) {
+                std::string rawIconId = iconJson["id"].get<std::string>();
+                if (!rawIconId.empty()) {
+                    if (kind == SubgraphIconKind::Resource) {
+                        const std::string resolved = m_gameData->resolveResourceId(rawIconId);
+                        sg.icon = SubgraphIconSpec{kind, resolved.empty() ? rawIconId : resolved};
+                    } else if (kind == SubgraphIconKind::Machine) {
+                        const std::string resolved = m_gameData->resolveMachineId(rawIconId);
+                        sg.icon = SubgraphIconSpec{kind, resolved.empty() ? rawIconId : resolved};
+                    }
+                }
+            }
+        }
+        if (sgJson.contains("camera") && sgJson["camera"].is_object()) {
+            const auto& camJson = sgJson["camera"];
+            sg.camera.initialized = (camJson.contains("initialized") && camJson["initialized"].is_boolean())
+                ? camJson["initialized"].get<bool>()
+                : true;
+            if (camJson.contains("scroll") && camJson["scroll"].is_array() && camJson["scroll"].size() >= 2 &&
+                camJson["scroll"][0].is_number() && camJson["scroll"][1].is_number()) {
+                const float sx = camJson["scroll"][0].get<float>();
+                const float sy = camJson["scroll"][1].get<float>();
+                if (std::isfinite(sx) && std::isfinite(sy)) {
+                    sg.camera.scroll = Vec2{sx, sy};
+                }
+            }
+            if (camJson.contains("zoom") && camJson["zoom"].is_number()) {
+                const float z = camJson["zoom"].get<float>();
+                if (std::isfinite(z) && z > 0.0f) {
+                    sg.camera.zoom = z;
+                }
+            }
+        }
+        if (sgJson.contains("portal_positions") && sgJson["portal_positions"].is_object()) {
+            for (auto it = sgJson["portal_positions"].begin(); it != sgJson["portal_positions"].end(); ++it) {
+                const auto peerPortId = parseStrictUint64Key(it.key());
+                if (!peerPortId.has_value()) {
+                    LOG(WARNING) << "Skipping invalid portal_positions key '" << it.key()
+                                 << "' on subgraph " << sgId;
+                    continue;
+                }
+                const auto& posArr = it.value();
+                if (posArr.is_array() && posArr.size() >= 2 &&
+                    posArr[0].is_number() && posArr[1].is_number()) {
+                    const float px = posArr[0].get<float>();
+                    const float py = posArr[1].get<float>();
+                    if (std::isfinite(px) && std::isfinite(py)) {
+                        sg.portal_positions[*peerPortId] = Vec2{px, py};
+                    }
+                }
+            }
+        }
+
+        if (sgId >= m_nextSubgraphId) {
+            m_nextSubgraphId = sgId + 1;
+        }
+        const size_t idx = m_subgraphs.size();
+        m_subgraphs.push_back(std::move(sg));
+        addSubgraphToIndex(sgId, idx);
+    }
+
+    // 2. Orphan parent_id recovery
+    for (Subgraph& sg : m_subgraphs) {
+        if (sg.parent_id != kRootSubgraphId && getSubgraph(sg.parent_id) == nullptr) {
+            std::string warnMsg = "Subgraph " + std::to_string(sg.id) + " ('" + sg.name +
+                                  "') references missing parent subgraph " + std::to_string(sg.parent_id) +
+                                  "; re-parented to Root.";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+            sg.parent_id = kRootSubgraphId;
+        }
+    }
+
+    // 3. Cycle detection & recovery via 3-color DFS (sorted by ID for deterministic cycle breaking)
+    std::vector<uint64_t> sortedIds;
+    sortedIds.reserve(m_subgraphs.size());
+    for (const Subgraph& sg : m_subgraphs) {
+        sortedIds.push_back(sg.id);
+    }
+    std::sort(sortedIds.begin(), sortedIds.end());
+
+    // 0 = unvisited, 1 = visiting, 2 = verified acyclic
+    std::unordered_map<uint64_t, uint8_t> color;
+    color.reserve(m_subgraphs.size());
+    for (uint64_t startId : sortedIds) {
+        if (color[startId] != 0) continue;
+
+        std::vector<uint64_t> chain;
+        uint64_t cur = startId;
+        while (cur != kRootSubgraphId) {
+            const uint8_t c = color[cur];
+            if (c == 2) {
+                break;
+            }
+            if (c == 1) {
+                const uint64_t offendingId = chain.back();
+                if (Subgraph* offending = getSubgraph(offendingId)) {
+                    std::string warnMsg = "Cycle detected in subgraph hierarchy involving subgraph " +
+                                          std::to_string(offendingId) + " ('" + offending->name +
+                                          "'); re-parented to Root.";
+                    LOG(WARNING) << warnMsg;
+                    m_loadWarnings.push_back(std::move(warnMsg));
+                    offending->parent_id = kRootSubgraphId;
+                }
+                break;
+            }
+            color[cur] = 1;
+            chain.push_back(cur);
+            const Subgraph* curSg = getSubgraph(cur);
+            cur = curSg ? curSg->parent_id : kRootSubgraphId;
+        }
+        for (uint64_t visitedId : chain) {
+            color[visitedId] = 2;
+        }
+    }
+}
+
+void FactoryGraph::deserializeCrossingWaypoints(const nlohmann::json& j) {
+    if (!j.contains("crossing_waypoints") || !j["crossing_waypoints"].is_array()) {
+        return;
+    }
+
+    for (const auto& entry : j["crossing_waypoints"]) {
+        if (!entry.is_object()) {
+            LOG(WARNING) << "Skipping malformed non-object entry in 'crossing_waypoints'.";
+            continue;
+        }
+        if (!entry.contains("canvas") || !entry.contains("from") || !entry.contains("to") ||
+            !entry.contains("waypoints") || !entry["waypoints"].is_array()) {
+            LOG(WARNING) << "Skipping incomplete entry in 'crossing_waypoints'.";
+            continue;
+        }
+
+        const auto canvasId = parseNonNegativeUint64(entry["canvas"]);
+        if (!canvasId.has_value() || (*canvasId != kRootSubgraphId && getSubgraph(*canvasId) == nullptr)) {
+            LOG(WARNING) << "Skipping crossing_waypoints entry with unknown canvas subgraph.";
+            continue;
+        }
+
+        const auto fromEp = deserializeVisualEndpointKey(entry["from"], true, *m_gameData);
+        const auto toEp = deserializeVisualEndpointKey(entry["to"], false, *m_gameData);
+        if (!fromEp.has_value() || !toEp.has_value()) {
+            LOG(WARNING) << "Skipping crossing_waypoints entry with malformed endpoints.";
+            continue;
+        }
+
+        CrossingWaypointData data;
+        for (const auto& wpJson : entry["waypoints"]) {
+            if (wpJson.is_array() && wpJson.size() >= 2 &&
+                wpJson[0].is_number() && wpJson[1].is_number()) {
+                const Vec2 wp{wpJson[0].get<float>(), wpJson[1].get<float>()};
+                if (wp.isFinite()) {
+                    data.waypoints.push_back(wp);
+                }
+            } else {
+                LOG(WARNING) << "Skipping malformed waypoint in crossing_waypoints.";
+            }
+        }
+        if (data.waypoints.empty()) {
+            continue;
+        }
+
+        if (entry.contains("label_waypoint")) {
+            const auto& lw = entry["label_waypoint"];
+            if (lw.is_number_integer()) {
+                const int64_t rawIdx = lw.get<int64_t>();
+                if (rawIdx >= 0 && static_cast<size_t>(rawIdx) < data.waypoints.size()) {
+                    data.label_waypoint_index = static_cast<size_t>(rawIdx);
+                } else {
+                    LOG(WARNING) << "Ignoring out-of-range label_waypoint " << rawIdx
+                                 << " in crossing_waypoints.";
+                }
+            } else {
+                LOG(WARNING) << "Ignoring malformed label_waypoint in crossing_waypoints.";
+            }
+        }
+
+        CrossingWaypointKey key{*canvasId, *fromEp, *toEp};
+        m_crossingWaypoints[std::move(key)] = std::move(data);
+    }
 }
 
 void FactoryGraph::applyStoredPortConstraints(Port& p, const std::string& originalIdStr,
@@ -2261,6 +3375,29 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
         return Vec2{0.0f, 0.0f};
     };
 
+    auto parseNodeSubgraphId = [&](const nlohmann::json& nj) -> uint64_t {
+        if (!nj.contains("subgraph_id")) {
+            return kRootSubgraphId;
+        }
+        const auto parsed = parseNonNegativeUint64(nj["subgraph_id"]);
+        if (!parsed.has_value()) {
+            std::string warnMsg = "Node " + std::to_string(nodeId) +
+                                  " has invalid subgraph_id; moved to Root.";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+            return kRootSubgraphId;
+        }
+        if (*parsed != kRootSubgraphId && getSubgraph(*parsed) == nullptr) {
+            std::string warnMsg = "Node " + std::to_string(nodeId) +
+                                  " references missing subgraph " + std::to_string(*parsed) +
+                                  "; moved to Root.";
+            LOG(WARNING) << warnMsg;
+            m_loadWarnings.push_back(std::move(warnMsg));
+            return kRootSubgraphId;
+        }
+        return *parsed;
+    };
+
     auto parseNodeMachineConstraintAndMute = [&](Node& targetNode, const nlohmann::json& nj) {
         if (nj.contains("muted") && nj["muted"].is_boolean()) {
             targetNode.muted = nj["muted"].get<bool>();
@@ -2303,6 +3440,7 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
 
         Node node;
         node.id = nodeId;
+        node.subgraph_id = parseNodeSubgraphId(node_json);
         node.kind = parsedKind;
         node.position = parseNodePosition(node_json);
         if (node_json.contains("muted") && node_json["muted"].is_boolean()) {
@@ -2424,6 +3562,7 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
 
         Node node;
         node.id = nodeId;
+        node.subgraph_id = parseNodeSubgraphId(node_json);
         node.position = parseNodePosition(node_json);
         parseNodeMachineConstraintAndMute(node, node_json);
         node.is_unresolved = true;
@@ -2462,6 +3601,7 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
 
     Node node;
     node.id = nodeId;
+    node.subgraph_id = parseNodeSubgraphId(node_json);
     node.position = parseNodePosition(node_json);
     parseNodeMachineConstraintAndMute(node, node_json);
     node.selected_recipe_key = recipeKey;

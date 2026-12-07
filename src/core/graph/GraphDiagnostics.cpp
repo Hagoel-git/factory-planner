@@ -182,7 +182,7 @@ std::vector<GraphProblem> collectProblems(const FactoryGraph& graph, const Facto
     for (const FormulaProblem& fp : formulaProblems) {
         if (fp.kind != FormulaProblem::TargetKind::ProjectGlobal) {
             const Node* n = graph.getNode(fp.node_id);
-            if (!n || n->muted) {
+            if (!n || graph.isNodeEffectivelyMuted(n->id)) {
                 continue;
             }
         }
@@ -295,7 +295,7 @@ std::vector<GraphProblem> collectProblems(const FactoryGraph& graph, const Facto
               [](const Node* a, const Node* b) { return a->id < b->id; });
 
     for (const Node* node : sortedNodes) {
-        if (!node || node->muted) {
+        if (!node || graph.isNodeEffectivelyMuted(node->id)) {
             continue;
         }
         const std::string nodeLabel = node->name.empty()
@@ -492,7 +492,8 @@ std::vector<GraphProblem> collectProblems(const FactoryGraph& graph, const Facto
         const Node* fromNode = fromPort ? graph.getNode(fromPort->node_id) : nullptr;
         const Node* toNode = toPort ? graph.getNode(toPort->node_id) : nullptr;
         // Skip wires incident to muted nodes
-        if ((fromNode && fromNode->muted) || (toNode && toNode->muted)) {
+        if ((fromNode && graph.isNodeEffectivelyMuted(fromNode->id)) ||
+            (toNode && graph.isNodeEffectivelyMuted(toNode->id))) {
             continue;
         }
         GraphProblem gp;
@@ -638,9 +639,10 @@ std::vector<ExplorerNodeEntry> filterExplorerNodes(
         entry.machine_key = node->machine_key;
         entry.variant_icon_id = node->isVirtualTerminal() ? std::string{} : resolveNodeMachineVariantIconId(graph, *node);
         entry.machine_count = node->machine_count;
-        entry.muted = node->muted;
+        const bool effectivelyMuted = graph.isNodeEffectivelyMuted(node->id);
+        entry.muted = effectivelyMuted;
 
-        if (node->muted) {
+        if (effectivelyMuted) {
             entry.health = ExplorerNodeHealth::Muted;
         } else {
             bool hasError = node->is_unresolved ||

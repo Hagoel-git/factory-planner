@@ -11,6 +11,7 @@
 #include "core/data/GameDataV4.h"
 #include "core/graph/GraphMath.h"
 #include "core/graph/Port.h"
+#include "core/graph/Subgraph.h"
 
 enum class NodeKind {
     Recipe,
@@ -37,6 +38,7 @@ struct Node {
     std::string name;
 
     uint64_t id = 0;
+    uint64_t subgraph_id = kRootSubgraphId; // 0 = Root canvas
     NodeKind kind = NodeKind::Recipe;
     std::string virtual_resource_key; // Populated for ResourceSource / ResourceSink
     std::string machine_key;

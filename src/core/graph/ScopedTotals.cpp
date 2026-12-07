@@ -304,7 +304,7 @@ std::vector<const Node*> collectScopedActiveNodes(
         for (uint64_t nid : selectedNodeIds) {
             if (!seen.insert(nid).second) continue;
             const Node* n = graph.getNode(nid);
-            if (n == nullptr || n->muted || n->is_unresolved) continue;
+            if (n == nullptr || graph.isNodeEffectivelyMuted(n->id) || n->is_unresolved) continue;
             nodes.push_back(n);
         }
     } else if (scope == TotalsScope::Subgraph && !subgraphNodeIds.empty()) {
@@ -313,14 +313,14 @@ std::vector<const Node*> collectScopedActiveNodes(
         for (uint64_t nid : subgraphNodeIds) {
             if (!seen.insert(nid).second) continue;
             const Node* n = graph.getNode(nid);
-            if (n == nullptr || n->muted || n->is_unresolved) continue;
+            if (n == nullptr || graph.isNodeEffectivelyMuted(n->id) || n->is_unresolved) continue;
             nodes.push_back(n);
         }
     } else {
         const auto& all = graph.getNodes();
         nodes.reserve(all.size());
         for (const Node& n : all) {
-            if (n.muted || n.is_unresolved) continue;
+            if (graph.isNodeEffectivelyMuted(n.id) || n.is_unresolved) continue;
             nodes.push_back(&n);
         }
     }
@@ -981,7 +981,7 @@ GroupBreakdownTooltipData computeGroupBreakdownTooltip(
 
     for (uint64_t nid : row.node_ids) {
         const Node* n = graph.getNode(nid);
-        if (n == nullptr || n->muted || n->is_unresolved) continue;
+        if (n == nullptr || graph.isNodeEffectivelyMuted(n->id) || n->is_unresolved) continue;
         nodes.push_back(n);
         if (const gamedata::NodeMetricsResult* nm = solver.getNodeMetrics(nid)) {
             groupMetrics.push_back(*nm);

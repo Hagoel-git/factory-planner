@@ -15,11 +15,11 @@ Under GameData v4 (`docs/design/gamedata-v4-spec.md` §7), all user- and profile
    - For each node $n$, evaluates its assigned machine's `profile` against `node.params`, resolved globals, and custom attributes:
      - **Effective craft duration:** $t'_n = \text{eval.craft\_time\_s} > 0$ (in seconds).
      - **Effective port stoichiometry & activity:** For every recipe port (`in:i`, `out:i`) and machine extra port (`xin:<id>`, `xout:<id>`), evaluates whether the port is `active` (`when` predicate is true and evaluated amount $> 0$), its resolved `resource_key` (static `resource` or `resource_from_param`), and its effective amount per craft $a_p = \text{amount\_per\_craft}$.
-   - **Error / Blocked / Muted Exclusion:** If a node is unresolved (`node.is_unresolved`), muted (`node.muted == true`), lacks a valid recipe or machine, or its `NodeEval` status is `EVAL_ERROR` or `BLOCKED` (including $t'_n \le 0$ or no active ports with $a_p > 0$), the node is excluded from the LP and its ports, incident wires, `machine_count`, `crafts`, and metrics are clamped to `0`. Muting is a plain on/off switch: a muted node is excluded by `isNodeActiveInSolver()` and its incident wires become `WireState::INACTIVE`, so the solver produces the exact same result on the remaining graph as if the muted node and its wires were temporarily deleted (while preserving all node settings, parameters, constraints, and wires in the project).
+   - **Error / Blocked / Muted Exclusion:** If a node is unresolved (`node.is_unresolved`), effectively muted (`graph.isNodeEffectivelyMuted(node.id)`, i.e. `node.muted == true` or any ancestor `Subgraph` has `muted == true`), lacks a valid recipe or machine, or its `NodeEval` status is `EVAL_ERROR` or `BLOCKED` (including $t'_n \le 0$ or no active ports with $a_p > 0$), the node is excluded from the LP and its ports, incident wires, `machine_count`, `crafts`, and metrics are clamped to `0`. Muting is a plain on/off switch: an effectively muted node is excluded by `isNodeActiveInSolver()` and its incident wires become `WireState::INACTIVE`, so the solver produces the exact same result on the remaining graph as if the muted node (or muted subgraph subtree) and its wires were temporarily deleted (while preserving all node settings, parameters, constraints, individual `node.muted` flags, and wires in the project).
    - **Wire States (`Connection::state`):** Each connection $c = (p_{\text{out}} \to p_{\text{in}})$ is classified by `FactoryGraph::updateWireStates()`:
-     - `WireState::OK`: Both endpoint nodes are unmuted and resolved, both ports are `active`, and both ports currently resolve to the same `resource_key`.
-     - `WireState::INACTIVE`: At least one endpoint node is muted (`node.muted == true`) or at least one endpoint port is currently inactive (`!port.active`), while resources do not conflict. The wire remains in the project and graph, but is excluded from the LP ($F_c = 0$).
-     - `WireState::INVALID`: Both endpoint nodes are unmuted and both endpoint ports are active, but their resolved `resource_key`s differ (e.g. after changing a `resource_from_param` selector), or an endpoint is unresolved. Excluded from the LP ($F_c = 0$).
+     - `WireState::OK`: Both endpoint nodes are effectively unmuted and resolved, both ports are `active`, and both ports currently resolve to the same `resource_key`.
+     - `WireState::INACTIVE`: At least one endpoint node is effectively muted (`graph.isNodeEffectivelyMuted(id) == true`) or at least one endpoint port is currently inactive (`!port.active`), while resources do not conflict. The wire remains in the project and graph, but is excluded from the LP ($F_c = 0$).
+     - `WireState::INVALID`: Both endpoint nodes are effectively unmuted and both endpoint ports are active, but their resolved `resource_key`s differ (e.g. after changing a `resource_from_param` selector), or an endpoint is unresolved. Excluded from the LP ($F_c = 0$).
 
 2. **Canonical LP Rate Unit (`units.time_base`):**
    - Every solver variable ($R_p$, $F_c$, $E_p$) and every stored `Port::user_constraint` is expressed in **items per `units.time_base`** (`"s"`, i.e., items per second).
@@ -203,3 +203,18 @@ After solving each component $K$:
      - Attributes binding `E_p = 0` locks (`BottleneckCauseKind::NoOverflow`) when no explicit user cap binds (or when a distinct explicit `PUSH` port blocks excess shedding alongside a cap),
      - Attributes `BottleneckCauseKind::ClosedCycleStarvation` when neither user caps nor no-overflow locks bind (net-consuming closed feedback loops with no external supply).
    - Exposed via `getPortBottleneckCauses(port_id)`, `getNodeBottleneckCauses(node_id)`, `isPortBindingCap(port_id)`, `isNodeMachineBindingCap(node_id)`, `getBindingCapPorts()`, and `getBindingCapNodes()`.
+
+---
+
+## 7. Subgraph Transparency & Inherited Mute Invariants
+
+Subgraphs (`Subgraph` containers and `Node::subgraph_id` in `src/core/graph/Subgraph.h`, designed in `docs/design/subgraphs.md`) are strictly **solver-transparent** organizational containers over the single flat `FactoryGraph`:
+- Connections remain direct `Port → Port` edges regardless of `Node::subgraph_id`.
+- `FactorySolver` never introduces subgraph-level LP variables, constraints, or scaling multipliers; component partitioning, `AUTO` resolution, stages 1–4, metrics, and bottleneck attribution depend solely on the flat active graph.
+- **Inherited Mute (`Subgraph::muted`):** Effective mute state is computed as `FactoryGraph::isNodeEffectivelyMuted(node.id) = node.muted || isSubgraphEffectivelyMuted(node.subgraph_id)` (walking `subgraph_id → parent_id → ... → Root`), consumed by `FactorySolver::isNodeActiveInSolver()` and `FactoryGraph::updateWireStates()`.
+
+The following solver invariants are enforced by automated tests in `tests/test_factory_solver.cpp`:
+1. **`INV-SOLVE-1` (Grouping Invariance):** Solving graph $G$ before and after grouping any subset of nodes/subgraphs into an unmuted subgraph (including multi-level nesting, cycles, byproducts, and multi-goal graphs) produces identical `rate`, `excess_rate`, `machine_count`, `crafts`, per-node metrics, and project totals.
+2. **`INV-SOLVE-2` (Ungrouping Invariance):** Ungrouping any subgraph $S$ (baking `muted = true` onto every direct child node and direct child subgraph of $S$ whenever `S.muted == true`) produces identical solver output before and after ungrouping.
+3. **`INV-SOLVE-3` (Inherited Mute Equivalence):** Solving graph $G$ with subgraph $S$ muted (`S.muted == true`) produces identical results on all outside nodes, wires, and totals to solving a copy of $G$ with all descendant nodes of $S$ (and their wires) deleted.
+4. **`INV-SOLVE-4` (Inner Mute Preservation):** Given node $n \in S$ with `n.muted == true` and sibling $m \in S$ with `m.muted == false`, muting $S$ and later unmuting $S$ leaves `n.muted == true` (still inactive) and `m.muted == false` (active again).
