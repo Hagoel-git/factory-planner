@@ -138,6 +138,7 @@ private:
     bool m_focusExplorerSearchNextFrame = false;
     bool m_focusProblemsPanelNextFrame = false;
     bool m_focusGlobalsPanelNextFrame = false;
+    bool m_focusInspectorPanelNextFrame = false;
     std::string m_focusPackPanelKeyNextFrame;
 
     int m_activeEditor = -1; // No active editor initially

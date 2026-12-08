@@ -119,8 +119,12 @@ public:
     void fitSelection();
     void resetZoom();
     void focusNode(uint64_t nodeId, bool zoomToFit = false);
+    void focusSubgraph(uint64_t subgraphId, bool zoomToFit = false);
     void focusConnection(uint64_t connId);
     void selectNodes(const std::vector<uint64_t>& nodeIds, bool append = false);
+    void requestFocusSubgraphNameInput();
+    void openRenameSubgraphPopup(uint64_t subgraphId);
+    bool isRenameSubgraphPopupOpen() const { return m_renameSubgraphPopupOpen; }
     void commitPendingEdits();
     void commitActiveGlobalParamEdit();
 
@@ -212,6 +216,7 @@ public:
     uint64_t getSelectionGen() const { return m_selectionGen; }
     ProblemCounts getProblemCounts() const;
     const std::vector<GraphProblem>& getCachedProblems() const;
+    const ExplorerTree& getCachedExplorerTree() const;
     size_t getProblemsRecomputeCount() const { return m_problemsRecomputeCount; }
     size_t getExplorerRecomputeCount() const { return m_explorerRecomputeCount; }
     std::chrono::time_point<std::chrono::steady_clock> getNextAutosaveTime() const { return m_nextAutosaveTime; }
@@ -351,6 +356,27 @@ private:
     };
     SubgraphPortChooserState m_portChooser;
 
+    // Inline Subgraph Rename Popup (F2 / Context Menu -> Rename..., §6.1, §7.4)
+    bool m_openRenameSubgraphPopupDeferred = false;
+    bool m_renameSubgraphPopupOpen = false;
+    uint64_t m_renameSubgraphPopupId = kRootSubgraphId;
+    char m_renameSubgraphPopupBuf[128] = "";
+    bool m_renameSubgraphPopupFocusNext = false;
+
+    // Subgraph Inspector state (§8.1, S7, S15)
+    uint64_t m_inspectedSubgraphNameId = kRootSubgraphId;
+    char m_inspectedSubgraphNameBuf[128] = "";
+    bool m_focusSubgraphNameInputNextFrame = false;
+    char m_subgraphIconSearchBuf[128] = "";
+    int m_subgraphIconPickerTab = 0; // 0 = Resources, 1 = Machines
+    std::unordered_map<uint64_t, MathEditSession> m_subgraphBoundaryPortMathSessions;
+
+    mutable uint64_t m_subgraphInnerBulkTopoGen = 0;
+    mutable uint64_t m_subgraphInnerBulkSolveGen = 0;
+    mutable uint64_t m_subgraphInnerBulkSubgraphId = kRootSubgraphId;
+    mutable SharedInspectorData m_cachedSubgraphInnerBulk;
+    mutable size_t m_subgraphInnerBulkTotalNodes = 0;
+
     NodeDensity m_lastRenderedDensity = NodeDensity::Default;
 
     struct RecipePickerUiState {
@@ -455,10 +481,10 @@ private:
     float m_pendingAutoFitBaselineZoom = 1.0f;
 
     struct PendingNavRequest {
-        enum class Kind { None, EnterSubgraph, FocusNode, FocusConnection };
+        enum class Kind { None, EnterSubgraph, FocusNode, FocusSubgraph, FocusConnection };
         Kind kind = Kind::None;
         uint64_t targetId = 0;
-        bool flag = false; // recordHistory for EnterSubgraph, zoomToFit for FocusNode
+        bool flag = false; // recordHistory for EnterSubgraph, zoomToFit for FocusNode/FocusSubgraph
     };
     PendingNavRequest m_pendingNav;
 
@@ -548,6 +574,7 @@ private:
     mutable uint64_t m_explorerCacheSolveGen = 0;
     mutable std::string m_explorerCacheQuery;
     mutable std::vector<ExplorerNodeEntry> m_cachedExplorerRows;
+    mutable ExplorerTree m_cachedExplorerTree;
     mutable size_t m_explorerRecomputeCount = 0;
 
     mutable uint64_t m_sharedCacheTopologyGen = 0;
@@ -593,6 +620,7 @@ private:
     void syncActiveCameraToState();
     bool enterSubgraphImmediate(uint64_t targetSubgraphId, bool recordHistory);
     void focusNodeImmediate(uint64_t nodeId, bool zoomToFit);
+    void focusSubgraphImmediate(uint64_t subgraphId, bool zoomToFit);
     void focusConnectionImmediate(uint64_t connId);
     void flushPendingNavigation();
     void applyPendingAutoFitOnEntry();
@@ -604,6 +632,8 @@ private:
     void ensureProblemsCacheFresh() const;
     void ensureExplorerCacheFresh() const;
     void ensureSharedInspectorCacheFresh() const;
+    void ensureSubgraphInnerBulkCacheFresh(uint64_t subgraphId) const;
+    std::vector<uint64_t> collectExpandedSelectedNodeIds(bool recipeOnlyForSubgraphs = false) const;
     void ensureScopedPanelCacheFresh(
         CachedScopedPanel& cache,
         std::span<const gamedata::PanelSectionDef> sectionDefs) const;
@@ -648,6 +678,7 @@ private:
     void openSubgraphPortChooser(const SubgraphPortChooserState& state);
     void drawSubgraphPortChooserPopup();
     void drawProxyPinMultiPortPopover();
+    void drawRenameSubgraphPopup();
     void drawMoveToSubgraphMenuItems(const std::vector<uint64_t>& nodeIds,
                                      const std::vector<uint64_t>& subgraphIds);
     std::unique_ptr<Command> buildDeleteVisualLinkCommand(const CrossingWaypointKey& key,
@@ -694,7 +725,16 @@ private:
         const std::vector<std::string>* filterGlobalIds = nullptr,
         bool showResetButton = true);
     void drawNodePropertiesSection(uint64_t nodeId);
+    void drawSubgraphInspectorSection(uint64_t subgraphId);
+    void drawPortalInspectorSection(uint64_t peerPortId);
+    void drawBulkEditControls(const SharedInspectorData& shared,
+                              const char* idPrefix,
+                              bool showInnerMuteToggle);
     void drawMultiNodeInspectorSection();
+    void drawExplorerSubgraphBranch(const ExplorerSubgraphNode& branch,
+                                    const std::unordered_set<uint64_t>& selectedNodes,
+                                    const std::unordered_set<uint64_t>& selectedSubgraphs,
+                                    int depth);
     std::string buildNodeTooltipText(const Node& node, const gamedata::NodeEval* nodeEval,
                                      const gamedata::NodeMetricsResult* nodeMetrics) const;
     std::string formatPinRateText(const Port& port) const;

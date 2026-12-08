@@ -9,6 +9,7 @@
 
 #include "core/graph/FactorySolver.h"
 #include "core/graph/Node.h"
+#include "core/graph/Subgraph.h"
 
 class FactoryGraph;
 
@@ -32,6 +33,8 @@ struct GraphProblem {
     uint64_t node_id = static_cast<uint64_t>(-1);
     uint64_t port_id = static_cast<uint64_t>(-1);
     uint64_t connection_id = static_cast<uint64_t>(-1);
+    uint64_t subgraph_id = kRootSubgraphId;
+    std::string subgraph_path; // Empty for Root or ProjectGlobal; e.g. "Petrochem / Polyethylene"
     std::string field_id; // Global ID or parameter ID when applicable
     std::string subject;  // Human-readable target name (node name, global label, wire description)
     std::string message;
@@ -57,6 +60,7 @@ enum class ExplorerNodeHealth {
 
 struct ExplorerNodeEntry {
     uint64_t node_id = 0;
+    uint64_t subgraph_id = kRootSubgraphId;
     NodeKind kind = NodeKind::Recipe;
     std::string virtual_resource_key;
     std::string display_name;
@@ -66,6 +70,39 @@ struct ExplorerNodeEntry {
     double machine_count = 0.0;
     ExplorerNodeHealth health = ExplorerNodeHealth::Ok;
     bool muted = false;
+};
+
+enum class ExplorerFirstMatchKind {
+    None,
+    Node,
+    Subgraph
+};
+
+struct ExplorerSubgraphNode {
+    uint64_t subgraph_id = kRootSubgraphId; // 0 = Root
+    uint64_t parent_id = kRootSubgraphId;
+    std::string name;                       // "Root" for 0, else Subgraph::name
+    std::string accent_color;
+    SubgraphIconSpec icon;
+    bool effectively_muted = false;
+    ExplorerNodeHealth health = ExplorerNodeHealth::Ok;
+
+    size_t total_node_count = 0;            // Recursive total nodes in this branch
+    size_t matched_node_count = 0;          // Recursive matched nodes in this branch
+    bool direct_matches_query = false;      // Subgraph's own name/path matched all query tokens
+    bool has_matching_descendant = false;   // Any descendant node or subgraph matched
+
+    std::vector<ExplorerSubgraphNode> child_subgraphs;
+    std::vector<ExplorerNodeEntry> direct_nodes;
+};
+
+struct ExplorerTree {
+    ExplorerSubgraphNode root;
+    bool query_active = false;
+    size_t total_matched_nodes = 0;
+    size_t total_matched_subgraphs = 0;
+    ExplorerFirstMatchKind first_match_kind = ExplorerFirstMatchKind::None;
+    uint64_t first_match_id = 0;
 };
 
 // Formats solver bottleneck causes into a concise human-readable attribution string
@@ -88,9 +125,17 @@ ProblemCounts countProblems(const std::vector<GraphProblem>& problems);
 std::string resolveNodeMachineVariantIconId(const FactoryGraph& graph, const Node& node);
 
 // Pure headless Graph Explorer row builder & multi-token filter (`ADD-2`).
-// Matches whitespace-separated tokens (case-insensitive AND) against node name, recipe name/id,
-// machine name/id, and port resource names/ids.
+// Matches whitespace-separated tokens (case-insensitive AND) against node name, subgraph path,
+// recipe name/id, machine name/id, and port resource names/ids.
 std::vector<ExplorerNodeEntry> filterExplorerNodes(
+    const FactoryGraph& graph,
+    const FactorySolver& solver,
+    std::string_view query);
+
+// Pure headless hierarchical Graph Explorer tree builder (Subgraphs spec §8.3).
+// Organizes subgraphs and nodes recursively under Root, computes rolled-up subgraph health
+// and counts, prunes non-matching branches when a query is active, and records the first match.
+ExplorerTree buildExplorerTree(
     const FactoryGraph& graph,
     const FactorySolver& solver,
     std::string_view query);

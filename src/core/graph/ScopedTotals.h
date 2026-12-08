@@ -15,7 +15,7 @@ class FactorySolver;
 
 enum class TotalsScope {
     Project,
-    Subgraph, // Slot reserved for upcoming Subgraphs milestone (aliases Project when no subgraph is active)
+    Subgraph, // Scoped strictly to subgraphNodeIds (empty span -> 0 nodes)
     Selection
 };
 

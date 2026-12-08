@@ -14,6 +14,7 @@
 #include "core/graph/ScopedTotals.h"
 #include "core/graph/Subgraph.h"
 #include "core/graph/SubgraphView.h"
+#include "services/BulkEdit.h"
 
 namespace {
 
@@ -1280,4 +1281,201 @@ TEST(SubgraphViewTest, BreadcrumbLayoutCollapsingAndWidthBudget) {
         EXPECT_EQ(l.collapsed_indices, (std::vector<size_t>{1}));
         EXPECT_EQ(l.trailing_indices, (std::vector<size_t>{2}));
     }
+}
+
+TEST(SubgraphWorkbenchTest, ScopedTotalsSubgraphEmptyAndBulkEditEffectiveMute) {
+    auto gd = makeTestPackage();
+    FactoryGraph g(gd);
+
+    // Root miner -> sgA smelter -> Root assembler
+    const uint64_t nMine = g.addNode("Miner", "mine_ore");
+    const uint64_t nSmelt = g.addNode("Smelter", "smelt");
+    const uint64_t nAsm = g.addNode("Assembler", "make_plate");
+
+    const uint64_t sgA = g.addSubgraph("Smelting", kRootSubgraphId);
+    const uint64_t sgEmpty = g.addSubgraph("EmptyUnit", kRootSubgraphId);
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt, sgA));
+
+    const uint64_t pMineOut = g.getNode(nMine)->output_ports[0];
+    const uint64_t pSmeltIn = g.getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = g.getNode(nSmelt)->output_ports[0];
+    const uint64_t pAsmIn = g.getNode(nAsm)->input_ports[0];
+    const uint64_t pAsmOut = g.getNode(nAsm)->output_ports[0];
+
+    ASSERT_NE(g.addConnection(pMineOut, pSmeltIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmeltOut, pAsmIn), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(g.setPortConstraint(pAsmOut, 1.0, ConstraintMode::TARGET));
+
+    FactorySolver solver;
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    // 1. Populated subgraph scope: only nSmelt is in scope; crossing wires become Net Input (ore) & Net Output (ingot)!
+    const std::vector<uint64_t> sgANodes = g.collectSubgraphDescendantNodes(sgA);
+    const ScopedTotalsResult sgATotals = computeScopedTotals(g, solver, TotalsScope::Subgraph, {}, sgANodes);
+    EXPECT_EQ(sgATotals.scoped_node_count, 1u);
+    bool foundBalance = false;
+    for (const auto& sec : sgATotals.sections) {
+        if (sec.kind == gamedata::PanelBlockKind::ResourceBalance) {
+            foundBalance = true;
+            ASSERT_EQ(sec.balance.inputs.size(), 1u);
+            EXPECT_EQ(sec.balance.inputs[0].resource_key, "ore");
+            EXPECT_NEAR(sec.balance.inputs[0].rate_per_s, 2.0, 1e-6);
+            ASSERT_EQ(sec.balance.outputs.size(), 1u);
+            EXPECT_EQ(sec.balance.outputs[0].resource_key, "ingot");
+            EXPECT_NEAR(sec.balance.outputs[0].rate_per_s, 2.0, 1e-6);
+        }
+    }
+    EXPECT_TRUE(foundBalance);
+
+    // 2. Empty subgraph scope MUST report 0 nodes (not fall back to whole Project!)
+    const std::vector<uint64_t> emptyNodes = g.collectSubgraphDescendantNodes(sgEmpty);
+    EXPECT_TRUE(emptyNodes.empty());
+    const ScopedTotalsResult emptyTotals = computeScopedTotals(g, solver, TotalsScope::Subgraph, {}, emptyNodes);
+    EXPECT_EQ(emptyTotals.scoped_node_count, 0u);
+
+    // 3. BulkEdit effective-mute check: muting sgA makes inner nSmelt effectively muted in SharedInspectorData
+    ASSERT_TRUE(g.setSubgraphMuted(sgA, true));
+    const SharedInspectorData sharedMuted = computeSharedInspectorData(g, {nSmelt});
+    EXPECT_TRUE(sharedMuted.all_muted);
+    EXPECT_FALSE(sharedMuted.any_unmuted);
+}
+
+TEST(SubgraphWorkbenchTest, ExplorerTreeHierarchyHealthAndMultiTokenSearch) {
+    auto gd = makeTestPackage();
+    FactoryGraph g(gd);
+
+    const uint64_t sgPetro = g.addSubgraph("Petrochem", kRootSubgraphId);
+    const uint64_t sgPoly = g.addSubgraph("Polyethylene", sgPetro);
+    const uint64_t sgSmelt = g.addSubgraph("Smelting", kRootSubgraphId);
+    const uint64_t sgEmpty = g.addSubgraph("Storage", kRootSubgraphId);
+
+    ASSERT_TRUE(g.setSubgraphAccentColor(sgPetro, "teal"));
+    ASSERT_TRUE(g.setSubgraphMuted(sgSmelt, true));
+
+    const uint64_t nRootMine = g.addNode("Root Miner", "mine_ore");
+    const uint64_t nSmelt = g.addNode("Ore Furnace", "smelt");
+    const uint64_t nPlate = g.addNode("Plate Press", "make_plate");
+    const uint64_t nBad = g.addNode("Broken Reactor", "mine_copper");
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt, sgSmelt));
+    ASSERT_TRUE(g.setNodeSubgraph(nPlate, sgPoly));
+    ASSERT_TRUE(g.setNodeSubgraph(nBad, sgPetro));
+
+    // Give nBad an invalid formula error -> Petrochem health rolls up to Error
+    ASSERT_TRUE(g.setNodeMachineConstraintExpr(nBad, "1 / 0 +", ConstraintMode::LIMIT));
+
+    FactorySolver solver;
+    (void)solver.solve(g);
+
+    // 1. Unfiltered hierarchy tree
+    const ExplorerTree full = buildExplorerTree(g, solver, "");
+    EXPECT_FALSE(full.query_active);
+    EXPECT_EQ(full.root.subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(full.root.total_node_count, 4u);
+    EXPECT_EQ(full.root.direct_nodes.size(), 1u);
+    EXPECT_EQ(full.root.direct_nodes[0].node_id, nRootMine);
+    ASSERT_EQ(full.root.child_subgraphs.size(), 3u);
+    // Natural alphabetical order: Petrochem, Smelting, Storage
+    EXPECT_EQ(full.root.child_subgraphs[0].name, "Petrochem");
+    EXPECT_EQ(full.root.child_subgraphs[1].name, "Smelting");
+    EXPECT_EQ(full.root.child_subgraphs[2].name, "Storage");
+
+    EXPECT_EQ(full.root.child_subgraphs[0].total_node_count, 2u);
+    EXPECT_EQ(full.root.child_subgraphs[0].health, ExplorerNodeHealth::Error);
+    EXPECT_EQ(full.root.child_subgraphs[0].accent_color, "teal");
+    ASSERT_EQ(full.root.child_subgraphs[0].child_subgraphs.size(), 1u);
+    EXPECT_EQ(full.root.child_subgraphs[0].child_subgraphs[0].subgraph_id, sgPoly);
+    EXPECT_EQ(full.root.child_subgraphs[0].child_subgraphs[0].total_node_count, 1u);
+
+    EXPECT_EQ(full.root.child_subgraphs[1].health, ExplorerNodeHealth::Muted);
+    EXPECT_TRUE(full.root.child_subgraphs[1].effectively_muted);
+    EXPECT_EQ(full.root.child_subgraphs[2].total_node_count, 0u);
+
+    // 2. Search matching subgraph name directly -> prunes Smelting & Storage, first_match is Petrochem
+    const ExplorerTree qPetro = buildExplorerTree(g, solver, "petrochem");
+    EXPECT_TRUE(qPetro.query_active);
+    EXPECT_EQ(qPetro.first_match_kind, ExplorerFirstMatchKind::Subgraph);
+    EXPECT_EQ(qPetro.first_match_id, sgPetro);
+    ASSERT_EQ(qPetro.root.child_subgraphs.size(), 1u);
+    EXPECT_EQ(qPetro.root.child_subgraphs[0].subgraph_id, sgPetro);
+    EXPECT_TRUE(qPetro.root.child_subgraphs[0].direct_matches_query);
+
+    // 3. Multi-token search combining ancestor subgraph name + inner node name -> matches Plate Press only
+    const ExplorerTree qPlate = buildExplorerTree(g, solver, "petrochem plate");
+    EXPECT_EQ(qPlate.first_match_kind, ExplorerFirstMatchKind::Node);
+    EXPECT_EQ(qPlate.first_match_id, nPlate);
+    EXPECT_EQ(qPlate.total_matched_nodes, 1u);
+    ASSERT_EQ(qPlate.root.child_subgraphs.size(), 1u);
+    EXPECT_TRUE(qPlate.root.child_subgraphs[0].has_matching_descendant);
+    ASSERT_EQ(qPlate.root.child_subgraphs[0].child_subgraphs.size(), 1u);
+    ASSERT_EQ(qPlate.root.child_subgraphs[0].child_subgraphs[0].direct_nodes.size(), 1u);
+    EXPECT_EQ(qPlate.root.child_subgraphs[0].child_subgraphs[0].direct_nodes[0].node_id, nPlate);
+
+    // 4. Search matching empty subgraph directly
+    const ExplorerTree qEmpty = buildExplorerTree(g, solver, "storage");
+    EXPECT_EQ(qEmpty.first_match_kind, ExplorerFirstMatchKind::Subgraph);
+    EXPECT_EQ(qEmpty.first_match_id, sgEmpty);
+    ASSERT_EQ(qEmpty.root.child_subgraphs.size(), 1u);
+    EXPECT_EQ(qEmpty.root.child_subgraphs[0].subgraph_id, sgEmpty);
+
+    // 5. Non-matching search
+    const ExplorerTree qNone = buildExplorerTree(g, solver, "zzz_no_match");
+    EXPECT_EQ(qNone.first_match_kind, ExplorerFirstMatchKind::None);
+    EXPECT_TRUE(qNone.root.child_subgraphs.empty());
+    EXPECT_TRUE(qNone.root.direct_nodes.empty());
+}
+
+TEST(SubgraphWorkbenchTest, ProblemsIncludeSubgraphIdAndPath) {
+    auto gd = makeTestPackage();
+    FactoryGraph g(gd);
+
+    const uint64_t sgOuter = g.addSubgraph("Petrochem", kRootSubgraphId);
+    const uint64_t sgInner = g.addSubgraph("Polyethylene", sgOuter);
+
+    const uint64_t nMine = g.addNode("Root Miner", "mine_ore");
+    const uint64_t nSmelt = g.addNode("Inner Smelter", "smelt");
+    const uint64_t nBroken = g.addNode("Bad Formula Node", "make_plate");
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt, sgInner));
+    ASSERT_TRUE(g.setNodeSubgraph(nBroken, sgInner));
+
+    const uint64_t pMineOut = g.getNode(nMine)->output_ports[0];
+    const uint64_t pSmeltIn = g.getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = g.getNode(nSmelt)->output_ports[0];
+    ASSERT_NE(g.addConnection(pMineOut, pSmeltIn), static_cast<uint64_t>(-1));
+
+    // Cap Root Miner at 1.0 ore/s, target Inner Smelter at 10.0 ingot/s -> Bottleneck inside sgInner caused by Root Miner!
+    ASSERT_TRUE(g.setPortConstraint(pMineOut, 1.0, ConstraintMode::LIMIT));
+    ASSERT_TRUE(g.setPortConstraint(pSmeltOut, 10.0, ConstraintMode::TARGET));
+    // Invalid formula on nBroken inside sgInner
+    ASSERT_TRUE(g.setNodeMachineConstraintExpr(nBroken, "((bad", ConstraintMode::LIMIT));
+    // Invalid formula on Root Miner too (must have empty subgraph_path)
+    ASSERT_TRUE(g.setNodeMachineConstraintExpr(nMine, "bad+", ConstraintMode::LIMIT));
+
+    FactorySolver solver;
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    const std::vector<GraphProblem> problems = collectProblems(g, solver);
+    bool foundInnerBottleneck = false;
+    bool foundInnerFormula = false;
+    bool foundRootFormula = false;
+
+    for (const GraphProblem& p : problems) {
+        if (p.severity == ProblemSeverity::Bottleneck && p.node_id == nSmelt) {
+            foundInnerBottleneck = true;
+            EXPECT_EQ(p.subgraph_id, sgInner);
+            EXPECT_EQ(p.subgraph_path, "Petrochem / Polyethylene");
+            ASSERT_FALSE(p.causes.empty());
+            EXPECT_EQ(p.causes[0].node_id, nMine);
+        } else if (p.tag == "INVALID FORMULA" && p.node_id == nBroken) {
+            foundInnerFormula = true;
+            EXPECT_EQ(p.subgraph_id, sgInner);
+            EXPECT_EQ(p.subgraph_path, "Petrochem / Polyethylene");
+        } else if (p.tag == "INVALID FORMULA" && p.node_id == nMine) {
+            foundRootFormula = true;
+            EXPECT_EQ(p.subgraph_id, kRootSubgraphId);
+            EXPECT_TRUE(p.subgraph_path.empty());
+        }
+    }
+    EXPECT_TRUE(foundInnerBottleneck);
+    EXPECT_TRUE(foundInnerFormula);
+    EXPECT_TRUE(foundRootFormula);
 }

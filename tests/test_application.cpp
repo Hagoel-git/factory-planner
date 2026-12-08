@@ -109,6 +109,23 @@ protected:
         app.handleUnsavedChangesSave();
     }
 
+    void editorSelectCanvasItems(FactoryNodeEditor& editor,
+                                 const std::vector<uint64_t>& nodeIds,
+                                 const std::vector<uint64_t>& sgIds,
+                                 bool append = false) {
+        editor.selectCanvasItems(nodeIds, sgIds, append);
+    }
+    void editorSyncSelection(FactoryNodeEditor& editor) { editor.syncSelectionCache(); }
+    void editorRunSolve(FactoryNodeEditor& editor) { editor.runSolve(); }
+    const SharedInspectorData& editorGetSharedInspector(FactoryNodeEditor& editor) {
+        editor.ensureSharedInspectorCacheFresh();
+        return editor.m_cachedSharedInspector;
+    }
+    const SharedInspectorData& editorGetSubgraphInnerBulk(FactoryNodeEditor& editor, uint64_t sgId) {
+        editor.ensureSubgraphInnerBulkCacheFresh(sgId);
+        return editor.m_cachedSubgraphInnerBulk;
+    }
+
     void drawEditorPinPopupFrame(FactoryNodeEditor& editor, uint64_t portId, bool openPopupThisFrame) {
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -8400,6 +8417,335 @@ TEST_F(ApplicationLifecycleTest, SubgraphNav_StatusBarBreadcrumbsOverflowDropdow
     EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
 
     io.DisplaySize = origDisplaySize;
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphWorkbench_InspectorTotalsExplorerProblemsAndRename) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_wb_test", "name": "Subgraph WB" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "lv", "label": "LV" },
+            { "key": "hv", "label": "HV" }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "label": "Tier", "option_set": "tiers", "default": "lv" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals", "body"] }
+      },
+      "profiles": {
+        "tiered": {
+          "params": ["tier"],
+          "metrics": { "power": { "value": "node.machines * 10.0" } }
+        }
+      },
+      "machines": [
+        { "id": "miner",   "name": "Miner",   "profile": "tiered" },
+        { "id": "smelter", "name": "Smelter", "profile": "tiered" },
+        { "id": "press",   "name": "Press",   "profile": "tiered" }
+      ],
+      "recipes": [
+        { "id": "mine_ore",    "name": "Mine Ore",    "time": 1.0, "machines": ["miner"],   "in": [],               "out": [["ore", 2.0]] },
+        { "id": "smelt_ingot", "name": "Smelt Ingot", "time": 1.0, "machines": ["smelter"], "in": [["ore", 1.0]],   "out": [["ingot", 1.0]] },
+        { "id": "make_plate",  "name": "Make Plate",  "time": 1.0, "machines": ["press"],   "in": [["ingot", 2.0]], "out": [["plate", 1.0]] }
+      ]
+    })JSON";
+    const fs::path gdDir = dirA / "gd_sg_wb";
+    fs::create_directories(gdDir);
+    const fs::path gdPath = gdDir / "game.json";
+    {
+        std::ofstream ofs(gdPath);
+        ofs << manifest;
+    }
+
+    Application app;
+    app.setInspectorOpen(true);
+    app.setTotalsOpen(true);
+    app.setExplorerOpen(true);
+    app.setProblemsOpen(true);
+    app.createNewEditor(gdPath, dirA / "sg_wb.fpp", "SubgraphWB", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor* editor = app.getEditor(0);
+    ASSERT_NE(editor, nullptr);
+    FactoryGraph* graph = editor->getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Root Miner (capped 2 ore/s) -> Subgraph Petrochem { Smelter -> Subgraph Poly { Plate Press (target 10 plate/s -> bottlenecked!) } }
+    // Plus an empty subgraph EmptyBox.
+    const uint64_t nMine = graph->addNode("Root Miner", "mine_ore");
+    const uint64_t nSmelt = graph->addNode("Inner Smelter", "smelt_ingot");
+    const uint64_t nPress = graph->addNode("Deep Press", "make_plate");
+    const uint64_t sgOuter = graph->addSubgraph("Petrochem", kRootSubgraphId, Vec2{300.0f, 0.0f});
+    const uint64_t sgInner = graph->addSubgraph("Polyethylene", sgOuter, Vec2{250.0f, 0.0f});
+    const uint64_t sgEmpty = graph->addSubgraph("EmptyBox", kRootSubgraphId, Vec2{600.0f, 0.0f});
+
+    ASSERT_TRUE(graph->setNodeSubgraph(nSmelt, sgOuter));
+    ASSERT_TRUE(graph->setNodeSubgraph(nPress, sgInner));
+
+    const uint64_t pMineOut = graph->getNode(nMine)->output_ports[0];
+    const uint64_t pSmeltIn = graph->getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = graph->getNode(nSmelt)->output_ports[0];
+    const uint64_t pPressIn = graph->getNode(nPress)->input_ports[0];
+    const uint64_t pPressOut = graph->getNode(nPress)->output_ports[0];
+
+    ASSERT_NE(graph->addConnection(pMineOut, pSmeltIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(graph->addConnection(pSmeltOut, pPressIn), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(graph->setPortConstraint(pMineOut, 2.0, ConstraintMode::LIMIT));
+    ASSERT_TRUE(graph->setPortConstraint(pPressOut, 10.0, ConstraintMode::TARGET));
+    editorRunSolve(*editor);
+
+    auto renderApp = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    // 1. Select single Subgraph Card -> Inspector renders Subgraph Inspector + recursive Selection Totals!
+    editorSelectCanvasItems(*editor, {}, {sgOuter}, /*append=*/false);
+    editor->setTotalsScope(TotalsScope::Selection);
+    renderApp();
+    renderApp();
+
+    const ScopedTotalsResult& selTotals = editor->getCachedTotals();
+    EXPECT_EQ(selTotals.scope, TotalsScope::Selection);
+    EXPECT_EQ(selTotals.scoped_node_count, 2u); // nSmelt + nPress expanded recursively!
+
+    // Inner Nodes Bulk Edit cache covers both recursive recipe nodes (nSmelt & nPress)
+    const SharedInspectorData& innerBulk = editorGetSubgraphInnerBulk(*editor, sgOuter);
+    EXPECT_EQ(innerBulk.valid_node_ids.size(), 2u);
+    auto bulkTierCmd = buildBulkChangeParamCommand(
+        *graph, innerBulk.valid_node_ids,
+        "tier", gamedata::ParamValue::string("hv"));
+    ASSERT_NE(bulkTierCmd, nullptr);
+    editor->executeCommand(std::move(bulkTierCmd));
+    EXPECT_EQ(graph->getNodeParam(nSmelt, "tier")->asString(), "hv");
+    EXPECT_EQ(graph->getNodeParam(nPress, "tier")->asString(), "hv");
+    EXPECT_EQ(graph->getNodeParam(nMine, "tier")->asString(), "lv"); // Root miner untouched!
+    editor->undo();
+    EXPECT_EQ(graph->getNodeParam(nSmelt, "tier")->asString(), "lv");
+    EXPECT_EQ(graph->getNodeParam(nPress, "tier")->asString(), "lv");
+
+    // 2. Multi-select mixed Subgraph Card + Root Node -> expands all 3 nodes into BulkEdit & Selection Totals!
+    editorSelectCanvasItems(*editor, {nMine}, {sgOuter}, /*append=*/false);
+    renderApp();
+    EXPECT_EQ(editorGetSharedInspector(*editor).valid_node_ids.size(), 3u);
+    EXPECT_EQ(editor->getCachedTotals().scoped_node_count, 3u);
+
+    // 3. TotalsScope::Subgraph inside populated sgOuter vs empty sgEmpty
+    editor->setTotalsScope(TotalsScope::Subgraph);
+    ASSERT_TRUE(editor->enterSubgraph(sgOuter, true));
+    renderApp();
+    const size_t recomputesAtOuter = editor->getTotalsRecomputeCount();
+    EXPECT_EQ(editor->getCachedTotals().scoped_node_count, 2u); // nSmelt + nPress
+
+    ASSERT_TRUE(editor->enterSubgraph(sgInner, true));
+    renderApp();
+    EXPECT_GT(editor->getTotalsRecomputeCount(), recomputesAtOuter);
+    EXPECT_EQ(editor->getCachedTotals().scoped_node_count, 1u); // nPress only
+
+    ASSERT_TRUE(editor->enterSubgraph(sgEmpty, true));
+    renderApp();
+    EXPECT_EQ(editor->getCachedTotals().scoped_node_count, 0u); // Empty subgraph -> 0, NOT Project!
+
+    // 4. Inside sgOuter: select Boundary Portal -> Portal Inspector renders cleanly;
+    //    mute sgOuter & select nSmelt -> parent-muted banner renders cleanly!
+    ASSERT_TRUE(editor->enterSubgraph(sgOuter, true));
+    renderApp();
+    {
+        ed::SetCurrentEditor(editor->getContext());
+        ed::ClearSelection();
+        ed::SelectNode(IdUtils::toPortalNodeId(pMineOut), false);
+        editorSyncSelection(*editor);
+        ed::SetCurrentEditor(nullptr);
+    }
+    EXPECT_EQ(editor->getSelectedPortalIds(), (std::vector<uint64_t>{pMineOut}));
+    renderApp();
+
+    ASSERT_TRUE(graph->setSubgraphMuted(sgOuter, true));
+    editorSelectCanvasItems(*editor, {nSmelt}, {}, /*append=*/false);
+    renderApp();
+    ASSERT_TRUE(graph->setSubgraphMuted(sgOuter, false));
+    editorRunSolve(*editor);
+
+    // 5. Hierarchical Graph Explorer tree & focusSubgraph cross-scope jump
+    const ExplorerTree& tree = editor->getCachedExplorerTree();
+    EXPECT_EQ(tree.root.total_node_count, 3u);
+    EXPECT_EQ(tree.root.child_subgraphs.size(), 2u); // EmptyBox, Petrochem
+    editor->focusSubgraph(sgInner, /*zoomToFit=*/false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), sgOuter);
+    EXPECT_EQ(editor->getSelectedSubgraphIds(), (std::vector<uint64_t>{sgInner}));
+
+    // 6. Problems panel subgraph_path & cross-scope Go to Cause jump
+    const auto& problems = editor->getCachedProblems();
+    uint64_t causeNodeId = static_cast<uint64_t>(-1);
+    bool foundInnerBn = false;
+    for (const auto& p : problems) {
+        if (p.severity == ProblemSeverity::Bottleneck && p.node_id == nPress) {
+            foundInnerBn = true;
+            EXPECT_EQ(p.subgraph_id, sgInner);
+            EXPECT_EQ(p.subgraph_path, "Petrochem / Polyethylene");
+            ASSERT_FALSE(p.causes.empty());
+            causeNodeId = p.causes[0].node_id;
+        }
+    }
+    ASSERT_TRUE(foundInnerBn);
+    EXPECT_EQ(causeNodeId, nMine);
+    ASSERT_TRUE(editor->enterSubgraph(sgInner, true));
+    editor->focusNode(causeNodeId, /*zoomToFit=*/false);
+    renderApp();
+    EXPECT_EQ(editor->getActiveSubgraphId(), kRootSubgraphId);
+    EXPECT_EQ(editor->getSelectedNodeIds(), (std::vector<uint64_t>{nMine}));
+
+    // 7. Rename Subgraph Popup & Help -> Keyboard Shortcuts modal smoke checks
+    editor->openRenameSubgraphPopup(sgOuter);
+    renderApp();
+    EXPECT_TRUE(editor->isRenameSubgraphPopupOpen());
+    app.setShortcutsModalOpen(true);
+    renderApp();
+    EXPECT_TRUE(app.isShortcutsModalOpen());
+    app.setShortcutsModalOpen(false);
+}
+
+TEST_F(ApplicationLifecycleTest, SubgraphWorkbench_RecursiveClipboardCopyCutPasteAndDuplicate) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_clip_test", "name": "Subgraph Clip" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" },
+        { "id": "press",   "name": "Press" }
+      ],
+      "recipes": [
+        { "id": "mine_ore",    "name": "Mine Ore",    "time": 1.0, "machines": ["miner"],   "in": [],               "out": [["ore", 2.0]] },
+        { "id": "smelt_ingot", "name": "Smelt Ingot", "time": 1.0, "machines": ["smelter"], "in": [["ore", 1.0]],   "out": [["ingot", 1.0]] },
+        { "id": "make_plate",  "name": "Make Plate",  "time": 1.0, "machines": ["press"],   "in": [["ingot", 2.0]], "out": [["plate", 1.0]] }
+      ]
+    })JSON";
+    const fs::path gdDir = dirA / "gd_sg_clip";
+    fs::create_directories(gdDir);
+    const fs::path gdPath = gdDir / "game.json";
+    {
+        std::ofstream ofs(gdPath);
+        ofs << manifest;
+    }
+
+    Application app;
+    app.createNewEditor(gdPath, dirA / "sg_clip.fpp", "SubgraphClip", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor& editor = *app.getEditor(0);
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Root Miner -> Outer { Smelter -> Inner { Plate Press } }, with crossing waypoint inside Outer + Empty Subgraph
+    const uint64_t nMine = graph->addNode("Miner", "mine_ore");
+    const uint64_t nSmelt = graph->addNode("Smelter", "smelt_ingot");
+    const uint64_t nPress = graph->addNode("Press", "make_plate");
+    const uint64_t sgOuter = graph->addSubgraph("Outer", kRootSubgraphId, Vec2{200.0f, 100.0f});
+    const uint64_t sgInner = graph->addSubgraph("Inner", sgOuter, Vec2{180.0f, 40.0f});
+    const uint64_t sgEmpty = graph->addSubgraph("EmptyTarget", kRootSubgraphId, Vec2{600.0f, 100.0f});
+
+    ASSERT_TRUE(graph->setSubgraphAccentColor(sgOuter, "purple"));
+    ASSERT_TRUE(graph->setSubgraphIcon(sgOuter, SubgraphIconSpec{SubgraphIconKind::Resource, "plate"}));
+    ASSERT_TRUE(graph->setNodeSubgraph(nSmelt, sgOuter));
+    ASSERT_TRUE(graph->setNodeSubgraph(nPress, sgInner));
+
+    const uint64_t pMineOut = graph->getNode(nMine)->output_ports[0];
+    const uint64_t pSmeltIn = graph->getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = graph->getNode(nSmelt)->output_ports[0];
+    const uint64_t pPressIn = graph->getNode(nPress)->input_ports[0];
+    ASSERT_NE(graph->addConnection(pMineOut, pSmeltIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(graph->addConnection(pSmeltOut, pPressIn), static_cast<uint64_t>(-1));
+
+    CrossingWaypointKey cwKey;
+    cwKey.canvas_subgraph_id = sgOuter;
+    cwKey.from = VisualEndpointKey{VisualEndpointKind::RealPort, pSmeltOut, "", true};
+    cwKey.to = VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgInner, "ingot", false};
+    graph->setCrossingWaypoints(cwKey, CrossingWaypointData{{Vec2{90.0f, 35.0f}}, std::nullopt});
+
+    // 1. Copy sgOuter -> populates nested subgraphs, nodes, internal wire, and crossing waypoint
+    editorSelectCanvasItems(editor, {}, {sgOuter}, /*append=*/false);
+    CopyBuffer buf;
+    editor.copy(buf);
+    EXPECT_EQ(buf.subgraphs.size(), 2u);
+    EXPECT_EQ(buf.rootCopiedSubgraphIds, (std::unordered_set<uint64_t>{sgOuter}));
+    EXPECT_EQ(buf.nodes.size(), 2u);
+    EXPECT_EQ(buf.crossingWaypoints.size(), 1u);
+
+    // 2. Paste into sgEmpty (non-Root target!) -> creates cloned Outer + Inner inside sgEmpty!
+    ASSERT_TRUE(editor.enterSubgraph(sgEmpty, false));
+    editor.paste(buf, /*mapExternalConnections=*/false);
+    EXPECT_EQ(graph->getSubgraphs().size(), 5u);
+    EXPECT_EQ(graph->getNodes().size(), 5u);
+    EXPECT_EQ(graph->getDirectChildSubgraphs(sgEmpty).size(), 1u);
+    const uint64_t pastedOuterId = graph->getDirectChildSubgraphs(sgEmpty)[0];
+    const Subgraph* pastedOuter = graph->getSubgraph(pastedOuterId);
+    ASSERT_NE(pastedOuter, nullptr);
+    EXPECT_EQ(pastedOuter->accent_color, "purple");
+    EXPECT_EQ(pastedOuter->icon, (SubgraphIconSpec{SubgraphIconKind::Resource, "plate"}));
+    EXPECT_EQ(graph->getDirectChildSubgraphs(pastedOuterId).size(), 1u);
+    EXPECT_EQ(graph->collectSubgraphDescendantNodes(pastedOuterId).size(), 2u);
+    EXPECT_EQ(graph->getAllCrossingWaypoints().size(), 2u); // Original + remapped clone!
+
+    // Undo removes the pasted subtree cleanly
+    editor.undo();
+    EXPECT_EQ(graph->getSubgraphs().size(), 3u);
+    EXPECT_EQ(graph->getNodes().size(), 3u);
+
+    // 3. Paste Special (Ctrl+Shift+V) at Root preserves external connection from Root Miner!
+    ASSERT_TRUE(editor.enterSubgraph(kRootSubgraphId, false));
+    const size_t connsBeforeSpecial = graph->getConnections().size();
+    editor.paste(buf, /*mapExternalConnections=*/true);
+    // 1 internal (smelter->press) + 1 mapped external (root miner -> pasted smelter) = +2 connections!
+    EXPECT_EQ(graph->getConnections().size(), connsBeforeSpecial + 2u);
+    editor.undo();
+    EXPECT_EQ(graph->getConnections().size(), connsBeforeSpecial);
+
+    // 4. Duplicate selected Subgraph Card (internal connections only, +32 offset)
+    editorSelectCanvasItems(editor, {}, {sgOuter}, /*append=*/false);
+    editor.duplicateSelection();
+    EXPECT_EQ(graph->getSubgraphs().size(), 5u);
+    EXPECT_EQ(graph->getConnections().size(), connsBeforeSpecial + 1u); // Only internal wire duplicated
+    editor.undo();
+    EXPECT_EQ(graph->getSubgraphs().size(), 3u);
+
+    // 5. Copy & Paste an empty subgraph succeeds (not rejected because nodes.empty())
+    editorSelectCanvasItems(editor, {}, {sgEmpty}, /*append=*/false);
+    CopyBuffer emptyBuf;
+    editor.copy(emptyBuf);
+    EXPECT_EQ(emptyBuf.subgraphs.size(), 1u);
+    EXPECT_TRUE(emptyBuf.nodes.empty());
+    editor.paste(emptyBuf, /*mapExternalConnections=*/false);
+    EXPECT_EQ(graph->getSubgraphs().size(), 4u);
+    editor.undo();
+    EXPECT_EQ(graph->getSubgraphs().size(), 3u);
+
+    // 6. Cut mixed Root Node + Subgraph Card -> single undoable command deletes both & restores cleanly
+    editorSelectCanvasItems(editor, {nMine}, {sgOuter}, /*append=*/false);
+    CopyBuffer cutBuf;
+    editor.cut(cutBuf);
+    EXPECT_EQ(graph->getNodes().size(), 0u);
+    EXPECT_EQ(graph->getSubgraphs().size(), 1u); // Only sgEmpty survives
+    editor.undo();
+    EXPECT_EQ(graph->getNodes().size(), 3u);
+    EXPECT_EQ(graph->getSubgraphs().size(), 3u);
+    EXPECT_EQ(graph->getConnections().size(), connsBeforeSpecial);
 }
 
 

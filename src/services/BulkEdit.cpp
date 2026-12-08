@@ -127,7 +127,7 @@ SharedInspectorData computeSharedInspectorData(
 
     data.all_muted = true;
     for (const Node* n : nodes) {
-        if (n->muted) {
+        if (graph.isNodeEffectivelyMuted(n->id)) {
             // keep all_muted true
         } else {
             data.any_unmuted = true;

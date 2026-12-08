@@ -854,6 +854,9 @@ bool FactoryNodeEditor::enterSubgraphImmediate(uint64_t targetSubgraphId, bool r
     m_proxyPinPopoverOpen = false;
     m_proxyPinMathSessions.clear();
     m_proxyPinEditBuffers.clear();
+    m_subgraphBoundaryPortMathSessions.clear();
+    m_openRenameSubgraphPopupDeferred = false;
+    m_renameSubgraphPopupOpen = false;
     m_contextPinProxyOrigin.reset();
     m_recipePickerProxyContext.reset();
     m_recipePickerOpen = false;
@@ -1027,6 +1030,9 @@ void FactoryNodeEditor::flushPendingNavigation() {
             break;
         case PendingNavRequest::Kind::FocusNode:
             focusNodeImmediate(req.targetId, req.flag);
+            break;
+        case PendingNavRequest::Kind::FocusSubgraph:
+            focusSubgraphImmediate(req.targetId, req.flag);
             break;
         case PendingNavRequest::Kind::FocusConnection:
             focusConnectionImmediate(req.targetId);
@@ -1367,10 +1373,40 @@ void FactoryNodeEditor::ensureExplorerCacheFresh() const {
         return;
     }
     m_cachedExplorerRows = filterExplorerNodes(*m_graph, *m_solver, curQuery);
+    m_cachedExplorerTree = buildExplorerTree(*m_graph, *m_solver, curQuery);
     m_explorerCacheTopologyGen = topoGen;
     m_explorerCacheSolveGen = m_solveGen;
     m_explorerCacheQuery = std::string(curQuery);
     ++m_explorerRecomputeCount;
+}
+
+const ExplorerTree& FactoryNodeEditor::getCachedExplorerTree() const {
+    ensureExplorerCacheFresh();
+    return m_cachedExplorerTree;
+}
+
+std::vector<uint64_t> FactoryNodeEditor::collectExpandedSelectedNodeIds(bool recipeOnlyForSubgraphs) const {
+    std::vector<uint64_t> out;
+    if (!m_graph) return out;
+    std::unordered_set<uint64_t> seen;
+    out.reserve(m_selectedNodeIds.size() + m_selectedSubgraphIds.size() * 8);
+    for (uint64_t nid : m_selectedNodeIds) {
+        if (seen.insert(nid).second && m_graph->getNode(nid) != nullptr) {
+            out.push_back(nid);
+        }
+    }
+    for (uint64_t sgId : m_selectedSubgraphIds) {
+        if (m_graph->getSubgraph(sgId) == nullptr) continue;
+        for (uint64_t nid : m_graph->collectSubgraphDescendantNodes(sgId)) {
+            if (!seen.insert(nid).second) continue;
+            const Node* n = m_graph->getNode(nid);
+            if (!n) continue;
+            if (recipeOnlyForSubgraphs && n->isVirtualTerminal()) continue;
+            out.push_back(nid);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 void FactoryNodeEditor::ensureSharedInspectorCacheFresh() const {
@@ -1381,10 +1417,40 @@ void FactoryNodeEditor::ensureSharedInspectorCacheFresh() const {
         m_selectionGen == m_sharedCacheSelectionGen) {
         return;
     }
-    m_cachedSharedInspector = computeSharedInspectorData(*m_graph, m_selectedNodeIds);
+    if (m_selectedSubgraphIds.empty()) {
+        m_cachedSharedInspector = computeSharedInspectorData(*m_graph, m_selectedNodeIds);
+    } else {
+        const std::vector<uint64_t> expanded =
+            collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/true);
+        m_cachedSharedInspector = computeSharedInspectorData(*m_graph, expanded);
+    }
     m_sharedCacheTopologyGen = topoGen;
     m_sharedCacheSolveGen = m_solveGen;
     m_sharedCacheSelectionGen = m_selectionGen;
+}
+
+void FactoryNodeEditor::ensureSubgraphInnerBulkCacheFresh(uint64_t subgraphId) const {
+    if (!m_graph) return;
+    const uint64_t topoGen = m_graph->getTopologyGen();
+    if (topoGen == m_subgraphInnerBulkTopoGen &&
+        m_solveGen == m_subgraphInnerBulkSolveGen &&
+        subgraphId == m_subgraphInnerBulkSubgraphId) {
+        return;
+    }
+    const std::vector<uint64_t> allDesc = m_graph->collectSubgraphDescendantNodes(subgraphId);
+    m_subgraphInnerBulkTotalNodes = allDesc.size();
+    std::vector<uint64_t> recipeIds;
+    recipeIds.reserve(allDesc.size());
+    for (uint64_t nid : allDesc) {
+        const Node* n = m_graph->getNode(nid);
+        if (n && !n->isVirtualTerminal()) {
+            recipeIds.push_back(nid);
+        }
+    }
+    m_cachedSubgraphInnerBulk = computeSharedInspectorData(*m_graph, recipeIds);
+    m_subgraphInnerBulkTopoGen = topoGen;
+    m_subgraphInnerBulkSolveGen = m_solveGen;
+    m_subgraphInnerBulkSubgraphId = subgraphId;
 }
 
 void FactoryNodeEditor::setTotalsScope(TotalsScope scope) {
@@ -1413,7 +1479,21 @@ void FactoryNodeEditor::ensureScopedPanelCacheFresh(
         subgraphMatches) {
         return;
     }
-    cache.data = computeScopedTotals(*m_graph, *m_solver, m_totalsScope, m_selectedNodeIds, sectionDefs);
+    if (m_totalsScope == TotalsScope::Selection) {
+        const std::vector<uint64_t> expandedSel =
+            collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/false);
+        cache.data = computeScopedTotals(*m_graph, *m_solver, TotalsScope::Selection, expandedSel, sectionDefs);
+    } else if (m_totalsScope == TotalsScope::Subgraph) {
+        if (m_activeSubgraphId == kRootSubgraphId) {
+            cache.data = computeScopedTotals(*m_graph, *m_solver, TotalsScope::Project, {}, sectionDefs);
+        } else {
+            const std::vector<uint64_t> sgNodes =
+                m_graph->collectSubgraphDescendantNodes(m_activeSubgraphId);
+            cache.data = computeScopedTotals(*m_graph, *m_solver, TotalsScope::Subgraph, {}, sectionDefs, sgNodes);
+        }
+    } else {
+        cache.data = computeScopedTotals(*m_graph, *m_solver, TotalsScope::Project, {}, sectionDefs);
+    }
     cache.topologyGen = topoGen;
     cache.solveGen = m_solveGen;
     cache.globalsRevision = globRev;
@@ -2217,12 +2297,16 @@ bool FactoryNodeEditor::saveAs(const std::filesystem::path &newFilePath, SaveAsM
 }
 
 void FactoryNodeEditor::copy(CopyBuffer &copy_buffer) {
+    if (!m_context || !m_graph) return;
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
     std::vector<ed::NodeId> selectedNodes;
-    selectedNodes.resize(ed::GetSelectedObjectCount());
+    selectedNodes.resize(static_cast<size_t>(std::max(0, ed::GetSelectedObjectCount())));
     int nodeCount = ed::GetSelectedNodes(selectedNodes.data(), static_cast<int>(selectedNodes.size()));
-    selectedNodes.resize(nodeCount);
+    selectedNodes.resize(static_cast<size_t>(std::max(0, nodeCount)));
+    ed::SetCurrentEditor(prevCtx);
 
-    if (nodeCount == 0) return;
+    if (selectedNodes.empty()) return;
 
     commitPendingEdits();
     copy_buffer.clear();
@@ -2231,11 +2315,51 @@ void FactoryNodeEditor::copy(CopyBuffer &copy_buffer) {
     copy_buffer.gameName = m_graph->getGameData().game.name;
     copy_buffer.sourceEditor = this;
 
+    std::unordered_set<uint64_t> allNodeIds;
+    std::unordered_set<uint64_t> allSubgraphIds;
+
     for (const auto &nodeId : selectedNodes) {
-        if (IdUtils::classifyNodeId(nodeId) != IdUtils::NodeIdKind::RealNode) continue;
-        uint64_t nodeIdInt = IdUtils::fromNodeId(nodeId);
-        auto node = m_graph->getNode(nodeIdInt);
-        if (!node) continue; // Skip invalid nodes
+        const auto kind = IdUtils::classifyNodeId(nodeId);
+        if (kind == IdUtils::NodeIdKind::RealNode) {
+            const uint64_t nodeIdInt = IdUtils::fromNodeId(nodeId);
+            if (m_graph->getNode(nodeIdInt) != nullptr) {
+                copy_buffer.rootCopiedNodeIds.insert(nodeIdInt);
+                allNodeIds.insert(nodeIdInt);
+            }
+        } else if (kind == IdUtils::NodeIdKind::SubgraphCard) {
+            const uint64_t sgId = IdUtils::fromSubgraphNodeId(nodeId);
+            if (m_graph->getSubgraph(sgId) != nullptr) {
+                copy_buffer.rootCopiedSubgraphIds.insert(sgId);
+                allSubgraphIds.insert(sgId);
+                for (uint64_t descSg : m_graph->collectSubgraphDescendantSubgraphs(sgId)) {
+                    allSubgraphIds.insert(descSg);
+                }
+                for (uint64_t descNode : m_graph->collectSubgraphDescendantNodes(sgId)) {
+                    allNodeIds.insert(descNode);
+                }
+            }
+        }
+    }
+
+    if (allNodeIds.empty() && allSubgraphIds.empty()) {
+        return;
+    }
+
+    for (uint64_t sgId : allSubgraphIds) {
+        const Subgraph* sg = m_graph->getSubgraph(sgId);
+        if (!sg) continue;
+        Subgraph copiedSg = *sg;
+        if (!copiedSg.position.isFinite() ||
+            std::abs(copiedSg.position.x) >= kMaxCanvasCoord ||
+            std::abs(copiedSg.position.y) >= kMaxCanvasCoord) {
+            copiedSg.position = Vec2{0.0f, 0.0f};
+        }
+        copy_buffer.subgraphs[sgId] = std::move(copiedSg);
+    }
+
+    for (uint64_t nodeIdInt : allNodeIds) {
+        const Node* node = m_graph->getNode(nodeIdInt);
+        if (!node) continue;
 
         Node copiedNode = *node;
         if (!copiedNode.position.isFinite() ||
@@ -2243,30 +2367,52 @@ void FactoryNodeEditor::copy(CopyBuffer &copy_buffer) {
             std::abs(copiedNode.position.y) >= kMaxCanvasCoord) {
             copiedNode.position = Vec2{0.0f, 0.0f};
         }
-        copy_buffer.nodes[nodeIdInt] = std::move(copiedNode); // Copy node (includes position)
+        copy_buffer.nodes[nodeIdInt] = std::move(copiedNode);
 
         for (const auto &portId : node->input_ports) {
-            auto port = m_graph->getPort(portId);
-            if (port) {
-                copy_buffer.ports[portId] = *port; // Copy input port
+            if (const Port* port = m_graph->getPort(portId)) {
+                copy_buffer.ports[portId] = *port;
                 for (const auto &conn : m_graph->getConnectionsForPort(portId)) {
-                        copy_buffer.connections.insert(*conn); // Copy incoming connection
-
+                    copy_buffer.connections.insert(*conn);
                 }
             }
         }
         for (const auto &portId : node->output_ports) {
-            auto port = m_graph->getPort(portId);
-            if (port) {
-                copy_buffer.ports[portId] = *port; // Copy output port
+            if (const Port* port = m_graph->getPort(portId)) {
+                copy_buffer.ports[portId] = *port;
                 for (const auto &conn : m_graph->getConnectionsForPort(portId)) {
-                        copy_buffer.connections.insert(*conn); // Copy incoming connection
-
+                    copy_buffer.connections.insert(*conn);
                 }
             }
         }
     }
-    VLOG(1) << "Copied " << copy_buffer.nodes.size() << " nodes to clipboard. At " << m_editorName;
+
+    // Collect crossing waypoints whose canvas & endpoints belong to the copied set (§6.4)
+    auto endpointInCopyScope = [&](const VisualEndpointKey& ep, bool insideCopiedCanvas) -> bool {
+        switch (ep.kind) {
+            case VisualEndpointKind::RealPort:
+                return copy_buffer.ports.count(ep.id) > 0;
+            case VisualEndpointKind::SubgraphProxyPin:
+                return copy_buffer.subgraphs.count(ep.id) > 0;
+            case VisualEndpointKind::BoundaryPortal:
+                return insideCopiedCanvas || copy_buffer.ports.count(ep.id) > 0;
+        }
+        return false;
+    };
+
+    for (const auto& [key, data] : m_graph->getAllCrossingWaypoints()) {
+        if (data.waypoints.empty()) continue;
+        const bool insideCopiedCanvas = (copy_buffer.subgraphs.count(key.canvas_subgraph_id) > 0);
+        const bool onActiveCanvas = (key.canvas_subgraph_id == m_activeSubgraphId);
+        if (!insideCopiedCanvas && !onActiveCanvas) continue;
+        if (endpointInCopyScope(key.from, insideCopiedCanvas) &&
+            endpointInCopyScope(key.to, insideCopiedCanvas)) {
+            copy_buffer.crossingWaypoints.emplace_back(key, data);
+        }
+    }
+
+    VLOG(1) << "Copied " << copy_buffer.nodes.size() << " nodes, "
+            << copy_buffer.subgraphs.size() << " subgraphs to clipboard. At " << m_editorName;
 }
 
 void FactoryNodeEditor::cut(CopyBuffer &copyBuffer) {
@@ -2274,16 +2420,30 @@ void FactoryNodeEditor::cut(CopyBuffer &copyBuffer) {
 
     if (copyBuffer.isEmpty()) return;
 
-    auto cmd = std::make_unique<CompositeCommand>("Cut Nodes");
+    auto cmd = std::make_unique<CompositeCommand>("Cut Selection");
 
-    for (const auto &pair : copyBuffer.nodes) {
-        uint64_t nodeId = pair.first;
+    std::vector<uint64_t> rootNodes(copyBuffer.rootCopiedNodeIds.begin(), copyBuffer.rootCopiedNodeIds.end());
+    std::sort(rootNodes.begin(), rootNodes.end());
+    for (uint64_t nodeId : rootNodes) {
         cmd->addCommand(std::make_unique<RemoveNodeCommand>(nodeId));
     }
-    executeCommand(std::move(cmd));
+
+    std::vector<uint64_t> rootSgs(copyBuffer.rootCopiedSubgraphIds.begin(), copyBuffer.rootCopiedSubgraphIds.end());
+    std::sort(rootSgs.begin(), rootSgs.end());
+    for (uint64_t sgId : rootSgs) {
+        cmd->addCommand(std::make_unique<DeleteSubgraphCommand>(sgId));
+    }
+
+    if (!cmd->isEmpty()) {
+        executeCommand(std::move(cmd));
+    }
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
     ed::ClearSelection();
     syncSelectionCache();
-    VLOG(1) << "Cut " << copyBuffer.nodes.size() << " nodes to clipboard. At " << m_editorName;
+    ed::SetCurrentEditor(prevCtx);
+    VLOG(1) << "Cut " << copyBuffer.nodes.size() << " nodes, "
+            << copyBuffer.subgraphs.size() << " subgraphs to clipboard. At " << m_editorName;
 }
 
 void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalConnections) {
@@ -2311,6 +2471,8 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
     filteredBuffer.gameId = copy_buffer.gameId;
     filteredBuffer.gameName = copy_buffer.gameName;
     filteredBuffer.sourceEditor = copy_buffer.sourceEditor;
+    filteredBuffer.subgraphs = copy_buffer.subgraphs;
+    filteredBuffer.rootCopiedSubgraphIds = copy_buffer.rootCopiedSubgraphIds;
 
     const auto& gameData = m_graph->getGameData();
     std::unordered_set<uint64_t> validNodeIds;
@@ -2372,7 +2534,14 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
             VLOG(2) << "Skipping paste of node " << node.name << " (ID: " << id << ") due to missing recipe/machine.";
         }
     }
-    if (filteredBuffer.nodes.empty()) {
+
+    for (uint64_t nid : copy_buffer.rootCopiedNodeIds) {
+        if (validNodeIds.count(nid) > 0) {
+            filteredBuffer.rootCopiedNodeIds.insert(nid);
+        }
+    }
+
+    if (filteredBuffer.nodes.empty() && filteredBuffer.subgraphs.empty()) {
         if (skippedNodes > 0) {
             NotificationManager::instance().addNotification("Paste Failed", "All " + std::to_string(skippedNodes) + " copied nodes contained invalid recipes/machines for this game version.", NotificationType::Warning);
         }
@@ -2380,21 +2549,35 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
     }
 
     for (const auto& conn : copy_buffer.connections) {
-        // Check if the ports exist in the source buffer at all
         bool fromInSource = copy_buffer.ports.count(conn.from_port);
         bool toInSource = copy_buffer.ports.count(conn.to_port);
 
-        // Check if they are valid (i.e., belong to a node we are actually pasting)
         bool fromValid = fromInSource && validNodeIds.count(copy_buffer.ports.at(conn.from_port).node_id);
         bool toValid = toInSource && validNodeIds.count(copy_buffer.ports.at(conn.to_port).node_id);
 
-        // A port is skipped if it WAS in the buffer but is NOT valid
         bool fromSkipped = fromInSource && !fromValid;
         bool toSkipped = toInSource && !toValid;
 
-        // Only keep connections where neither side refers to a skipped/invalid node
         if (!fromSkipped && !toSkipped) {
             filteredBuffer.connections.insert(conn);
+        }
+    }
+
+    auto endpointValid = [&](const VisualEndpointKey& ep) -> bool {
+        if (ep.kind == VisualEndpointKind::RealPort) {
+            return filteredBuffer.ports.count(ep.id) > 0;
+        }
+        if (ep.kind == VisualEndpointKind::SubgraphProxyPin) {
+            return filteredBuffer.subgraphs.count(ep.id) > 0;
+        }
+        if (copy_buffer.ports.count(ep.id) > 0) {
+            return filteredBuffer.ports.count(ep.id) > 0;
+        }
+        return true;
+    };
+    for (const auto& [key, data] : copy_buffer.crossingWaypoints) {
+        if (endpointValid(key.from) && endpointValid(key.to)) {
+            filteredBuffer.crossingWaypoints.emplace_back(key, data);
         }
     }
 
@@ -2402,9 +2585,10 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
         NotificationManager::instance().addNotification("Partial Paste", std::to_string(skippedNodes) + " node(s) were skipped because their recipes or machines don't exist in this game data.", NotificationType::Warning);
     }
 
-    executeCommand(std::make_unique<PasteCommand>(filteredBuffer, mapExternalConnections));
+    executeCommand(std::make_unique<PasteCommand>(
+        std::move(filteredBuffer), mapExternalConnections, std::nullopt, m_activeSubgraphId));
     syncSelectionCache();
-    VLOG(1) << "Pasted " << filteredBuffer.nodes.size() << " nodes from clipboard. At " << m_editorName;
+    VLOG(1) << "Pasted clipboard into subgraph " << m_activeSubgraphId << ". At " << m_editorName;
 }
 
 void FactoryNodeEditor::duplicateSelection() {
@@ -2419,7 +2603,7 @@ void FactoryNodeEditor::duplicateSelection() {
         return;
     }
 
-    // Keep only internal connections between selected nodes
+    // Keep only internal connections between copied nodes/subgraphs
     std::unordered_set<uint64_t> selectedPortIds;
     selectedPortIds.reserve(localBuf.ports.size());
     for (const auto& [pid, _] : localBuf.ports) {
@@ -2434,19 +2618,34 @@ void FactoryNodeEditor::duplicateSelection() {
     }
 
     Vec2 center{0.0f, 0.0f};
-    for (const auto& [_, n] : localBuf.nodes) {
-        const Vec2 p = n.position.isFinite() ? n.position : Vec2{0.0f, 0.0f};
-        center.x += p.x;
-        center.y += p.y;
+    size_t topCount = 0;
+    for (uint64_t nid : localBuf.rootCopiedNodeIds) {
+        if (auto it = localBuf.nodes.find(nid); it != localBuf.nodes.end()) {
+            const Vec2 p = it->second.position.isFinite() ? it->second.position : Vec2{0.0f, 0.0f};
+            center.x += p.x;
+            center.y += p.y;
+            ++topCount;
+        }
     }
-    const float invCount = 1.0f / static_cast<float>(localBuf.nodes.size());
-    center.x *= invCount;
-    center.y *= invCount;
+    for (uint64_t sgId : localBuf.rootCopiedSubgraphIds) {
+        if (auto it = localBuf.subgraphs.find(sgId); it != localBuf.subgraphs.end()) {
+            const Vec2 p = it->second.position.isFinite() ? it->second.position : Vec2{0.0f, 0.0f};
+            center.x += p.x;
+            center.y += p.y;
+            ++topCount;
+        }
+    }
+    if (topCount > 0) {
+        const float invCount = 1.0f / static_cast<float>(topCount);
+        center.x *= invCount;
+        center.y *= invCount;
+    }
 
     constexpr float kDuplicateOffset = 32.0f;
     executeCommand(std::make_unique<PasteCommand>(
         std::move(localBuf), /*mapExternalConnections=*/false,
-        Vec2{center.x + kDuplicateOffset, center.y + kDuplicateOffset}));
+        Vec2{center.x + kDuplicateOffset, center.y + kDuplicateOffset},
+        m_activeSubgraphId));
     syncSelectionCache();
     ed::SetCurrentEditor(prevCtx);
     VLOG(1) << "Duplicated selection (+32, +32) in editor: " << m_editorName;
@@ -3250,6 +3449,92 @@ void FactoryNodeEditor::focusNodeImmediate(uint64_t nodeId, bool zoomToFit) {
     }
 }
 
+void FactoryNodeEditor::focusSubgraph(uint64_t subgraphId, bool zoomToFit) {
+    if (!m_context || !m_graph || !m_graph->getSubgraph(subgraphId)) return;
+    if (m_inEditorBeginEnd) {
+        m_pendingNav = PendingNavRequest{PendingNavRequest::Kind::FocusSubgraph, subgraphId, zoomToFit};
+        return;
+    }
+    focusSubgraphImmediate(subgraphId, zoomToFit);
+}
+
+void FactoryNodeEditor::focusSubgraphImmediate(uint64_t subgraphId, bool zoomToFit) {
+    if (!m_context || !m_graph) return;
+    const Subgraph* sg = m_graph->getSubgraph(subgraphId);
+    if (!sg) return;
+
+    const bool switchedScope = (sg->parent_id != m_activeSubgraphId);
+    if (switchedScope) {
+        if (!enterSubgraphImmediate(sg->parent_id, /*recordHistory=*/true)) {
+            return;
+        }
+        sg = m_graph->getSubgraph(subgraphId);
+        if (!sg) return;
+    }
+
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(m_context);
+    ed::SelectNode(IdUtils::toSubgraphNodeId(subgraphId), /*append=*/false);
+    syncSelectionCache();
+
+    ensureCanvasViewFresh();
+    const ImVec2 pos(sg->position.x, sg->position.y);
+    if (std::isfinite(pos.x) && std::isfinite(pos.y) &&
+        std::abs(pos.x) < kMaxCanvasCoord && std::abs(pos.y) < kMaxCanvasCoord) {
+        ImVec2 sz(sg->size.x, sg->size.y);
+        if (const SubgraphCardView* card = findCachedSubgraphCardView(subgraphId)) {
+            const NodeLayout layout = computeSubgraphCardLayout(
+                *card, SettingsManager::instance().getSettings().nodeDensity);
+            sz = ImVec2(layout.size.x, layout.size.y);
+        } else if (sz.x <= 1.0f || sz.y <= 1.0f) {
+            sz = ImVec2(220.0f, 100.0f);
+        }
+        ImRect bounds(pos, pos + sz);
+        if (zoomToFit) {
+            bounds.Expand(120.0f);
+        }
+
+        if (m_pendingAutoFitOnEntry) {
+            m_pendingAutoFitOnEntry = false;
+            ImVec2 canvasSize = (m_windowSize.x > 4.0f && m_windowSize.y > 4.0f) ? m_windowSize : ed::GetScreenSize();
+            if (!std::isfinite(canvasSize.x) || canvasSize.x <= 4.0f) canvasSize.x = 800.0f;
+            if (!std::isfinite(canvasSize.y) || canvasSize.y <= 4.0f) canvasSize.y = 600.0f;
+            const ImVec2 center = bounds.GetCenter();
+            ed::SetViewState(ImVec2(center.x - canvasSize.x * 0.5f, center.y - canvasSize.y * 0.5f), 1.0f);
+            if (zoomToFit && m_hasRenderedOnce) {
+                ed::NavigateTo(bounds, /*zoomIn=*/true, /*duration=*/0.0f);
+                ImVec2 sc(0.0f, 0.0f);
+                float zm = 1.0f;
+                ed::GetViewState(&sc, &zm);
+                ed::SetViewState(sc, zm);
+                if (std::isfinite(zm) && zm > 0.0f) m_lastZoom = zm;
+            } else {
+                m_lastZoom = 1.0f;
+            }
+            ed::SetCurrentEditor(prevCtx);
+            syncActiveCameraToState();
+            return;
+        }
+
+        const float navDuration = switchedScope ? 0.0f : -1.0f;
+        if (navDuration != 0.0f) {
+            m_navigationAnimationUntil = glfwGetTime() + static_cast<double>(ed::GetStyle().ScrollDuration);
+        }
+        ed::NavigateTo(bounds, zoomToFit, navDuration);
+        if (navDuration == 0.0f) {
+            ImVec2 sc(0.0f, 0.0f);
+            float zm = 1.0f;
+            ed::GetViewState(&sc, &zm);
+            ed::SetViewState(sc, zm);
+            if (std::isfinite(zm) && zm > 0.0f) m_lastZoom = zm;
+        }
+    }
+    ed::SetCurrentEditor(prevCtx);
+    if (switchedScope) {
+        syncActiveCameraToState();
+    }
+}
+
 void FactoryNodeEditor::focusConnection(uint64_t connId) {
     if (!m_context || !m_graph || !m_graph->getConnection(connId)) return;
     if (m_inEditorBeginEnd) {
@@ -3427,12 +3712,26 @@ void FactoryNodeEditor::selectNodes(const std::vector<uint64_t>& nodeIds, bool a
         ed::ClearSelection();
     }
     for (uint64_t nid : nodeIds) {
-        if (m_graph->getNode(nid) != nullptr) {
+        if (const Node* n = m_graph->getNode(nid); n != nullptr && n->subgraph_id == m_activeSubgraphId) {
             ed::SelectNode(IdUtils::toNodeId(nid), /*append=*/true);
         }
     }
     syncSelectionCache();
     ed::SetCurrentEditor(prevCtx);
+}
+
+void FactoryNodeEditor::requestFocusSubgraphNameInput() {
+    m_focusSubgraphNameInputNextFrame = true;
+}
+
+void FactoryNodeEditor::openRenameSubgraphPopup(uint64_t subgraphId) {
+    if (!m_graph) return;
+    const Subgraph* sg = m_graph->getSubgraph(subgraphId);
+    if (!sg) return;
+    m_renameSubgraphPopupId = subgraphId;
+    std::snprintf(m_renameSubgraphPopupBuf, sizeof(m_renameSubgraphPopupBuf), "%s", sg->name.c_str());
+    m_openRenameSubgraphPopupDeferred = true;
+    m_renameSubgraphPopupFocusNext = true;
 }
 
 void FactoryNodeEditor::undo() {
@@ -6990,6 +7289,11 @@ void FactoryNodeEditor::handlePopups() {
                 sg = nullptr;
             }
             if (sg) {
+                if (ImGui::MenuItem("Rename...", "F2")) {
+                    const uint64_t targetSgId = sg->id;
+                    ImGui::CloseCurrentPopup();
+                    openRenameSubgraphPopup(targetSgId);
+                }
                 const bool inSelection = std::find(m_selectedSubgraphIds.begin(), m_selectedSubgraphIds.end(), sg->id) != m_selectedSubgraphIds.end();
                 const std::vector<uint64_t> actNodes = inSelection ? m_selectedNodeIds : std::vector<uint64_t>{};
                 const std::vector<uint64_t> actSgs = inSelection ? m_selectedSubgraphIds : std::vector<uint64_t>{sg->id};
@@ -7888,6 +8192,7 @@ void FactoryNodeEditor::handlePopups() {
 
     drawProxyPinMultiPortPopover();
     drawSubgraphPortChooserPopup();
+    drawRenameSubgraphPopup();
     drawRecipePickerPopup();
     ed::Resume();
 }
@@ -8525,6 +8830,75 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
         std::snprintf(btnLbl, sizeof(btnLbl), "Connect All Unwired (%zu)", unwiredConnectablePortIds.size());
         if (ImGui::Button(btnLbl, ImVec2(-FLT_MIN, 0.0f))) {
             commitChosenPorts(unwiredConnectablePortIds);
+        }
+    }
+
+    ImGui::EndPopup();
+}
+
+void FactoryNodeEditor::drawRenameSubgraphPopup() {
+    if (m_openRenameSubgraphPopupDeferred) {
+        m_openRenameSubgraphPopupDeferred = false;
+        ImGui::SetNextWindowPos(ImGui::GetMousePos(), ImGuiCond_Appearing, ImVec2(0.0f, 0.0f));
+        ImGui::OpenPopup("##RenameSubgraphPopup");
+    }
+
+    if (!ImGui::BeginPopup("##RenameSubgraphPopup")) {
+        m_renameSubgraphPopupOpen = false;
+        return;
+    }
+    m_renameSubgraphPopupOpen = true;
+
+    const Subgraph* sg = m_graph ? m_graph->getSubgraph(m_renameSubgraphPopupId) : nullptr;
+    if (!sg) {
+        m_renameSubgraphPopupOpen = false;
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    ImGui::TextDisabled("Rename Subgraph");
+    if (m_renameSubgraphPopupFocusNext) {
+        ImGui::SetKeyboardFocusHere();
+        m_renameSubgraphPopupFocusNext = false;
+    }
+    ImGui::SetNextItemWidth(220.0f);
+    const bool submitted = ImGui::InputText(
+        "##rename_sg_input",
+        m_renameSubgraphPopupBuf,
+        sizeof(m_renameSubgraphPopupBuf),
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+
+    auto commitRename = [&]() {
+        std::string newName(m_renameSubgraphPopupBuf);
+        // Trim leading/trailing whitespace
+        const size_t first = newName.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            newName.clear();
+        } else {
+            const size_t last = newName.find_last_not_of(" \t\r\n");
+            newName = newName.substr(first, last - first + 1);
+        }
+        if (!newName.empty() && newName != sg->name) {
+            executeCommand(std::make_unique<RenameSubgraphCommand>(sg->id, sg->name, std::move(newName)));
+        }
+        m_renameSubgraphPopupOpen = false;
+        ImGui::CloseCurrentPopup();
+    };
+
+    if (submitted) {
+        commitRename();
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        m_renameSubgraphPopupOpen = false;
+        ImGui::CloseCurrentPopup();
+    } else {
+        if (ImGui::Button("OK##rename_sg_ok", ImVec2(106.0f, 0.0f))) {
+            commitRename();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel##rename_sg_cancel", ImVec2(106.0f, 0.0f))) {
+            m_renameSubgraphPopupOpen = false;
+            ImGui::CloseCurrentPopup();
         }
     }
 
@@ -12046,15 +12420,24 @@ void FactoryNodeEditor::drawResourceBalanceBlock(
                 "##rb_row", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, rowH));
             const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
             if (clicked && !row.contributing_node_ids.empty()) {
+                std::vector<uint64_t> inActiveScope;
+                inActiveScope.reserve(row.contributing_node_ids.size());
+                for (uint64_t nid : row.contributing_node_ids) {
+                    if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
+                        inActiveScope.push_back(nid);
+                    }
+                }
                 if (doubleClicked) {
-                    selectNodes(row.contributing_node_ids, /*append=*/false);
-                    if (row.contributing_node_ids.size() == 1) {
+                    if (inActiveScope.empty()) {
                         focusNode(row.contributing_node_ids.front(), /*zoomToFit=*/true);
+                    } else if (inActiveScope.size() == 1) {
+                        focusNode(inActiveScope.front(), /*zoomToFit=*/true);
                     } else {
+                        selectNodes(inActiveScope, /*append=*/false);
                         fitSelection();
                     }
-                } else {
-                    selectNodes(row.contributing_node_ids, ImGui::GetIO().KeyShift);
+                } else if (!inActiveScope.empty()) {
+                    selectNodes(inActiveScope, ImGui::GetIO().KeyShift);
                 }
             }
 
@@ -12172,15 +12555,24 @@ void FactoryNodeEditor::drawGroupBreakdownBlock(
             "##gb_row", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, rowH));
         const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
         if (clicked && !row.node_ids.empty()) {
+            std::vector<uint64_t> inActiveScope;
+            inActiveScope.reserve(row.node_ids.size());
+            for (uint64_t nid : row.node_ids) {
+                if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
+                    inActiveScope.push_back(nid);
+                }
+            }
             if (doubleClicked) {
-                selectNodes(row.node_ids, /*append=*/false);
-                if (row.node_ids.size() == 1) {
+                if (inActiveScope.empty()) {
                     focusNode(row.node_ids.front(), /*zoomToFit=*/true);
+                } else if (inActiveScope.size() == 1) {
+                    focusNode(inActiveScope.front(), /*zoomToFit=*/true);
                 } else {
+                    selectNodes(inActiveScope, /*append=*/false);
                     fitSelection();
                 }
-            } else {
-                selectNodes(row.node_ids, ImGui::GetIO().KeyShift);
+            } else if (!inActiveScope.empty()) {
+                selectNodes(inActiveScope, ImGui::GetIO().KeyShift);
             }
         }
 
@@ -12523,11 +12915,17 @@ void FactoryNodeEditor::drawNodeListBlock(
 
 void FactoryNodeEditor::drawTotalsScopeBar(const char* idPrefix) {
     const theme::ThemePalette& pal = theme::getActiveThemePalette();
-    const size_t selCount = m_selectedNodeIds.size();
+    const std::vector<uint64_t> expandedSel =
+        collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/false);
+    const size_t selCount = expandedSel.size();
+    const bool inSubgraph = (m_activeSubgraphId != kRootSubgraphId) &&
+                            (m_graph->getSubgraph(m_activeSubgraphId) != nullptr);
 
     ImGui::PushID(idPrefix);
-    auto scopeBtn = [&](const char* label, TotalsScope target, bool disabled, bool highlightHint) {
-        const bool active = (!disabled && m_totalsScope == target);
+    auto scopeBtn = [&](const char* label, TotalsScope target, bool disabled, bool highlightHint,
+                        const char* disabledTip, const char* enabledTip) {
+        const bool active = (!disabled && m_totalsScope == target) ||
+                            (target == TotalsScope::Project && !inSubgraph && m_totalsScope == TotalsScope::Subgraph);
         if (disabled) {
             ImGui::BeginDisabled();
         }
@@ -12552,23 +12950,38 @@ void FactoryNodeEditor::drawTotalsScopeBar(const char* idPrefix) {
         }
         if (disabled) {
             ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip("Subgraph scope activates with the upcoming Subgraphs milestone.");
+            if (disabledTip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", disabledTip);
             }
+        } else if (enabledTip && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", enabledTip);
         }
     };
 
-    scopeBtn("Project##sc_proj", TotalsScope::Project, /*disabled=*/false, /*highlightHint=*/false);
+    scopeBtn("Project##sc_proj", TotalsScope::Project, /*disabled=*/false, /*highlightHint=*/false,
+             nullptr, "Totals across the entire project");
     ImGui::SameLine(0.0f, 4.0f);
-    scopeBtn("Subgraph##sc_sub", TotalsScope::Subgraph, /*disabled=*/true, /*highlightHint=*/false);
+    std::string sgEnabledTip;
+    if (inSubgraph) {
+        const Subgraph* sg = m_graph->getSubgraph(m_activeSubgraphId);
+        sgEnabledTip = "Totals for subgraph '" +
+                       ((sg && !sg->name.empty()) ? sg->name : ("Subgraph " + std::to_string(m_activeSubgraphId))) + "'";
+    }
+    scopeBtn("Subgraph##sc_sub", TotalsScope::Subgraph, /*disabled=*/!inSubgraph,
+             /*highlightHint=*/(inSubgraph && m_totalsScope == TotalsScope::Project),
+             "Step into a subgraph to view subgraph totals",
+             inSubgraph ? sgEnabledTip.c_str() : nullptr);
     ImGui::SameLine(0.0f, 4.0f);
     char selLabel[64];
     std::snprintf(selLabel, sizeof(selLabel), "Selection (%zu)##sc_sel", selCount);
     scopeBtn(selLabel, TotalsScope::Selection, /*disabled=*/false,
-             /*highlightHint=*/(m_totalsScope == TotalsScope::Project && selCount > 0));
+             /*highlightHint=*/(m_totalsScope == TotalsScope::Project && selCount > 0),
+             nullptr, "Totals across selected nodes and subgraphs");
 
     if (m_totalsScope == TotalsScope::Selection && selCount == 0) {
-        ImGui::TextDisabled("No nodes selected.");
+        ImGui::TextDisabled(m_selectedSubgraphIds.empty()
+            ? "No nodes selected."
+            : "Selected subgraph is empty.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Show Project##sc_back_proj")) {
             setTotalsScope(TotalsScope::Project);
@@ -12699,8 +13112,14 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
         drawStatusPill(isSource ? "IMPORT" : "EXPORT",
                        isSource ? pal.terminalSourceAccent : pal.terminalSinkAccent);
         ImGui::SameLine(0.0f, 4.0f);
+        const std::optional<uint64_t> termMutingAnc =
+            (node->subgraph_id != kRootSubgraphId)
+                ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+                : std::nullopt;
         if (node->muted) {
             drawStatusPill("MUTED", pal.statusMuted);
+        } else if (termMutingAnc.has_value()) {
+            drawStatusPill("MUTED (PARENT)", pal.statusMuted);
         } else if (node->is_unresolved) {
             drawStatusPill("UNRESOLVED", pal.statusError);
         } else {
@@ -12744,6 +13163,22 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
             if (!node) {
                 ImGui::PopID();
                 return;
+            }
+        }
+        if (const auto mutingAnc = (node->subgraph_id != kRootSubgraphId)
+                ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+                : std::nullopt;
+            mutingAnc.has_value()) {
+            const Subgraph* ancSg = m_graph->getSubgraph(*mutingAnc);
+            const std::string ancName = (ancSg && !ancSg->name.empty())
+                ? ancSg->name
+                : ("Subgraph " + std::to_string(*mutingAnc));
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(pal.statusMuted, "Effectively muted by parent subgraph '%s'", ancName.c_str());
+            ImGui::PopTextWrapPos();
+            std::string goLbl = "Go to '" + ancName + "'##term_go_muting_anc";
+            if (ImGui::SmallButton(goLbl.c_str())) {
+                focusSubgraph(*mutingAnc, /*zoomToFit=*/false);
             }
         }
 
@@ -12912,8 +13347,14 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
 
     gamedata::EvalStatus evalStatus = nodeEval ? nodeEval->status : gamedata::EvalStatus::OK;
     if (node->is_unresolved) evalStatus = gamedata::EvalStatus::ERROR;
+    const std::optional<uint64_t> nodeMutingAnc =
+        (node->subgraph_id != kRootSubgraphId)
+            ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+            : std::nullopt;
     if (node->muted) {
         drawStatusPill("MUTED", pal.statusMuted);
+    } else if (nodeMutingAnc.has_value()) {
+        drawStatusPill("MUTED (PARENT)", pal.statusMuted);
     } else if (node->is_unresolved) {
         drawStatusPill("UNRESOLVED", pal.statusError);
     } else if (evalStatus != gamedata::EvalStatus::OK) {
@@ -12997,6 +13438,22 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
         }
         nodeEval = m_graph->getNodeEval(nodeId);
         nodeMetrics = m_solver->getNodeMetrics(nodeId);
+    }
+    if (const auto mutingAnc = (node->subgraph_id != kRootSubgraphId)
+            ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+            : std::nullopt;
+        mutingAnc.has_value()) {
+        const Subgraph* ancSg = m_graph->getSubgraph(*mutingAnc);
+        const std::string ancName = (ancSg && !ancSg->name.empty())
+            ? ancSg->name
+            : ("Subgraph " + std::to_string(*mutingAnc));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(pal.statusMuted, "Effectively muted by parent subgraph '%s'", ancName.c_str());
+        ImGui::PopTextWrapPos();
+        std::string goLbl = "Go to '" + ancName + "'##node_go_muting_anc";
+        if (ImGui::SmallButton(goLbl.c_str())) {
+            focusSubgraph(*mutingAnc, /*zoomToFit=*/false);
+        }
     }
 
     ImGui::TextDisabled("Machine Constraint:");
@@ -13205,32 +13662,55 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
     ImGui::PopID();
 }
 
-void FactoryNodeEditor::drawMultiNodeInspectorSection() {
-    ensureSharedInspectorCacheFresh();
-    const SharedInspectorData& shared = m_cachedSharedInspector;
+void FactoryNodeEditor::drawBulkEditControls(
+    const SharedInspectorData& shared,
+    const char* idPrefix,
+    bool showInnerMuteToggle) {
     const auto& gameData = m_graph->getGameData();
     const float fontSize = ImGui::GetFontSize();
 
-    ImGui::PushID("##bulk_inspector");
+    ImGui::PushID(idPrefix);
 
-    // 1. Header: count + bulk Mute / Unmute All toggle
-    {
-        ScopedFont mf(FontRegistry::resolveMathFont());
-        ImGui::Text("%zu", shared.valid_node_ids.size());
-    }
-    ImGui::SameLine();
-    ImGui::TextUnformatted("nodes selected");
-
-    const char* muteLabel = shared.any_unmuted ? "Mute All (M)##bulk_mute" : "Unmute All (M)##bulk_mute";
-    if (ImGui::SmallButton(muteLabel)) {
-        toggleMuteSelectedNodes();
+    if (shared.valid_node_ids.empty()) {
+        ImGui::TextDisabled("No recipe nodes to bulk-edit.");
         ImGui::PopID();
         return;
     }
 
-    ImGui::Separator();
+    // Snapshot IDs because executing a command can invalidate cached SharedInspectorData references.
+    const std::vector<uint64_t> targetIds = shared.valid_node_ids;
 
-    // 2. Common Machine Selector (when all selected nodes share >= 1 compatible visible machine)
+    if (showInnerMuteToggle) {
+        bool anyInnerUnmuted = false;
+        for (uint64_t nid : targetIds) {
+            if (const Node* n = m_graph->getNode(nid); n && !n->muted) {
+                anyInnerUnmuted = true;
+                break;
+            }
+        }
+        const char* muteBtnLabel = anyInnerUnmuted
+            ? "Mute All Inner Nodes##inner_bulk_mute"
+            : "Unmute All Inner Nodes##inner_bulk_mute";
+        if (ImGui::SmallButton(muteBtnLabel)) {
+            const bool targetMuted = anyInnerUnmuted;
+            auto cmd = std::make_unique<CompositeCommand>(
+                targetMuted ? "Mute Inner Nodes" : "Unmute Inner Nodes",
+                CommandFlags{true, false});
+            for (uint64_t nid : targetIds) {
+                if (const Node* n = m_graph->getNode(nid); n && n->muted != targetMuted) {
+                    cmd->addCommand(std::make_unique<ToggleNodeMutedCommand>(nid, n->muted, targetMuted));
+                }
+            }
+            if (!cmd->isEmpty()) {
+                executeCommand(std::move(cmd));
+            }
+            ImGui::PopID();
+            return;
+        }
+        ImGui::Spacing();
+    }
+
+    // 1. Common Machine Selector (when all target nodes share >= 1 compatible visible machine)
     if (shared.common_machines.size() > 1 ||
         (!shared.common_machines.empty() && !shared.machine_is_uniform)) {
         ImGui::TextDisabled("Machine (Shared):");
@@ -13261,7 +13741,8 @@ void FactoryNodeEditor::drawMultiNodeInspectorSection() {
             if (selectedIdx >= 0) {
                 clipper.IncludeItemByIndex(selectedIdx);
             }
-            while (clipper.Step()) {
+            bool machineChanged = false;
+            while (clipper.Step() && !machineChanged) {
                 for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
                     const Machine& mach = *machines[static_cast<size_t>(i)];
                     const bool isSel = shared.machine_is_uniform && (shared.uniform_machine_key == mach.id);
@@ -13271,8 +13752,9 @@ void FactoryNodeEditor::drawMultiNodeInspectorSection() {
                         ImVec2(fontSize, fontSize));
                     ImGui::SameLine();
                     if (ImGui::Selectable(mach.name.c_str(), isSel)) {
-                        if (auto cmd = buildBulkChangeMachineCommand(*m_graph, shared.valid_node_ids, mach.id)) {
+                        if (auto cmd = buildBulkChangeMachineCommand(*m_graph, targetIds, mach.id)) {
                             executeCommand(std::move(cmd));
+                            machineChanged = true;
                         }
                     }
                     if (ImGui::IsItemHovered()) {
@@ -13280,16 +13762,21 @@ void FactoryNodeEditor::drawMultiNodeInspectorSection() {
                     }
                     if (isSel) ImGui::SetItemDefaultFocus();
                     ImGui::PopID();
+                    if (machineChanged) break;
                 }
             }
             ImGui::EndCombo();
+            if (machineChanged) {
+                ImGui::PopID();
+                return;
+            }
         }
         ImGui::Spacing();
     }
 
-    // 3. Shared Parameters (grouped by ui.group)
+    // 2. Shared Parameters (grouped by ui.group)
     if (shared.shared_params.empty()) {
-        ImGui::TextDisabled("No shared editable parameters across selected nodes.");
+        ImGui::TextDisabled("No shared editable parameters across nodes.");
     } else {
         ImGui::PushID("##bulk_params");
         std::vector<std::string> groupOrder;
@@ -13302,8 +13789,6 @@ void FactoryNodeEditor::drawMultiNodeInspectorSection() {
             grouped[grp].push_back(i);
         }
 
-        // Snapshot IDs because executing a command can refresh m_cachedSharedInspector.
-        const std::vector<uint64_t> targetIds = shared.valid_node_ids;
         bool executedBulkEdit = false;
 
         for (size_t gi = 0; gi < groupOrder.size() && !executedBulkEdit; ++gi) {
@@ -13517,21 +14002,803 @@ void FactoryNodeEditor::drawMultiNodeInspectorSection() {
     ImGui::PopID();
 }
 
+void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
+    const Subgraph* sg = m_graph->getSubgraph(subgraphId);
+    if (!sg) {
+        ImGui::TextDisabled("Subgraph not found.");
+        return;
+    }
+
+    ensureCanvasViewFresh();
+    const SubgraphCardView* card = findCachedSubgraphCardView(subgraphId);
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const float fontSize = ImGui::GetFontSize();
+
+    ImGui::PushID("##props_subgraph");
+
+    // 1. Header: Resolved Icon + Editable Name + Status Pill + Quick Mute Toggle
+    const float headerIconSize = std::max(24.0f, fontSize * 1.45f);
+    const ImVec4 accentCol = theme::resolveSubgraphAccentColor(pal, sg->accent_color);
+    bool drewTextureIcon = false;
+    if (card && card->resolved_icon_kind == SubgraphIconKind::Resource && !card->resolved_icon_id.empty()) {
+        if (const Resource* res = gameData.findResource(card->resolved_icon_id)) {
+            ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                         ImVec2(headerIconSize, headerIconSize));
+            drewTextureIcon = true;
+        }
+    } else if (card && card->resolved_icon_kind == SubgraphIconKind::Machine && !card->resolved_icon_id.empty()) {
+        if (const Machine* mach = gameData.findMachine(card->resolved_icon_id)) {
+            ImGui::Image(IconCache::instance().getMachineIcon(m_iconPackageId, *mach),
+                         ImVec2(headerIconSize, headerIconSize));
+            drewTextureIcon = true;
+        }
+    }
+    if (!drewTextureIcon) {
+        const ImVec2 iconPos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(headerIconSize, headerIconSize));
+        ui_icons::drawSubgraphGlyph(
+            ImGui::GetWindowDrawList(),
+            ImVec2(iconPos.x + headerIconSize * 0.5f, iconPos.y + headerIconSize * 0.5f),
+            headerIconSize * 0.78f,
+            ImGui::GetColorU32(accentCol));
+    }
+    ImGui::SameLine();
+
+    const float muteBtnSize = std::max(20.0f, ImGui::GetFrameHeight());
+    const float nameInputW = std::max(80.0f, ImGui::GetContentRegionAvail().x - muteBtnSize - ImGui::GetStyle().ItemSpacing.x);
+
+    if (m_inspectedSubgraphNameId != sg->id) {
+        m_inspectedSubgraphNameId = sg->id;
+        std::snprintf(m_inspectedSubgraphNameBuf, sizeof(m_inspectedSubgraphNameBuf), "%s", sg->name.c_str());
+    }
+
+    ImGui::BeginGroup();
+    if (m_focusSubgraphNameInputNextFrame) {
+        ImGui::SetKeyboardFocusHere();
+        m_focusSubgraphNameInputNextFrame = false;
+    }
+    ImGui::SetNextItemWidth(nameInputW);
+    const bool nameEnter = ImGui::InputText(
+        "##sg_insp_name",
+        m_inspectedSubgraphNameBuf,
+        sizeof(m_inspectedSubgraphNameBuf),
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    const bool nameActive = ImGui::IsItemActive();
+    const bool nameDeactivated = ImGui::IsItemDeactivatedAfterEdit();
+    if (!nameActive && !nameEnter && !nameDeactivated && sg->name != m_inspectedSubgraphNameBuf) {
+        std::snprintf(m_inspectedSubgraphNameBuf, sizeof(m_inspectedSubgraphNameBuf), "%s", sg->name.c_str());
+    }
+    if (nameEnter || nameDeactivated) {
+        std::string trimmed(m_inspectedSubgraphNameBuf);
+        const size_t first = trimmed.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            trimmed.clear();
+        } else {
+            const size_t last = trimmed.find_last_not_of(" \t\r\n");
+            trimmed = trimmed.substr(first, last - first + 1);
+        }
+        if (!trimmed.empty() && trimmed != sg->name) {
+            executeCommand(std::make_unique<RenameSubgraphCommand>(sg->id, sg->name, std::move(trimmed)));
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                ImGui::EndGroup();
+                ImGui::PopID();
+                return;
+            }
+            ensureCanvasViewFresh();
+            card = findCachedSubgraphCardView(subgraphId);
+        } else {
+            std::snprintf(m_inspectedSubgraphNameBuf, sizeof(m_inspectedSubgraphNameBuf), "%s", sg->name.c_str());
+        }
+    }
+
+    // Status pill
+    const SubgraphHealth health = card ? card->health : SubgraphHealth::Ok;
+    if (sg->muted) {
+        drawStatusPill("MUTED", pal.statusMuted);
+    } else if (m_graph->isSubgraphEffectivelyMuted(sg->id)) {
+        drawStatusPill("MUTED (PARENT)", pal.statusMuted);
+    } else if (health == SubgraphHealth::Error) {
+        drawStatusPill("ERROR", pal.statusError);
+    } else if (health == SubgraphHealth::Bottleneck) {
+        drawStatusPill("BOTTLENECK", pal.statusBottleneck);
+    } else if (health == SubgraphHealth::Warning) {
+        drawStatusPill("WARNING", pal.statusWarning);
+    } else if (health == SubgraphHealth::Muted) {
+        drawStatusPill("ALL MUTED", pal.statusMuted);
+    } else {
+        drawStatusPill("OK", pal.statusOk);
+    }
+    ImGui::EndGroup();
+
+    ImGui::SameLine();
+    const float rightX = ImGui::GetWindowContentRegionMax().x - muteBtnSize;
+    if (rightX > ImGui::GetCursorPosX()) {
+        ImGui::SetCursorPosX(rightX);
+    }
+    if (ui_icons::muteToggleButton(
+            "##sg_header_mute_btn",
+            sg->muted,
+            muteBtnSize,
+            ImGui::GetColorU32(pal.statusWarning),
+            ImGui::GetColorU32(pal.textMuted))) {
+        executeCommand(std::make_unique<ToggleSubgraphMutedCommand>(sg->id, sg->muted, !sg->muted));
+        ImGui::PopID();
+        return;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(sg->muted ? "Unmute Subgraph (M)" : "Mute Subgraph (M)");
+    }
+
+    if (const auto parentMutingAnc = (sg->parent_id != kRootSubgraphId)
+            ? m_graph->getEffectiveMutingAncestor(sg->parent_id)
+            : std::nullopt;
+        parentMutingAnc.has_value()) {
+        const Subgraph* ancSg = m_graph->getSubgraph(*parentMutingAnc);
+        const std::string ancName = (ancSg && !ancSg->name.empty())
+            ? ancSg->name
+            : ("Subgraph " + std::to_string(*parentMutingAnc));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(pal.statusMuted, "Effectively muted by parent subgraph '%s'", ancName.c_str());
+        ImGui::PopTextWrapPos();
+        std::string goLbl = "Go to '" + ancName + "'##sg_go_muting_anc";
+        if (ImGui::SmallButton(goLbl.c_str())) {
+            focusSubgraph(*parentMutingAnc, /*zoomToFit=*/false);
+            ImGui::PopID();
+            return;
+        }
+    }
+
+    // Quick actions row
+    if (ImGui::SmallButton("Step Into (E)##sg_step_in")) {
+        enterSubgraph(sg->id, /*recordHistory=*/true);
+        ImGui::PopID();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Ungroup (Ctrl+Shift+G)##sg_ungroup")) {
+        selectCanvasItems({}, {sg->id}, /*append=*/false);
+        ungroupSelectedSubgraphs();
+        ImGui::PopID();
+        return;
+    }
+
+    ImGui::Separator();
+
+    // 2. Appearance & Boundary Options (collapsible, default closed)
+    if (ImGui::CollapsingHeader("Appearance & Boundary###sg_appearance", ImGuiTreeNodeFlags_None)) {
+        // Accent Color swatches (8 theme-safe presets + Reset)
+        ImGui::TextDisabled("Accent Color:");
+        const auto& presets = theme::getSubgraphAccentPresets();
+        const float swatchSz = std::max(18.0f, fontSize * 1.15f);
+        for (size_t i = 0; i < presets.size(); ++i) {
+            const auto& preset = presets[i];
+            if (i > 0) ImGui::SameLine(0.0f, 4.0f);
+            ImGui::PushID(static_cast<int>(i));
+            const ImVec4 col = pal.isDark ? preset.darkColor : preset.lightColor;
+            const bool isActive = (sg->accent_color == preset.key);
+            if (isActive) {
+                ImGui::PushStyleColor(ImGuiCol_Border, pal.textPrimary);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f);
+            }
+            if (ImGui::ColorButton("##sg_swatch", col,
+                                   ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip,
+                                   ImVec2(swatchSz, swatchSz))) {
+                if (sg->accent_color != preset.key) {
+                    executeCommand(SetSubgraphStyleCommand::accentColor(sg->id, sg->accent_color, preset.key));
+                    sg = m_graph->getSubgraph(subgraphId);
+                    if (!sg) {
+                        if (isActive) {
+                            ImGui::PopStyleVar();
+                            ImGui::PopStyleColor();
+                        }
+                        ImGui::PopID();
+                        ImGui::PopID();
+                        return;
+                    }
+                }
+            }
+            if (isActive) {
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", preset.label);
+            }
+            ImGui::PopID();
+        }
+        if (!sg->accent_color.empty()) {
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton("Reset##sg_accent_reset")) {
+                executeCommand(SetSubgraphStyleCommand::accentColor(sg->id, sg->accent_color, ""));
+                sg = m_graph->getSubgraph(subgraphId);
+                if (!sg) {
+                    ImGui::PopID();
+                    return;
+                }
+            }
+        }
+
+        ImGui::Spacing();
+
+        // Icon Override (Auto + clipped Resource/Machine picker)
+        ImGui::TextDisabled("Card Icon:");
+        const bool isAuto = (sg->icon.kind == SubgraphIconKind::Auto);
+        if (isAuto) {
+            ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        }
+        if (ImGui::SmallButton("Auto##sg_icon_auto") && !isAuto) {
+            executeCommand(SetSubgraphStyleCommand::icon(
+                sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Auto, ""}));
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                if (isAuto) ImGui::PopStyleColor(2);
+                ImGui::PopID();
+                return;
+            }
+        }
+        if (isAuto) {
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::SameLine();
+        std::string iconBtnLabel = "Choose Icon...##sg_pick_icon";
+        if (sg->icon.kind == SubgraphIconKind::Resource) {
+            iconBtnLabel = "Resource: " + getResourceDisplayName(gameData, sg->icon.id) + "##sg_pick_icon";
+        } else if (sg->icon.kind == SubgraphIconKind::Machine) {
+            const Machine* m = gameData.findMachine(sg->icon.id);
+            iconBtnLabel = "Machine: " + (m && !m->name.empty() ? m->name : sg->icon.id) + "##sg_pick_icon";
+        }
+        if (ImGui::SmallButton(iconBtnLabel.c_str())) {
+            m_subgraphIconSearchBuf[0] = '\0';
+            m_subgraphIconPickerTab = (sg->icon.kind == SubgraphIconKind::Machine) ? 1 : 0;
+            ImGui::OpenPopup("##sg_icon_picker_popup");
+        }
+        if (ImGui::BeginPopup("##sg_icon_picker_popup")) {
+            auto tabBtn = [&](const char* lbl, int idx) {
+                const bool active = (m_subgraphIconPickerTab == idx);
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                }
+                if (ImGui::SmallButton(lbl)) {
+                    m_subgraphIconPickerTab = idx;
+                }
+                if (active) ImGui::PopStyleColor(2);
+            };
+            tabBtn("Resources##sg_ip_res", 0);
+            ImGui::SameLine();
+            tabBtn("Machines##sg_ip_mach", 1);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Auto##sg_ip_auto")) {
+                executeCommand(SetSubgraphStyleCommand::icon(
+                    sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Auto, ""}));
+                ImGui::CloseCurrentPopup();
+            }
+
+            ImGui::SetNextItemWidth(240.0f);
+            ImGui::InputTextWithHint("##sg_icon_search", "Filter...",
+                                     m_subgraphIconSearchBuf, sizeof(m_subgraphIconSearchBuf));
+            const std::string qLower = toLowerAsciiLocal(m_subgraphIconSearchBuf);
+            ImGui::Separator();
+
+            if (ImGui::BeginChild("##sg_icon_list", ImVec2(260.0f, 240.0f), false)) {
+                if (m_subgraphIconPickerTab == 0) {
+                    std::vector<const Resource*> matched;
+                    matched.reserve(gameData.resources.size());
+                    for (const Resource& res : gameData.resources) {
+                        if (!qLower.empty()) {
+                            const std::string hay = toLowerAsciiLocal(res.name + " " + res.id);
+                            if (hay.find(qLower) == std::string::npos) continue;
+                        }
+                        matched.push_back(&res);
+                    }
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(matched.size()));
+                    while (clipper.Step()) {
+                        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                            const Resource& res = *matched[static_cast<size_t>(i)];
+                            const bool sel = (sg->icon.kind == SubgraphIconKind::Resource && sg->icon.id == res.id);
+                            ImGui::PushID(res.id.c_str());
+                            ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, res),
+                                         ImVec2(fontSize, fontSize));
+                            ImGui::SameLine();
+                            const std::string& rName = res.name.empty() ? res.id : res.name;
+                            if (ImGui::Selectable(rName.c_str(), sel)) {
+                                executeCommand(SetSubgraphStyleCommand::icon(
+                                    sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Resource, res.id}));
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                } else {
+                    std::vector<const Machine*> matched;
+                    matched.reserve(gameData.machines.size());
+                    for (const Machine& mach : gameData.machines) {
+                        if (!qLower.empty()) {
+                            const std::string hay = toLowerAsciiLocal(mach.name + " " + mach.id);
+                            if (hay.find(qLower) == std::string::npos) continue;
+                        }
+                        matched.push_back(&mach);
+                    }
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(matched.size()));
+                    while (clipper.Step()) {
+                        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                            const Machine& mach = *matched[static_cast<size_t>(i)];
+                            const bool sel = (sg->icon.kind == SubgraphIconKind::Machine && sg->icon.id == mach.id);
+                            ImGui::PushID(mach.id.c_str());
+                            ImGui::Image(IconCache::instance().getMachineIcon(m_iconPackageId, mach),
+                                         ImVec2(fontSize, fontSize));
+                            ImGui::SameLine();
+                            const std::string& mName = mach.name.empty() ? mach.id : mach.name;
+                            if (ImGui::Selectable(mName.c_str(), sel)) {
+                                executeCommand(SetSubgraphStyleCommand::icon(
+                                    sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Machine, mach.id}));
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndPopup();
+
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                ImGui::PopID();
+                return;
+            }
+        }
+
+        ImGui::Spacing();
+        bool hideUnwired = sg->hide_unwired_pins;
+        if (ImGui::Checkbox("Hide unwired pins##sg_hide_unwired", &hideUnwired) &&
+            hideUnwired != sg->hide_unwired_pins) {
+            executeCommand(SetSubgraphStyleCommand::hideUnwiredPins(sg->id, sg->hide_unwired_pins, hideUnwired));
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                ImGui::PopID();
+                return;
+            }
+            ensureCanvasViewFresh();
+            card = findCachedSubgraphCardView(subgraphId);
+        }
+        ImGui::Spacing();
+    }
+
+    // 3. Summary: recursive counts + totals metrics
+    if (card) {
+        const size_t totalNodes = card->total_recipe_nodes + card->total_virtual_terminals;
+        const std::string machStr = numfmt::formatNumber(card->total_machines, m_graph->getDisplayPrecision());
+        {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            if (card->total_nested_subgraphs > 0) {
+                ImGui::Text("%zu %s · %zu %s · %s machines",
+                            totalNodes, totalNodes == 1 ? "node" : "nodes",
+                            card->total_nested_subgraphs, card->total_nested_subgraphs == 1 ? "subgraph" : "subgraphs",
+                            machStr.c_str());
+            } else {
+                ImGui::Text("%zu %s · %s machines",
+                            totalNodes, totalNodes == 1 ? "node" : "nodes",
+                            machStr.c_str());
+            }
+        }
+        if (!card->summary_metrics.empty()) {
+            drawMetricsSummaryBlock(card->summary_metrics, "##sg_insp_metrics");
+        }
+    }
+
+    ImGui::Spacing();
+
+    // 4. Boundary Ports (collapsible, default open)
+    if (card && ImGui::CollapsingHeader("Boundary Ports###sg_boundary_ports", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (card->input_pins.empty() && card->output_pins.empty()) {
+            ImGui::TextDisabled("No boundary ports.");
+        } else {
+            bool mutated = false;
+            auto drawPinGroup = [&](const char* groupLabel, const ImVec4& hdrCol,
+                                    const std::vector<ProxyPinView>& pins) {
+                if (pins.empty() || mutated) return;
+                ImGui::PushStyleColor(ImGuiCol_Text, hdrCol);
+                ImGui::Text("%s (%zu)", groupLabel, pins.size());
+                ImGui::PopStyleColor();
+
+                for (size_t pi = 0; pi < pins.size() && !mutated; ++pi) {
+                    const ProxyPinView& pin = pins[pi];
+                    ImGui::PushID(static_cast<int>(pi));
+                    ImGui::PushID(pin.is_output ? "out" : "in");
+
+                    const Resource* res = gameData.findResource(pin.resource_key);
+                    const std::string resName = (res && !res->name.empty()) ? res->name : pin.resource_key;
+                    if (res) {
+                        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                     ImVec2(fontSize, fontSize));
+                        ImGui::SameLine();
+                    }
+                    ImGui::TextUnformatted(resName.c_str());
+                    ImGui::SameLine();
+                    {
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        const std::string rateStr = formatResourceDisplayRateWithUnit(
+                            *m_graph, pin.resource_key, pin.wired_rate + pin.unwired_rate);
+                        ImGui::TextDisabled("%s", rateStr.c_str());
+                        if (pin.excess_rate > 1e-4) {
+                            ImGui::SameLine();
+                            const std::string excStr = "+" + formatResourceValueWithUnit(
+                                *m_graph, pin.resource_key, pin.excess_rate);
+                            ImGui::TextColored(pal.statusWarning, "%s", excStr.c_str());
+                        }
+                    }
+
+                    ImGui::Indent(12.0f);
+                    for (uint64_t portId : pin.underlying_port_ids) {
+                        if (mutated) break;
+                        const Port* port = m_graph->getPort(portId);
+                        const Node* owner = port ? m_graph->getNode(port->node_id) : nullptr;
+                        if (!port || !owner) continue;
+
+                        ImGui::PushID(static_cast<int>(portId));
+                        std::string ownerLabel = owner->name.empty()
+                            ? ("Node #" + std::to_string(owner->id))
+                            : owner->name;
+                        if (owner->subgraph_id != subgraphId && owner->subgraph_id != kRootSubgraphId) {
+                            const std::string subPath = m_graph->formatSubgraphPath(owner->subgraph_id);
+                            if (!subPath.empty()) {
+                                ownerLabel = subPath + " / " + ownerLabel;
+                            }
+                        }
+                        ImGui::TextDisabled("%s", ownerLabel.c_str());
+                        ImGui::SameLine();
+                        {
+                            ScopedFont mf(FontRegistry::resolveMathFont());
+                            const std::string pRate = formatResourceValueWithUnit(
+                                *m_graph, port->resource_key, port->rate);
+                            ImGui::TextUnformatted(pRate.c_str());
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Go##bp_go")) {
+                            const uint64_t targetNid = owner->id;
+                            ImGui::PopID();
+                            ImGui::Unindent(12.0f);
+                            ImGui::PopID();
+                            ImGui::PopID();
+                            focusNode(targetNid, /*zoomToFit=*/false);
+                            mutated = true;
+                            break;
+                        }
+
+                        // Inline MathInput constraint + Mode selector
+                        const std::string editExpr = m_graph->getPortConstraintEditExpr(port->id);
+                        const std::string rateSuffix = m_graph->formatResourceRateSuffix(port->resource_key);
+                        const float modeW = 86.0f;
+                        const float inputW = std::max(70.0f, ImGui::GetContentRegionAvail().x - modeW - 4.0f);
+
+                        MathInputConfig mcfg;
+                        mcfg.label = "##bp_constraint";
+                        mcfg.width = inputW;
+                        mcfg.stored_formula = port->constraint_expr;
+                        mcfg.edit_formula = editExpr;
+                        mcfg.display_value_text = (port->user_constraint >= 0.0)
+                            ? formatResourceValueWithUnit(*m_graph, port->resource_key, port->user_constraint)
+                            : std::string{};
+                        mcfg.stored_error = port->constraint_expr_error;
+                        mcfg.placeholder = "Unconstrained";
+                        mcfg.preview_unit_suffix = rateSuffix;
+                        mcfg.eval_options.si_unit = resourceSiUnitSpec(gameData, port->resource_key);
+                        mcfg.eval_options.allow_negative = false;
+                        mcfg.display_precision = m_graph->getDisplayPrecision();
+                        mcfg.allow_empty = true;
+                        mcfg.show_inline_preview = true;
+
+                        MathInputResult mres = drawMathInput(m_subgraphBoundaryPortMathSessions[port->id], mcfg);
+                        if (mres.hovered && !mres.tooltip_addition.empty()) {
+                            ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
+                        }
+                        if (mres.committed && mres.valid && mres.current_text != editExpr) {
+                            executeCommand(std::make_unique<SetPortConstraintCommand>(
+                                port->id, port->constraint_expr, port->constraint_expr_unit,
+                                mres.current_text, m_graph->getRateUnit()));
+                            mutated = true;
+                        }
+
+                        if (!mutated) {
+                            ImGui::SameLine(0.0f, 4.0f);
+                            const ConstraintMode resolvedMode = m_solver->getResolvedConstraintMode(port->id);
+                            const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
+                                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                                : "Auto";
+                            const std::string modePreview = (port->constraint_mode == ConstraintMode::AUTO)
+                                ? "Auto"
+                                : constraintModeToString(port->constraint_mode);
+                            ImGui::SetNextItemWidth(modeW);
+                            if (ImGui::BeginCombo("##bp_mode", modePreview.c_str())) {
+                                auto modeOpt = [&](const char* lbl, ConstraintMode m) {
+                                    const bool sel = (port->constraint_mode == m);
+                                    if (ImGui::Selectable(lbl, sel) && !sel) {
+                                        executeCommand(std::make_unique<SetPortConstraintModeCommand>(
+                                            port->id, port->constraint_mode, m));
+                                        mutated = true;
+                                    }
+                                    if (sel) ImGui::SetItemDefaultFocus();
+                                };
+                                modeOpt(autoLbl.c_str(), ConstraintMode::AUTO);
+                                modeOpt("Limit", ConstraintMode::LIMIT);
+                                modeOpt("Target", ConstraintMode::TARGET);
+                                modeOpt("Push", ConstraintMode::PUSH);
+                                ImGui::EndCombo();
+                            }
+                        }
+
+                        ImGui::PopID();
+                    }
+                    ImGui::Unindent(12.0f);
+                    ImGui::PopID();
+                    ImGui::PopID();
+                }
+            };
+
+            drawPinGroup("Inputs", pal.statusInfo, card->input_pins);
+            if (!mutated && !card->input_pins.empty() && !card->output_pins.empty()) {
+                ImGui::Spacing();
+            }
+            drawPinGroup("Outputs", pal.statusOk, card->output_pins);
+            if (mutated) {
+                ImGui::PopID();
+                return;
+            }
+        }
+        ImGui::Spacing();
+    }
+
+    // 5. Inner Nodes Bulk Edit (N) (collapsible, default closed, §8.1 / S15)
+    {
+        const size_t innerRecipeCount = card ? card->total_recipe_nodes : 0;
+        char bulkHdr[96];
+        std::snprintf(bulkHdr, sizeof(bulkHdr), "Inner Nodes Bulk Edit (%zu)###sg_inner_bulk_hdr",
+                      innerRecipeCount);
+        if (ImGui::CollapsingHeader(bulkHdr, ImGuiTreeNodeFlags_None)) {
+            ensureSubgraphInnerBulkCacheFresh(subgraphId);
+            drawBulkEditControls(m_cachedSubgraphInnerBulk, "##sg_inner_bulk", /*showInnerMuteToggle=*/true);
+        }
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawPortalInspectorSection(uint64_t peerPortId) {
+    ensureCanvasViewFresh();
+    const BoundaryPortalView* portal = findCachedPortalView(peerPortId);
+    if (!portal) {
+        ImGui::TextDisabled("Boundary portal not found.");
+        return;
+    }
+
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const float fontSize = ImGui::GetFontSize();
+    const Node* peerNode = m_graph->getNode(portal->peer_node_id);
+    const Resource* res = gameData.findResource(portal->resource_key);
+
+    ImGui::PushID("##props_portal");
+
+    // Header: Portal direction glyph + Resource icon + Peer Name + Direction pill
+    const float headerIconSize = std::max(22.0f, fontSize * 1.35f);
+    {
+        const ImVec2 gPos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(headerIconSize, headerIconSize));
+        ui_icons::drawPortalDirectionGlyph(
+            ImGui::GetWindowDrawList(),
+            ImVec2(gPos.x + headerIconSize * 0.5f, gPos.y + headerIconSize * 0.5f),
+            headerIconSize * 0.72f,
+            portal->is_incoming,
+            ImGui::GetColorU32(portal->is_incoming ? pal.portalIncomingAccent : pal.portalOutgoingAccent));
+    }
+    ImGui::SameLine();
+    if (res) {
+        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                     ImVec2(headerIconSize, headerIconSize));
+        ImGui::SameLine();
+    }
+
+    ImGui::BeginGroup();
+    const std::string peerName = (peerNode && !peerNode->name.empty())
+        ? peerNode->name
+        : portal->peer_label;
+    ImGui::TextUnformatted(peerName.c_str());
+    drawStatusPill(portal->is_incoming ? "INCOMING PORTAL" : "OUTGOING PORTAL",
+                   portal->is_incoming ? pal.portalIncomingAccent : pal.portalOutgoingAccent);
+    if (portal->peer_muted) {
+        ImGui::SameLine(0.0f, 4.0f);
+        drawStatusPill("PEER MUTED", pal.statusMuted);
+    }
+    ImGui::EndGroup();
+
+    ImGui::Separator();
+
+    // Full peer subgraph path
+    const std::string peerPath = (portal->peer_subgraph_id == kRootSubgraphId)
+        ? "Root"
+        : ("Root / " + m_graph->formatSubgraphPath(portal->peer_subgraph_id, " / "));
+    ImGui::TextDisabled("Peer Location:");
+    ImGui::SameLine();
+    ImGui::TextWrapped("%s", peerPath.c_str());
+
+    ImGui::TextDisabled("Resource:");
+    ImGui::SameLine();
+    ImGui::TextUnformatted((res && !res->name.empty()) ? res->name.c_str() : portal->resource_key.c_str());
+
+    ImGui::TextDisabled("Total Flow:");
+    ImGui::SameLine();
+    {
+        ScopedFont mf(FontRegistry::resolveMathFont());
+        const std::string rateStr = formatResourceDisplayRateWithUnit(
+            *m_graph, portal->resource_key, portal->total_rate);
+        ImGui::TextUnformatted(rateStr.c_str());
+    }
+
+    ImGui::Spacing();
+    if (ImGui::Button("Go to Peer Node (E)##portal_go_peer", ImVec2(-FLT_MIN, 0.0f))) {
+        const uint64_t targetNodeId = portal->peer_node_id;
+        ImGui::PopID();
+        focusNode(targetNodeId, /*zoomToFit=*/false);
+        return;
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::TextDisabled("Crossing Wires (%zu):", portal->connection_ids.size());
+
+    const std::vector<uint64_t> connIds = portal->connection_ids;
+    for (uint64_t cid : connIds) {
+        const Connection* conn = m_graph->getConnection(cid);
+        if (!conn) continue;
+        const uint64_t innerPortId = portal->is_incoming ? conn->to_port : conn->from_port;
+        const Port* innerPort = m_graph->getPort(innerPortId);
+        const Node* innerNode = innerPort ? m_graph->getNode(innerPort->node_id) : nullptr;
+        if (!innerNode) continue;
+
+        ImGui::PushID(static_cast<int>(cid));
+        std::string innerLabel = innerNode->name.empty()
+            ? ("Node #" + std::to_string(innerNode->id))
+            : innerNode->name;
+        if (innerNode->subgraph_id != m_activeSubgraphId && innerNode->subgraph_id != kRootSubgraphId) {
+            const std::string pth = m_graph->formatSubgraphPath(innerNode->subgraph_id);
+            if (!pth.empty()) {
+                innerLabel = pth + " / " + innerLabel;
+            }
+        }
+        ImGui::BulletText("%s", innerLabel.c_str());
+        ImGui::SameLine();
+        {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            const std::string cRate = formatResourceValueWithUnit(*m_graph, portal->resource_key, conn->rate);
+            ImGui::TextDisabled("(%s)", cRate.c_str());
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Go##portal_wire_go")) {
+            const uint64_t targetNid = innerNode->id;
+            ImGui::PopID();
+            ImGui::PopID();
+            focusNode(targetNid, /*zoomToFit=*/false);
+            return;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Disconnect##portal_wire_del")) {
+            const uint64_t fromP = conn->from_port;
+            const uint64_t toP = conn->to_port;
+            executeCommand(std::make_unique<RemoveConnectionCommand>(fromP, toP));
+            ImGui::PopID();
+            ImGui::PopID();
+            return;
+        }
+        ImGui::PopID();
+    }
+
+    if (!connIds.empty()) {
+        ImGui::Spacing();
+        if (ImGui::SmallButton("Disconnect Portal (Del)##portal_disc_all")) {
+            if (auto cmd = buildDisconnectPortalCommand(peerPortId)) {
+                executeCommand(std::move(cmd));
+            }
+            ImGui::PopID();
+            return;
+        }
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawMultiNodeInspectorSection() {
+    ensureSharedInspectorCacheFresh();
+    const SharedInspectorData& shared = m_cachedSharedInspector;
+
+    ImGui::PushID("##bulk_inspector");
+
+    // 1. Header: summary + quick Mute All / Unmute All + Group (Ctrl+G)
+    const size_t sgCount = m_selectedSubgraphIds.size();
+    const size_t directNodeCount = m_selectedNodeIds.size();
+    if (sgCount > 0) {
+        const std::vector<uint64_t> allExpanded =
+            collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/false);
+        if (directNodeCount > 0) {
+            ImGui::Text("%zu %s, %zu %s selected (%zu total %s)",
+                        sgCount, sgCount == 1 ? "subgraph" : "subgraphs",
+                        directNodeCount, directNodeCount == 1 ? "node" : "nodes",
+                        allExpanded.size(), allExpanded.size() == 1 ? "node" : "nodes");
+        } else {
+            ImGui::Text("%zu %s selected (%zu total %s)",
+                        sgCount, sgCount == 1 ? "subgraph" : "subgraphs",
+                        allExpanded.size(), allExpanded.size() == 1 ? "node" : "nodes");
+        }
+    } else {
+        {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            ImGui::Text("%zu", shared.valid_node_ids.size());
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted("nodes selected");
+    }
+
+    bool anyDirectUnmuted = false;
+    for (uint64_t nid : m_selectedNodeIds) {
+        if (const Node* n = m_graph->getNode(nid); n && !n->muted) {
+            anyDirectUnmuted = true;
+            break;
+        }
+    }
+    if (!anyDirectUnmuted) {
+        for (uint64_t sgId : m_selectedSubgraphIds) {
+            if (const Subgraph* sg = m_graph->getSubgraph(sgId); sg && !sg->muted) {
+                anyDirectUnmuted = true;
+                break;
+            }
+        }
+    }
+
+    const char* muteLabel = anyDirectUnmuted ? "Mute All (M)##bulk_mute" : "Unmute All (M)##bulk_mute";
+    if (ImGui::SmallButton(muteLabel)) {
+        toggleMuteSelectedNodes();
+        ImGui::PopID();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Group (Ctrl+G)##bulk_group")) {
+        groupSelectedIntoSubgraph();
+        ImGui::PopID();
+        return;
+    }
+
+    ImGui::Separator();
+
+    drawBulkEditControls(shared, "##bulk_controls", /*showInnerMuteToggle=*/false);
+
+    ImGui::PopID();
+}
+
 void FactoryNodeEditor::drawInspectorPanel() {
     if (m_lastInspectedSelectionGen != m_selectionGen) {
         commitActiveParamEdit();
         m_paramMathSession.clear();
         m_inspectorMachineMathSession.clear();
         m_bulkParamMathSession.clear();
+        m_subgraphBoundaryPortMathSessions.clear();
         m_lastInspectedSelectionGen = m_selectionGen;
     }
 
     pruneDeletedSelectionIds();
 
-    if (m_selectedNodeIds.empty()) {
+    const size_t nodeCount = m_selectedNodeIds.size();
+    const size_t sgCount = m_selectedSubgraphIds.size();
+    const size_t portalCount = m_selectedPortalIds.size();
+
+    if (nodeCount == 0 && sgCount == 0 && portalCount == 0) {
         const auto& gameData = m_graph->getGameData();
         const theme::ThemePalette& pal = theme::getActiveThemePalette();
-        ImGui::TextWrapped("Select one or more nodes to inspect or bulk-edit.");
+        ImGui::TextWrapped("Select one or more nodes or subgraphs to inspect or bulk-edit.");
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -13557,6 +14824,9 @@ void FactoryNodeEditor::drawInspectorPanel() {
             }
             rowText("Game Pack", packDisp, false);
             rowText("Nodes", std::to_string(m_graph->getNodes().size()), true);
+            if (!m_graph->getSubgraphs().empty()) {
+                rowText("Subgraphs", std::to_string(m_graph->getSubgraphs().size()), true);
+            }
             rowText("Connections", std::to_string(m_graph->getConnections().size()), true);
             char msBuf[32];
             std::snprintf(msBuf, sizeof(msBuf), "%.2f ms", m_debugInfo.lastTotalSolveDurationMs);
@@ -13569,10 +14839,29 @@ void FactoryNodeEditor::drawInspectorPanel() {
             ImGui::TextColored(counts.errors > 0 ? pal.statusError : pal.statusWarning,
                                "%zu problem(s) in project", counts.total());
         }
-    } else if (m_selectedNodeIds.size() == 1) {
+    } else if (sgCount == 1 && nodeCount == 0 && portalCount == 0) {
+        drawSubgraphInspectorSection(m_selectedSubgraphIds[0]);
+    } else if (portalCount == 1 && nodeCount == 0 && sgCount == 0) {
+        drawPortalInspectorSection(m_selectedPortalIds[0]);
+    } else if (nodeCount == 1 && sgCount == 0 && portalCount == 0) {
         drawNodePropertiesSection(m_selectedNodeIds[0]);
-    } else {
+    } else if (nodeCount > 0 || sgCount > 0) {
         drawMultiNodeInspectorSection();
+    } else {
+        // Multiple boundary portals selected
+        ImGui::Text("%zu boundary portals selected", portalCount);
+        if (ImGui::SmallButton("Disconnect Selected Portals (Del)##multi_portal_disc")) {
+            auto cmd = std::make_unique<CompositeCommand>("Disconnect Selected Portals");
+            const std::vector<uint64_t> pIds = m_selectedPortalIds;
+            for (uint64_t ppId : pIds) {
+                if (auto sub = buildDisconnectPortalCommand(ppId)) {
+                    cmd->addCommand(std::move(sub));
+                }
+            }
+            if (!cmd->isEmpty()) {
+                executeCommand(std::move(cmd));
+            }
+        }
     }
 }
 
@@ -13783,7 +15072,7 @@ void FactoryNodeEditor::drawProblemsPanel(bool* requestFocusGlobalsOut) {
         if (m_problemFilter == ProblemFilter::Warnings && p.severity != ProblemSeverity::Warning) continue;
         if (m_problemFilter == ProblemFilter::Bottlenecks && p.severity != ProblemSeverity::Bottleneck) continue;
         if (!queryLower.empty()) {
-            const std::string hay = toLowerAsciiLocal(p.tag + " " + p.subject + " " + p.message);
+            const std::string hay = toLowerAsciiLocal(p.tag + " " + p.subgraph_path + " " + p.subject + " " + p.message);
             if (hay.find(queryLower) == std::string::npos) continue;
         }
         visibleIndices.push_back(i);
@@ -13858,6 +15147,10 @@ void FactoryNodeEditor::drawProblemsPanel(bool* requestFocusGlobalsOut) {
                 ImGui::TextColored(sevCol, "%s", p.tag.c_str());
 
                 ImGui::TableNextColumn();
+                if (!p.subgraph_path.empty()) {
+                    ImGui::TextDisabled("%s / ", p.subgraph_path.c_str());
+                    ImGui::SameLine(0.0f, 0.0f);
+                }
                 ImGui::TextUnformatted(p.subject.c_str());
 
                 ImGui::TableNextColumn();
@@ -13896,9 +15189,284 @@ void FactoryNodeEditor::drawProblemsPanel(bool* requestFocusGlobalsOut) {
     }
 }
 
-void FactoryNodeEditor::drawGraphExplorerPanel(bool focusSearch) {
+void FactoryNodeEditor::drawExplorerSubgraphBranch(
+    const ExplorerSubgraphNode& branch,
+    const std::unordered_set<uint64_t>& selectedNodes,
+    const std::unordered_set<uint64_t>& selectedSubgraphs,
+    int depth) {
     const theme::ThemePalette& pal = theme::getActiveThemePalette();
     const auto& gameData = m_graph->getGameData();
+    const float fontSize = ImGui::GetFontSize();
+    const float rowH = std::max(22.0f, fontSize + 6.0f);
+    const float iconSize = std::max(14.0f, fontSize * 0.95f);
+    ImFont* mathFont = FontRegistry::resolveMathFont();
+
+    ImGui::PushID(static_cast<int>(branch.subgraph_id));
+
+    const bool isRoot = (branch.subgraph_id == kRootSubgraphId);
+    const bool isActiveScope = (branch.subgraph_id == m_activeSubgraphId);
+    const bool isSelectedCard = (!isRoot && selectedSubgraphs.contains(branch.subgraph_id));
+
+    if (m_cachedExplorerTree.query_active &&
+        (isRoot || branch.has_matching_descendant || branch.direct_matches_query)) {
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    }
+
+    ImGuiTreeNodeFlags flags =
+        ImGuiTreeNodeFlags_OpenOnArrow |
+        ImGuiTreeNodeFlags_OpenOnDoubleClick |
+        ImGuiTreeNodeFlags_SpanAvailWidth |
+        ImGuiTreeNodeFlags_FramePadding;
+    if (isRoot) {
+        flags |= ImGuiTreeNodeFlags_DefaultOpen;
+    }
+    if (isSelectedCard || isActiveScope) {
+        flags |= ImGuiTreeNodeFlags_Selected;
+    }
+    if (branch.child_subgraphs.empty() && branch.direct_nodes.empty()) {
+        flags |= ImGuiTreeNodeFlags_Leaf;
+    }
+
+    if (isActiveScope && !isSelectedCard) {
+        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.18f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.28f));
+    }
+
+    const ImVec2 headerMin = ImGui::GetCursorScreenPos();
+    const float headerAvailW = ImGui::GetContentRegionAvail().x;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 2.0f));
+    char treeId[48];
+    std::snprintf(treeId, sizeof(treeId), "###exp_sg_%" PRIu64, branch.subgraph_id);
+    const bool opened = ImGui::TreeNodeEx(treeId, flags);
+    const ImVec2 headerMax = ImGui::GetItemRectMax();
+    ImGui::PopStyleVar();
+
+    if (isActiveScope && !isSelectedCard) {
+        ImGui::PopStyleColor(2);
+    }
+
+    // Handle single-click (focus card / navigate to parent) and double-click (enter subgraph)
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen()) {
+        const bool dbl = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+        if (isRoot) {
+            if (m_activeSubgraphId != kRootSubgraphId) {
+                enterSubgraph(kRootSubgraphId, /*recordHistory=*/true);
+            }
+        } else if (dbl) {
+            enterSubgraph(branch.subgraph_id, /*recordHistory=*/true);
+        } else {
+            focusSubgraph(branch.subgraph_id, /*zoomToFit=*/false);
+        }
+    }
+
+    if (ImGui::IsItemHovered()) {
+        if (isRoot) {
+            ImGui::SetTooltip("Root canvas (%zu %s)",
+                              branch.total_node_count,
+                              branch.total_node_count == 1 ? "node" : "nodes");
+        } else {
+            ImGui::SetTooltip("%s (%zu %s)\nClick to focus card · Double-click to step in",
+                              branch.name.c_str(),
+                              branch.total_node_count,
+                              branch.total_node_count == 1 ? "node" : "nodes");
+        }
+    }
+
+    // Custom draw subgraph row contents inside TreeNodeEx bounds
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float hdrH = std::max(rowH, headerMax.y - headerMin.y);
+        const float midY = headerMin.y + hdrH * 0.5f;
+        float xCursor = headerMin.x + ImGui::GetFontSize() + ImGui::GetStyle().FramePadding.x * 2.0f + 2.0f;
+
+        if (!isRoot) {
+            const ImVec4 accentCol = theme::resolveSubgraphAccentColor(pal, branch.accent_color);
+            // Accent dot
+            const float accR = 3.0f;
+            dl->AddCircleFilled(ImVec2(xCursor + accR, midY), accR, ImGui::GetColorU32(accentCol));
+            xCursor += accR * 2.0f + 5.0f;
+
+            // Subgraph icon (explicit Resource/Machine icon or vector subgraph glyph)
+            bool drewIcon = false;
+            if (branch.icon.kind == SubgraphIconKind::Resource && !branch.icon.id.empty()) {
+                if (const Resource* res = gameData.findResource(branch.icon.id)) {
+                    const float iy = midY - iconSize * 0.5f;
+                    dl->AddImage(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                 ImVec2(xCursor, iy), ImVec2(xCursor + iconSize, iy + iconSize));
+                    drewIcon = true;
+                }
+            } else if (branch.icon.kind == SubgraphIconKind::Machine && !branch.icon.id.empty()) {
+                if (const Machine* mach = gameData.findMachine(branch.icon.id)) {
+                    const float iy = midY - iconSize * 0.5f;
+                    dl->AddImage(IconCache::instance().getMachineIcon(m_iconPackageId, *mach),
+                                 ImVec2(xCursor, iy), ImVec2(xCursor + iconSize, iy + iconSize));
+                    drewIcon = true;
+                }
+            }
+            if (!drewIcon) {
+                ui_icons::drawSubgraphGlyph(
+                    dl, ImVec2(xCursor + iconSize * 0.5f, midY), iconSize * 0.85f,
+                    ImGui::GetColorU32(branch.effectively_muted ? pal.statusMuted : accentCol));
+            }
+            xCursor += iconSize + 6.0f;
+        }
+
+        // Right-aligned health dot + recursive node count
+        const float dotRadius = 3.5f;
+        const float dotCenterX = headerMin.x + headerAvailW - dotRadius - 6.0f;
+        if (!isRoot) {
+            ImVec4 dotCol = pal.statusOk;
+            switch (branch.health) {
+                case ExplorerNodeHealth::Ok:         dotCol = pal.statusOk; break;
+                case ExplorerNodeHealth::Warning:    dotCol = pal.statusWarning; break;
+                case ExplorerNodeHealth::Bottleneck: dotCol = pal.statusBottleneck; break;
+                case ExplorerNodeHealth::Error:      dotCol = pal.statusError; break;
+                case ExplorerNodeHealth::Muted:      dotCol = pal.statusMuted; break;
+            }
+            ui_icons::drawStatusDot(dl, ImVec2(dotCenterX, midY), dotRadius, ImGui::GetColorU32(dotCol));
+        }
+
+        char countBuf[48];
+        if (m_cachedExplorerTree.query_active) {
+            std::snprintf(countBuf, sizeof(countBuf), "(%zu/%zu)",
+                          branch.matched_node_count, branch.total_node_count);
+        } else {
+            std::snprintf(countBuf, sizeof(countBuf), "(%zu)", branch.total_node_count);
+        }
+        const ImVec2 countSz = mathFont
+            ? mathFont->CalcTextSizeA(fontSize * 0.92f, FLT_MAX, 0.0f, countBuf)
+            : ImGui::CalcTextSize(countBuf);
+        const float countX = (isRoot ? (headerMin.x + headerAvailW - 6.0f) : (dotCenterX - dotRadius - 8.0f)) - countSz.x;
+        if (countX > xCursor + 20.0f) {
+            dl->AddText(mathFont, fontSize * 0.92f,
+                        ImVec2(countX, midY - countSz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textMuted), countBuf);
+        }
+
+        const float maxNameW = std::max(16.0f, countX - xCursor - 6.0f);
+        const std::string dispName = truncateTextToWidth(branch.name, maxNameW);
+        const ImVec4 nameCol = branch.effectively_muted ? pal.textMuted : pal.textPrimary;
+        dl->AddText(ImVec2(xCursor, midY - ImGui::GetTextLineHeight() * 0.5f),
+                    ImGui::GetColorU32(nameCol), dispName.c_str());
+    }
+
+    if (opened) {
+        // Render child subgraphs recursively
+        for (const ExplorerSubgraphNode& child : branch.child_subgraphs) {
+            drawExplorerSubgraphBranch(child, selectedNodes, selectedSubgraphs, depth + 1);
+        }
+
+        // Render direct nodes
+        for (const ExplorerNodeEntry& entry : branch.direct_nodes) {
+            const bool isSel = selectedNodes.contains(entry.node_id);
+
+            ImGui::PushID(static_cast<int>(entry.node_id));
+            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+            const float availW = ImGui::GetContentRegionAvail().x;
+
+            const bool clicked = ImGui::Selectable("##exp_row", isSel,
+                                                   ImGuiSelectableFlags_AllowDoubleClick,
+                                                   ImVec2(availW, rowH));
+            const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            if (clicked) {
+                if (ImGui::GetIO().KeyShift && entry.subgraph_id == m_activeSubgraphId) {
+                    selectNodes({entry.node_id}, /*append=*/true);
+                } else {
+                    focusNode(entry.node_id, /*zoomToFit=*/doubleClicked);
+                }
+            }
+
+            if (ImGui::IsItemHovered()) {
+                if (entry.kind != NodeKind::Recipe) {
+                    ImGui::SetTooltip("%s (%s)", entry.display_name.c_str(),
+                                      entry.kind == NodeKind::ResourceSource ? "Resource Import" : "Resource Export");
+                } else if (!entry.machine_name.empty()) {
+                    ImGui::SetTooltip("%s (%s)", entry.display_name.c_str(), entry.machine_name.c_str());
+                }
+            }
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            float xCursor = rowMin.x + 4.0f;
+
+            // Dynamic machine icon (or resource icon for virtual terminals)
+            if (entry.kind != NodeKind::Recipe) {
+                if (const Resource* res = gameData.findResource(entry.virtual_resource_key)) {
+                    const ImTextureID icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                    const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xCursor, iconY), ImVec2(xCursor + iconSize, iconY + iconSize));
+                    xCursor += iconSize + 6.0f;
+                }
+            } else if (const Machine* mach = gameData.findMachine(entry.machine_key)) {
+                ImTextureID icon = entry.variant_icon_id.empty()
+                    ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach)
+                    : IconCache::instance().getMachineIcon(m_iconPackageId, *mach, entry.variant_icon_id);
+                const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                dl->AddImage(icon, ImVec2(xCursor, iconY), ImVec2(xCursor + iconSize, iconY + iconSize));
+                xCursor += iconSize + 6.0f;
+            }
+
+            // Right-aligned status dot + tabular machine count
+            const float dotRadius = 3.5f;
+            const float dotCenterX = rowMin.x + availW - dotRadius - 6.0f;
+            const float midY = rowMin.y + rowH * 0.5f;
+            ImVec4 dotCol = pal.statusOk;
+            switch (entry.health) {
+                case ExplorerNodeHealth::Ok:         dotCol = pal.statusOk; break;
+                case ExplorerNodeHealth::Warning:    dotCol = pal.statusWarning; break;
+                case ExplorerNodeHealth::Bottleneck: dotCol = pal.statusBottleneck; break;
+                case ExplorerNodeHealth::Error:      dotCol = pal.statusError; break;
+                case ExplorerNodeHealth::Muted:      dotCol = pal.statusMuted; break;
+            }
+            ui_icons::drawStatusDot(dl, ImVec2(dotCenterX, midY), dotRadius, ImGui::GetColorU32(dotCol));
+
+            const std::string countText = entry.muted
+                ? "muted"
+                : (entry.kind == NodeKind::ResourceSource
+                       ? "Import"
+                       : (entry.kind == NodeKind::ResourceSink
+                              ? "Export"
+                              : numfmt::formatNumber(entry.machine_count, m_graph->getDisplayPrecision())));
+            const ImVec4 countCol = entry.muted
+                ? pal.textMuted
+                : (entry.kind == NodeKind::ResourceSource
+                       ? pal.terminalSourceAccent
+                       : (entry.kind == NodeKind::ResourceSink ? pal.terminalSinkAccent : pal.textPrimary));
+            const ImVec2 countSz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, countText.c_str())
+                : ImGui::CalcTextSize(countText.c_str());
+            const float countX = dotCenterX - dotRadius - 8.0f - countSz.x;
+            if (countX > xCursor + 24.0f) {
+                dl->AddText(mathFont, fontSize,
+                            ImVec2(countX, rowMin.y + (rowH - countSz.y) * 0.5f),
+                            ImGui::GetColorU32(countCol),
+                            countText.c_str());
+            }
+
+            // Truncated node display name
+            const float maxNameW = std::max(16.0f, countX - xCursor - 8.0f);
+            const std::string dispName = truncateTextToWidth(entry.display_name, maxNameW);
+            dl->AddText(ImVec2(xCursor, rowMin.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f),
+                        ImGui::GetColorU32(entry.muted ? pal.textMuted : pal.textPrimary),
+                        dispName.c_str());
+
+            ImGui::PopID();
+        }
+
+        if (isRoot && branch.child_subgraphs.empty() && branch.direct_nodes.empty()) {
+            ImGui::TextDisabled(
+                (m_graph->getNodes().empty() && m_graph->getSubgraphs().empty())
+                    ? "Graph is empty."
+                    : "No nodes or subgraphs match search.");
+        }
+
+        ImGui::TreePop();
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawGraphExplorerPanel(bool focusSearch) {
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
 
     // Search input row with vector magnifier + clear button
     const float frameH = ImGui::GetFrameHeight();
@@ -13921,7 +15489,7 @@ void FactoryNodeEditor::drawGraphExplorerPanel(bool focusSearch) {
     ImGui::SetNextItemWidth(inputW);
     const bool enterPressed = ImGui::InputTextWithHint(
         "##explorer_search",
-        "Search nodes, machines, resources...",
+        "Search subgraphs, nodes, resources...",
         m_explorerSearchBuf,
         sizeof(m_explorerSearchBuf),
         ImGuiInputTextFlags_EnterReturnsTrue);
@@ -13936,132 +15504,25 @@ void FactoryNodeEditor::drawGraphExplorerPanel(bool focusSearch) {
 
     ensureExplorerCacheFresh();
 
-    if (enterPressed && !m_cachedExplorerRows.empty()) {
-        focusNode(m_cachedExplorerRows.front().node_id, /*zoomToFit=*/false);
+    if (enterPressed) {
+        if (m_cachedExplorerTree.first_match_kind == ExplorerFirstMatchKind::Subgraph) {
+            focusSubgraph(m_cachedExplorerTree.first_match_id, /*zoomToFit=*/false);
+        } else if (m_cachedExplorerTree.first_match_kind == ExplorerFirstMatchKind::Node) {
+            focusNode(m_cachedExplorerTree.first_match_id, /*zoomToFit=*/false);
+        }
     }
 
     ImGui::Separator();
 
-    // Subgraph-ready collapsible tree container (`Root (N)`)
-    char rootLabel[64];
-    std::snprintf(rootLabel, sizeof(rootLabel), "Root (%zu)###explorer_root", m_cachedExplorerRows.size());
-    if (ImGui::TreeNodeEx(rootLabel, ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth)) {
-        if (m_cachedExplorerRows.empty()) {
-            ImGui::TextDisabled(m_graph->getNodes().empty()
-                ? "Graph is empty."
-                : "No nodes match search.");
-        } else {
-            ImGui::BeginChild("##explorer_rows", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
-
-            std::unordered_set<uint64_t> selectedSet(m_selectedNodeIds.begin(), m_selectedNodeIds.end());
-            const float fontSize = ImGui::GetFontSize();
-            const float rowH = std::max(22.0f, fontSize + 6.0f);
-            const float iconSize = std::max(14.0f, fontSize * 0.95f);
-
-            ImGuiListClipper clipper;
-            clipper.Begin(static_cast<int>(m_cachedExplorerRows.size()), rowH);
-            while (clipper.Step()) {
-                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                    const ExplorerNodeEntry& entry = m_cachedExplorerRows[static_cast<size_t>(i)];
-                    const bool isSel = selectedSet.contains(entry.node_id);
-
-                    ImGui::PushID(static_cast<int>(entry.node_id));
-                    const ImVec2 rowMin = ImGui::GetCursorScreenPos();
-                    const float availW = ImGui::GetContentRegionAvail().x;
-
-                    const bool clicked = ImGui::Selectable("##exp_row", isSel,
-                                                           ImGuiSelectableFlags_AllowDoubleClick,
-                                                           ImVec2(availW, rowH));
-                    const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-                    if (clicked) {
-                        if (ImGui::GetIO().KeyShift) {
-                            selectNodes({entry.node_id}, /*append=*/true);
-                        } else {
-                            focusNode(entry.node_id, /*zoomToFit=*/doubleClicked);
-                        }
-                    }
-
-                    if (ImGui::IsItemHovered()) {
-                        if (entry.kind != NodeKind::Recipe) {
-                            ImGui::SetTooltip("%s (%s)", entry.display_name.c_str(),
-                                              entry.kind == NodeKind::ResourceSource ? "Resource Import" : "Resource Export");
-                        } else if (!entry.machine_name.empty()) {
-                            ImGui::SetTooltip("%s (%s)", entry.display_name.c_str(), entry.machine_name.c_str());
-                        }
-                    }
-
-                    ImDrawList* dl = ImGui::GetWindowDrawList();
-                    float xCursor = rowMin.x + 4.0f;
-
-                    // Dynamic machine icon (or resource icon for virtual terminals)
-                    if (entry.kind != NodeKind::Recipe) {
-                        if (const Resource* res = gameData.findResource(entry.virtual_resource_key)) {
-                            const ImTextureID icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
-                            const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
-                            dl->AddImage(icon, ImVec2(xCursor, iconY), ImVec2(xCursor + iconSize, iconY + iconSize));
-                            xCursor += iconSize + 6.0f;
-                        }
-                    } else if (const Machine* mach = gameData.findMachine(entry.machine_key)) {
-                        ImTextureID icon = entry.variant_icon_id.empty()
-                            ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach)
-                            : IconCache::instance().getMachineIcon(m_iconPackageId, *mach, entry.variant_icon_id);
-                        const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
-                        dl->AddImage(icon, ImVec2(xCursor, iconY), ImVec2(xCursor + iconSize, iconY + iconSize));
-                        xCursor += iconSize + 6.0f;
-                    }
-
-                    // Right-aligned status dot + tabular machine count (or Import/Export tag for virtual terminals)
-                    const float dotRadius = 3.5f;
-                    const float dotCenterX = rowMin.x + availW - dotRadius - 6.0f;
-                    const float midY = rowMin.y + rowH * 0.5f;
-                    ImVec4 dotCol = pal.statusOk;
-                    switch (entry.health) {
-                        case ExplorerNodeHealth::Ok:         dotCol = pal.statusOk; break;
-                        case ExplorerNodeHealth::Warning:    dotCol = pal.statusWarning; break;
-                        case ExplorerNodeHealth::Bottleneck: dotCol = pal.statusBottleneck; break;
-                        case ExplorerNodeHealth::Error:      dotCol = pal.statusError; break;
-                        case ExplorerNodeHealth::Muted:      dotCol = pal.statusMuted; break;
-                    }
-                    ui_icons::drawStatusDot(dl, ImVec2(dotCenterX, midY), dotRadius, ImGui::GetColorU32(dotCol));
-
-                    const std::string countText = entry.muted
-                        ? "muted"
-                        : (entry.kind == NodeKind::ResourceSource
-                               ? "Import"
-                               : (entry.kind == NodeKind::ResourceSink
-                                      ? "Export"
-                                      : numfmt::formatNumber(entry.machine_count, m_graph->getDisplayPrecision())));
-                    const ImVec4 countCol = entry.muted
-                        ? pal.textMuted
-                        : (entry.kind == NodeKind::ResourceSource
-                               ? pal.terminalSourceAccent
-                               : (entry.kind == NodeKind::ResourceSink ? pal.terminalSinkAccent : pal.textPrimary));
-                    ImFont* mathFont = FontRegistry::resolveMathFont();
-                    const ImVec2 countSz = mathFont
-                        ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, countText.c_str())
-                        : ImGui::CalcTextSize(countText.c_str());
-                    const float countX = dotCenterX - dotRadius - 8.0f - countSz.x;
-                    if (countX > xCursor + 24.0f) {
-                        dl->AddText(mathFont, fontSize,
-                                    ImVec2(countX, rowMin.y + (rowH - countSz.y) * 0.5f),
-                                    ImGui::GetColorU32(countCol),
-                                    countText.c_str());
-                    }
-
-                    // Truncated node display name
-                    const float maxNameW = std::max(16.0f, countX - xCursor - 8.0f);
-                    const std::string dispName = truncateTextToWidth(entry.display_name, maxNameW);
-                    dl->AddText(ImVec2(xCursor, rowMin.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f),
-                                ImGui::GetColorU32(entry.muted ? pal.textMuted : pal.textPrimary),
-                                dispName.c_str());
-
-                    ImGui::PopID();
-                }
-            }
-            ImGui::EndChild();
-        }
-        ImGui::TreePop();
+    // Hierarchical collapsible Graph Explorer tree (§8.3)
+    if (ImGui::BeginChild("##explorer_tree_scroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
+        const std::unordered_set<uint64_t> selectedNodes(
+            m_selectedNodeIds.begin(), m_selectedNodeIds.end());
+        const std::unordered_set<uint64_t> selectedSubgraphs(
+            m_selectedSubgraphIds.begin(), m_selectedSubgraphIds.end());
+        drawExplorerSubgraphBranch(m_cachedExplorerTree.root, selectedNodes, selectedSubgraphs, 0);
     }
+    ImGui::EndChild();
 }
 
 

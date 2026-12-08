@@ -307,7 +307,7 @@ std::vector<const Node*> collectScopedActiveNodes(
             if (n == nullptr || graph.isNodeEffectivelyMuted(n->id) || n->is_unresolved) continue;
             nodes.push_back(n);
         }
-    } else if (scope == TotalsScope::Subgraph && !subgraphNodeIds.empty()) {
+    } else if (scope == TotalsScope::Subgraph) {
         std::unordered_set<uint64_t> seen;
         seen.reserve(subgraphNodeIds.size());
         for (uint64_t nid : subgraphNodeIds) {

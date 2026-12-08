@@ -538,6 +538,10 @@ void Application::drawWorkbenchPanels() {
         if (dockingEnabled && m_dockRightTopId != 0) {
             ImGui::SetNextWindowDockID(m_dockRightTopId, dockCond);
         }
+        if (m_focusInspectorPanelNextFrame) {
+            ImGui::SetNextWindowFocus();
+            m_focusInspectorPanelNextFrame = false;
+        }
         if (ImGui::Begin("Inspector###panel_inspector", &m_showInspector, panelFlags)) {
             if (activeEd) {
                 activeEd->drawInspectorPanel();
@@ -1289,8 +1293,17 @@ void Application::drawShortcutsModal() {
             {"Ctrl+Shift+V", "Paste Special (preserve external wires)"},
             {"Ctrl+D", "Duplicate Selection (+offset)"},
             {"Ctrl+A", "Select All Nodes"},
-            {"Delete", "Delete Selected Nodes, Links, or Waypoint"},
-            {"M", "Mute / Unmute Selected Node(s)"}
+            {"Delete", "Delete Selected Nodes, Subgraphs, Portals, Links, or Waypoint"},
+            {"M", "Mute / Unmute Selected Node(s) or Subgraph(s)"},
+            {"F2", "Rename Selected Subgraph"}
+        });
+        drawCategory("Subgraphs & Scope Navigation", {
+            {"Ctrl+G", "Group Selection into Subgraph"},
+            {"Ctrl+Shift+G", "Ungroup Selected Subgraph(s)"},
+            {"E / Enter / Double-Click", "Step Into Subgraph Card or Jump to Portal Peer"},
+            {"Q / Backspace / Alt+Up", "Step Out to Parent Subgraph"},
+            {"Mouse4 / Alt+Left", "Navigate Back in Subgraph History"},
+            {"Mouse5 / Alt+Right", "Navigate Forward in Subgraph History"}
         });
         drawCategory("Navigation & View", {
             {"Ctrl+F", "Find Node in Graph Explorer"},
@@ -1366,7 +1379,9 @@ void Application::drawDebugWindow() {
     ImGui::Text("FPS: %.2f (%.2gms)", io.Framerate, io.Framerate ? 1000.0f / io.Framerate : 0.0f);
     ImGui::Text("Number of open editors: %zu", m_editors.size());
     ImGui::Text("Active editor index: %d", m_activeEditor);
-    ImGui::Text("Copy buffer size: Nodes: %zu, Ports: %zu, Connections: %zu", m_copyBuffer.nodes.size(), m_copyBuffer.ports.size(), m_copyBuffer.connections.size());
+    ImGui::Text("Copy buffer size: Nodes: %zu, Subgraphs: %zu, Ports: %zu, Connections: %zu",
+                m_copyBuffer.nodes.size(), m_copyBuffer.subgraphs.size(),
+                m_copyBuffer.ports.size(), m_copyBuffer.connections.size());
     const IconLoaderStats iconStats = IconCache::instance().getStats();
     ImGui::Text("IconCache: %zu / %zu resident, %zu missing, %zu pending, %zu in-flight, %zu ready (%s)",
                 iconStats.resident_textures,
@@ -1842,7 +1857,8 @@ void Application::handleShortcuts() {
         hasActiveProject &&
         (activeEd->isRecipePickerOpen() ||
          activeEd->isSubgraphPortChooserOpen() ||
-         activeEd->isProxyPinPopoverOpen());
+         activeEd->isProxyPinPopoverOpen() ||
+         activeEd->isRenameSubgraphPopupOpen());
     const bool historyNavAllowed =
         hasActiveProject && !io.WantTextInput && !anyModalOpen && !anyPopupOpen && !editorOverlayOpen;
     const bool canvasNavAllowed = canvasFocused && historyNavAllowed;
@@ -2000,6 +2016,19 @@ void Application::handleShortcuts() {
                            ImGui::IsKeyPressed(ImGuiKey_Backspace, /*repeat=*/false)) {
                     VLOG(1) << "Q/Backspace pressed. Stepping out to parent subgraph.";
                     stepOutActiveEditor();
+                } else if (ImGui::IsKeyPressed(ImGuiKey_F2, /*repeat=*/false)) {
+                    if (activeEd->getSelectedSubgraphIds().size() == 1 &&
+                        activeEd->getSelectedNodeIds().empty() &&
+                        activeEd->getSelectedPortalIds().empty()) {
+                        const uint64_t sgId = activeEd->getSelectedSubgraphIds()[0];
+                        VLOG(1) << "F2 pressed. Renaming selected subgraph " << sgId;
+                        if (m_showInspector) {
+                            m_focusInspectorPanelNextFrame = true;
+                            activeEd->requestFocusSubgraphNameInput();
+                        } else {
+                            activeEd->openRenameSubgraphPopup(sgId);
+                        }
+                    }
                 }
             } else if (io.KeyAlt && !io.KeyShift &&
                        ImGui::IsKeyPressed(ImGuiKey_UpArrow, /*repeat=*/false)) {
