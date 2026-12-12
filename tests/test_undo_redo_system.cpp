@@ -2296,6 +2296,123 @@ TEST(SubgraphUndoRedoTest, MultiPortAtomicCreationAndPortalEraseUndoRedo) {
     EXPECT_FALSE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
 }
 
+TEST(UndoRedoSystemTest, VirtualTerminalStubReplacementAndPortalDetachSymmetry) {
+    auto pkg = makeSubgraphUndoPackage();
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr;
+
+    // Root Miner + Subgraph A { Import(ore) -> Smelt1, Smelt2 -> Export(ingot) }
+    // + Subgraph B { Import(ingot) -> Press1, Press2 }
+    const uint64_t nMiner = g.addNode("Miner", "mine");
+    const uint64_t sgA = g.addSubgraph("Smelting", kRootSubgraphId, Vec2{200.0f, 0.0f});
+    const uint64_t sgB = g.addSubgraph("Plates", kRootSubgraphId, Vec2{600.0f, 0.0f});
+
+    const uint64_t nImpOre = g.addVirtualNode(NodeKind::ResourceSource, "ore", "Ore In");
+    const uint64_t nSmelt1 = g.addNode("Smelt1", "smelt");
+    const uint64_t nSmelt2 = g.addNode("Smelt2", "smelt");
+    const uint64_t nExpIngot = g.addVirtualNode(NodeKind::ResourceSink, "ingot", "Ingot Out");
+    for (uint64_t id : {nImpOre, nSmelt1, nSmelt2, nExpIngot}) {
+        ASSERT_TRUE(g.setNodeSubgraph(id, sgA));
+    }
+
+    const uint64_t nImpIngot = g.addVirtualNode(NodeKind::ResourceSource, "ingot", "Ingot In");
+    const uint64_t nPress1 = g.addNode("Press1", "press_plate");
+    const uint64_t nPress2 = g.addNode("Press2", "press_plate");
+    for (uint64_t id : {nImpIngot, nPress1, nPress2}) {
+        ASSERT_TRUE(g.setNodeSubgraph(id, sgB));
+    }
+
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+    const uint64_t pImpOreOut = g.getNode(nImpOre)->output_ports[0];
+    const uint64_t pSmelt1In = g.getNode(nSmelt1)->input_ports[0];
+    const uint64_t pSmelt1Out = g.getNode(nSmelt1)->output_ports[0];
+    const uint64_t pSmelt2In = g.getNode(nSmelt2)->input_ports[0];
+    const uint64_t pSmelt2Out = g.getNode(nSmelt2)->output_ports[0];
+    const uint64_t pExpIngotIn = g.getNode(nExpIngot)->input_ports[0];
+    const uint64_t pImpIngotOut = g.getNode(nImpIngot)->output_ports[0];
+    const uint64_t pPress1In = g.getNode(nPress1)->input_ports[0];
+    const uint64_t pPress2In = g.getNode(nPress2)->input_ports[0];
+
+    ASSERT_NE(g.addConnection(pImpOreOut, pSmelt1In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pImpOreOut, pSmelt2In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmelt1Out, pExpIngotIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmelt2Out, pExpIngotIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pImpIngotOut, pPress1In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pImpIngotOut, pPress2In), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(g.setPortConstraint(pImpOreOut, 42.0, ConstraintMode::LIMIT));
+
+    // 1. SetNodeLocalOnlyCommand symmetry
+    mgr.executeCommand(std::make_unique<SetNodeLocalOnlyCommand>(nImpOre, false, true), g);
+    EXPECT_TRUE(g.getNode(nImpOre)->local_only);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getNode(nImpOre)->local_only);
+
+    // 2. Single-stub ReplaceVirtualStubCommand: Root Miner replaces nImpOre (fan-out to Smelt1 & Smelt2)
+    mgr.executeCommand(std::make_unique<ReplaceVirtualStubCommand>(nImpOre, pMinerOut), g);
+    EXPECT_EQ(g.getNode(nImpOre), nullptr);
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt2In));
+
+    mgr.undo(g);
+    ASSERT_NE(g.getNode(nImpOre), nullptr);
+    EXPECT_NEAR(g.getPort(pImpOreOut)->user_constraint, 42.0, 1e-9);
+    EXPECT_TRUE(g.connectionExists(pImpOreOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pImpOreOut, pSmelt2In));
+    EXPECT_FALSE(g.connectionExists(pMinerOut, pSmelt1In));
+
+    mgr.redo(g);
+    EXPECT_EQ(g.getNode(nImpOre), nullptr);
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt2In));
+
+    // 3. Dual-stub ReplaceVirtualStubCommand::forStubPair: nExpIngot (2 producers) -> nImpIngot (2 consumers) = 4 wires
+    mgr.executeCommand(ReplaceVirtualStubCommand::forStubPair(nExpIngot, nImpIngot), g);
+    EXPECT_EQ(g.getNode(nExpIngot), nullptr);
+    EXPECT_EQ(g.getNode(nImpIngot), nullptr);
+    EXPECT_TRUE(g.connectionExists(pSmelt1Out, pPress1In));
+    EXPECT_TRUE(g.connectionExists(pSmelt1Out, pPress2In));
+    EXPECT_TRUE(g.connectionExists(pSmelt2Out, pPress1In));
+    EXPECT_TRUE(g.connectionExists(pSmelt2Out, pPress2In));
+
+    mgr.undo(g);
+    ASSERT_NE(g.getNode(nExpIngot), nullptr);
+    ASSERT_NE(g.getNode(nImpIngot), nullptr);
+    EXPECT_TRUE(g.connectionExists(pSmelt1Out, pExpIngotIn));
+    EXPECT_TRUE(g.connectionExists(pImpIngotOut, pPress2In));
+    EXPECT_FALSE(g.connectionExists(pSmelt1Out, pPress1In));
+
+    // 4. DetachPortalToVirtualTerminalCommand: detach pMinerOut portal inside sgA into a local Import terminal
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgA, pMinerOut, Vec2{-210.0f, 35.0f}));
+    auto detachCmd = std::make_unique<DetachPortalToVirtualTerminalCommand>(sgA, pMinerOut, Vec2{-210.0f, 35.0f});
+    const auto* rawDetach = detachCmd.get();
+    mgr.executeCommand(std::move(detachCmd), g);
+    const uint64_t newLocalImpId = rawDetach->getCreatedTerminalNodeId();
+    ASSERT_NE(newLocalImpId, static_cast<uint64_t>(-1));
+    const Node* newLocalImp = g.getNode(newLocalImpId);
+    ASSERT_NE(newLocalImp, nullptr);
+    EXPECT_EQ(newLocalImp->kind, NodeKind::ResourceSource);
+    EXPECT_EQ(newLocalImp->subgraph_id, sgA);
+    EXPECT_EQ(newLocalImp->position, (Vec2{-210.0f, 35.0f}));
+    EXPECT_FALSE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_FALSE(g.connectionExists(pMinerOut, pSmelt2In));
+    const uint64_t newImpPort = newLocalImp->output_ports[0];
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt2In));
+    EXPECT_FALSE(g.getSubgraph(sgA)->portal_positions.contains(pMinerOut));
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(newLocalImpId), nullptr);
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt2In));
+    ASSERT_TRUE(g.getSubgraph(sgA)->portal_positions.contains(pMinerOut));
+    EXPECT_EQ(g.getSubgraph(sgA)->portal_positions.at(pMinerOut), (Vec2{-210.0f, 35.0f}));
+
+    mgr.redo(g);
+    ASSERT_NE(g.getNode(newLocalImpId), nullptr);
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt2In));
+}
+
 
 
 

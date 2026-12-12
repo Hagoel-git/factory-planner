@@ -147,6 +147,8 @@ enum class PinStatusAccent {
     None,             // Normal wired pin (neutral frame; optional resource_kind tint on socket)
     UnconnectedInput, // Soft red/rose (#E05A5A dark / #D13438 light)
     UnconnectedOutput,// Emerald green (#3FB950 dark / #107C10 light)
+    TerminalSource,   // Exposed internal ResourceSource stub pin (teal/cyan source accent)
+    TerminalSink,     // Exposed internal ResourceSink stub pin (sink accent)
     Excess,           // Amber (#E5A93C dark / #C87A00 light)
     Bottlenecked,     // Crimson/orange (#F97316 / #EF4444)
     InvalidFormula    // Error red (#F14C4C / #D13438)

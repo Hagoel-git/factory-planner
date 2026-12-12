@@ -1708,6 +1708,18 @@ bool FactoryGraph::setNodeMuted(uint64_t node_id, bool muted) {
     return true;
 }
 
+bool FactoryGraph::setNodeLocalOnly(uint64_t node_id, bool localOnly) {
+    Node* node = getNode(node_id);
+    if (!node || !node->isVirtualTerminal()) {
+        return false;
+    }
+    if (node->local_only != localOnly) {
+        node->local_only = localOnly;
+        ++m_topologyGen;
+    }
+    return true;
+}
+
 uint64_t FactoryGraph::addSubgraph(std::string name,
                                    uint64_t parent_id,
                                    const Vec2& pos,
@@ -2572,6 +2584,9 @@ nlohmann::json FactoryGraph::serialize() const {
             }
             if (node.muted) {
                 node_json["muted"] = true;
+            }
+            if (node.local_only) {
+                node_json["local_only"] = true;
             } else {
                 node_json.erase("muted");
             }
@@ -2598,6 +2613,9 @@ nlohmann::json FactoryGraph::serialize() const {
             node_json["pos"] = nlohmann::json::array({node.position.x, node.position.y});
             if (node.muted) {
                 node_json["muted"] = true;
+            }
+            if (node.local_only) {
+                node_json["local_only"] = true;
             }
             nlohmann::json portsJson = nlohmann::json::object();
             for (uint64_t pid : node.input_ports) {
@@ -3445,6 +3463,9 @@ void FactoryGraph::deserializeNode(const nlohmann::json& node_json, const GameDa
         node.position = parseNodePosition(node_json);
         if (node_json.contains("muted") && node_json["muted"].is_boolean()) {
             node.muted = node_json["muted"].get<bool>();
+        }
+        if (node_json.contains("local_only") && node_json["local_only"].is_boolean()) {
+            node.local_only = node_json["local_only"].get<bool>();
         }
 
         std::unordered_map<std::string, uint64_t> storedSlotToId;

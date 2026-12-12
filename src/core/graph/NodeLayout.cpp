@@ -718,11 +718,13 @@ PinVisualState resolvePinVisualState(
 PinVisualState resolveProxyPinVisualState(const ProxyPinView& pin) {
     PinVisualState st;
     const bool isInput = !pin.is_output;
-    const bool wiredOnly = pin.has_crossing_wires && !pin.has_unwired_ports;
-    const bool unwiredOnly = !pin.has_crossing_wires && pin.has_unwired_ports;
-    const bool mixed = pin.has_crossing_wires && pin.has_unwired_ports;
+    const bool hasOpenOrStub = pin.has_unwired_ports || pin.has_stub_terminals;
+    const bool wiredOnly = pin.has_crossing_wires && !hasOpenOrStub;
+    const bool openOrStubOnly = !pin.has_crossing_wires && hasOpenOrStub;
+    const bool stubOnly = !pin.has_crossing_wires && !pin.has_unwired_ports && pin.has_stub_terminals;
+    const bool mixed = pin.has_crossing_wires && hasOpenOrStub;
 
-    st.is_unconnected = unwiredOnly;
+    st.is_unconnected = openOrStubOnly;
     st.has_excess = (pin.is_output && pin.has_crossing_wires && pin.excess_rate > kExcessDisplayEpsilon);
     st.is_bottlenecked = pin.is_bottlenecked;
     st.is_active_cap = pin.is_active_cap;
@@ -732,9 +734,9 @@ PinVisualState resolveProxyPinVisualState(const ProxyPinView& pin) {
     // 1. Socket shape (Subgraphs spec §4.2)
     if (st.has_excess) {
         st.socket_shape = PinSocketShape::DoubleRingCircle;
-    } else if (unwiredOnly && isInput) {
+    } else if (openOrStubOnly && isInput) {
         st.socket_shape = PinSocketShape::HollowDiamond;
-    } else if (unwiredOnly && !isInput) {
+    } else if (openOrStubOnly && !isInput) {
         st.socket_shape = PinSocketShape::HollowCircle;
     } else {
         // Both wiredOnly and mixed use FilledCircle
@@ -748,7 +750,9 @@ PinVisualState resolveProxyPinVisualState(const ProxyPinView& pin) {
         st.accent = PinStatusAccent::Bottlenecked;
     } else if (st.has_excess) {
         st.accent = PinStatusAccent::Excess;
-    } else if (unwiredOnly || mixed) {
+    } else if (stubOnly || (mixed && !pin.has_unwired_ports && pin.has_stub_terminals)) {
+        st.accent = isInput ? PinStatusAccent::TerminalSource : PinStatusAccent::TerminalSink;
+    } else if (openOrStubOnly || mixed) {
         st.accent = isInput ? PinStatusAccent::UnconnectedInput : PinStatusAccent::UnconnectedOutput;
     } else if (wiredOnly) {
         st.accent = PinStatusAccent::None;
@@ -772,8 +776,8 @@ PinVisualState resolveProxyPinVisualState(const ProxyPinView& pin) {
         st.constraint_glyph = ConstraintGlyphKind::None;
     }
 
-    // 4. Outside floating rate pill: unwired-only, mixed (+unwired_rate), excess (+excess_rate), or bottlenecked
-    st.show_outside_label = unwiredOnly || mixed || st.has_excess || st.is_bottlenecked;
+    // 4. Outside floating rate pill: unwired/stub-only, mixed (+unwired/stub rate), excess (+excess_rate), or bottlenecked
+    st.show_outside_label = openOrStubOnly || mixed || st.has_excess || st.is_bottlenecked;
     return st;
 }
 

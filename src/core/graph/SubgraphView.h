@@ -31,11 +31,13 @@ struct ProxyPinView {
 
     double wired_rate = 0.0;         // Sum of active crossing wire rates touching this pin
     double unwired_rate = 0.0;       // Sum of active unwired inner port rates
+    double stub_rate = 0.0;          // Sum of active exposed internal virtual terminal rates
     double excess_rate = 0.0;        // Sum of excess_rate across underlying output ports
 
     bool has_crossing_wires = false; // >= 1 crossing connection (any WireState)
     bool has_ok_crossing_wire = false;
     bool has_unwired_ports = false;  // >= 1 active unwired inner recipe port
+    bool has_stub_terminals = false; // >= 1 exposed (non-local_only, internally connected) virtual terminal
 
     // Rolled-up constraint / diagnostic state across underlying_port_ids
     bool has_constraint = false;
@@ -50,6 +52,7 @@ struct ProxyPinView {
     // (includes both wired crossing ports and active unwired recipe ports).
     std::vector<uint64_t> underlying_port_ids;
     std::vector<uint64_t> unwired_port_ids;
+    std::vector<uint64_t> stub_terminal_ids;
     std::vector<uint64_t> crossing_connection_ids;
 };
 
@@ -187,6 +190,8 @@ struct CompatibleInnerPort {
     std::string node_name;
     std::string relative_path; // Path from target subgraph root to node's parent subgraph (empty if direct child)
     bool is_unwired = false;
+    bool is_virtual_stub = false; // True when representing a replaceable internal ResourceSource/ResourceSink
+    size_t stub_peer_count = 0;   // Number of internal connections that will be rewired on stub replacement
     double current_rate = 0.0;
     bool already_connected_to_exclude = false;
 };

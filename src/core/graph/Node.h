@@ -62,6 +62,7 @@ struct Node {
     std::string machine_constraint_error;                             // Runtime diagnostic (not serialized)
     ConstraintMode machine_constraint_mode = ConstraintMode::AUTO;
     bool muted = false;
+    bool local_only = false; // Virtual terminals: when false, exposed as replaceable stub pin on parent Subgraph Cards
 
     bool is_unresolved = false;
     nlohmann::json unresolved_json = nlohmann::json::object();

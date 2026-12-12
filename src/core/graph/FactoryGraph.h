@@ -177,6 +177,7 @@ public:
     bool setNodeMachineConstraintExpr(uint64_t node_id, std::string expr, ConstraintMode mode);
     bool setNodeMachineConstraintMode(uint64_t node_id, ConstraintMode mode);
     bool setNodeMuted(uint64_t node_id, bool muted);
+    bool setNodeLocalOnly(uint64_t node_id, bool localOnly);
 
     // ---- Subgraph CRUD, properties, routing & hierarchy queries (Task S.1) ----
     uint64_t addSubgraph(std::string name,

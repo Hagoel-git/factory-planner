@@ -282,6 +282,7 @@ SubgraphCanvasView buildSubgraphCanvasView(
 
     // 2. Connection projection O(|E|)
     std::unordered_set<uint64_t> wiredPorts;
+    std::unordered_map<uint64_t, size_t> internalCardConnCountByPort;
     std::unordered_map<ProxyPinBucketKey, ProxyPinView, ProxyPinBucketKeyHash> proxyPinBuckets;
     std::unordered_map<uint64_t, BoundaryPortalView> portalMap;
     std::unordered_map<uint64_t, WireStateAccumulator> portalWireStates;
@@ -350,6 +351,10 @@ SubgraphCanvasView buildSubgraphCanvasView(
         if (fromProj.kind == SubgraphProjKind::UnderChildSubgraph &&
             toProj.kind == SubgraphProjKind::UnderChildSubgraph &&
             fromProj.child_subgraph_id == toProj.child_subgraph_id) {
+            if (conn.state != WireState::INVALID) {
+                ++internalCardConnCountByPort[fromPort->id];
+                ++internalCardConnCountByPort[toPort->id];
+            }
             continue;
         }
 
@@ -476,18 +481,51 @@ SubgraphCanvasView buildSubgraphCanvasView(
                   return a.resource_key < b.resource_key;
               });
 
-    // 3. Unwired internal recipe ports on each direct child subgraph O(|V| + |P|)
+    // 3. Unwired internal recipe ports + exposed internal virtual terminal stubs on each direct child subgraph O(|V| + |P|)
     for (size_t ci = 0; ci < view.subgraph_cards.size(); ++ci) {
         const uint64_t childSgId = view.subgraph_cards[ci].subgraph_id;
         const Subgraph* childSg = graph.getSubgraph(childSgId);
-        if (!childSg || childSg->hide_unwired_pins) {
+        if (!childSg) {
             continue;
         }
+        const bool hideUnwired = childSg->hide_unwired_pins;
         for (const Node* node : nodesUnderCard[ci]) {
-            if (!node || node->isVirtualTerminal() || node->is_unresolved) {
+            if (!node || node->is_unresolved) {
                 continue;
             }
             const bool effMuted = graph.isNodeEffectivelyMuted(node->id);
+
+            if (node->isVirtualTerminal()) {
+                if (node->local_only) {
+                    continue;
+                }
+                const bool isSource = (node->kind == NodeKind::ResourceSource);
+                const auto& pids = isSource ? node->output_ports : node->input_ports;
+                if (pids.empty()) continue;
+                const uint64_t pid = pids.front();
+                const auto icIt = internalCardConnCountByPort.find(pid);
+                if (icIt == internalCardConnCountByPort.end() || icIt->second == 0) {
+                    continue; // Only expose internally-connected virtual terminals as replaceable stubs
+                }
+                const Port* port = graph.getPort(pid);
+                if (!port || !port->active || port->resource_key.empty()) {
+                    continue;
+                }
+                const bool pinIsOutput = !isSource; // Source = Input stub (left), Sink = Output stub (right)
+                ProxyPinView& pin = getOrCreateProxyPin(childSgId, pinIsOutput, port->resource_key);
+                pin.has_stub_terminals = true;
+                if (!effMuted) {
+                    pin.stub_rate += std::max(0.0, port->rate);
+                }
+                pin.stub_terminal_ids.push_back(node->id);
+                pin.underlying_port_ids.push_back(pid);
+                continue;
+            }
+
+            if (hideUnwired) {
+                continue;
+            }
+
             auto processPorts = [&](const std::vector<uint64_t>& portIds, bool isOutput) {
                 for (uint64_t pid : portIds) {
                     const Port* port = graph.getPort(pid);
@@ -519,6 +557,7 @@ SubgraphCanvasView buildSubgraphCanvasView(
         };
         dedupSort(pin.underlying_port_ids);
         dedupSort(pin.unwired_port_ids);
+        dedupSort(pin.stub_terminal_ids);
         dedupSort(pin.crossing_connection_ids);
 
         int bestModeRank = -1;
@@ -713,11 +752,12 @@ SubgraphCanvasView buildSubgraphCanvasView(
             card.resolved_icon_kind = childSg->icon.kind;
             card.resolved_icon_id = childSg->icon.id;
         } else if (!card.output_pins.empty()) {
-            // 1. Primary output resource: highest wired_rate + unwired_rate (tie-break: sorted order)
+            // 1. Primary output resource: highest wired_rate + unwired_rate + stub_rate (tie-break: sorted order)
             const ProxyPinView* bestPin = &card.output_pins.front();
-            double bestRate = bestPin->wired_rate + bestPin->unwired_rate;
+            double bestRate = bestPin->wired_rate + bestPin->unwired_rate + bestPin->stub_rate;
             for (size_t i = 1; i < card.output_pins.size(); ++i) {
-                const double r = card.output_pins[i].wired_rate + card.output_pins[i].unwired_rate;
+                const double r = card.output_pins[i].wired_rate + card.output_pins[i].unwired_rate +
+                                 card.output_pins[i].stub_rate;
                 if (r > bestRate + kRateTieEpsilon) {
                     bestRate = r;
                     bestPin = &card.output_pins[i];
@@ -920,20 +960,61 @@ std::vector<CompatibleInnerPort> collectCompatibleInnerPorts(
         }
     }
 
-    // Build set of wired ports in one O(|E|) pass
+    // Build set of wired ports and internal-to-subgraph peer counts in one O(|E|) pass
+    const std::vector<uint64_t> descendantNodeIds = graph.collectSubgraphDescendantNodes(subgraphId);
+    std::unordered_set<uint64_t> descendantNodeSet(descendantNodeIds.begin(), descendantNodeIds.end());
+
     std::unordered_set<uint64_t> wiredPortIds;
+    std::unordered_map<uint64_t, size_t> internalPeerCountByPort;
     for (const Connection& c : graph.getConnections()) {
         if (c.state != WireState::INVALID) {
             wiredPortIds.insert(c.from_port);
             wiredPortIds.insert(c.to_port);
+            const Port* fp = graph.getPort(c.from_port);
+            const Port* tp = graph.getPort(c.to_port);
+            if (fp && tp &&
+                descendantNodeSet.count(fp->node_id) > 0 &&
+                descendantNodeSet.count(tp->node_id) > 0) {
+                ++internalPeerCountByPort[c.from_port];
+                ++internalPeerCountByPort[c.to_port];
+            }
         }
     }
 
-    const std::vector<uint64_t> descendantNodeIds = graph.collectSubgraphDescendantNodes(subgraphId);
     for (uint64_t nid : descendantNodeIds) {
         if (nid == excludeNodeId) continue;
         const Node* node = graph.getNode(nid);
         if (!node || node->is_unresolved || graph.isNodeEffectivelyMuted(nid)) {
+            continue;
+        }
+        if (node->isVirtualTerminal()) {
+            // Exposed internal ResourceSource matches wantInput=true (input stub);
+            // exposed internal ResourceSink matches wantInput=false (output stub).
+            if (node->local_only) continue;
+            const bool isSource = (node->kind == NodeKind::ResourceSource);
+            if (isSource != wantInput) continue;
+            const auto& pids = isSource ? node->output_ports : node->input_ports;
+            if (pids.empty()) continue;
+            const uint64_t pid = pids.front();
+            if (pid == excludePortId) continue;
+            const auto peerIt = internalPeerCountByPort.find(pid);
+            if (peerIt == internalPeerCountByPort.end() || peerIt->second == 0) {
+                continue;
+            }
+            const Port* port = graph.getPort(pid);
+            if (!port || !port->active || port->resource_key != resourceKey) {
+                continue;
+            }
+            CompatibleInnerPort item;
+            item.port_id = pid;
+            item.node_id = nid;
+            item.node_name = !node->name.empty() ? node->name : ("Node #" + std::to_string(nid));
+            item.relative_path = formatRelativeSubgraphPath(graph, subgraphId, node->subgraph_id);
+            item.is_unwired = false;
+            item.is_virtual_stub = true;
+            item.stub_peer_count = peerIt->second;
+            item.current_rate = port->rate;
+            results.push_back(std::move(item));
             continue;
         }
         const auto& portList = wantInput ? node->input_ports : node->output_ports;
@@ -960,8 +1041,11 @@ std::vector<CompatibleInnerPort> collectCompatibleInnerPorts(
     }
 
     std::sort(results.begin(), results.end(), [](const CompatibleInnerPort& a, const CompatibleInnerPort& b) {
+        if (a.is_virtual_stub != b.is_virtual_stub) {
+            return a.is_virtual_stub && !b.is_virtual_stub; // Replaceable virtual stubs first
+        }
         if (a.is_unwired != b.is_unwired) {
-            return a.is_unwired && !b.is_unwired; // Unwired first
+            return a.is_unwired && !b.is_unwired; // Then unwired real ports
         }
         const std::string keyA = a.relative_path.empty() ? a.node_name : (a.relative_path + " / " + a.node_name);
         const std::string keyB = b.relative_path.empty() ? b.node_name : (b.relative_path + " / " + b.node_name);
@@ -995,6 +1079,31 @@ bool subgraphHasCompatibleInnerPort(
         if (nid == excludeNodeId) continue;
         const Node* node = graph.getNode(nid);
         if (!node || node->is_unresolved || graph.isNodeEffectivelyMuted(nid)) {
+            continue;
+        }
+        if (node->isVirtualTerminal()) {
+            if (node->local_only) continue;
+            const bool isSource = (node->kind == NodeKind::ResourceSource);
+            if (isSource != wantInput) continue;
+            const auto& pids = isSource ? node->output_ports : node->input_ports;
+            if (pids.empty()) continue;
+            const Port* port = graph.getPort(pids.front());
+            if (!port || !port->active || port->resource_key != resourceKey) continue;
+            const uint64_t stubPid = port->id;
+            for (const Connection& c : graph.getConnections()) {
+                if (c.state == WireState::INVALID) continue;
+                if (isSource && c.from_port == stubPid) {
+                    const Port* peerP = graph.getPort(c.to_port);
+                    if (peerP && graph.isNodeInSubgraphSubtree(peerP->node_id, subgraphId)) {
+                        return true;
+                    }
+                } else if (!isSource && c.to_port == stubPid) {
+                    const Port* peerP = graph.getPort(c.from_port);
+                    if (peerP && graph.isNodeInSubgraphSubtree(peerP->node_id, subgraphId)) {
+                        return true;
+                    }
+                }
+            }
             continue;
         }
         const auto& portList = wantInput ? node->input_ports : node->output_ports;
@@ -1048,8 +1157,19 @@ std::string proposeSubgraphName(
 
     for (uint64_t nid : groupedNodeIds) {
         const Node* node = graph.getNode(nid);
-        if (!node || node->isVirtualTerminal() || node->is_unresolved) continue;
+        if (!node || node->is_unresolved) continue;
         const bool effMuted = graph.isNodeEffectivelyMuted(nid);
+        if (node->isVirtualTerminal()) {
+            // Exposed ResourceSink inside the grouped set represents an output product of the subgraph
+            if (node->kind == NodeKind::ResourceSink && !node->local_only && !node->input_ports.empty()) {
+                const Port* port = graph.getPort(node->input_ports.front());
+                if (port && port->active && !port->resource_key.empty() && wiredPortIds.count(port->id) > 0) {
+                    const double rate = effMuted ? 0.0 : std::max(0.0, port->rate);
+                    outputRates[port->resource_key] += rate;
+                }
+            }
+            continue;
+        }
         for (uint64_t pid : node->output_ports) {
             const Port* port = graph.getPort(pid);
             if (!port || !port->active || port->resource_key.empty()) continue;

@@ -1479,3 +1479,116 @@ TEST(SubgraphWorkbenchTest, ProblemsIncludeSubgraphIdAndPath) {
     EXPECT_TRUE(foundInnerFormula);
     EXPECT_TRUE(foundRootFormula);
 }
+
+TEST(SubgraphViewTest, VirtualTerminalsExposedAsStubPinsLocalOnlyAndAutoNaming) {
+    const auto pkg = makeTestPackage();
+    FactoryGraph g(pkg);
+    FactorySolver solver;
+
+    // Standalone subgraph: Import(ore) -> Smelt1 & Smelt2 -> Export(ingot)
+    // Plus: unconnected Import(copper), and local_only Export(plate) wired from Press.
+    const uint64_t sg = g.addSubgraph("Module", kRootSubgraphId, Vec2{300.0f, 0.0f});
+    const uint64_t nImpOre = g.addVirtualNode(NodeKind::ResourceSource, "ore", "Ore In");
+    const uint64_t nSmelt1 = g.addNode("Smelt 1", "smelt");
+    const uint64_t nSmelt2 = g.addNode("Smelt 2", "smelt");
+    const uint64_t nExpIngot = g.addVirtualNode(NodeKind::ResourceSink, "ingot", "Ingot Out");
+    const uint64_t nUnwiredCopper = g.addVirtualNode(NodeKind::ResourceSource, "copper", "Dangling Copper");
+    const uint64_t nPress = g.addNode("Press", "make_plate");
+    const uint64_t nLocalPlate = g.addVirtualNode(NodeKind::ResourceSink, "plate", "Local Plate Void");
+
+    for (uint64_t nid : {nImpOre, nSmelt1, nSmelt2, nExpIngot, nUnwiredCopper, nPress, nLocalPlate}) {
+        ASSERT_TRUE(g.setNodeSubgraph(nid, sg));
+    }
+    ASSERT_TRUE(g.setNodeLocalOnly(nLocalPlate, true));
+
+    const uint64_t pImpOreOut = g.getNode(nImpOre)->output_ports[0];
+    const uint64_t pSmelt1In = g.getNode(nSmelt1)->input_ports[0];
+    const uint64_t pSmelt1Out = g.getNode(nSmelt1)->output_ports[0];
+    const uint64_t pSmelt2In = g.getNode(nSmelt2)->input_ports[0];
+    const uint64_t pSmelt2Out = g.getNode(nSmelt2)->output_ports[0];
+    const uint64_t pExpIngotIn = g.getNode(nExpIngot)->input_ports[0];
+    const uint64_t pPressOut = g.getNode(nPress)->output_ports[0];
+    const uint64_t pLocalPlateIn = g.getNode(nLocalPlate)->input_ports[0];
+
+    ASSERT_NE(g.addConnection(pImpOreOut, pSmelt1In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pImpOreOut, pSmelt2In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmelt1Out, pExpIngotIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmelt2Out, pExpIngotIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pPressOut, pLocalPlateIn), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(g.setPortConstraint(pExpIngotIn, 20.0, ConstraintMode::TARGET));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    auto findPinByRes = [](const std::vector<ProxyPinView>& pins, std::string_view resKey) -> const ProxyPinView* {
+        for (const auto& p : pins) {
+            if (p.resource_key == resKey) return &p;
+        }
+        return nullptr;
+    };
+
+    // Hide unwired recipe ports to verify exposed virtual terminal stubs STILL appear!
+    ASSERT_TRUE(g.setSubgraphHideUnwiredPins(sg, true));
+
+    const SubgraphCanvasView view = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    ASSERT_EQ(view.subgraph_cards.size(), 1u);
+    const SubgraphCardView& card = view.subgraph_cards[0];
+
+    // 1. Import(ore) exposed as Input stub pin (TerminalSource accent, HollowDiamond, outside label)
+    const ProxyPinView* oreIn = findPinByRes(card.input_pins, "ore");
+    ASSERT_NE(oreIn, nullptr);
+    EXPECT_TRUE(oreIn->has_stub_terminals);
+    EXPECT_FALSE(oreIn->has_crossing_wires);
+    EXPECT_EQ(oreIn->stub_terminal_ids, (std::vector<uint64_t>{nImpOre}));
+    EXPECT_NEAR(oreIn->stub_rate, 20.0, 1e-6);
+    const PinVisualState oreVis = resolveProxyPinVisualState(*oreIn);
+    EXPECT_EQ(oreVis.socket_shape, PinSocketShape::HollowDiamond);
+    EXPECT_EQ(oreVis.accent, PinStatusAccent::TerminalSource);
+    EXPECT_TRUE(oreVis.show_outside_label);
+
+    // 2. Export(ingot) exposed as Output stub pin (TerminalSink accent, HollowCircle, Target glyph rolled up)
+    const ProxyPinView* ingotOut = findPinByRes(card.output_pins, "ingot");
+    ASSERT_NE(ingotOut, nullptr);
+    EXPECT_TRUE(ingotOut->has_stub_terminals);
+    EXPECT_EQ(ingotOut->stub_terminal_ids, (std::vector<uint64_t>{nExpIngot}));
+    EXPECT_NEAR(ingotOut->stub_rate, 20.0, 1e-6);
+    EXPECT_TRUE(ingotOut->has_constraint);
+    const PinVisualState ingotVis = resolveProxyPinVisualState(*ingotOut);
+    EXPECT_EQ(ingotVis.socket_shape, PinSocketShape::HollowCircle);
+    EXPECT_EQ(ingotVis.accent, PinStatusAccent::TerminalSink);
+    EXPECT_EQ(ingotVis.constraint_glyph, ConstraintGlyphKind::Target);
+
+    // 3. Unconnected Import(copper) and local_only Export(plate) are NOT exposed!
+    EXPECT_EQ(findPinByRes(card.input_pins, "copper"), nullptr);
+    EXPECT_EQ(findPinByRes(card.output_pins, "copper"), nullptr);
+    EXPECT_EQ(findPinByRes(card.output_pins, "plate"), nullptr);
+
+    // 4. Auto-icon and smart Ctrl+G naming both recognize Export(ingot) stub!
+    EXPECT_EQ(card.resolved_icon_kind, SubgraphIconKind::Resource);
+    EXPECT_EQ(card.resolved_icon_id, "ingot");
+    const std::vector<uint64_t> allGroupNodes = {nImpOre, nSmelt1, nSmelt2, nExpIngot};
+    EXPECT_EQ(proposeSubgraphName(g, kRootSubgraphId, allGroupNodes), "Iron Ingot");
+
+    // 5. Compatible inner ports lists virtual stubs FIRST with exact peer count
+    EXPECT_TRUE(subgraphHasCompatibleInnerPort(g, sg, "ore", /*wantInput=*/true));
+    EXPECT_TRUE(subgraphHasCompatibleInnerPort(g, sg, "ingot", /*wantInput=*/false));
+    const auto oreCands = collectCompatibleInnerPorts(g, sg, "ore", /*wantInput=*/true);
+    ASSERT_GE(oreCands.size(), 1u);
+    EXPECT_TRUE(oreCands[0].is_virtual_stub);
+    EXPECT_EQ(oreCands[0].node_id, nImpOre);
+    EXPECT_EQ(oreCands[0].stub_peer_count, 2u);
+
+    // 6. Toggling local_only hides Import(ore) stub immediately
+    ASSERT_TRUE(g.setNodeLocalOnly(nImpOre, true));
+    const SubgraphCanvasView afterLocal = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+    EXPECT_EQ(findPinByRes(afterLocal.subgraph_cards[0].input_pins, "ore"), nullptr);
+
+    // 7. .fpp v2 JSON round-trip preserves local_only flag
+    const nlohmann::json serialized = g.serialize();
+    FactoryGraph loaded(pkg);
+    ASSERT_TRUE(loaded.deserialize(serialized, pkg));
+    ASSERT_NE(loaded.getNode(nLocalPlate), nullptr);
+    EXPECT_TRUE(loaded.getNode(nLocalPlate)->local_only);
+    ASSERT_NE(loaded.getNode(nImpOre), nullptr);
+    EXPECT_TRUE(loaded.getNode(nImpOre)->local_only);
+    ASSERT_NE(loaded.getNode(nExpIngot), nullptr);
+    EXPECT_FALSE(loaded.getNode(nExpIngot)->local_only);
+}

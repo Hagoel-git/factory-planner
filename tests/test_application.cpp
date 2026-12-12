@@ -8748,6 +8748,121 @@ TEST_F(ApplicationLifecycleTest, SubgraphWorkbench_RecursiveClipboardCopyCutPast
     EXPECT_EQ(graph->getConnections().size(), connsBeforeSpecial);
 }
 
+TEST_F(ApplicationLifecycleTest, SubgraphWorkbench_VirtualTerminalStubsPromoteUnplugAndDetach) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_stub_ui_test", "name": "Stub UI" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" }
+      ],
+      "recipes": [
+        { "id": "mine_ore", "name": "Mine Ore", "time": 1.0, "machines": ["miner"],   "in": [],             "out": [["ore", 2.0]] },
+        { "id": "smelt",    "name": "Smelt",    "time": 1.0, "machines": ["smelter"], "in": [["ore", 1.0]], "out": [["ingot", 1.0]] }
+      ]
+    })JSON";
+    const fs::path gdDir = dirA / "gd_sg_stub_ui";
+    fs::create_directories(gdDir);
+    const fs::path gdPath = gdDir / "game.json";
+    {
+        std::ofstream ofs(gdPath);
+        ofs << manifest;
+    }
+
+    Application app;
+    app.setInspectorOpen(true);
+    app.createNewEditor(gdPath, dirA / "sg_stub_ui.fpp", "StubUI", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor* editor = app.getEditor(0);
+    ASSERT_NE(editor, nullptr);
+    FactoryGraph* graph = editor->getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t sg = graph->addSubgraph("SmeltUnit", kRootSubgraphId, Vec2{300.0f, 100.0f});
+    const uint64_t nImp = graph->addVirtualNode(NodeKind::ResourceSource, "ore", "Ore Stub");
+    const uint64_t nSmelt = graph->addNode("Smelter", "smelt");
+    const uint64_t nExp = graph->addVirtualNode(NodeKind::ResourceSink, "ingot", "Ingot Stub");
+    for (uint64_t nid : {nImp, nSmelt, nExp}) {
+        ASSERT_TRUE(graph->setNodeSubgraph(nid, sg));
+    }
+    const uint64_t pImpOut = graph->getNode(nImp)->output_ports[0];
+    const uint64_t pSmeltIn = graph->getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = graph->getNode(nSmelt)->output_ports[0];
+    const uint64_t pExpIn = graph->getNode(nExp)->input_ports[0];
+    ASSERT_NE(graph->addConnection(pImpOut, pSmeltIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(graph->addConnection(pSmeltOut, pExpIn), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(graph->setPortConstraint(pExpIn, 10.0, ConstraintMode::TARGET));
+    editorRunSolve(*editor);
+
+    auto renderApp = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    // 1. Subgraph Card renders with both stub pins; Inspector renders Promote & Unplug actions cleanly
+    editorSelectCanvasItems(*editor, {}, {sg}, /*append=*/false);
+    renderApp();
+    {
+        const SubgraphCanvasView& view = editor->getCachedCanvasView();
+        ASSERT_EQ(view.subgraph_cards.size(), 1u);
+        ASSERT_EQ(view.subgraph_cards[0].input_pins.size(), 1u);
+        ASSERT_EQ(view.subgraph_cards[0].output_pins.size(), 1u);
+        EXPECT_TRUE(view.subgraph_cards[0].input_pins[0].has_stub_terminals);
+        EXPECT_TRUE(view.subgraph_cards[0].output_pins[0].has_stub_terminals);
+    }
+
+    // 2. Promote Terminals to Parent -> moves nImp & nExp to Root keeping wires & constraints!
+    ASSERT_TRUE(editor->promoteSubgraphStubTerminalsToParent(sg));
+    EXPECT_EQ(graph->getNode(nImp)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(graph->getNode(nExp)->subgraph_id, kRootSubgraphId);
+    EXPECT_TRUE(graph->connectionExists(pImpOut, pSmeltIn));
+    EXPECT_TRUE(graph->connectionExists(pSmeltOut, pExpIn));
+    EXPECT_NEAR(graph->getPort(pExpIn)->user_constraint, 10.0, 1e-9);
+
+    // 3. Step inside sg: pImpOut is now an incoming Boundary Portal -> Detach to Local Import!
+    ASSERT_TRUE(editor->enterSubgraph(sg, true));
+    renderApp();
+    ASSERT_TRUE(editor->detachPortalToVirtualTerminal(pImpOut));
+    EXPECT_FALSE(graph->connectionExists(pImpOut, pSmeltIn));
+    ASSERT_EQ(editor->getSelectedNodeIds().size(), 1u);
+    const uint64_t detachedImpId = editor->getSelectedNodeIds()[0];
+    ASSERT_NE(graph->getNode(detachedImpId), nullptr);
+    EXPECT_EQ(graph->getNode(detachedImpId)->kind, NodeKind::ResourceSource);
+    EXPECT_EQ(graph->getNode(detachedImpId)->subgraph_id, sg);
+    // Render Virtual Terminal Inspector (shows Local only + Move to Parent)
+    renderApp();
+
+    // Undo detach restores portal wire, undo promote puts stubs back inside sg
+    editor->undo();
+    EXPECT_TRUE(graph->connectionExists(pImpOut, pSmeltIn));
+    editor->undo();
+    EXPECT_EQ(graph->getNode(nImp)->subgraph_id, sg);
+    EXPECT_EQ(graph->getNode(nExp)->subgraph_id, sg);
+
+    // 4. Unplug Internal Terminals -> deletes nImp & nExp leaving unwired recipe ports on Smelter
+    ASSERT_TRUE(editor->enterSubgraph(kRootSubgraphId, false));
+    ASSERT_TRUE(editor->unplugSubgraphStubTerminals(sg));
+    EXPECT_EQ(graph->getNode(nImp), nullptr);
+    EXPECT_EQ(graph->getNode(nExp), nullptr);
+    renderApp();
+    {
+        const SubgraphCanvasView& view = editor->getCachedCanvasView();
+        ASSERT_EQ(view.subgraph_cards.size(), 1u);
+        ASSERT_EQ(view.subgraph_cards[0].input_pins.size(), 1u);
+        EXPECT_TRUE(view.subgraph_cards[0].input_pins[0].has_unwired_ports);
+        EXPECT_FALSE(view.subgraph_cards[0].input_pins[0].has_stub_terminals);
+    }
+    editor->undo();
+    ASSERT_NE(graph->getNode(nImp), nullptr);
+    ASSERT_NE(graph->getNode(nExp), nullptr);
+}
+
 
 
 

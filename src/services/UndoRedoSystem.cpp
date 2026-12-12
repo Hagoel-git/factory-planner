@@ -1004,6 +1004,9 @@ void PasteCommand::execute(FactoryGraph& graph) {
                 if (node.muted) {
                     graph.setNodeMuted(newId, true);
                 }
+                if (node.isVirtualTerminal() && node.local_only) {
+                    graph.setNodeLocalOnly(newId, true);
+                }
                 graph.setNodePosition(newId, newPos);
 
                 newNodePtr = graph.getNode(newId);
@@ -2399,4 +2402,340 @@ void SetCrossingWaypointsCommand::undo(FactoryGraph& graph) {
     } else {
         graph.clearCrossingWaypoints(m_key);
     }
+}
+
+void SetNodeLocalOnlyCommand::execute(FactoryGraph& graph) {
+    graph.setNodeLocalOnly(m_nodeId, m_newLocalOnly);
+}
+
+void SetNodeLocalOnlyCommand::undo(FactoryGraph& graph) {
+    graph.setNodeLocalOnly(m_nodeId, m_oldLocalOnly);
+}
+
+void ReplaceVirtualStubCommand::execute(FactoryGraph& graph) {
+    if (!m_executed) {
+        m_savedStubs.clear();
+        m_createdConnections.clear();
+        m_removedCrossingWaypoints.clear();
+        m_hasChanges = false;
+
+        auto snapshotStub = [&](uint64_t stubId) -> std::optional<SavedStub> {
+            const Node* n = graph.getNode(stubId);
+            if (!n || !n->isVirtualTerminal()) return std::nullopt;
+            SavedStub st;
+            st.node = *n;
+            std::unordered_set<uint64_t> seenConn;
+            auto capturePorts = [&](const std::vector<uint64_t>& pids) {
+                for (uint64_t pid : pids) {
+                    if (const Port* p = graph.getPort(pid)) {
+                        st.ports.push_back(*p);
+                        for (const Connection* c : graph.getConnectionsForPort(pid)) {
+                            if (c && seenConn.insert(c->id).second) {
+                                st.connections.push_back(*c);
+                            }
+                        }
+                    }
+                }
+            };
+            capturePorts(n->input_ports);
+            capturePorts(n->output_ports);
+            std::sort(st.connections.begin(), st.connections.end(),
+                      [](const Connection& a, const Connection& b) { return a.id < b.id; });
+            return st;
+        };
+
+        std::vector<uint64_t> fromPorts;
+        std::vector<uint64_t> toPorts;
+
+        if (!m_dualStubMode) {
+            auto stubOpt = snapshotStub(m_primaryStubNodeId);
+            const Port* extPort = graph.getPort(m_externalPortId);
+            if (!stubOpt || !extPort) {
+                m_executed = true;
+                return;
+            }
+            const bool stubIsSource = (stubOpt->node.kind == NodeKind::ResourceSource);
+            if (stubIsSource) {
+                if (graph.isInputPort(m_externalPortId)) {
+                    m_executed = true;
+                    return;
+                }
+                fromPorts.push_back(m_externalPortId);
+                for (const Connection& c : stubOpt->connections) {
+                    if (c.state != WireState::INVALID &&
+                        !stubOpt->node.output_ports.empty() &&
+                        c.from_port == stubOpt->node.output_ports[0]) {
+                        toPorts.push_back(c.to_port);
+                    }
+                }
+            } else {
+                if (!graph.isInputPort(m_externalPortId)) {
+                    m_executed = true;
+                    return;
+                }
+                toPorts.push_back(m_externalPortId);
+                for (const Connection& c : stubOpt->connections) {
+                    if (c.state != WireState::INVALID &&
+                        !stubOpt->node.input_ports.empty() &&
+                        c.to_port == stubOpt->node.input_ports[0]) {
+                        fromPorts.push_back(c.from_port);
+                    }
+                }
+            }
+            if (fromPorts.empty() || toPorts.empty()) {
+                m_executed = true;
+                return;
+            }
+            m_savedStubs.push_back(std::move(*stubOpt));
+        } else {
+            auto exportOpt = snapshotStub(m_primaryStubNodeId);
+            auto importOpt = snapshotStub(m_secondaryStubNodeId);
+            if (!exportOpt || !importOpt ||
+                exportOpt->node.kind != NodeKind::ResourceSink ||
+                importOpt->node.kind != NodeKind::ResourceSource) {
+                m_executed = true;
+                return;
+            }
+            for (const Connection& c : exportOpt->connections) {
+                if (c.state != WireState::INVALID &&
+                    !exportOpt->node.input_ports.empty() &&
+                    c.to_port == exportOpt->node.input_ports[0]) {
+                    fromPorts.push_back(c.from_port);
+                }
+            }
+            for (const Connection& c : importOpt->connections) {
+                if (c.state != WireState::INVALID &&
+                    !importOpt->node.output_ports.empty() &&
+                    c.from_port == importOpt->node.output_ports[0]) {
+                    toPorts.push_back(c.to_port);
+                }
+            }
+            if (fromPorts.empty() || toPorts.empty()) {
+                m_executed = true;
+                return;
+            }
+            m_savedStubs.push_back(std::move(*exportOpt));
+            m_savedStubs.push_back(std::move(*importOpt));
+        }
+
+        auto dedupSort = [](std::vector<uint64_t>& v) {
+            std::sort(v.begin(), v.end());
+            v.erase(std::unique(v.begin(), v.end()), v.end());
+        };
+        dedupSort(fromPorts);
+        dedupSort(toPorts);
+
+        // Snapshot any crossing waypoints referencing the removed stub ports
+        std::unordered_set<uint64_t> removedPortIds;
+        for (const SavedStub& st : m_savedStubs) {
+            for (const Port& p : st.ports) {
+                removedPortIds.insert(p.id);
+            }
+        }
+        auto epUsesRemovedPort = [&](const VisualEndpointKey& ep) {
+            return (ep.kind == VisualEndpointKind::RealPort ||
+                    ep.kind == VisualEndpointKind::BoundaryPortal) &&
+                   removedPortIds.count(ep.id) > 0;
+        };
+        for (const auto& [k, d] : graph.getAllCrossingWaypoints()) {
+            if (epUsesRemovedPort(k.from) || epUsesRemovedPort(k.to)) {
+                m_removedCrossingWaypoints.emplace_back(k, d);
+            }
+        }
+        for (const auto& [k, _] : m_removedCrossingWaypoints) {
+            graph.clearCrossingWaypoints(k);
+        }
+
+        // Remove stub node(s)
+        for (const SavedStub& st : m_savedStubs) {
+            graph.removeNode(st.node.id);
+        }
+
+        // Create direct real connections
+        for (uint64_t fp : fromPorts) {
+            for (uint64_t tp : toPorts) {
+                if (!graph.connectionExists(fp, tp)) {
+                    const uint64_t cid = graph.addConnection(fp, tp);
+                    if (cid != static_cast<uint64_t>(-1)) {
+                        if (const Connection* c = graph.getConnection(cid)) {
+                            m_createdConnections.push_back(*c);
+                        }
+                    }
+                }
+            }
+        }
+
+        graph.updateWireStates();
+        m_hasChanges = true;
+        m_executed = true;
+    } else if (m_hasChanges) {
+        for (const auto& [k, _] : m_removedCrossingWaypoints) {
+            graph.clearCrossingWaypoints(k);
+        }
+        for (const SavedStub& st : m_savedStubs) {
+            graph.removeNode(st.node.id);
+        }
+        for (const Connection& c : m_createdConnections) {
+            graph.restoreConnection(c);
+        }
+        graph.updateWireStates();
+    }
+}
+
+void ReplaceVirtualStubCommand::undo(FactoryGraph& graph) {
+    if (!m_hasChanges) return;
+
+    for (const Connection& c : m_createdConnections) {
+        graph.removeConnection(c.from_port, c.to_port);
+    }
+    for (const SavedStub& st : m_savedStubs) {
+        graph.restoreNode(st.node, st.ports);
+    }
+    for (const SavedStub& st : m_savedStubs) {
+        for (const Connection& c : st.connections) {
+            graph.restoreConnection(c);
+        }
+    }
+    for (const auto& [k, d] : m_removedCrossingWaypoints) {
+        graph.setCrossingWaypoints(k, d);
+    }
+    graph.updateWireStates();
+}
+
+void DetachPortalToVirtualTerminalCommand::execute(FactoryGraph& graph) {
+    if (!m_executed) {
+        m_removedConnections.clear();
+        m_oldSavedPortalPos.reset();
+        m_removedCrossingWaypoints.clear();
+        m_createdPorts.clear();
+        m_createdConnections.clear();
+        m_hasChanges = false;
+
+        const Subgraph* sg = (m_subgraphId != kRootSubgraphId) ? graph.getSubgraph(m_subgraphId) : nullptr;
+        const Port* peerPort = graph.getPort(m_peerPortId);
+        if (!sg || !peerPort || peerPort->resource_key.empty()) {
+            m_executed = true;
+            return;
+        }
+        const bool isIncoming = !graph.isInputPort(m_peerPortId);
+        const std::string resKey = peerPort->resource_key;
+
+        std::vector<uint64_t> innerPortIds;
+        for (const Connection* c : graph.getConnectionsForPort(m_peerPortId)) {
+            if (!c) continue;
+            const uint64_t innerPid = isIncoming ? c->to_port : c->from_port;
+            const Port* innerP = graph.getPort(innerPid);
+            if (!innerP || !graph.isNodeInSubgraphSubtree(innerP->node_id, m_subgraphId)) {
+                continue;
+            }
+            m_removedConnections.push_back(*c);
+            if (c->state != WireState::INVALID) {
+                innerPortIds.push_back(innerPid);
+            }
+        }
+        if (m_removedConnections.empty()) {
+            m_executed = true;
+            return;
+        }
+
+        std::sort(m_removedConnections.begin(), m_removedConnections.end(),
+                  [](const Connection& a, const Connection& b) { return a.id < b.id; });
+        std::sort(innerPortIds.begin(), innerPortIds.end());
+        innerPortIds.erase(std::unique(innerPortIds.begin(), innerPortIds.end()), innerPortIds.end());
+
+        if (auto it = sg->portal_positions.find(m_peerPortId); it != sg->portal_positions.end()) {
+            m_oldSavedPortalPos = it->second;
+        }
+        for (const auto& [k, d] : graph.getAllCrossingWaypoints()) {
+            const bool touchesPortal =
+                (k.canvas_subgraph_id == m_subgraphId) &&
+                ((k.from.kind == VisualEndpointKind::BoundaryPortal && k.from.id == m_peerPortId) ||
+                 (k.to.kind == VisualEndpointKind::BoundaryPortal && k.to.id == m_peerPortId));
+            if (touchesPortal) {
+                m_removedCrossingWaypoints.emplace_back(k, d);
+            }
+        }
+
+        // Remove crossing connections, portal position & portal crossing waypoints
+        for (const Connection& c : m_removedConnections) {
+            graph.removeConnection(c.from_port, c.to_port);
+        }
+        graph.eraseSubgraphPortalPosition(m_subgraphId, m_peerPortId);
+        for (const auto& [k, _] : m_removedCrossingWaypoints) {
+            graph.clearCrossingWaypoints(k);
+        }
+
+        // Create local virtual terminal at the portal's canvas position
+        const NodeKind kind = isIncoming ? NodeKind::ResourceSource : NodeKind::ResourceSink;
+        const uint64_t newNodeId = graph.addVirtualNode(kind, resKey);
+        if (newNodeId == static_cast<uint64_t>(-1)) {
+            m_executed = true;
+            return;
+        }
+        graph.setNodeSubgraph(newNodeId, m_subgraphId);
+        graph.setNodePosition(newNodeId, m_spawnPos);
+
+        const Node* createdNodePtr = graph.getNode(newNodeId);
+        if (!createdNodePtr) {
+            m_executed = true;
+            return;
+        }
+        const auto& termPorts = isIncoming ? createdNodePtr->output_ports : createdNodePtr->input_ports;
+        const uint64_t termPortId = termPorts.empty() ? static_cast<uint64_t>(-1) : termPorts.front();
+
+        if (termPortId != static_cast<uint64_t>(-1)) {
+            for (uint64_t innerPid : innerPortIds) {
+                const uint64_t fromP = isIncoming ? termPortId : innerPid;
+                const uint64_t toP = isIncoming ? innerPid : termPortId;
+                const uint64_t cid = graph.addConnection(fromP, toP);
+                if (cid != static_cast<uint64_t>(-1)) {
+                    if (const Connection* c = graph.getConnection(cid)) {
+                        m_createdConnections.push_back(*c);
+                    }
+                }
+            }
+        }
+
+        createdNodePtr = graph.getNode(newNodeId);
+        m_createdNode = *createdNodePtr;
+        for (uint64_t pid : createdNodePtr->input_ports) {
+            if (const Port* p = graph.getPort(pid)) m_createdPorts.push_back(*p);
+        }
+        for (uint64_t pid : createdNodePtr->output_ports) {
+            if (const Port* p = graph.getPort(pid)) m_createdPorts.push_back(*p);
+        }
+
+        graph.updateWireStates();
+        m_hasChanges = true;
+        m_executed = true;
+    } else if (m_hasChanges) {
+        for (const Connection& c : m_removedConnections) {
+            graph.removeConnection(c.from_port, c.to_port);
+        }
+        graph.eraseSubgraphPortalPosition(m_subgraphId, m_peerPortId);
+        for (const auto& [k, _] : m_removedCrossingWaypoints) {
+            graph.clearCrossingWaypoints(k);
+        }
+        graph.restoreNode(m_createdNode, m_createdPorts);
+        for (const Connection& c : m_createdConnections) {
+            graph.restoreConnection(c);
+        }
+        graph.updateWireStates();
+    }
+}
+
+void DetachPortalToVirtualTerminalCommand::undo(FactoryGraph& graph) {
+    if (!m_hasChanges) return;
+
+    graph.removeNode(m_createdNode.id);
+    for (const Connection& c : m_removedConnections) {
+        graph.restoreConnection(c);
+    }
+    if (m_oldSavedPortalPos.has_value()) {
+        graph.setSubgraphPortalPosition(m_subgraphId, m_peerPortId, *m_oldSavedPortalPos);
+    }
+    for (const auto& [k, d] : m_removedCrossingWaypoints) {
+        graph.setCrossingWaypoints(k, d);
+    }
+    graph.updateWireStates();
 }

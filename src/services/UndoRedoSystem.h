@@ -1082,6 +1082,98 @@ public:
     }
 };
 
+class SetNodeLocalOnlyCommand : public Command {
+private:
+    uint64_t m_nodeId = 0;
+    bool m_oldLocalOnly = false;
+    bool m_newLocalOnly = false;
+public:
+    SetNodeLocalOnlyCommand(uint64_t nodeId, bool oldLocalOnly, bool newLocalOnly)
+        : m_nodeId(nodeId), m_oldLocalOnly(oldLocalOnly), m_newLocalOnly(newLocalOnly) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, true}; }
+    std::string getDescription() const override {
+        return m_newLocalOnly ? "Mark Terminal Local Only" : "Expose Terminal as Subgraph Pin";
+    }
+};
+
+// Atomically replaces one internal virtual terminal stub (ResourceSource/ResourceSink) with
+// a real external port, OR replaces an Export stub + Import stub pair across two subgraphs,
+// rewiring all internal connections directly and restoring exact IDs/constraints/waypoints on undo.
+class ReplaceVirtualStubCommand : public Command {
+private:
+    struct SavedStub {
+        Node node;
+        std::vector<Port> ports;
+        std::vector<Connection> connections;
+    };
+
+    bool m_dualStubMode = false;
+    uint64_t m_primaryStubNodeId = 0;   // Single mode: stub node; Dual mode: Export (ResourceSink) stub
+    uint64_t m_secondaryStubNodeId = 0; // Dual mode: Import (ResourceSource) stub
+    uint64_t m_externalPortId = 0;      // Single mode: external real port
+
+    std::vector<SavedStub> m_savedStubs;
+    std::vector<Connection> m_createdConnections;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_removedCrossingWaypoints;
+    bool m_executed = false;
+    bool m_hasChanges = false;
+
+public:
+    ReplaceVirtualStubCommand(uint64_t stubNodeId, uint64_t externalPortId)
+        : m_dualStubMode(false),
+          m_primaryStubNodeId(stubNodeId),
+          m_externalPortId(externalPortId) {}
+
+    static std::unique_ptr<ReplaceVirtualStubCommand> forStubPair(
+        uint64_t exportStubNodeId,
+        uint64_t importStubNodeId) {
+        auto cmd = std::make_unique<ReplaceVirtualStubCommand>(exportStubNodeId, 0);
+        cmd->m_dualStubMode = true;
+        cmd->m_secondaryStubNodeId = importStubNodeId;
+        return cmd;
+    }
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, true}; }
+    std::string getDescription() const override {
+        return m_dualStubMode ? "Connect Subgraph Stubs" : "Replace Virtual Terminal Stub";
+    }
+    const std::vector<Connection>& getCreatedConnections() const { return m_createdConnections; }
+};
+
+// Detaches a Boundary Portal inside `subgraphId` into a local virtual Import/Export terminal
+// at the portal's canvas position, preserving all internal fan-out/fan-in wires (undoable).
+class DetachPortalToVirtualTerminalCommand : public Command {
+private:
+    uint64_t m_subgraphId = kRootSubgraphId;
+    uint64_t m_peerPortId = 0;
+    Vec2 m_spawnPos{0.0f, 0.0f};
+
+    std::vector<Connection> m_removedConnections;
+    std::optional<Vec2> m_oldSavedPortalPos;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_removedCrossingWaypoints;
+
+    Node m_createdNode;
+    std::vector<Port> m_createdPorts;
+    std::vector<Connection> m_createdConnections;
+    bool m_executed = false;
+    bool m_hasChanges = false;
+
+public:
+    DetachPortalToVirtualTerminalCommand(uint64_t subgraphId, uint64_t peerPortId, const Vec2& spawnPos)
+        : m_subgraphId(subgraphId), m_peerPortId(peerPortId), m_spawnPos(spawnPos) {}
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, true}; }
+    std::string getDescription() const override { return "Detach Portal to Local Terminal"; }
+    uint64_t getCreatedTerminalNodeId() const { return m_hasChanges ? m_createdNode.id : static_cast<uint64_t>(-1); }
+};
+
 class UndoRedoManager {
 private:
     std::vector<std::unique_ptr<Command>> undoStack;

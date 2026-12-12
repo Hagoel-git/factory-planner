@@ -110,6 +110,9 @@ public:
     bool moveItemsToSubgraph(uint64_t targetSubgraphId,
                              const std::vector<uint64_t>& nodeIds,
                              const std::vector<uint64_t>& subgraphIds);
+    bool promoteSubgraphStubTerminalsToParent(uint64_t subgraphId);
+    bool unplugSubgraphStubTerminals(uint64_t subgraphId);
+    bool detachPortalToVirtualTerminal(uint64_t peerPortId);
     bool isSubgraphPortChooserOpen() const { return m_portChooser.open; }
     bool isProxyPinPopoverOpen() const { return m_proxyPinPopoverOpen; }
 

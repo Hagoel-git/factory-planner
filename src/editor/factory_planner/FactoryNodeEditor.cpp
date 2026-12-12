@@ -2854,6 +2854,133 @@ bool FactoryNodeEditor::moveSelectionToSubgraph(uint64_t targetSubgraphId) {
     return moveItemsToSubgraph(targetSubgraphId, m_selectedNodeIds, m_selectedSubgraphIds);
 }
 
+bool FactoryNodeEditor::promoteSubgraphStubTerminalsToParent(uint64_t subgraphId) {
+    if (!m_graph) return false;
+    const Subgraph* sg = m_graph->getSubgraph(subgraphId);
+    if (!sg) return false;
+
+    const SubgraphCanvasView parentView = buildSubgraphCanvasView(*m_graph, m_solver.get(), sg->parent_id);
+    const SubgraphCardView* card = nullptr;
+    for (const SubgraphCardView& c : parentView.subgraph_cards) {
+        if (c.subgraph_id == subgraphId) {
+            card = &c;
+            break;
+        }
+    }
+    if (!card) return false;
+
+    std::vector<uint64_t> sourceIds;
+    std::vector<uint64_t> sinkIds;
+    std::unordered_set<uint64_t> seen;
+    for (const ProxyPinView& pin : card->input_pins) {
+        for (uint64_t nid : pin.stub_terminal_ids) {
+            if (seen.insert(nid).second) sourceIds.push_back(nid);
+        }
+    }
+    for (const ProxyPinView& pin : card->output_pins) {
+        for (uint64_t nid : pin.stub_terminal_ids) {
+            if (seen.insert(nid).second) sinkIds.push_back(nid);
+        }
+    }
+    if (sourceIds.empty() && sinkIds.empty()) {
+        return false;
+    }
+
+    const NodeDensity density = SettingsManager::instance().getSettings().nodeDensity;
+    const NodeLayout cardLayout = computeSubgraphCardLayout(*card, density);
+    const Vec2 cardPos = sg->position.isFinite() ? sg->position : Vec2{0.0f, 0.0f};
+    const float cardMidY = cardPos.y + cardLayout.size.y * 0.5f;
+    constexpr float kStrideY = NodeLayoutMetrics::kTerminalHeight + 10.0f;
+    constexpr float kMarginX = 180.0f;
+
+    auto cmd = std::make_unique<CompositeCommand>("Promote Terminals to Parent", CommandFlags{true, true});
+
+    auto enqueueSide = [&](const std::vector<uint64_t>& ids, bool isLeft) {
+        const float totalH = ids.empty() ? 0.0f : (static_cast<float>(ids.size() - 1) * kStrideY + NodeLayoutMetrics::kTerminalHeight);
+        const float startY = cardMidY - totalH * 0.5f;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const Node* n = m_graph->getNode(ids[i]);
+            if (!n) continue;
+            const float x = isLeft
+                ? (cardPos.x - kMarginX - NodeLayoutMetrics::kTerminalWidthDefault)
+                : (cardPos.x + cardLayout.size.x + kMarginX);
+            const float y = startY + static_cast<float>(i) * kStrideY;
+            const Vec2 curPos = n->position.isFinite() ? n->position : Vec2{0.0f, 0.0f};
+            cmd->addCommand(std::make_unique<SetSubgraphMembershipCommand>(
+                sg->parent_id, std::vector<uint64_t>{n->id}, std::vector<uint64_t>{},
+                Vec2{x - curPos.x, y - curPos.y}));
+        }
+    };
+    enqueueSide(sourceIds, /*isLeft=*/true);
+    enqueueSide(sinkIds, /*isLeft=*/false);
+
+    if (cmd->isEmpty()) return false;
+    commitPendingEdits();
+    executeCommand(std::move(cmd));
+    return true;
+}
+
+bool FactoryNodeEditor::unplugSubgraphStubTerminals(uint64_t subgraphId) {
+    if (!m_graph) return false;
+    const Subgraph* sg = m_graph->getSubgraph(subgraphId);
+    if (!sg) return false;
+
+    const SubgraphCanvasView parentView = buildSubgraphCanvasView(*m_graph, m_solver.get(), sg->parent_id);
+    const SubgraphCardView* card = nullptr;
+    for (const SubgraphCardView& c : parentView.subgraph_cards) {
+        if (c.subgraph_id == subgraphId) {
+            card = &c;
+            break;
+        }
+    }
+    if (!card) return false;
+
+    std::vector<uint64_t> stubIds;
+    std::unordered_set<uint64_t> seen;
+    for (const ProxyPinView& pin : card->input_pins) {
+        for (uint64_t nid : pin.stub_terminal_ids) {
+            if (seen.insert(nid).second) stubIds.push_back(nid);
+        }
+    }
+    for (const ProxyPinView& pin : card->output_pins) {
+        for (uint64_t nid : pin.stub_terminal_ids) {
+            if (seen.insert(nid).second) stubIds.push_back(nid);
+        }
+    }
+    if (stubIds.empty()) return false;
+    std::sort(stubIds.begin(), stubIds.end());
+
+    commitPendingEdits();
+    auto cmd = std::make_unique<CompositeCommand>(
+        "Unplug Internal Terminals (" + std::to_string(stubIds.size()) + ")",
+        CommandFlags{true, true});
+    for (uint64_t nid : stubIds) {
+        cmd->addCommand(std::make_unique<RemoveNodeCommand>(nid));
+    }
+    executeCommand(std::move(cmd));
+    return true;
+}
+
+bool FactoryNodeEditor::detachPortalToVirtualTerminal(uint64_t peerPortId) {
+    if (!m_graph || m_activeSubgraphId == kRootSubgraphId) return false;
+    ensureCanvasViewFresh();
+    const BoundaryPortalView* portal = findCachedPortalView(peerPortId);
+    if (!portal || portal->connection_ids.empty()) return false;
+
+    commitPendingEdits();
+    const Vec2 spawnPos = portal->position.isFinite() ? portal->position : Vec2{0.0f, 0.0f};
+    auto cmd = std::make_unique<DetachPortalToVirtualTerminalCommand>(
+        m_activeSubgraphId, peerPortId, spawnPos);
+    const auto* rawCmd = cmd.get();
+    executeCommand(std::move(cmd));
+    const uint64_t newTermId = rawCmd->getCreatedTerminalNodeId();
+    if (newTermId != static_cast<uint64_t>(-1)) {
+        selectCanvasItems({newTermId}, {}, /*append=*/false);
+        return true;
+    }
+    return false;
+}
+
 bool FactoryNodeEditor::moveItemsToSubgraph(
     uint64_t targetSubgraphId,
     const std::vector<uint64_t>& nodeIds,
@@ -4372,6 +4499,8 @@ void FactoryNodeEditor::drawNodes() {
         switch (acc) {
             case PinStatusAccent::UnconnectedInput:  return pal.pinUnconnectedInput;
             case PinStatusAccent::UnconnectedOutput: return pal.pinUnconnectedOutput;
+            case PinStatusAccent::TerminalSource:    return pal.terminalSourceAccent;
+            case PinStatusAccent::TerminalSink:      return pal.terminalSinkAccent;
             case PinStatusAccent::Excess:            return pal.pinExcess;
             case PinStatusAccent::Bottlenecked:      return pal.statusBottleneck;
             case PinStatusAccent::InvalidFormula:    return pal.statusError;
@@ -5587,9 +5716,12 @@ void FactoryNodeEditor::drawNodes() {
                     pill.socketPos = socketPos;
                     pill.isInput = isInput;
                     pill.alpha = pinAlpha;
-                    const bool mixed = pin.has_crossing_wires && pin.has_unwired_ports;
+                    const bool hasOpenOrStub = pin.has_unwired_ports || pin.has_stub_terminals;
+                    const bool mixed = pin.has_crossing_wires && hasOpenOrStub;
+                    const bool stubOnly = !pin.has_crossing_wires && !pin.has_unwired_ports && pin.has_stub_terminals;
+                    const double openAndStubRate = pin.unwired_rate + pin.stub_rate;
                     if (vis.is_bottlenecked) {
-                        const double totalRate = pin.wired_rate + pin.unwired_rate;
+                        const double totalRate = pin.wired_rate + openAndStubRate;
                         pill.text = formatResourceValueWithUnit(*m_graph, pin.resource_key, totalRate);
                         pill.accentColor = pal.statusBottleneck;
                         pill.showSaturationBar = (vis.saturation >= 0.0);
@@ -5598,10 +5730,15 @@ void FactoryNodeEditor::drawNodes() {
                         pill.text = "+" + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.excess_rate);
                         pill.accentColor = pal.pinExcess;
                     } else if (mixed) {
-                        pill.text = "+" + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.unwired_rate);
-                        pill.accentColor = isInput ? pal.pinUnconnectedInput : pal.pinUnconnectedOutput;
+                        pill.text = "+" + formatResourceValueWithUnit(*m_graph, pin.resource_key, openAndStubRate);
+                        pill.accentColor = (!pin.has_unwired_ports && pin.has_stub_terminals)
+                            ? (isInput ? pal.terminalSourceAccent : pal.terminalSinkAccent)
+                            : (isInput ? pal.pinUnconnectedInput : pal.pinUnconnectedOutput);
+                    } else if (stubOnly) {
+                        pill.text = formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.stub_rate);
+                        pill.accentColor = isInput ? pal.terminalSourceAccent : pal.terminalSinkAccent;
                     } else {
-                        pill.text = formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.unwired_rate);
+                        pill.text = formatResourceValueWithUnit(*m_graph, pin.resource_key, openAndStubRate);
                         pill.accentColor = isInput ? pal.pinUnconnectedInput : pal.pinUnconnectedOutput;
                     }
                     outsidePills.push_back(std::move(pill));
@@ -6494,6 +6631,24 @@ void FactoryNodeEditor::handleUserInteractions() {
         return std::nullopt;
     };
 
+    auto findSingleReplaceableStubOnProxyPin = [&](uint64_t sgId, bool isOutput,
+                                                   const std::string& resourceKey) -> std::optional<uint64_t> {
+        ensureCanvasViewFresh();
+        const SubgraphCardView* card = findCachedSubgraphCardView(sgId);
+        if (!card) return std::nullopt;
+        const auto& pins = isOutput ? card->output_pins : card->input_pins;
+        for (const ProxyPinView& pin : pins) {
+            if (pin.resource_key == resourceKey) {
+                if (!pin.has_crossing_wires && !pin.has_unwired_ports &&
+                    pin.has_stub_terminals && pin.stub_terminal_ids.size() == 1) {
+                    return pin.stub_terminal_ids[0];
+                }
+                break;
+            }
+        }
+        return std::nullopt;
+    };
+
     auto handleRealToSubgraphDrop = [&](uint64_t realPortId,
                                         uint64_t targetSgId,
                                         bool showCardBodyHint) {
@@ -6505,6 +6660,24 @@ void FactoryNodeEditor::handleUserInteractions() {
         }
         const bool realIsInput = m_graph->isInputPort(realPortId);
         const bool wantInnerInput = !realIsInput;
+
+        // Direct drop onto a single-stub proxy pin replaces that virtual terminal atomically (Option 2)
+        if (!showCardBodyHint) {
+            if (const auto singleStubId = findSingleReplaceableStubOnProxyPin(
+                    targetSgId, /*isOutput=*/realIsInput, realPort->resource_key);
+                singleStubId.has_value()) {
+                const Node* stubNode = m_graph->getNode(*singleStubId);
+                if (ed::AcceptNewItem(ImColor(56, 189, 248), 1.2f)) {
+                    executeCommand(std::make_unique<ReplaceVirtualStubCommand>(*singleStubId, realPortId));
+                } else {
+                    const std::string stubName = (stubNode && !stubNode->name.empty()) ? stubNode->name : "Stub";
+                    const std::string lbl = "+ Replace " + stubName;
+                    showLabel(lbl.c_str(), ImColor(24, 58, 72, 210));
+                }
+                return;
+            }
+        }
+
         const auto candidates = collectCompatibleInnerPorts(
             *m_graph, targetSgId, realPort->resource_key, wantInnerInput, realPortId);
         if (candidates.empty()) {
@@ -6517,6 +6690,15 @@ void FactoryNodeEditor::handleUserInteractions() {
 
         if (candidates.size() == 1) {
             const CompatibleInnerPort& match = candidates[0];
+            if (match.is_virtual_stub) {
+                if (ed::AcceptNewItem(ImColor(56, 189, 248), 1.2f)) {
+                    executeCommand(std::make_unique<ReplaceVirtualStubCommand>(match.node_id, realPortId));
+                } else {
+                    const std::string lbl = "+ Replace " + match.node_name;
+                    showLabel(lbl.c_str(), ImColor(24, 58, 72, 210));
+                }
+                return;
+            }
             const uint64_t fromP = realIsInput ? match.port_id : realPortId;
             const uint64_t toP = realIsInput ? realPortId : match.port_id;
             const bool exists = m_graph->connectionExists(fromP, toP);
@@ -6567,6 +6749,24 @@ void FactoryNodeEditor::handleUserInteractions() {
             ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
             return;
         }
+
+        const auto outSingleStub = !showCardBodyHint
+            ? findSingleReplaceableStubOnProxyPin(outSgId, /*isOutput=*/true, resourceKey)
+            : std::nullopt;
+        const auto inSingleStub = !showCardBodyHint
+            ? findSingleReplaceableStubOnProxyPin(inSgId, /*isOutput=*/false, resourceKey)
+            : std::nullopt;
+
+        // Direct ProxyPin -> ProxyPin between two single-stub pins replaces both stubs atomically!
+        if (outSingleStub.has_value() && inSingleStub.has_value()) {
+            if (ed::AcceptNewItem(ImColor(56, 189, 248), 1.2f)) {
+                executeCommand(ReplaceVirtualStubCommand::forStubPair(*outSingleStub, *inSingleStub));
+            } else {
+                showLabel("+ Connect Subgraphs (Replace Stubs)", ImColor(24, 58, 72, 210));
+            }
+            return;
+        }
+
         const auto outCands = collectCompatibleInnerPorts(*m_graph, outSgId, resourceKey, /*wantInput=*/false);
         const auto inCands = collectCompatibleInnerPorts(*m_graph, inSgId, resourceKey, /*wantInput=*/true);
         if (outCands.empty() || inCands.empty()) {
@@ -6576,7 +6776,49 @@ void FactoryNodeEditor::handleUserInteractions() {
             ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
             return;
         }
+
+        if (outSingleStub.has_value() && inCands.size() == 1) {
+            if (ed::AcceptNewItem(ImColor(56, 189, 248), 1.2f)) {
+                if (inCands[0].is_virtual_stub) {
+                    executeCommand(ReplaceVirtualStubCommand::forStubPair(*outSingleStub, inCands[0].node_id));
+                } else {
+                    executeCommand(std::make_unique<ReplaceVirtualStubCommand>(*outSingleStub, inCands[0].port_id));
+                }
+            } else {
+                showLabel("+ Connect & Replace Stub", ImColor(24, 58, 72, 210));
+            }
+            return;
+        }
+        if (inSingleStub.has_value() && outCands.size() == 1) {
+            if (ed::AcceptNewItem(ImColor(56, 189, 248), 1.2f)) {
+                if (outCands[0].is_virtual_stub) {
+                    executeCommand(ReplaceVirtualStubCommand::forStubPair(outCands[0].node_id, *inSingleStub));
+                } else {
+                    executeCommand(std::make_unique<ReplaceVirtualStubCommand>(*inSingleStub, outCands[0].port_id));
+                }
+            } else {
+                showLabel("+ Connect & Replace Stub", ImColor(24, 58, 72, 210));
+            }
+            return;
+        }
+
         if (outCands.size() == 1 && inCands.size() == 1) {
+            const bool outStub = outCands[0].is_virtual_stub;
+            const bool inStub = inCands[0].is_virtual_stub;
+            if (outStub || inStub) {
+                if (ed::AcceptNewItem(ImColor(56, 189, 248), 1.2f)) {
+                    if (outStub && inStub) {
+                        executeCommand(ReplaceVirtualStubCommand::forStubPair(outCands[0].node_id, inCands[0].node_id));
+                    } else if (outStub) {
+                        executeCommand(std::make_unique<ReplaceVirtualStubCommand>(outCands[0].node_id, inCands[0].port_id));
+                    } else {
+                        executeCommand(std::make_unique<ReplaceVirtualStubCommand>(inCands[0].node_id, outCands[0].port_id));
+                    }
+                } else {
+                    showLabel("+ Connect & Replace Stub", ImColor(24, 58, 72, 210));
+                }
+                return;
+            }
             const uint64_t fromP = outCands[0].port_id;
             const uint64_t toP = inCands[0].port_id;
             const bool exists = m_graph->connectionExists(fromP, toP);
@@ -6605,7 +6847,25 @@ void FactoryNodeEditor::handleUserInteractions() {
             SubgraphPortChooserState st;
             st.anchorScreenPos = ImGui::GetMousePos();
             st.resourceKey = resourceKey;
-            if (outCands.size() == 1) {
+            if (outSingleStub.has_value()) {
+                const Node* stubN = m_graph->getNode(*outSingleStub);
+                if (stubN && !stubN->input_ports.empty()) {
+                    st.mode = PortChooserMode::SingleTarget;
+                    st.fixedPortId = stubN->input_ports.front();
+                    st.fixedIsInput = false;
+                    st.targetSubgraphId = inSgId;
+                    st.wantInput = true;
+                }
+            } else if (inSingleStub.has_value()) {
+                const Node* stubN = m_graph->getNode(*inSingleStub);
+                if (stubN && !stubN->output_ports.empty()) {
+                    st.mode = PortChooserMode::SingleTarget;
+                    st.fixedPortId = stubN->output_ports.front();
+                    st.fixedIsInput = true;
+                    st.targetSubgraphId = outSgId;
+                    st.wantInput = false;
+                }
+            } else if (outCands.size() == 1) {
                 st.mode = PortChooserMode::SingleTarget;
                 st.fixedPortId = outCands[0].port_id;
                 st.fixedIsInput = false;
@@ -6762,24 +7022,47 @@ void FactoryNodeEditor::handleUserInteractions() {
                         ed::RejectNewItem(ImColor(255, 128, 128), 1.0f);
                     } else if (ImGui::GetIO().KeyShift) {
                         const std::string resName = getResourceDisplayName(m_graph->getGameData(), pk->resource_key);
-                        const std::string hint = "+ Create " + resName + (proxyIsInput ? " Import" : " Export");
+                        const auto singleStub = findSingleReplaceableStubOnProxyPin(
+                            pk->subgraph_id, pk->is_output, pk->resource_key);
+                        const std::string hint = singleStub.has_value()
+                            ? ("+ Promote " + resName + (proxyIsInput ? " Import" : " Export"))
+                            : ("+ Create " + resName + (proxyIsInput ? " Import" : " Export"));
                         showLabel(hint.c_str(), proxyIsInput ? ImColor(24, 58, 72, 210) : ImColor(26, 62, 36, 210));
                         if (ed::AcceptNewItem(proxyIsInput ? ImColor(56, 189, 248) : ImColor(63, 185, 80), 1.2f)) {
-                            const NodeKind kind = proxyIsInput ? NodeKind::ResourceSource : NodeKind::ResourceSink;
-                            if (innerCands.size() == 1) {
-                                createConnectedVirtualTerminalForPorts(
-                                    kind, pk->resource_key, {innerCands[0].port_id},
-                                    Vec2{dropCanvas.x, dropCanvas.y}, /*openRatePopover=*/true);
+                            if (singleStub.has_value()) {
+                                // Promote the internal stub terminal directly onto this canvas at dropCanvas!
+                                if (const Node* stubN = m_graph->getNode(*singleStub)) {
+                                    const Vec2 curPos = stubN->position.isFinite() ? stubN->position : Vec2{0.0f, 0.0f};
+                                    const auto& pList = proxyIsInput ? stubN->output_ports : stubN->input_ports;
+                                    const uint64_t stubPortId = pList.empty() ? static_cast<uint64_t>(-1) : pList.front();
+                                    executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+                                        m_activeSubgraphId,
+                                        std::vector<uint64_t>{stubN->id},
+                                        std::vector<uint64_t>{},
+                                        Vec2{dropCanvas.x - curPos.x, dropCanvas.y - curPos.y}));
+                                    if (stubPortId != static_cast<uint64_t>(-1)) {
+                                        m_openPinContextMenuDeferred = true;
+                                        m_deferredPinContextPortId = stubPortId;
+                                        m_deferredPinContextPos = dropScreen;
+                                    }
+                                }
                             } else {
-                                SubgraphPortChooserState st;
-                                st.mode = PortChooserMode::CreateVirtualTerminal;
-                                st.anchorScreenPos = dropScreen;
-                                st.targetSubgraphId = pk->subgraph_id;
-                                st.resourceKey = pk->resource_key;
-                                st.wantInput = proxyIsInput;
-                                st.pendingNodeCanvasPos = Vec2{dropCanvas.x, dropCanvas.y};
-                                st.pendingTerminalKind = kind;
-                                openSubgraphPortChooser(st);
+                                const NodeKind kind = proxyIsInput ? NodeKind::ResourceSource : NodeKind::ResourceSink;
+                                if (innerCands.size() == 1 && !innerCands[0].is_virtual_stub) {
+                                    createConnectedVirtualTerminalForPorts(
+                                        kind, pk->resource_key, {innerCands[0].port_id},
+                                        Vec2{dropCanvas.x, dropCanvas.y}, /*openRatePopover=*/true);
+                                } else {
+                                    SubgraphPortChooserState st;
+                                    st.mode = PortChooserMode::CreateVirtualTerminal;
+                                    st.anchorScreenPos = dropScreen;
+                                    st.targetSubgraphId = pk->subgraph_id;
+                                    st.resourceKey = pk->resource_key;
+                                    st.wantInput = proxyIsInput;
+                                    st.pendingNodeCanvasPos = Vec2{dropCanvas.x, dropCanvas.y};
+                                    st.pendingTerminalKind = kind;
+                                    openSubgraphPortChooser(st);
+                                }
                             }
                         }
                     } else {
@@ -7121,7 +7404,14 @@ void FactoryNodeEditor::handlePopups() {
                     executeCommand(std::make_unique<ToggleNodeMutedCommand>(node->id, node->muted, !node->muted));
                     node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
                 }
-                if (ImGui::MenuItem("Delete Terminal")) {
+                if (node && node->subgraph_id != kRootSubgraphId) {
+                    bool localOnly = node->local_only;
+                    if (ImGui::MenuItem("Local Only (Hide from Subgraph Card)", nullptr, localOnly)) {
+                        executeCommand(std::make_unique<SetNodeLocalOnlyCommand>(node->id, localOnly, !localOnly));
+                        node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
+                    }
+                }
+                if (node && ImGui::MenuItem("Delete Terminal")) {
                     const uint64_t doomedId = node->id;
                     executeCommand(std::make_unique<RemoveNodeCommand>(doomedId));
                     node = nullptr;
@@ -7321,6 +7611,35 @@ void FactoryNodeEditor::handlePopups() {
                 if (ImGui::MenuItem("Hide Unwired Pins", nullptr, hideUnwired)) {
                     executeCommand(SetSubgraphStyleCommand::hideUnwiredPins(sg->id, hideUnwired, !hideUnwired));
                     sg = m_graph->getSubgraph(sgId);
+                    ensureCanvasViewFresh();
+                    card = findCachedSubgraphCardView(sgId);
+                }
+                if (sg && card) {
+                    std::unordered_set<uint64_t> stubSet;
+                    for (const ProxyPinView& p : card->input_pins) {
+                        for (uint64_t tid : p.stub_terminal_ids) stubSet.insert(tid);
+                    }
+                    for (const ProxyPinView& p : card->output_pins) {
+                        for (uint64_t tid : p.stub_terminal_ids) stubSet.insert(tid);
+                    }
+                    if (!stubSet.empty()) {
+                        char promLbl[96];
+                        std::snprintf(promLbl, sizeof(promLbl), "Promote Terminals to Parent (%zu)", stubSet.size());
+                        if (ImGui::MenuItem(promLbl)) {
+                            promoteSubgraphStubTerminalsToParent(sg->id);
+                            sg = m_graph->getSubgraph(sgId);
+                            ensureCanvasViewFresh();
+                            card = findCachedSubgraphCardView(sgId);
+                        }
+                        char unplugLbl[96];
+                        std::snprintf(unplugLbl, sizeof(unplugLbl), "Unplug Internal Terminals (%zu)", stubSet.size());
+                        if (sg && ImGui::MenuItem(unplugLbl)) {
+                            unplugSubgraphStubTerminals(sg->id);
+                            sg = m_graph->getSubgraph(sgId);
+                            ensureCanvasViewFresh();
+                            card = findCachedSubgraphCardView(sgId);
+                        }
+                    }
                 }
             }
             if (sg) {
@@ -7376,6 +7695,10 @@ void FactoryNodeEditor::handlePopups() {
                 const uint64_t targetNodeId = portal->peer_node_id;
                 ImGui::CloseCurrentPopup();
                 focusNode(targetNodeId, /*zoomToFit=*/false);
+            }
+            if (ImGui::MenuItem(portal->is_incoming ? "Detach to Local Import" : "Detach to Local Export")) {
+                ImGui::CloseCurrentPopup();
+                detachPortalToVirtualTerminal(peerPortId);
             }
             char discLbl[96];
             std::snprintf(discLbl, sizeof(discLbl), "Disconnect Portal (%zu %s)",
@@ -8611,6 +8934,33 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
         }
     }
 
+    // Helper to detect if a port ID belongs to a virtual terminal stub node
+    auto resolveStubNodeForPort = [&](uint64_t portId) -> std::optional<uint64_t> {
+        const Port* p = m_graph->getPort(portId);
+        const Node* n = p ? m_graph->getNode(p->node_id) : nullptr;
+        if (n && n->isVirtualTerminal()) {
+            return n->id;
+        }
+        return std::nullopt;
+    };
+
+    auto collectStubInternalPeerPorts = [&](uint64_t stubNodeId) -> std::vector<uint64_t> {
+        std::vector<uint64_t> peers;
+        const Node* n = m_graph->getNode(stubNodeId);
+        if (!n || !n->isVirtualTerminal()) return peers;
+        const bool isSource = (n->kind == NodeKind::ResourceSource);
+        const auto& pids = isSource ? n->output_ports : n->input_ports;
+        if (pids.empty()) return peers;
+        const uint64_t stubPid = pids.front();
+        for (const Connection* c : m_graph->getConnectionsForPort(stubPid)) {
+            if (!c || c->state == WireState::INVALID) continue;
+            peers.push_back(isSource ? c->to_port : c->from_port);
+        }
+        std::sort(peers.begin(), peers.end());
+        peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
+        return peers;
+    };
+
     // Helper to execute chosen port(s) according to chooser mode
     auto commitChosenPorts = [&](const std::vector<uint64_t>& chosenPortIds) {
         if (chosenPortIds.empty()) return;
@@ -8618,10 +8968,24 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
             case PortChooserMode::SingleTarget: {
                 if (chosenPortIds.size() == 1) {
                     const uint64_t pid = chosenPortIds[0];
-                    const uint64_t fromP = m_portChooser.fixedIsInput ? pid : m_portChooser.fixedPortId;
-                    const uint64_t toP = m_portChooser.fixedIsInput ? m_portChooser.fixedPortId : pid;
-                    if (m_graph->isValidConnection(fromP, toP) && !m_graph->connectionExists(fromP, toP)) {
-                        executeCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
+                    const auto chosenStub = resolveStubNodeForPort(pid);
+                    const auto fixedStub = resolveStubNodeForPort(m_portChooser.fixedPortId);
+                    if (chosenStub.has_value() && fixedStub.has_value()) {
+                        const uint64_t expStub = m_portChooser.fixedIsInput ? *chosenStub : *fixedStub;
+                        const uint64_t impStub = m_portChooser.fixedIsInput ? *fixedStub : *chosenStub;
+                        executeCommand(ReplaceVirtualStubCommand::forStubPair(expStub, impStub));
+                    } else if (chosenStub.has_value()) {
+                        executeCommand(std::make_unique<ReplaceVirtualStubCommand>(
+                            *chosenStub, m_portChooser.fixedPortId));
+                    } else if (fixedStub.has_value()) {
+                        executeCommand(std::make_unique<ReplaceVirtualStubCommand>(
+                            *fixedStub, pid));
+                    } else {
+                        const uint64_t fromP = m_portChooser.fixedIsInput ? pid : m_portChooser.fixedPortId;
+                        const uint64_t toP = m_portChooser.fixedIsInput ? m_portChooser.fixedPortId : pid;
+                        if (m_graph->isValidConnection(fromP, toP) && !m_graph->connectionExists(fromP, toP)) {
+                            executeCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
+                        }
                     }
                 } else {
                     auto cmd = std::make_unique<CompositeCommand>(
@@ -8654,7 +9018,15 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
                     if (chosenPortIds.size() == 1) {
                         const uint64_t fromP = m_portChooser.chosenOutPortId;
                         const uint64_t toP = chosenPortIds[0];
-                        if (m_graph->isValidConnection(fromP, toP) && !m_graph->connectionExists(fromP, toP)) {
+                        const auto outStub = resolveStubNodeForPort(fromP);
+                        const auto inStub = resolveStubNodeForPort(toP);
+                        if (outStub.has_value() && inStub.has_value()) {
+                            executeCommand(ReplaceVirtualStubCommand::forStubPair(*outStub, *inStub));
+                        } else if (outStub.has_value()) {
+                            executeCommand(std::make_unique<ReplaceVirtualStubCommand>(*outStub, toP));
+                        } else if (inStub.has_value()) {
+                            executeCommand(std::make_unique<ReplaceVirtualStubCommand>(*inStub, fromP));
+                        } else if (m_graph->isValidConnection(fromP, toP) && !m_graph->connectionExists(fromP, toP)) {
                             executeCommand(std::make_unique<AddConnectionCommand>(fromP, toP));
                         }
                     } else {
@@ -8675,6 +9047,30 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
                 break;
             }
             case PortChooserMode::CreateRecipeNode: {
+                if (chosenPortIds.size() == 1) {
+                    if (const auto stubId = resolveStubNodeForPort(chosenPortIds[0]); stubId.has_value()) {
+                        const std::vector<uint64_t> peers = collectStubInternalPeerPorts(*stubId);
+                        auto cmd = std::make_unique<CompositeCommand>(
+                            "Add Node & Replace Stub", CommandFlags{true, true});
+                        cmd->addCommand(std::make_unique<RemoveNodeCommand>(*stubId));
+                        const uint64_t primary = peers.empty() ? static_cast<uint64_t>(-1) : peers.front();
+                        std::vector<uint64_t> extra;
+                        if (peers.size() > 1) {
+                            extra.assign(peers.begin() + 1, peers.end());
+                        }
+                        cmd->addCommand(std::make_unique<AddNodeCommand>(
+                            m_portChooser.pendingRecipeName,
+                            m_portChooser.pendingRecipeId,
+                            primary,
+                            m_portChooser.pendingNodeCanvasPos,
+                            m_portChooser.pendingMachineId,
+                            m_activeSubgraphId,
+                            std::move(extra)));
+                        executeCommand(std::move(cmd));
+                        ImGui::CloseCurrentPopup();
+                        break;
+                    }
+                }
                 const uint64_t primary = chosenPortIds.front();
                 std::vector<uint64_t> extra(chosenPortIds.begin() + 1, chosenPortIds.end());
                 executeCommand(std::make_unique<AddNodeCommand>(
@@ -8689,6 +9085,21 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
                 break;
             }
             case PortChooserMode::CreateVirtualTerminal: {
+                if (chosenPortIds.size() == 1) {
+                    if (const auto stubId = resolveStubNodeForPort(chosenPortIds[0]); stubId.has_value()) {
+                        if (const Node* stubN = m_graph->getNode(*stubId)) {
+                            const Vec2 curPos = stubN->position.isFinite() ? stubN->position : Vec2{0.0f, 0.0f};
+                            executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+                                m_activeSubgraphId,
+                                std::vector<uint64_t>{stubN->id},
+                                std::vector<uint64_t>{},
+                                Vec2{m_portChooser.pendingNodeCanvasPos.x - curPos.x,
+                                     m_portChooser.pendingNodeCanvasPos.y - curPos.y}));
+                        }
+                        ImGui::CloseCurrentPopup();
+                        break;
+                    }
+                }
                 createConnectedVirtualTerminalForPorts(
                     m_portChooser.pendingTerminalKind,
                     m_portChooser.resourceKey,
@@ -8757,9 +9168,11 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
                 : (c.relative_path + " / " + c.node_name);
             const std::string rightTag = isDisabled
                 ? "(Connected)"
-                : (c.is_unwired
-                       ? "Unwired"
-                       : formatResourceValueWithUnit(*m_graph, m_portChooser.resourceKey, c.current_rate));
+                : (c.is_virtual_stub
+                       ? ("Replace Stub (" + std::to_string(c.stub_peer_count) + ")")
+                       : (c.is_unwired
+                              ? "Unwired"
+                              : formatResourceValueWithUnit(*m_graph, m_portChooser.resourceKey, c.current_rate)));
 
             const float rowH = std::max(ImGui::GetFrameHeight(), fontSize + 4.0f);
             if (ImGui::Selectable("##row", isHighlighted, ImGuiSelectableFlags_DontClosePopups, ImVec2(0.0f, rowH))) {
@@ -8809,7 +9222,11 @@ void FactoryNodeEditor::drawSubgraphPortChooserPopup() {
             dl->PopClipRect();
 
             ImU32 badgeCol = ImGui::GetColorU32(ImGuiCol_TextDisabled);
-            if (!isDisabled && c.is_unwired) {
+            if (!isDisabled && c.is_virtual_stub) {
+                const auto& pal = theme::getActiveThemePalette();
+                badgeCol = ImGui::ColorConvertFloat4ToU32(
+                    m_portChooser.wantInput ? pal.terminalSourceAccent : pal.terminalSinkAccent);
+            } else if (!isDisabled && c.is_unwired) {
                 badgeCol = ImGui::ColorConvertFloat4ToU32(theme::getActiveThemePalette().pinUnconnectedOutput);
             }
             dl->AddText(ImVec2(rightX, midY - rightSz.y * 0.5f), badgeCol, rightTag.c_str());
@@ -9043,13 +9460,57 @@ void FactoryNodeEditor::confirmRecipeSelection(
     m_recipePickerProxyContext.reset();
 
     if (proxyCtx.has_value()) {
+        // Check if dragging from a single-stub proxy pin -> create node & replace stub atomically!
+        ensureCanvasViewFresh();
+        std::optional<uint64_t> singleStubId;
+        if (const SubgraphCardView* card = findCachedSubgraphCardView(proxyCtx->subgraph_id)) {
+            const auto& pins = proxyCtx->is_output ? card->output_pins : card->input_pins;
+            for (const ProxyPinView& pin : pins) {
+                if (pin.resource_key == proxyCtx->resource_key) {
+                    if (!pin.has_crossing_wires && !pin.has_unwired_ports &&
+                        pin.has_stub_terminals && pin.stub_terminal_ids.size() == 1) {
+                        singleStubId = pin.stub_terminal_ids[0];
+                    }
+                    break;
+                }
+            }
+        }
+        if (singleStubId.has_value()) {
+            std::vector<uint64_t> peers;
+            if (const Node* stubN = m_graph->getNode(*singleStubId); stubN && stubN->isVirtualTerminal()) {
+                const bool isSource = (stubN->kind == NodeKind::ResourceSource);
+                const auto& pids = isSource ? stubN->output_ports : stubN->input_ports;
+                if (!pids.empty()) {
+                    for (const Connection* c : m_graph->getConnectionsForPort(pids.front())) {
+                        if (!c || c->state == WireState::INVALID) continue;
+                        peers.push_back(isSource ? c->to_port : c->from_port);
+                    }
+                    std::sort(peers.begin(), peers.end());
+                    peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
+                }
+            }
+            auto cmd = std::make_unique<CompositeCommand>("Add Node & Replace Stub", CommandFlags{true, true});
+            cmd->addCommand(std::make_unique<RemoveNodeCommand>(*singleStubId));
+            const uint64_t primary = peers.empty() ? static_cast<uint64_t>(-1) : peers.front();
+            std::vector<uint64_t> extra;
+            if (peers.size() > 1) {
+                extra.assign(peers.begin() + 1, peers.end());
+            }
+            cmd->addCommand(std::make_unique<AddNodeCommand>(
+                recipe.name, recipe.id, primary, Vec2{nodePos.x, nodePos.y},
+                selectedMachineId, m_activeSubgraphId, std::move(extra)));
+            executeCommand(std::move(cmd));
+            ImGui::CloseCurrentPopup();
+            return;
+        }
+
         const auto innerCands = collectCompatibleInnerPorts(
             *m_graph, proxyCtx->subgraph_id, proxyCtx->resource_key, /*wantInput=*/!proxyCtx->is_output);
-        if (innerCands.size() == 1) {
+        if (innerCands.size() == 1 && !innerCands[0].is_virtual_stub) {
             executeCommand(std::make_unique<AddNodeCommand>(
                 recipe.name, recipe.id, innerCands[0].port_id,
                 Vec2{nodePos.x, nodePos.y}, selectedMachineId, m_activeSubgraphId));
-        } else if (innerCands.size() > 1) {
+        } else if (innerCands.size() >= 1) {
             SubgraphPortChooserState st;
             st.mode = PortChooserMode::CreateRecipeNode;
             st.anchorScreenPos = m_storedPopupPosition;
@@ -11836,6 +12297,14 @@ std::string FactoryNodeEditor::buildProxyPinTooltipText(
                " (" + std::to_string(pin.unwired_port_ids.size()) +
                (pin.unwired_port_ids.size() == 1 ? " port)" : " ports)");
     }
+    if (pin.has_stub_terminals) {
+        tip += "\nInternal " + std::string(pin.is_output ? "Export" : "Import") + " stub: " +
+               formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.stub_rate) +
+               " (" + std::to_string(pin.stub_terminal_ids.size()) +
+               (pin.stub_terminal_ids.size() == 1 ? " terminal)" : " terminals)") +
+               "\nDrop a wire here to replace with an external " +
+               std::string(pin.is_output ? "consumer" : "supply");
+    }
     if (pin.is_output && pin.excess_rate > 1e-4) {
         tip += "\nExcess: " + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.excess_rate);
     }
@@ -13182,6 +13651,32 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
             }
         }
 
+        if (node->subgraph_id != kRootSubgraphId) {
+            bool localOnlyVal = node->local_only;
+            if (ImGui::Checkbox("Local only (hide from subgraph card)##term_local_only", &localOnlyVal) &&
+                localOnlyVal != node->local_only) {
+                executeCommand(std::make_unique<SetNodeLocalOnlyCommand>(node->id, node->local_only, localOnlyVal));
+                node = m_graph->getNode(nodeId);
+                if (!node) {
+                    ImGui::PopID();
+                    return;
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "When unchecked, connected virtual terminals appear as replaceable input/output stub pins\n"
+                    "on parent Subgraph Cards. Check to keep strictly internal (e.g. local water or byproduct void).");
+            }
+            if (const Subgraph* curSg = m_graph->getSubgraph(node->subgraph_id)) {
+                if (ImGui::SmallButton("Move to Parent (External Portal)##term_move_parent")) {
+                    const uint64_t parentTarget = curSg->parent_id;
+                    moveItemsToSubgraph(parentTarget, {node->id}, {});
+                    ImGui::PopID();
+                    return;
+                }
+            }
+        }
+
         if (node->is_unresolved) {
             ImGui::Spacing();
             ImGui::PushTextWrapPos(0.0f);
@@ -14367,6 +14862,39 @@ void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
             ensureCanvasViewFresh();
             card = findCachedSubgraphCardView(subgraphId);
         }
+        if (card) {
+            std::unordered_set<uint64_t> stubSet;
+            for (const ProxyPinView& p : card->input_pins) {
+                for (uint64_t tid : p.stub_terminal_ids) stubSet.insert(tid);
+            }
+            for (const ProxyPinView& p : card->output_pins) {
+                for (uint64_t tid : p.stub_terminal_ids) stubSet.insert(tid);
+            }
+            if (!stubSet.empty()) {
+                ImGui::Spacing();
+                char promBtn[64];
+                std::snprintf(promBtn, sizeof(promBtn), "Promote Terminals (%zu)##sg_insp_prom", stubSet.size());
+                if (ImGui::SmallButton(promBtn)) {
+                    promoteSubgraphStubTerminalsToParent(sg->id);
+                    ImGui::PopID();
+                    return;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Move internal Import/Export terminals to the parent canvas, keeping wires and constraints");
+                }
+                ImGui::SameLine();
+                char unplugBtn[64];
+                std::snprintf(unplugBtn, sizeof(unplugBtn), "Unplug (%zu)##sg_insp_unplug", stubSet.size());
+                if (ImGui::SmallButton(unplugBtn)) {
+                    unplugSubgraphStubTerminals(sg->id);
+                    ImGui::PopID();
+                    return;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Remove internal Import/Export terminals to expose unwired recipe ports directly");
+                }
+            }
+        }
         ImGui::Spacing();
     }
 
@@ -14424,7 +14952,7 @@ void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
                     {
                         ScopedFont mf(FontRegistry::resolveMathFont());
                         const std::string rateStr = formatResourceDisplayRateWithUnit(
-                            *m_graph, pin.resource_key, pin.wired_rate + pin.unwired_rate);
+                            *m_graph, pin.resource_key, pin.wired_rate + pin.unwired_rate + pin.stub_rate);
                         ImGui::TextDisabled("%s", rateStr.c_str());
                         if (pin.excess_rate > 1e-4) {
                             ImGui::SameLine();
@@ -14646,6 +15174,17 @@ void FactoryNodeEditor::drawPortalInspectorSection(uint64_t peerPortId) {
         ImGui::PopID();
         focusNode(targetNodeId, /*zoomToFit=*/false);
         return;
+    }
+    const char* detachLbl = portal->is_incoming
+        ? "Detach to Local Import##portal_detach_term"
+        : "Detach to Local Export##portal_detach_term";
+    if (ImGui::Button(detachLbl, ImVec2(-FLT_MIN, 0.0f))) {
+        ImGui::PopID();
+        detachPortalToVirtualTerminal(peerPortId);
+        return;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Replace this external boundary portal with a local Import/Export terminal at the same position");
     }
 
     ImGui::Spacing();
