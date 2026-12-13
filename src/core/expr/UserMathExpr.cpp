@@ -497,59 +497,140 @@ std::string rewriteScaledExpr(std::string_view input, double fromMultiplier, dou
         }
     }
 
-    // Cancel an exact inverse trailing top-level factor/divisor (e.g. "(7*64+52)/3600" scaled by *3600
-    // -> "7*64+52") so round-tripping across rate units never stacks redundant *3600/3600 wrappers.
-    const bool multiplying = toMultiplier >= fromMultiplier;
-    const double scaleVal = multiplying ? (toMultiplier / fromMultiplier) : (fromMultiplier / toMultiplier);
-    const std::string scaleStr = formatNumberAsFormula(scaleVal);
-    const char inverseOp = multiplying ? '/' : '*';
+    // Peel any trailing top-level rate-conversion factors/divisors (e.g. "/3600", "*60", or stacked
+    // "(((x)/3600)*3600)/3600") and combine them with (toMultiplier / fromMultiplier) so switching
+    // across any sequence of rate units (/tick, /s, /min, /h) never stacks redundant wrappers.
+    const double stepRatio = toMultiplier / fromMultiplier;
+    auto isRateConversionConstant = [&](double v) -> bool {
+        if (!std::isfinite(v) || v <= 0.0) {
+            return false;
+        }
+        auto nearEq = [&](double ref) {
+            return ref > 0.0 && std::abs(v - ref) <= 1e-9 * std::max(1.0, ref);
+        };
+        // Standard rate-unit conversion factors between /tick (20 tps), /s, /min, /h
+        static constexpr double kStandardFactors[] = { 20.0, 60.0, 1200.0, 3600.0, 72000.0 };
+        for (double f : kStandardFactors) {
+            if (nearEq(f)) {
+                return true;
+            }
+        }
+        // Also support custom ticks_per_second packs via the active multipliers & step ratio
+        return nearEq(fromMultiplier) || nearEq(toMultiplier) ||
+               nearEq(stepRatio) || nearEq(1.0 / stepRatio) ||
+               (fromMultiplier > 0.0 && nearEq(1.0 / fromMultiplier)) ||
+               (toMultiplier > 0.0 && nearEq(1.0 / toMultiplier));
+    };
 
-    if (trimmed.size() > scaleStr.size() + 1 &&
-        trimmed.compare(trimmed.size() - scaleStr.size(), scaleStr.size(), scaleStr) == 0) {
-        size_t opPos = trimmed.size() - scaleStr.size();
-        while (opPos > 0 && std::isspace(static_cast<unsigned char>(trimmed[opPos - 1]))) {
+    auto prefixHasNoTopLevelAddSub = [](std::string_view prefix) -> bool {
+        int depth = 0;
+        for (size_t i = 0; i < prefix.size(); ++i) {
+            const char ch = prefix[i];
+            if (ch == '(') {
+                ++depth;
+            } else if (ch == ')') {
+                --depth;
+                if (depth < 0) {
+                    return false;
+                }
+            } else if (depth == 0 && (ch == '+' || ch == '-') && i > 0) {
+                // Ignore exponent sign (1e-3) or unary sign after operator (*, /, ^)
+                const char prev = prefix[i - 1];
+                if (prev != 'e' && prev != 'E' && prev != '*' && prev != '/' && prev != '^') {
+                    return false;
+                }
+            }
+        }
+        return depth == 0;
+    };
+
+    auto unwrapAllOuterParens = [](std::string s) -> std::string {
+        s = trimMathExpr(s);
+        while (isAlreadyFullyWrapped(s)) {
+            s = trimMathExpr(std::string_view(s).substr(1, s.size() - 2));
+        }
+        return s;
+    };
+
+    std::string peeledBase = trimmed;
+    double peeledRatio = 1.0;
+    bool peeledAny = false;
+
+    for (int guard = 0; guard < 16; ++guard) {
+        std::string cur = unwrapAllOuterParens(peeledBase);
+        if (cur.empty()) {
+            break;
+        }
+        // Scan trailing positive plain decimal literal
+        size_t numEnd = cur.size();
+        size_t numStart = numEnd;
+        bool seenDot = false;
+        while (numStart > 0) {
+            const char ch = cur[numStart - 1];
+            if (isAsciiDigit(ch)) {
+                --numStart;
+            } else if (ch == '.' && !seenDot) {
+                seenDot = true;
+                --numStart;
+            } else {
+                break;
+            }
+        }
+        if (numStart == numEnd || numStart == 0) {
+            break;
+        }
+        const std::string_view numStr(cur.data() + numStart, numEnd - numStart);
+        if (!isSimplePositiveNumber(numStr)) {
+            break;
+        }
+        size_t opPos = numStart;
+        while (opPos > 0 && isAsciiSpace(cur[opPos - 1])) {
             --opPos;
         }
-        if (opPos > 0 && trimmed[opPos - 1] == inverseOp) {
-            std::string prefix = trimMathExpr(std::string_view(trimmed).substr(0, opPos - 1));
-            if (!prefix.empty()) {
-                // Only safe to strip when prefix has no top-level binary '+' or '-' (and balanced parens)
-                int depth = 0;
-                bool hasTopLevelAddSub = false;
-                bool balanced = true;
-                for (size_t i = 0; i < prefix.size(); ++i) {
-                    const char ch = prefix[i];
-                    if (ch == '(') {
-                        ++depth;
-                    } else if (ch == ')') {
-                        --depth;
-                        if (depth < 0) {
-                            balanced = false;
-                            break;
-                        }
-                    } else if (depth == 0 && (ch == '+' || ch == '-') && i > 0) {
-                        // Ignore exponent sign in scientific notation (e.g. 1e-3)
-                        const char prev = prefix[i - 1];
-                        if (prev != 'e' && prev != 'E' && prev != '*' && prev != '/' && prev != '^') {
-                            hasTopLevelAddSub = true;
-                            break;
-                        }
-                    }
+        if (opPos == 0 || (cur[opPos - 1] != '*' && cur[opPos - 1] != '/')) {
+            break;
+        }
+        const char op = cur[opPos - 1];
+        const std::string prefix = trimMathExpr(std::string_view(cur).substr(0, opPos - 1));
+        if (prefix.empty() || !prefixHasNoTopLevelAddSub(prefix)) {
+            break;
+        }
+        const auto numEval = evalUserMathExpr(numStr);
+        if (!numEval.ok || !isRateConversionConstant(numEval.value)) {
+            break;
+        }
+        peeledRatio *= (op == '*') ? numEval.value : (1.0 / numEval.value);
+        peeledBase = unwrapAllOuterParens(prefix);
+        peeledAny = true;
+    }
+
+    if (peeledAny && !peeledBase.empty()) {
+        const double netRatio = peeledRatio * stepRatio;
+        const auto origEval = evalUserMathExpr(trimmed);
+        const auto baseEval = evalUserMathExpr(peeledBase);
+        if (origEval.ok && baseEval.ok && std::isfinite(netRatio) && netRatio > 0.0) {
+            const double expected = origEval.value * stepRatio;
+            const double reconstructed = baseEval.value * netRatio;
+            if (std::abs(reconstructed - expected) <= 1e-9 * std::max(1.0, std::abs(expected))) {
+                if (std::abs(netRatio - 1.0) <= 1e-9) {
+                    return peeledBase;
                 }
-                if (balanced && depth == 0 && !hasTopLevelAddSub) {
-                    std::string candidate = isAlreadyFullyWrapped(prefix)
-                        ? trimMathExpr(std::string_view(prefix).substr(1, prefix.size() - 2))
-                        : prefix;
-                    if (!candidate.empty()) {
-                        const auto origEval = evalUserMathExpr(trimmed);
-                        const auto candEval = evalUserMathExpr(candidate);
-                        if (origEval.ok && candEval.ok) {
-                            const double expected = origEval.value * (toMultiplier / fromMultiplier);
-                            if (std::abs(candEval.value - expected) <= 1e-9 * std::max(1.0, std::abs(expected))) {
-                                return candidate;
-                            }
+                const bool netMul = netRatio >= 1.0;
+                const double netFactor = netMul ? netRatio : (1.0 / netRatio);
+                const double rounded6 = std::round(netFactor * 1e6) / 1e6;
+                if (std::abs(netFactor - rounded6) <= 1e-9 * std::max(1.0, netFactor)) {
+                    if (!isMathFormula(peeledBase)) {
+                        const double combinedVal = normalizeZero(baseEval.value * netRatio);
+                        const double combRounded6 = std::round(combinedVal * 1e6) / 1e6;
+                        if (std::isfinite(combinedVal) &&
+                            (netMul || std::abs(combinedVal - combRounded6) <= 1e-12 * std::max(1.0, std::abs(combinedVal)))) {
+                            return formatNumberAsFormula(netMul ? combinedVal : combRounded6);
                         }
                     }
+                    std::string baseWrapped = (isSimplePositiveNumber(peeledBase) || isAlreadyFullyWrapped(peeledBase))
+                        ? peeledBase
+                        : ("(" + peeledBase + ")");
+                    return baseWrapped + (netMul ? "*" : "/") + formatNumberAsFormula(rounded6);
                 }
             }
         }
@@ -557,6 +638,9 @@ std::string rewriteScaledExpr(std::string_view input, double fromMultiplier, dou
 
     // Otherwise preserve the formula explicitly with *factor or /divisor so pressing Enter
     // never silently scales the constraint by 60x or loses user intent.
+    const bool multiplying = toMultiplier >= fromMultiplier;
+    const double scaleVal = multiplying ? (toMultiplier / fromMultiplier) : (fromMultiplier / toMultiplier);
+    const std::string scaleStr = formatNumberAsFormula(scaleVal);
     std::string wrapped = (isSimplePositiveNumber(trimmed) || isAlreadyFullyWrapped(trimmed))
         ? trimmed
         : ("(" + trimmed + ")");

@@ -272,6 +272,7 @@ private:
     char m_contextPinConstraintBuf[256] = {0}; // Buffer for pin constraint input
     std::string m_contextPinOriginalExpr;
     gamedata::RateUnit m_contextPinOriginalUnit = gamedata::RateUnit::PerSecond;
+    std::string m_contextPinInitialEditExpr;
     std::string m_contextPinCurrentExpr;
     bool m_contextPinEdited = false;
     bool m_contextPinCurrentValid = true;

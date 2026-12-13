@@ -1197,10 +1197,22 @@ TEST(UserMathExprTest, HelpersFormatAndRewriteScaledExpr) {
     EXPECT_EQ(rewriteScaledExpr("100", 60.0, 1.0), "100/60");
     EXPECT_EQ(rewriteScaledExpr("144*16", 60.0, 60.0), "144*16");
 
-    // Inverse-factor cancellation prevents stacking (((x)/3600)*3600)/3600 across unit switches
+    // Inverse-factor cancellation & multi-step factor combining across /tick, /s, /min, /h
     EXPECT_EQ(rewriteScaledExpr("(7*64+52)/3600", 1.0, 3600.0), "7*64+52");
     EXPECT_EQ(rewriteScaledExpr("(7*64+52)*3600", 3600.0, 1.0), "7*64+52");
     EXPECT_EQ(rewriteScaledExpr("100/60", 1.0, 60.0), "100");
+    // Multi-step transitions combine instead of stacking ((...)/3600)*60 or ((...)/60)/60
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/3600", 1.0, 60.0), "(7*64+52)/60");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/60", 60.0, 1.0), "(7*64+52)/3600");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)*60", 60.0, 3600.0), "(7*64+52)*3600");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/3600", 1.0, 0.05), "(7*64+52)/72000");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/72000", 0.05, 3600.0), "7*64+52");
+    // Pre-existing stacked wrappers unwind completely
+    EXPECT_EQ(rewriteScaledExpr("(((7*64+52)/3600)*3600)/3600", 1.0, 3600.0), "7*64+52");
+    EXPECT_EQ(rewriteScaledExpr("(((7*64+52)/3600)*3600)/3600", 1.0, 60.0), "(7*64+52)/60");
+    // Non-rate user factors (e.g. *16) are preserved intact
+    EXPECT_EQ(rewriteScaledExpr("(144*16)/60", 1.0, 60.0), "144*16");
+    EXPECT_EQ(rewriteScaledExpr("(144*16)/60", 1.0, 3600.0), "(144*16)*60");
     // Top-level '+' or '-' in prefix must NOT be stripped (precedence safety)
     EXPECT_EQ(rewriteScaledExpr("1 + 2*3600", 3600.0, 1.0), "(1 + 2*3600)/3600");
     EXPECT_EQ(rewriteScaledExpr("10 - 3/60", 1.0, 60.0), "(10 - 3/60)*60");

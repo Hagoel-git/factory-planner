@@ -5467,6 +5467,28 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMathExpressionsAndRateU
     EXPECT_NEAR(outPort->user_constraint, 2304.0 / 60.0, 1e-9);
     EXPECT_EQ(getEditorUndoStackSize(editor), 2u);
 
+    // Typing a character and backspacing back to the initial converted expression also stays a no-op.
+    drawEditorPinPopupFrame(editor, outPortId, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_RightArrow, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_RightArrow, false);
+    io.AddInputCharactersUTF8("1");
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_Backspace, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_Backspace, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    EXPECT_EQ(GImGui->OpenPopupStack.Size, 0);
+    EXPECT_EQ(outPort->constraint_expr, "144*16");
+    EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+    EXPECT_NEAR(outPort->user_constraint, 2304.0 / 60.0, 1e-9);
+    EXPECT_EQ(getEditorUndoStackSize(editor), 2u);
+
     // Explicitly editing the formula in /s and pressing Enter commits the edited formula in /s.
     drawEditorPinPopupFrame(editor, outPortId, true);
     drawEditorPinPopupFrame(editor, outPortId, false);

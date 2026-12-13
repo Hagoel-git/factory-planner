@@ -7956,6 +7956,7 @@ void FactoryNodeEditor::handlePopups() {
                 m_contextPinOriginalExpr = port->constraint_expr;
                 m_contextPinOriginalUnit = port->constraint_expr_unit;
                 const std::string editExpr = m_graph->getPortConstraintEditExpr(port->id);
+                m_contextPinInitialEditExpr = editExpr;
                 m_contextPinCurrentExpr = editExpr;
                 std::snprintf(m_contextPinConstraintBuf, sizeof(m_contextPinConstraintBuf), "%s", editExpr.c_str());
                 m_contextPinEdited = false;
@@ -8042,14 +8043,23 @@ void FactoryNodeEditor::handlePopups() {
             }
 
             if (mres.text_changed) {
-                m_contextPinEdited = true;
                 m_contextPinCurrentValid = mres.valid;
-                if (mres.valid) {
-                    m_contextPinCurrentExpr = mres.current_text;
-                    // Only solve LIVE if graph is small
-                    if (!hugeGraph) {
-                        m_graph->setPortConstraintExpr(port->id, m_contextPinCurrentExpr, m_graph->getRateUnit());
+                if (mres.valid && mres.current_text == m_contextPinInitialEditExpr) {
+                    if (m_contextPinEdited && !hugeGraph) {
+                        m_graph->setPortConstraintExpr(port->id, m_contextPinOriginalExpr, m_contextPinOriginalUnit);
                         runSolve(/*updateDebugTiming=*/false);
+                    }
+                    m_contextPinEdited = false;
+                    m_contextPinCurrentExpr = m_contextPinInitialEditExpr;
+                } else {
+                    m_contextPinEdited = true;
+                    if (mres.valid) {
+                        m_contextPinCurrentExpr = mres.current_text;
+                        // Only solve LIVE if graph is small
+                        if (!hugeGraph) {
+                            m_graph->setPortConstraintExpr(port->id, m_contextPinCurrentExpr, m_graph->getRateUnit());
+                            runSolve(/*updateDebugTiming=*/false);
+                        }
                     }
                 }
             }
@@ -8068,8 +8078,7 @@ void FactoryNodeEditor::handlePopups() {
                 m_isContextMenuInitialized = false;
             } else if (mres.committed) {
                 if (mres.enter_pressed && mres.valid) {
-                    const std::string initialEditExpr = m_graph->getPortConstraintEditExpr(port->id);
-                    if (m_contextPinEdited || mres.current_text != initialEditExpr) {
+                    if (m_contextPinEdited || mres.current_text != m_contextPinInitialEditExpr) {
                         m_contextPinEdited = true;
                         m_contextPinCurrentExpr = mres.current_text;
                         m_contextPinCurrentValid = true;
@@ -8110,6 +8119,7 @@ void FactoryNodeEditor::handlePopups() {
                             port->constraint_mode, mode));
                         m_contextPinOriginalExpr = m_contextPinCurrentExpr;
                         m_contextPinOriginalUnit = activeUnit;
+                        m_contextPinInitialEditExpr = m_contextPinCurrentExpr;
                         m_contextPinEdited = false;
                         m_pinMathSession.edited = false;
                     } else {
@@ -10883,6 +10893,9 @@ bool FactoryNodeEditor::hasPendingPinConstraintEdit() const {
     if (!m_isContextMenuInitialized || !m_contextPinEdited || !m_contextPinCurrentValid) {
         return false;
     }
+    if (m_contextPinCurrentExpr == m_contextPinInitialEditExpr) {
+        return false;
+    }
     const gamedata::RateUnit activeUnit = m_graph->getRateUnit();
     return (m_contextPinCurrentExpr != m_contextPinOriginalExpr) ||
            (!m_contextPinCurrentExpr.empty() && activeUnit != m_contextPinOriginalUnit);
@@ -11007,6 +11020,7 @@ void FactoryNodeEditor::commitActivePinConstraintEdit() {
     const gamedata::RateUnit currentUnit = m_graph->getRateUnit();
     m_contextPinOriginalExpr = currentExpr;
     m_contextPinOriginalUnit = currentUnit;
+    m_contextPinInitialEditExpr = currentExpr;
     m_contextPinEdited = false;
     m_pinMathSession.edited = false;
     if (auto port = m_graph->getPort(IdUtils::fromPinId(m_contextPinId))) {
