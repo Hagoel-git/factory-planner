@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
-project(factory_planner VERSION 0.1 LANGUAGES CXX)
+project(factory_planner VERSION 0.13.0 LANGUAGES CXX)
 
 # Define FACTORY_PLANNER_ROOT_DIR pointing to project root directory
 get_filename_component(FACTORY_PLANNER_ROOT_DIR ${CMAKE_SOURCE_DIR}/.. ABSOLUTE CACHE)
