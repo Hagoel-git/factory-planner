@@ -8068,9 +8068,12 @@ void FactoryNodeEditor::handlePopups() {
                 m_isContextMenuInitialized = false;
             } else if (mres.committed) {
                 if (mres.enter_pressed && mres.valid) {
-                    m_contextPinEdited = true;
-                    m_contextPinCurrentExpr = mres.current_text;
-                    m_contextPinCurrentValid = true;
+                    const std::string initialEditExpr = m_graph->getPortConstraintEditExpr(port->id);
+                    if (m_contextPinEdited || mres.current_text != initialEditExpr) {
+                        m_contextPinEdited = true;
+                        m_contextPinCurrentExpr = mres.current_text;
+                        m_contextPinCurrentValid = true;
+                    }
                 }
                 commitActivePinConstraintEdit();
                 if (mres.enter_pressed) {
@@ -8766,8 +8769,9 @@ void FactoryNodeEditor::drawProxyPinMultiPortPopover() {
             } else if (mres.committed) {
                 if (mres.valid) {
                     const std::string newExpr = mres.current_text;
-                    const gamedata::RateUnit activeUnit = m_graph->getRateUnit();
-                    if (newExpr != port->constraint_expr || activeUnit != port->constraint_expr_unit) {
+                    const std::string initialEditExpr = m_graph->getPortConstraintEditExpr(pid);
+                    if (newExpr != initialEditExpr) {
+                        const gamedata::RateUnit activeUnit = m_graph->getRateUnit();
                         executeCommand(std::make_unique<SetPortConstraintCommand>(
                             pid, port->constraint_expr, port->constraint_expr_unit, newExpr, activeUnit));
                     }

@@ -5454,15 +5454,31 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMathExpressionsAndRateU
     EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerMinute);
     EXPECT_EQ(getEditorUndoStackSize(editor), 2u);
 
-    // Reopening in /s and pressing Enter commits "(144*16)/60" with /s (same canonical rate, zero 60x bug!).
+    // Reopening in /s and pressing Enter without editing is a no-op: keeps original formula & unit untouched
+    // (same canonical rate, zero spurious /60 conversion appended, no extra undo command).
     drawEditorPinPopupFrame(editor, outPortId, true);
     drawEditorPinPopupFrame(editor, outPortId, false);
     io.AddKeyEvent(ImGuiKey_Enter, true);
     io.AddKeyEvent(ImGuiKey_Enter, false);
     drawEditorPinPopupFrame(editor, outPortId, false);
-    EXPECT_EQ(outPort->constraint_expr, "(144*16)/60");
-    EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+    EXPECT_EQ(GImGui->OpenPopupStack.Size, 0);
+    EXPECT_EQ(outPort->constraint_expr, "144*16");
+    EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerMinute);
     EXPECT_NEAR(outPort->user_constraint, 2304.0 / 60.0, 1e-9);
+    EXPECT_EQ(getEditorUndoStackSize(editor), 2u);
+
+    // Explicitly editing the formula in /s and pressing Enter commits the edited formula in /s.
+    drawEditorPinPopupFrame(editor, outPortId, true);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    io.AddInputCharactersUTF8("50");
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    drawEditorPinPopupFrame(editor, outPortId, false);
+    EXPECT_EQ(GImGui->OpenPopupStack.Size, 0);
+    EXPECT_EQ(outPort->constraint_expr, "50");
+    EXPECT_EQ(outPort->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+    EXPECT_NEAR(outPort->user_constraint, 50.0, 1e-9);
     EXPECT_EQ(getEditorUndoStackSize(editor), 3u);
 
     // 3. Slider parameter `clock` swapped via PreferInput accepts formula "100/4" and stores formula string.

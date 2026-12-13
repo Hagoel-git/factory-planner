@@ -497,18 +497,74 @@ std::string rewriteScaledExpr(std::string_view input, double fromMultiplier, dou
         }
     }
 
+    // Cancel an exact inverse trailing top-level factor/divisor (e.g. "(7*64+52)/3600" scaled by *3600
+    // -> "7*64+52") so round-tripping across rate units never stacks redundant *3600/3600 wrappers.
+    const bool multiplying = toMultiplier >= fromMultiplier;
+    const double scaleVal = multiplying ? (toMultiplier / fromMultiplier) : (fromMultiplier / toMultiplier);
+    const std::string scaleStr = formatNumberAsFormula(scaleVal);
+    const char inverseOp = multiplying ? '/' : '*';
+
+    if (trimmed.size() > scaleStr.size() + 1 &&
+        trimmed.compare(trimmed.size() - scaleStr.size(), scaleStr.size(), scaleStr) == 0) {
+        size_t opPos = trimmed.size() - scaleStr.size();
+        while (opPos > 0 && std::isspace(static_cast<unsigned char>(trimmed[opPos - 1]))) {
+            --opPos;
+        }
+        if (opPos > 0 && trimmed[opPos - 1] == inverseOp) {
+            std::string prefix = trimMathExpr(std::string_view(trimmed).substr(0, opPos - 1));
+            if (!prefix.empty()) {
+                // Only safe to strip when prefix has no top-level binary '+' or '-' (and balanced parens)
+                int depth = 0;
+                bool hasTopLevelAddSub = false;
+                bool balanced = true;
+                for (size_t i = 0; i < prefix.size(); ++i) {
+                    const char ch = prefix[i];
+                    if (ch == '(') {
+                        ++depth;
+                    } else if (ch == ')') {
+                        --depth;
+                        if (depth < 0) {
+                            balanced = false;
+                            break;
+                        }
+                    } else if (depth == 0 && (ch == '+' || ch == '-') && i > 0) {
+                        // Ignore exponent sign in scientific notation (e.g. 1e-3)
+                        const char prev = prefix[i - 1];
+                        if (prev != 'e' && prev != 'E' && prev != '*' && prev != '/' && prev != '^') {
+                            hasTopLevelAddSub = true;
+                            break;
+                        }
+                    }
+                }
+                if (balanced && depth == 0 && !hasTopLevelAddSub) {
+                    std::string candidate = isAlreadyFullyWrapped(prefix)
+                        ? trimMathExpr(std::string_view(prefix).substr(1, prefix.size() - 2))
+                        : prefix;
+                    if (!candidate.empty()) {
+                        const auto origEval = evalUserMathExpr(trimmed);
+                        const auto candEval = evalUserMathExpr(candidate);
+                        if (origEval.ok && candEval.ok) {
+                            const double expected = origEval.value * (toMultiplier / fromMultiplier);
+                            if (std::abs(candEval.value - expected) <= 1e-9 * std::max(1.0, std::abs(expected))) {
+                                return candidate;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Otherwise preserve the formula explicitly with *factor or /divisor so pressing Enter
     // never silently scales the constraint by 60x or loses user intent.
     std::string wrapped = (isSimplePositiveNumber(trimmed) || isAlreadyFullyWrapped(trimmed))
         ? trimmed
         : ("(" + trimmed + ")");
 
-    if (toMultiplier >= fromMultiplier) {
-        const double factor = toMultiplier / fromMultiplier;
-        return wrapped + "*" + formatNumberAsFormula(factor);
+    if (multiplying) {
+        return wrapped + "*" + scaleStr;
     }
-    const double divisor = fromMultiplier / toMultiplier;
-    return wrapped + "/" + formatNumberAsFormula(divisor);
+    return wrapped + "/" + scaleStr;
 }
 
 } // namespace expr

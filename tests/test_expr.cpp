@@ -1196,6 +1196,14 @@ TEST(UserMathExprTest, HelpersFormatAndRewriteScaledExpr) {
     EXPECT_EQ(rewriteScaledExpr("60", 60.0, 1.0), "1");
     EXPECT_EQ(rewriteScaledExpr("100", 60.0, 1.0), "100/60");
     EXPECT_EQ(rewriteScaledExpr("144*16", 60.0, 60.0), "144*16");
+
+    // Inverse-factor cancellation prevents stacking (((x)/3600)*3600)/3600 across unit switches
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/3600", 1.0, 3600.0), "7*64+52");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)*3600", 3600.0, 1.0), "7*64+52");
+    EXPECT_EQ(rewriteScaledExpr("100/60", 1.0, 60.0), "100");
+    // Top-level '+' or '-' in prefix must NOT be stripped (precedence safety)
+    EXPECT_EQ(rewriteScaledExpr("1 + 2*3600", 3600.0, 1.0), "(1 + 2*3600)/3600");
+    EXPECT_EQ(rewriteScaledExpr("10 - 3/60", 1.0, 60.0), "(10 - 3/60)*60");
 }
 
 TEST(ExprPanelNodeFilterTest, CrossProfileSafeParamsAndContextRules) {
