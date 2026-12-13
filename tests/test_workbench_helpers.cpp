@@ -793,3 +793,89 @@ TEST(WorkbenchHelpersTest, ScopedTotals_GroupBreakdownMultiKeyRoundingMetricsToo
     EXPECT_EQ(formatPackPanelWindowName(pkg.game.id, pkg.panels[0]),
               "Cleanroom Overview###pack_panel:gtnh_totals_test:cleanroom_panel");
 }
+
+TEST(ScopedTotalsTest, MultiKeyGroupByInheritsBadgeColorFromFirstNonEmptySecondaryKey) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "gtnh_multi_tier_badge_test", "name": "GTNH Multi-Tier Badge Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "lv", "label": "Low Voltage", "badge_label": "LV", "badge_color": "#BDBDBD" },
+            { "key": "ev", "label": "Extreme Voltage", "badge_label": "EV", "badge_color": "#A855F7" }
+          ]
+        }
+      },
+      "parameters": {
+        "voltage_tier": { "type": "enum", "option_set": "tiers", "default": "lv" },
+        "multi_voltage_tier": { "type": "enum", "option_set": "tiers", "default": "ev" }
+      },
+      "profiles": {
+        "singleblock": { "params": ["voltage_tier"] },
+        "multiblock":  { "params": ["multi_voltage_tier"] }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "machines": [
+        { "id": "macerator", "name": "Macerator", "profile": "singleblock", "categories": ["crush"], "speed": 1.0 },
+        { "id": "ebf",       "name": "Electric Blast Furnace", "profile": "multiblock", "categories": ["smelt"], "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_crush", "name": "Crush", "category": "crush", "time": 1.0,
+          "in": [["ore", 1]], "out": [["ingot", 1]] },
+        { "id": "r_smelt", "name": "Smelt", "category": "smelt", "time": 1.0,
+          "in": [["ore", 1]], "out": [["ingot", 1]] }
+      ],
+      "totals_sections": [
+        {
+          "kind": "group_breakdown",
+          "title": "Machines",
+          "group_by": ["machine.id", "param.voltage_tier", "param.multi_voltage_tier"],
+          "row": { "icon": "machine", "label": "machine.name" }
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph graph(pkg);
+    const uint64_t nSb = graph.addNode("SB", "r_crush", "macerator");
+    const uint64_t nMb = graph.addNode("MB", "r_smelt", "ebf");
+    ASSERT_TRUE(graph.setNodeMachineConstraint(nSb, 1.0, ConstraintMode::TARGET));
+    ASSERT_TRUE(graph.setNodeMachineConstraint(nMb, 2.0, ConstraintMode::TARGET));
+
+    FactorySolver solver;
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    const ScopedTotalsResult res = computeScopedTotals(graph, solver, TotalsScope::Project);
+    ASSERT_EQ(res.sections.size(), 1u);
+    const auto& groups = res.sections[0].groups;
+    ASSERT_EQ(groups.size(), 2u);
+
+    const GroupBreakdownRow* sbRow = nullptr;
+    const GroupBreakdownRow* mbRow = nullptr;
+    for (const auto& r : groups) {
+        if (r.machine_key == "macerator") sbRow = &r;
+        if (r.machine_key == "ebf") mbRow = &r;
+    }
+    ASSERT_NE(sbRow, nullptr);
+    ASSERT_NE(mbRow, nullptr);
+
+    EXPECT_EQ(sbRow->badge_text, "LV");
+    EXPECT_EQ(sbRow->badge_color, "#BDBDBD");
+    EXPECT_EQ(sbRow->badge_option_set, "tiers");
+    EXPECT_EQ(sbRow->badge_option_key, "lv");
+
+    // Multiblock lacks param.voltage_tier (ki == 1) and matches param.multi_voltage_tier (ki == 2):
+    // it must still inherit badge_color and option metadata from the first non-empty secondary key.
+    EXPECT_EQ(mbRow->badge_text, "EV");
+    EXPECT_EQ(mbRow->badge_color, "#A855F7");
+    EXPECT_EQ(mbRow->badge_option_set, "tiers");
+    EXPECT_EQ(mbRow->badge_option_key, "ev");
+}

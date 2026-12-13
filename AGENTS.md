@@ -14,14 +14,14 @@ This document provides workspace rules and operational guidelines for Antigravit
 - **Graph Interaction:** `imgui-node-editor` (vendored in `external/imgui-node-editor`)
 - **LP Solver:** Google OR-Tools (GLOP linear solver, prebuilt binaries in `external/or-tools`)
 - **Serialization:** nlohmann/json (`external/nlohmann/json.hpp`)
-- **Logging & Utilities:** Google Abseil (`absl::log`, `absl::log_sink`, `absl::flags`, `absl::failure_signal_handler`), Native File Dialog Extended (`nfd`), `stb_image` (vendored inside `external/imgui-node-editor/external/stb_image`)
+- **Logging & Utilities:** Google Abseil (`absl::log`, `absl::log_sink`, `absl::flags`, `absl::failure_signal_handler`), Native File Dialog Extended (`nfd`), `stb_image` (vendored in `external/stb/stb_image.h`)
 - **Spatial Indexing:** pvigier Quadtree (`external/pvigier/Quadtree.h`) for viewport culling in the node editor
 - **Testing Framework:** GoogleTest (`gtest_main`, via CMake `FetchContent`)
 
 ### `external/` layout
 - `external/imgui`, `external/nativefiledialog-extended`: git submodules (`git submodule update --init --recursive`).
 - `external/imgui-node-editor`: vendored directly in git (not a submodule) and **heavily modified locally**. Do not "restore" it to upstream. Change it only when the task explicitly covers it.
-- `external/nlohmann`, `external/pvigier`: vendored single headers.
+- `external/nlohmann`, `external/pvigier`, `external/stb`: vendored single headers.
 - `external/or-tools`: prebuilt OR-Tools archive, **not tracked in git**. It must exist locally to build.
 
 ---

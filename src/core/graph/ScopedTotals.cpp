@@ -666,8 +666,10 @@ std::vector<GroupBreakdownRow> computeGroupBreakdown(
                     if (part.empty()) continue;
                     if (!combined.empty()) combined += " / ";
                     combined += part;
-                    if (ki == 1 && acc.row.badge_color.empty()) {
+                    if (acc.row.badge_color.empty() && !keyVals[ki].badge_color.empty()) {
                         acc.row.badge_color = keyVals[ki].badge_color;
+                    }
+                    if (acc.row.badge_option_key.empty() && !keyVals[ki].option_key.empty()) {
                         acc.row.badge_option_set = keyVals[ki].option_set;
                         acc.row.badge_option_key = keyVals[ki].option_key;
                     }
