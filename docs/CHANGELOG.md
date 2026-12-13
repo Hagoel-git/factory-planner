@@ -31,6 +31,9 @@ This document holds the user-facing changelog that is also used in release notes
 - **GTNH-grade Recipe Picker:** Replaced the 3-column icon-only popup with a resizable GameData-driven Canvas Popup featuring a collapsible vertical Machine/Category/Custom tab rail with live match counts (auto-hiding 0-match tabs while filtering), multi-token AND and field-prefixed search (`in:`, `out:`, `m:`, `cat:`, `setup:`), quick-scope chips, pack-defined filters and sorts, automatic **Quantity** descending sorting when dragging from a resource pin (ranking highest-yield producers or largest consumers first while preserving non-context sort preferences), strictly Per-Craft I/O amounts/chances/setup chips, compatible machine icons (placing nodes with the currently selected machine tab or unique `m:` machine filter match), craft time, visible-row metadata badges, and keyboard navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Tab`/`Shift+Tab`/`Enter`/`Esc`).
 - **Project format v2:** Bumped `.fpp` `format_version` from `1` to `2` to store node positions directly on graph nodes and camera scroll/zoom as clean JSON (replacing legacy `editor_settings`); older v1 `.fpp` files are now rejected with a version error.
 
+### Fixed
+- **Crisp Canvas Fonts at Close Zoom:** Dynamic font rasterizer density now scales in quantized steps (`1.5×`–`8×`) with the node-editor canvas zoom level (for both active and explicitly drawn fonts, restoring base density during popups/tooltips), eliminating blurry or pixelated text when zoomed in.
+
 ### Removed
 - Removed the hardcoded per-tab `Summary & Inspector` side panel in favor of the dockable workbench panels.
 

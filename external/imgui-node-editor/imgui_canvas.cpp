@@ -92,6 +92,47 @@ static inline unsigned int& ImVtxOffsetRef(ImDrawList* drawList)
 
 static inline ImVec2 ImSelectPositive(const ImVec2& lhs, const ImVec2& rhs) { return ImVec2(lhs.x > 0.0f ? lhs.x : rhs.x, lhs.y > 0.0f ? lhs.y : rhs.y); }
 
+# if defined(IMGUI_HAS_TEXTURES)
+static inline float ComputeCanvasFontRasterizerDensity(float baseDensity, float viewScale)
+{
+    if (baseDensity <= 0.0f)
+        baseDensity = 1.0f;
+    if (viewScale <= 1.0f)
+        return baseDensity;
+
+    // Quantize zoom scale to a small discrete ladder so smooth zooming and
+    // Fit-to-View animations do not churn the dynamic font atlas with unique
+    // float densities, while always rasterizing at >= 1x screen-pixel resolution.
+    static constexpr float kZoomBuckets[] = { 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f };
+    float bucket = kZoomBuckets[IM_ARRAYSIZE(kZoomBuckets) - 1];
+    for (float candidate : kZoomBuckets)
+    {
+        if (viewScale <= candidate + 1e-3f)
+        {
+            bucket = candidate;
+            break;
+        }
+    }
+
+    static constexpr float kMaxDensity = 8.0f;
+    const float maxAllowed = ImMax(baseDensity, kMaxDensity);
+    return ImMin(baseDensity * bucket, maxAllowed);
+}
+
+static inline void ApplyFontRasterizerDensityToAtlas(ImGuiIO& io, float density)
+{
+    ImGui::SetFontRasterizerDensity(density);
+    if (io.Fonts != nullptr)
+    {
+        for (ImFont* font : io.Fonts->Fonts)
+        {
+            if (font != nullptr)
+                font->CurrentRasterizerDensity = density;
+        }
+    }
+}
+# endif
+
 bool ImGuiEx::Canvas::Begin(const char* id, const ImVec2& size)
 {
     return Begin(ImGui::GetID(id), size);
@@ -489,6 +530,21 @@ void ImGuiEx::Canvas::EnterLocalSpace()
     auto& fringeScale = ImFringeScaleRef(m_DrawList);
     m_LastFringeScale = fringeScale;
     fringeScale *= m_View.InvScale;
+
+# if defined(IMGUI_HAS_TEXTURES)
+    m_FontRasterizerDensityOverridden = false;
+    if ((io.BackendFlags & ImGuiBackendFlags_RendererHasTextures) != 0 && m_View.Scale > 1.0f)
+    {
+        const float baseDensity = ImGui::GetFontRasterizerDensity();
+        const float targetDensity = ComputeCanvasFontRasterizerDensity(baseDensity, m_View.Scale);
+        if (targetDensity > baseDensity)
+        {
+            m_LastFontRasterizerDensity = baseDensity;
+            m_FontRasterizerDensityOverridden = true;
+            ApplyFontRasterizerDensityToAtlas(io, targetDensity);
+        }
+    }
+# endif
 }
 
 void ImGuiEx::Canvas::LeaveLocalSpace()
@@ -563,6 +619,14 @@ void ImGuiEx::Canvas::LeaveLocalSpace()
 
     auto& fringeScale = ImFringeScaleRef(m_DrawList);
     fringeScale = m_LastFringeScale;
+
+# if defined(IMGUI_HAS_TEXTURES)
+    if (m_FontRasterizerDensityOverridden)
+    {
+        ApplyFontRasterizerDensityToAtlas(ImGui::GetIO(), m_LastFontRasterizerDensity);
+        m_FontRasterizerDensityOverridden = false;
+    }
+# endif
 
     // And pop \o/
     ImGui::PopClipRect();

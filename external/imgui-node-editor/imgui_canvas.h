@@ -259,6 +259,11 @@ private:
 
     float m_LastFringeScale = 1.0f;
 
+# if defined(IMGUI_HAS_TEXTURES)
+    float m_LastFontRasterizerDensity = 1.0f;
+    bool  m_FontRasterizerDensityOverridden = false;
+# endif
+
     ImVec2 m_MousePosBackup;
     ImVec2 m_MousePosPrevBackup;
     ImVec2 m_MouseClickedPosBackup[IM_ARRAYSIZE(ImGuiIO::MouseClickedPos)];

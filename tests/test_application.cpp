@@ -8863,6 +8863,73 @@ TEST_F(ApplicationLifecycleTest, SubgraphWorkbench_VirtualTerminalStubsPromoteUn
     ASSERT_NE(graph->getNode(nExp), nullptr);
 }
 
+TEST(CanvasZoomFontDensityTest, CanvasZoomScalesFontRasterizerDensity) {
+#if defined(IMGUI_HAS_TEXTURES)
+    ImGuiContext* prevCtx = ImGui::GetCurrentContext();
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+
+    // Load two fonts so we verify non-active fonts (e.g. mathFont passed
+    // directly to ImDrawList::AddText) also receive the updated density.
+    ImFont* primaryFont = io.Fonts->AddFontDefault();
+    ImFont* secondaryFont = io.Fonts->AddFontDefault();
+    ASSERT_NE(primaryFont, nullptr);
+    ASSERT_NE(secondaryFont, nullptr);
+
+    ImGui::NewFrame();
+    ImGui::Begin("CanvasFontDensityTestWindow", nullptr, ImGuiWindowFlags_NoSavedSettings);
+
+    const float baseDensity = ImGui::GetFontRasterizerDensity();
+    EXPECT_FLOAT_EQ(baseDensity, 1.0f);
+    const ImVec2 baseTextSize = ImGui::CalcTextSize("Assembler 12.5/min");
+
+    ImGuiEx::Canvas canvas;
+    canvas.SetView(ImVec2(0.0f, 0.0f), 0.5f);
+    ASSERT_TRUE(canvas.Begin("test_canvas_zoom_out", ImVec2(400.0f, 300.0f)));
+    EXPECT_FLOAT_EQ(ImGui::GetFontRasterizerDensity(), 1.0f);
+    EXPECT_FLOAT_EQ(secondaryFont->CurrentRasterizerDensity, 1.0f);
+
+    // Zooming in to 2.5x bumps density to the 3.0x bucket across all fonts
+    // without changing local-space layout metrics.
+    canvas.SetView(ImVec2(0.0f, 0.0f), 2.5f);
+    EXPECT_FLOAT_EQ(ImGui::GetFontRasterizerDensity(), 3.0f);
+    EXPECT_FLOAT_EQ(secondaryFont->CurrentRasterizerDensity, 3.0f);
+    const ImVec2 zoomedTextSize = ImGui::CalcTextSize("Assembler 12.5/min");
+    EXPECT_NEAR(zoomedTextSize.x, baseTextSize.x, 1e-3f);
+    EXPECT_NEAR(zoomedTextSize.y, baseTextSize.y, 1e-3f);
+
+    // Suspending (e.g. for tooltips/popups) restores base density; resuming re-applies zoom density.
+    canvas.Suspend();
+    EXPECT_FLOAT_EQ(ImGui::GetFontRasterizerDensity(), 1.0f);
+    EXPECT_FLOAT_EQ(secondaryFont->CurrentRasterizerDensity, 1.0f);
+    canvas.Resume();
+    EXPECT_FLOAT_EQ(ImGui::GetFontRasterizerDensity(), 3.0f);
+    EXPECT_FLOAT_EQ(secondaryFont->CurrentRasterizerDensity, 3.0f);
+
+    // Extreme zoom is clamped to the max density ceiling (8.0x).
+    canvas.SetView(ImVec2(0.0f, 0.0f), 12.0f);
+    EXPECT_FLOAT_EQ(ImGui::GetFontRasterizerDensity(), 8.0f);
+    EXPECT_FLOAT_EQ(secondaryFont->CurrentRasterizerDensity, 8.0f);
+
+    canvas.End();
+    EXPECT_FLOAT_EQ(ImGui::GetFontRasterizerDensity(), 1.0f);
+    EXPECT_FLOAT_EQ(secondaryFont->CurrentRasterizerDensity, 1.0f);
+
+    ImGui::End();
+    ImGui::Render();
+
+    ImGui::DestroyContext(ctx);
+    ImGui::SetCurrentContext(prevCtx);
+#endif
+}
+
+
 
 
 
