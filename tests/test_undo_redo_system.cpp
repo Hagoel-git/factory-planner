@@ -2413,6 +2413,71 @@ TEST(UndoRedoSystemTest, VirtualTerminalStubReplacementAndPortalDetachSymmetry) 
     EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt2In));
 }
 
+TEST(UndoRedoSystemTest, MoveToParentAnchorsBesideSubgraphCardByFlowAndAvoidsCollisions) {
+    auto pkg = makeSubgraphUndoPackage();
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr;
+
+    // Distant unrelated node in Root so global AABB is far away from the subgraph card
+    const uint64_t nFar = g.addNode("FarNode", "mine");
+    g.setNodePosition(nFar, Vec2{4000.0f, -2000.0f});
+
+    // Subgraph card sitting at (500, 300) in Root with size (180, 120)
+    const uint64_t sgId = g.addSubgraph("Module", kRootSubgraphId, Vec2{500.0f, 300.0f});
+    ASSERT_NE(sgId, static_cast<uint64_t>(-1));
+    g.getSubgraph(sgId)->size = Vec2{180.0f, 120.0f};
+
+    // Inside sg: imp1 -> smelt -> exp1, plus a second import imp2 -> smelt
+    const uint64_t nImp1 = g.addVirtualNode(NodeKind::ResourceSource, "ore", "Ore In 1");
+    const uint64_t nImp2 = g.addVirtualNode(NodeKind::ResourceSource, "ore", "Ore In 2");
+    const uint64_t nSmelt = g.addNode("Smelt", "smelt");
+    const uint64_t nExp1 = g.addVirtualNode(NodeKind::ResourceSink, "ingot", "Ingot Out");
+    for (uint64_t id : {nImp1, nImp2, nSmelt, nExp1}) {
+        ASSERT_TRUE(g.setNodeSubgraph(id, sgId));
+    }
+    g.setNodePosition(nImp1, Vec2{-200.0f, 0.0f});
+    g.setNodePosition(nImp2, Vec2{-200.0f, 60.0f});
+    g.setNodePosition(nSmelt, Vec2{0.0f, 0.0f});
+    g.setNodePosition(nExp1, Vec2{220.0f, 0.0f});
+    ASSERT_NE(g.addConnection(g.getNode(nImp1)->output_ports[0], g.getNode(nSmelt)->input_ports[0]),
+              static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(g.getNode(nImp2)->output_ports[0], g.getNode(nSmelt)->input_ports[0]),
+              static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(g.getNode(nSmelt)->output_ports[0], g.getNode(nExp1)->input_ports[0]),
+              static_cast<uint64_t>(-1));
+
+    // 1. Move feeding Import nImp1 to Parent (Root): must land to the LEFT of sg card, near Y=360 (not near nFar!)
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        kRootSubgraphId, std::vector<uint64_t>{nImp1}), g);
+    ASSERT_EQ(g.getNode(nImp1)->subgraph_id, kRootSubgraphId);
+    const Vec2 imp1Pos = g.getNodePosition(nImp1);
+    EXPECT_LT(imp1Pos.x + g.getNode(nImp1)->size.x, 500.0f);
+    EXPECT_GT(imp1Pos.x, 0.0f);
+    EXPECT_NEAR(imp1Pos.y + g.getNode(nImp1)->size.y * 0.5f, 360.0f, 2.0f);
+
+    // 2. Move second feeding Import nImp2 to Parent: must also land LEFT of sg card, nudged below nImp1 (no overlap!)
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        kRootSubgraphId, std::vector<uint64_t>{nImp2}), g);
+    ASSERT_EQ(g.getNode(nImp2)->subgraph_id, kRootSubgraphId);
+    const Vec2 imp2Pos = g.getNodePosition(nImp2);
+    EXPECT_LT(imp2Pos.x + g.getNode(nImp2)->size.x, 500.0f);
+    EXPECT_GE(imp2Pos.y, imp1Pos.y + g.getNode(nImp1)->size.y + 15.0f);
+
+    // 3. Move fed Export nExp1 to Parent: must land to the RIGHT of sg card (near x = 500 + 180 + 160 = 840, not 4000!)
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        kRootSubgraphId, std::vector<uint64_t>{nExp1}), g);
+    ASSERT_EQ(g.getNode(nExp1)->subgraph_id, kRootSubgraphId);
+    const Vec2 exp1Pos = g.getNodePosition(nExp1);
+    EXPECT_GT(exp1Pos.x, 500.0f + 180.0f);
+    EXPECT_LT(exp1Pos.x, 1200.0f);
+    EXPECT_NEAR(exp1Pos.y + g.getNode(nExp1)->size.y * 0.5f, 360.0f, 2.0f);
+
+    // 4. Undo restores exact original subgraph membership and position
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(nExp1)->subgraph_id, sgId);
+    EXPECT_EQ(g.getNodePosition(nExp1), (Vec2{220.0f, 0.0f}));
+}
+
 
 
 

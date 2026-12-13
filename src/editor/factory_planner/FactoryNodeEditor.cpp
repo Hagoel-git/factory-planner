@@ -4651,8 +4651,9 @@ void FactoryNodeEditor::drawNodes() {
         ed::PushStyleColor(ed::StyleColor_NodeBg, cardBg);
         ed::PushStyleColor(ed::StyleColor_NodeBorder, cardBorder);
 
-        const ImVec2 nodeOrigin(node->position.x, node->position.y);
-        ed::BeginNode(nodeId, nodeOrigin, ImVec2(layout.size.x, layout.size.y));
+        const ImVec2 nodeOrigin(std::floor(node->position.x), std::floor(node->position.y));
+        const ImVec2 nodeSize(std::floor(layout.size.x), std::floor(layout.size.y));
+        ed::BeginNode(nodeId, nodeOrigin, nodeSize);
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         std::string nodeDeferredTip;
@@ -4877,12 +4878,20 @@ void FactoryNodeEditor::drawNodes() {
 
             // 1. Compact Header Strip (Default / Detailed)
             if (layout.showHeader && dl) {
+                const float borderW = ed::GetStyle().NodeBorderWidth;
+                const float borderInset = 0.5f + 0.5f * borderW;
+                const float innerRounding = std::max(0.0f, ed::GetStyle().NodeRounding - 0.5f * borderW);
                 const ImVec2 hdrMin(nodeOrigin.x + layout.headerRect.min.x, nodeOrigin.y + layout.headerRect.min.y);
                 const ImVec2 hdrMax(nodeOrigin.x + layout.headerRect.max.x, nodeOrigin.y + layout.headerRect.max.y);
-                dl->AddRectFilled(hdrMin, hdrMax, toU32Alpha(pal.nodeHeaderBg, nodeBaseAlpha),
-                                  5.0f, ImDrawFlags_RoundCornersTop);
-                dl->AddLine(ImVec2(hdrMin.x, hdrMax.y), ImVec2(hdrMax.x, hdrMax.y),
-                            toU32Alpha(pal.border, nodeBaseAlpha), 1.0f);
+                dl->AddRectFilled(
+                    ImVec2(hdrMin.x + borderInset, hdrMin.y + borderInset),
+                    ImVec2(hdrMax.x - borderInset, hdrMax.y),
+                    toU32Alpha(pal.nodeHeaderBg, nodeBaseAlpha),
+                    innerRounding, ImDrawFlags_RoundCornersTop);
+                dl->AddRectFilled(
+                    ImVec2(hdrMin.x + borderInset, hdrMax.y),
+                    ImVec2(hdrMax.x - borderInset, hdrMax.y + 1.0f),
+                    toU32Alpha(pal.border, nodeBaseAlpha));
 
                 float rightCursor = hdrMax.x - 6.0f;
                 const float hdrMidY = (hdrMin.y + hdrMax.y) * 0.5f;
@@ -5323,12 +5332,20 @@ void FactoryNodeEditor::drawNodes() {
             // 7. Declarative node_view.rows in full-width bottom footer band (Default / Detailed)
             if (layout.showBodyExtras && hasNodeView && !layout.bodyRowRects.empty()) {
                 if (dl && layout.footerRect.height() > 0.0f) {
+                    const float borderW = ed::GetStyle().NodeBorderWidth;
+                    const float borderInset = 0.5f + 0.5f * borderW;
+                    const float innerRounding = std::max(0.0f, ed::GetStyle().NodeRounding - 0.5f * borderW);
                     const ImVec2 fMin(nodeOrigin.x + layout.footerRect.min.x, nodeOrigin.y + layout.footerRect.min.y);
                     const ImVec2 fMax(nodeOrigin.x + layout.footerRect.max.x, nodeOrigin.y + layout.footerRect.max.y);
-                    dl->AddRectFilled(fMin, fMax, toU32Alpha(pal.nodeHeaderBg, 0.45f * nodeBaseAlpha),
-                                      5.0f, ImDrawFlags_RoundCornersBottom);
-                    dl->AddLine(ImVec2(fMin.x, fMin.y), ImVec2(fMax.x, fMin.y),
-                                toU32Alpha(pal.border, nodeBaseAlpha), 1.0f);
+                    dl->AddRectFilled(
+                        ImVec2(fMin.x + borderInset, fMin.y + 1.0f),
+                        ImVec2(fMax.x - borderInset, fMax.y - borderInset),
+                        toU32Alpha(pal.nodeHeaderBg, 0.45f * nodeBaseAlpha),
+                        innerRounding, ImDrawFlags_RoundCornersBottom);
+                    dl->AddRectFilled(
+                        ImVec2(fMin.x + borderInset, fMin.y),
+                        ImVec2(fMax.x - borderInset, fMin.y + 1.0f),
+                        toU32Alpha(pal.border, nodeBaseAlpha));
                 }
                 char nidBuf[32];
                 snprintf(nidBuf, sizeof(nidBuf), "##nbody_%" PRIu64, node->id);
@@ -5554,11 +5571,12 @@ void FactoryNodeEditor::drawNodes() {
 
         const ImU32 cardFillOpaqueU32 = ImGui::ColorConvertFloat4ToU32(ImVec4(cardBg.x, cardBg.y, cardBg.z, 1.0f));
         const ed::NodeId edSgNodeId = IdUtils::toSubgraphNodeId(sg->id);
-        const ImVec2 cardOrigin(sg->position.x, sg->position.y);
+        const ImVec2 cardOrigin(std::floor(sg->position.x), std::floor(sg->position.y));
+        const ImVec2 cardSize(std::floor(layout.size.x), std::floor(layout.size.y));
 
         ed::PushStyleColor(ed::StyleColor_NodeBg, cardBg);
         ed::PushStyleColor(ed::StyleColor_NodeBorder, cardBorder);
-        ed::BeginNode(edSgNodeId, cardOrigin, ImVec2(layout.size.x, layout.size.y));
+        ed::BeginNode(edSgNodeId, cardOrigin, cardSize);
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const bool hasInGlyph = subgraphSideHasConstraintGlyph(*card, true);
@@ -5772,17 +5790,23 @@ void FactoryNodeEditor::drawNodes() {
         } else if (dl) {
             // 1. Subgraph Header (always shown across Minimal / Default / Detailed, §4.2)
             if (layout.showHeader) {
+                const float borderW = ed::GetStyle().NodeBorderWidth;
+                const float borderInset = 0.5f + 0.5f * borderW;
+                const float innerRounding = std::max(0.0f, ed::GetStyle().NodeRounding - 0.5f * borderW);
                 const ImVec2 hdrMin(cardOrigin.x + layout.headerRect.min.x, cardOrigin.y + layout.headerRect.min.y);
                 const ImVec2 hdrMax(cardOrigin.x + layout.headerRect.max.x, cardOrigin.y + layout.headerRect.max.y);
                 const float hdrMidY = (hdrMin.y + hdrMax.y) * 0.5f;
 
-                dl->AddRectFilled(hdrMin, hdrMax, toU32Alpha(pal.subgraphHeaderBg, cardBaseAlpha),
-                                  5.0f, ImDrawFlags_RoundCornersTop);
-                dl->AddRectFilled(hdrMin, hdrMax,
+                const ImVec2 hdrFillMin(hdrMin.x + borderInset, hdrMin.y + borderInset);
+                const ImVec2 hdrFillMax(hdrMax.x - borderInset, hdrMax.y);
+                dl->AddRectFilled(hdrFillMin, hdrFillMax, toU32Alpha(pal.subgraphHeaderBg, cardBaseAlpha),
+                                  innerRounding, ImDrawFlags_RoundCornersTop);
+                dl->AddRectFilled(hdrFillMin, hdrFillMax,
                                   toU32Alpha(accentCol, (pal.isDark ? 0.18f : 0.12f) * cardBaseAlpha),
-                                  5.0f, ImDrawFlags_RoundCornersTop);
-                dl->AddLine(ImVec2(hdrMin.x, hdrMax.y), ImVec2(hdrMax.x, hdrMax.y),
-                            toU32Alpha(accentCol, (pal.isDark ? 0.55f : 0.50f) * cardBaseAlpha), 1.0f);
+                                  innerRounding, ImDrawFlags_RoundCornersTop);
+                dl->AddRectFilled(ImVec2(hdrMin.x + borderInset, hdrMax.y),
+                                  ImVec2(hdrMax.x - borderInset, hdrMax.y + 1.0f),
+                                  toU32Alpha(accentCol, (pal.isDark ? 0.55f : 0.50f) * cardBaseAlpha));
 
                 // Left header icon (15px inside 22px header)
                 constexpr float kHdrIconSz = 15.0f;
@@ -5924,12 +5948,20 @@ void FactoryNodeEditor::drawNodes() {
 
             // 3. Detailed Footer Band: all totals-display metrics
             if (layout.showBodyExtras && layout.footerRect.height() > 0.0f && !layout.bodyRowRects.empty()) {
+                const float borderW = ed::GetStyle().NodeBorderWidth;
+                const float borderInset = 0.5f + 0.5f * borderW;
+                const float innerRounding = std::max(0.0f, ed::GetStyle().NodeRounding - 0.5f * borderW);
                 const ImVec2 fMin(cardOrigin.x + layout.footerRect.min.x, cardOrigin.y + layout.footerRect.min.y);
                 const ImVec2 fMax(cardOrigin.x + layout.footerRect.max.x, cardOrigin.y + layout.footerRect.max.y);
-                dl->AddRectFilled(fMin, fMax, toU32Alpha(pal.subgraphHeaderBg, 0.50f * cardBaseAlpha),
-                                  5.0f, ImDrawFlags_RoundCornersBottom);
-                dl->AddLine(ImVec2(fMin.x, fMin.y), ImVec2(fMax.x, fMin.y),
-                            toU32Alpha(pal.border, cardBaseAlpha), 1.0f);
+                dl->AddRectFilled(
+                    ImVec2(fMin.x + borderInset, fMin.y + 1.0f),
+                    ImVec2(fMax.x - borderInset, fMax.y - borderInset),
+                    toU32Alpha(pal.subgraphHeaderBg, 0.50f * cardBaseAlpha),
+                    innerRounding, ImDrawFlags_RoundCornersBottom);
+                dl->AddRectFilled(
+                    ImVec2(fMin.x + borderInset, fMin.y),
+                    ImVec2(fMax.x - borderInset, fMin.y + 1.0f),
+                    toU32Alpha(pal.border, cardBaseAlpha));
 
                 const size_t footerCount = std::min(layout.bodyRowRects.size(), card->summary_metrics.size());
                 for (size_t i = 0; i < footerCount; ++i) {
@@ -6015,12 +6047,13 @@ void FactoryNodeEditor::drawNodes() {
         const ImU32 cardFillOpaqueU32 = ImGui::ColorConvertFloat4ToU32(ImVec4(cardBg.x, cardBg.y, cardBg.z, 1.0f));
 
         const ed::NodeId edPortalNodeId = IdUtils::toPortalNodeId(portal->peer_port_id);
-        const ImVec2 cardOrigin(portal->position.x, portal->position.y);
+        const ImVec2 cardOrigin(std::floor(portal->position.x), std::floor(portal->position.y));
+        const ImVec2 cardSize(std::floor(layout.size.x), std::floor(layout.size.y));
 
         // Transparent NodeBorder so our custom dashed border renders cleanly (hover/select borders still show!)
         ed::PushStyleColor(ed::StyleColor_NodeBg, cardBg);
         ed::PushStyleColor(ed::StyleColor_NodeBorder, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-        ed::BeginNode(edPortalNodeId, cardOrigin, ImVec2(layout.size.x, layout.size.y));
+        ed::BeginNode(edPortalNodeId, cardOrigin, cardSize);
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         if (dl) {

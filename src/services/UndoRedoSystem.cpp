@@ -2044,14 +2044,166 @@ void SetSubgraphMembershipCommand::execute(FactoryGraph& graph) {
         Vec2 delta{0.0f, 0.0f};
         if (m_positionDeltaOverride.has_value() && m_positionDeltaOverride->isFinite()) {
             delta = *m_positionDeltaOverride;
-        } else if (!targetBounds.valid) {
-            const Vec2 c = movedBounds.center();
-            delta = Vec2{-c.x, -c.y};
         } else {
-            delta = Vec2{
-                (targetBounds.max.x + kMoveMembershipGapX) - movedBounds.min.x,
-                targetBounds.min.y - movedBounds.min.y
+            // Check whether every moved item originates inside a single direct child subgraph
+            // of m_targetSubgraphId (e.g., "Move to Parent" from inside a subgraph). If so,
+            // anchor placement directly beside that subgraph's card on the flow-appropriate side
+            // rather than far off at the global parent-canvas AABB corner.
+            auto findAnchorChildUnderTarget = [&](uint64_t sgId) -> uint64_t {
+                uint64_t cur = sgId;
+                const size_t maxSteps = graph.getSubgraphs().size() + 1;
+                for (size_t step = 0; step < maxSteps && cur != kRootSubgraphId; ++step) {
+                    const Subgraph* sg = graph.getSubgraph(cur);
+                    if (!sg) return kRootSubgraphId;
+                    if (sg->parent_id == m_targetSubgraphId) {
+                        return cur;
+                    }
+                    cur = sg->parent_id;
+                }
+                return kRootSubgraphId;
             };
+
+            uint64_t anchorSgId = kRootSubgraphId;
+            bool hasCommonAnchor = true;
+            for (uint64_t nid : validNodes) {
+                const Node* n = graph.getNode(nid);
+                const uint64_t a = n ? findAnchorChildUnderTarget(n->subgraph_id) : kRootSubgraphId;
+                if (a == kRootSubgraphId) {
+                    hasCommonAnchor = false;
+                    break;
+                }
+                if (anchorSgId == kRootSubgraphId) {
+                    anchorSgId = a;
+                } else if (anchorSgId != a) {
+                    hasCommonAnchor = false;
+                    break;
+                }
+            }
+            if (hasCommonAnchor) {
+                for (uint64_t sgId : validSubgraphs) {
+                    const Subgraph* sg = graph.getSubgraph(sgId);
+                    const uint64_t a = sg ? findAnchorChildUnderTarget(sg->parent_id) : kRootSubgraphId;
+                    if (a == kRootSubgraphId) {
+                        hasCommonAnchor = false;
+                        break;
+                    }
+                    if (anchorSgId == kRootSubgraphId) {
+                        anchorSgId = a;
+                    } else if (anchorSgId != a) {
+                        hasCommonAnchor = false;
+                        break;
+                    }
+                }
+            }
+
+            const Subgraph* anchorSg = (hasCommonAnchor && anchorSgId != kRootSubgraphId &&
+                                        movedSgSet.count(anchorSgId) == 0)
+                ? graph.getSubgraph(anchorSgId)
+                : nullptr;
+
+            if (anchorSg != nullptr && movedBounds.valid) {
+                std::unordered_set<uint64_t> movedSubtreeNodes(movedNodeSet.begin(), movedNodeSet.end());
+                if (!validSubgraphs.empty()) {
+                    for (const Node& n : graph.getNodes()) {
+                        for (uint64_t sgId : validSubgraphs) {
+                            if (graph.isNodeInSubgraphSubtree(n.id, sgId)) {
+                                movedSubtreeNodes.insert(n.id);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                size_t feedsIntoAnchor = 0;
+                size_t fedFromAnchor = 0;
+                for (const Connection& conn : graph.getConnections()) {
+                    const Port* fp = graph.getPort(conn.from_port);
+                    const Port* tp = graph.getPort(conn.to_port);
+                    if (!fp || !tp) continue;
+                    const bool fromMoved = movedSubtreeNodes.count(fp->node_id) > 0;
+                    const bool toMoved = movedSubtreeNodes.count(tp->node_id) > 0;
+                    if (fromMoved && !toMoved && graph.isNodeInSubgraphSubtree(tp->node_id, anchorSgId)) {
+                        ++feedsIntoAnchor;
+                    } else if (!fromMoved && toMoved && graph.isNodeInSubgraphSubtree(fp->node_id, anchorSgId)) {
+                        ++fedFromAnchor;
+                    }
+                }
+
+                bool allSources = !validNodes.empty() && validSubgraphs.empty();
+                for (uint64_t nid : validNodes) {
+                    const Node* n = graph.getNode(nid);
+                    if (!n || n->kind != NodeKind::ResourceSource) {
+                        allSources = false;
+                        break;
+                    }
+                }
+
+                const bool placeLeft = (feedsIntoAnchor > fedFromAnchor) ||
+                                       (feedsIntoAnchor == fedFromAnchor && allSources);
+
+                const Vec2 anchorPos = anchorSg->position.isFinite() ? anchorSg->position : Vec2{0.0f, 0.0f};
+                const Vec2 anchorSize = effectiveSubgraphSize(*anchorSg);
+                const float movedW = std::max(0.0f, movedBounds.max.x - movedBounds.min.x);
+                const float movedH = std::max(0.0f, movedBounds.max.y - movedBounds.min.y);
+                constexpr float kParentAnchorGapX = 160.0f;
+                constexpr float kSiblingCollisionPad = 16.0f;
+
+                float candX = placeLeft
+                    ? (anchorPos.x - kParentAnchorGapX - movedW)
+                    : (anchorPos.x + anchorSize.x + kParentAnchorGapX);
+                float candY = (anchorPos.y + anchorSize.y * 0.5f) - movedH * 0.5f;
+
+                struct SiblingBox {
+                    float x0, y0, x1, y1;
+                };
+                std::vector<SiblingBox> siblingBoxes;
+                for (uint64_t nid : graph.getDirectChildNodes(m_targetSubgraphId)) {
+                    if (movedNodeSet.count(nid) > 0) continue;
+                    if (const Node* n = graph.getNode(nid)) {
+                        const Vec2 p = n->position.isFinite() ? n->position : Vec2{0.0f, 0.0f};
+                        const Vec2 s = effectiveNodeSize(*n);
+                        siblingBoxes.push_back(SiblingBox{p.x, p.y, p.x + s.x, p.y + s.y});
+                    }
+                }
+                for (uint64_t sgId : graph.getDirectChildSubgraphs(m_targetSubgraphId)) {
+                    if (movedSgSet.count(sgId) > 0) continue;
+                    if (const Subgraph* sg = graph.getSubgraph(sgId)) {
+                        const Vec2 p = sg->position.isFinite() ? sg->position : Vec2{0.0f, 0.0f};
+                        const Vec2 s = effectiveSubgraphSize(*sg);
+                        siblingBoxes.push_back(SiblingBox{p.x, p.y, p.x + s.x, p.y + s.y});
+                    }
+                }
+
+                for (int iter = 0; iter < 64; ++iter) {
+                    bool overlapped = false;
+                    float nextY = candY;
+                    for (const SiblingBox& b : siblingBoxes) {
+                        const bool hitX = (candX < b.x1 + kSiblingCollisionPad) &&
+                                          (candX + movedW + kSiblingCollisionPad > b.x0);
+                        const bool hitY = (candY < b.y1 + kSiblingCollisionPad) &&
+                                          (candY + movedH + kSiblingCollisionPad > b.y0);
+                        if (hitX && hitY) {
+                            overlapped = true;
+                            nextY = std::max(nextY, b.y1 + kSiblingCollisionPad);
+                        }
+                    }
+                    if (!overlapped) break;
+                    candY = nextY;
+                }
+
+                delta = Vec2{
+                    std::round(candX) - movedBounds.min.x,
+                    std::round(candY) - movedBounds.min.y
+                };
+            } else if (!targetBounds.valid) {
+                const Vec2 c = movedBounds.center();
+                delta = Vec2{-c.x, -c.y};
+            } else {
+                delta = Vec2{
+                    (targetBounds.max.x + kMoveMembershipGapX) - movedBounds.min.x,
+                    targetBounds.min.y - movedBounds.min.y
+                };
+            }
         }
 
         std::unordered_map<uint64_t, uint64_t> oldNodeParent;
