@@ -13031,37 +13031,132 @@ void FactoryNodeEditor::drawGroupBreakdownBlock(
             ? gameData.findMetric(*secDef.row.inline_metric)
             : nullptr;
 
-    ImGui::PushID(panelSlot * 1024 + static_cast<int>(sectionIdx));
-    for (size_t ri = 0; ri < groups.size(); ++ri) {
-        const GroupBreakdownRow& row = groups[ri];
-        ImGui::PushID(static_cast<int>(ri));
+    auto handleNodeListClick = [&](const std::vector<uint64_t>& nodeIds, bool doubleClicked) {
+        if (nodeIds.empty()) return;
+        std::vector<uint64_t> inActiveScope;
+        inActiveScope.reserve(nodeIds.size());
+        for (uint64_t nid : nodeIds) {
+            if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
+                inActiveScope.push_back(nid);
+            }
+        }
+        if (doubleClicked) {
+            if (inActiveScope.empty()) {
+                focusNode(nodeIds.front(), /*zoomToFit=*/true);
+            } else if (inActiveScope.size() == 1) {
+                focusNode(inActiveScope.front(), /*zoomToFit=*/true);
+            } else {
+                selectNodes(inActiveScope, /*append=*/false);
+                fitSelection();
+            }
+        } else if (!inActiveScope.empty()) {
+            selectNodes(inActiveScope, ImGui::GetIO().KeyShift);
+        }
+    };
+
+    auto drawRightColumns = [&](ImDrawList* dl, float midY, float xRightStart,
+                                double roundedVal, double exactVal,
+                                bool hasMetric, const gamedata::MetricTotal& metricVal) -> float {
+        float xRight = xRightStart;
+        if (secDef.row.show_rounded) {
+            const std::string roundText = numfmt::formatNumber(
+                roundedVal, numfmt::DisplayPrecision::Fixed0);
+            const ImVec2 sz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, roundText.c_str())
+                : ImGui::CalcTextSize(roundText.c_str());
+            xRight -= sz.x;
+            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textPrimary), roundText.c_str());
+            xRight -= 8.0f;
+        }
+
+        if (secDef.row.show_exact) {
+            const std::string exactText = numfmt::formatNumber(
+                exactVal, m_graph->getDisplayPrecision());
+            const ImVec2 sz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, exactText.c_str())
+                : ImGui::CalcTextSize(exactText.c_str());
+            xRight -= sz.x;
+            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textMuted), exactText.c_str());
+            xRight -= 8.0f;
+        }
+
+        if (inlineMetricDef != nullptr && hasMetric) {
+            const std::string mText = metricVal.has_value
+                ? formatMetricValueString(
+                      *inlineMetricDef,
+                      metricVal.split_sign ? metricVal.net_sum : metricVal.value,
+                      *m_graph)
+                : std::string("-");
+            const ImVec2 sz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize * 0.92f, FLT_MAX, 0.0f, mText.c_str())
+                : ImGui::CalcTextSize(mText.c_str());
+            xRight -= sz.x;
+            dl->AddText(mathFont, fontSize * 0.92f, ImVec2(xRight, midY - sz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textMuted), mText.c_str());
+            xRight -= 8.0f;
+        }
+        return xRight;
+    };
+
+    auto drawBadgePill = [&](ImDrawList* dl, float bx, float midY,
+                             const std::string& badgeText,
+                             const std::string& badgeColorHex,
+                             const std::string& optSet,
+                             const std::string& optKey,
+                             ImVec2 badgeTextSize,
+                             float badgeTotalW,
+                             ImTextureID badgeOptIcon,
+                             float badgeMiniIcon) {
+        (void)optSet;
+        (void)optKey;
+        const float pillH = badgeTextSize.y + 3.0f;
+        const float by = midY - pillH * 0.5f;
+        ImVec4 accent = pal.textMuted;
+        ImVec4 bgCol = pal.frameBg;
+        ImVec4 borderCol = pal.borderStrong;
+        ImVec4 parsed;
+        if (parseHexColorRgb(badgeColorHex, parsed)) {
+            bgCol = ImVec4(parsed.x, parsed.y, parsed.z, pal.isDark ? 0.24f : 0.16f);
+            borderCol = ImVec4(parsed.x, parsed.y, parsed.z, 0.72f);
+            if (pal.isDark) {
+                accent = ImVec4(
+                    std::min(1.0f, parsed.x * 0.75f + 0.25f),
+                    std::min(1.0f, parsed.y * 0.75f + 0.25f),
+                    std::min(1.0f, parsed.z * 0.75f + 0.25f),
+                    1.0f);
+            } else {
+                accent = ImVec4(parsed.x * 0.65f, parsed.y * 0.65f, parsed.z * 0.65f, 1.0f);
+            }
+        }
+        dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + badgeTotalW, by + pillH),
+                          ImGui::GetColorU32(bgCol), 3.0f);
+        dl->AddRect(ImVec2(bx, by), ImVec2(bx + badgeTotalW, by + pillH),
+                    ImGui::GetColorU32(borderCol), 3.0f, 0, 1.0f);
+        float tx = bx + 5.0f;
+        if (badgeOptIcon != 0) {
+            const float iy = midY - badgeMiniIcon * 0.5f;
+            dl->AddImage(badgeOptIcon, ImVec2(tx, iy), ImVec2(tx + badgeMiniIcon, iy + badgeMiniIcon));
+            tx += badgeMiniIcon + 3.0f;
+        }
+        dl->AddText(uiFont, badgeFontSize, ImVec2(tx, midY - badgeTextSize.y * 0.5f),
+                    ImGui::GetColorU32(accent), badgeText.c_str());
+    };
+
+    auto drawLeafRow = [&](const GroupBreakdownRow& row, int rowId,
+                           bool isTreeChild, bool isLastChild, float treeGuideX) {
+        ImGui::PushID(rowId);
 
         const ImVec2 rowMin = ImGui::GetCursorScreenPos();
         const float availW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+        const float curRowH = isTreeChild ? std::max(21.0f, fontSize + 5.0f) : rowH;
 
         const bool clicked = ImGui::Selectable(
-            "##gb_row", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, rowH));
+            "##gb_row", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, curRowH));
         const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-        if (clicked && !row.node_ids.empty()) {
-            std::vector<uint64_t> inActiveScope;
-            inActiveScope.reserve(row.node_ids.size());
-            for (uint64_t nid : row.node_ids) {
-                if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
-                    inActiveScope.push_back(nid);
-                }
-            }
-            if (doubleClicked) {
-                if (inActiveScope.empty()) {
-                    focusNode(row.node_ids.front(), /*zoomToFit=*/true);
-                } else if (inActiveScope.size() == 1) {
-                    focusNode(inActiveScope.front(), /*zoomToFit=*/true);
-                } else {
-                    selectNodes(inActiveScope, /*append=*/false);
-                    fitSelection();
-                }
-            } else if (!inActiveScope.empty()) {
-                selectNodes(inActiveScope, ImGui::GetIO().KeyShift);
-            }
+        if (clicked) {
+            handleNodeListClick(row.node_ids, doubleClicked);
         }
 
         // Rich cached hover tooltip aggregating all group metrics via aggregateMetricTotals()
@@ -13147,81 +13242,64 @@ void FactoryNodeEditor::drawGroupBreakdownBlock(
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const float padX = 4.0f;
         float xLeft = rowMin.x + padX;
-        const float midY = rowMin.y + rowH * 0.5f;
+        const float midY = rowMin.y + curRowH * 0.5f;
 
-        // 1. Icon
-        if (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon ||
-            row.icon_mode == gamedata::GroupRowIconMode::Machine) {
-            if (const Machine* mach = gameData.findMachine(row.machine_key)) {
-                ImTextureID icon = (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon &&
-                                    !row.variant_icon_id.empty())
-                    ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach, row.variant_icon_id)
-                    : IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
-                const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
-                dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + iconSize, iconY + iconSize));
-                xLeft += iconSize + 6.0f;
-            }
-        } else if (row.icon_mode == gamedata::GroupRowIconMode::Param) {
-            ImTextureID icon = 0;
-            if (!row.icon_option_set.empty() && !row.icon_option_key.empty()) {
-                icon = IconCache::instance().getOptionIconIfReady(
-                    m_iconPackageId, row.icon_option_set, row.icon_option_key);
-            } else if (!row.icon_resource_key.empty()) {
-                if (const Resource* res = gameData.findResource(row.icon_resource_key)) {
-                    icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+        if (isTreeChild) {
+            // Subtle vertical & horizontal tree connector lines (├── / └──)
+            const ImU32 guideCol = ImGui::GetColorU32(pal.borderStrong);
+            const float gx = treeGuideX;
+            const float vEndY = isLastChild ? midY : (rowMin.y + curRowH);
+            dl->AddLine(ImVec2(gx, rowMin.y), ImVec2(gx, vEndY), guideCol, 1.0f);
+            dl->AddLine(ImVec2(gx, midY), ImVec2(gx + 10.0f, midY), guideCol, 1.0f);
+            xLeft = gx + 14.0f;
+        }
+
+        // 1. Icon (on flat rows, or on tree children when a distinct variant/param icon exists)
+        const float curIconSize = isTreeChild ? std::max(14.0f, fontSize * 0.92f) : iconSize;
+        if (!isTreeChild) {
+            if (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon ||
+                row.icon_mode == gamedata::GroupRowIconMode::Machine) {
+                if (const Machine* mach = gameData.findMachine(row.machine_key)) {
+                    ImTextureID icon = (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon &&
+                                        !row.variant_icon_id.empty())
+                        ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach, row.variant_icon_id)
+                        : IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
+                    const float iconY = rowMin.y + (curRowH - curIconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + curIconSize, iconY + curIconSize));
+                    xLeft += curIconSize + 6.0f;
+                }
+            } else if (row.icon_mode == gamedata::GroupRowIconMode::Param) {
+                ImTextureID icon = 0;
+                if (!row.icon_option_set.empty() && !row.icon_option_key.empty()) {
+                    icon = IconCache::instance().getOptionIconIfReady(
+                        m_iconPackageId, row.icon_option_set, row.icon_option_key);
+                } else if (!row.icon_resource_key.empty()) {
+                    if (const Resource* res = gameData.findResource(row.icon_resource_key)) {
+                        icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                    }
+                }
+                if (icon != 0) {
+                    const float iconY = rowMin.y + (curRowH - curIconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + curIconSize, iconY + curIconSize));
+                    xLeft += curIconSize + 6.0f;
                 }
             }
-            if (icon != 0) {
-                const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
-                dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + iconSize, iconY + iconSize));
-                xLeft += iconSize + 6.0f;
+        } else if (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon && !row.variant_icon_id.empty()) {
+            if (const Machine* mach = gameData.findMachine(row.machine_key)) {
+                ImTextureID icon = IconCache::instance().getMachineIcon(m_iconPackageId, *mach, row.variant_icon_id);
+                const float iconY = rowMin.y + (curRowH - curIconSize) * 0.5f;
+                dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + curIconSize, iconY + curIconSize));
+                xLeft += curIconSize + 5.0f;
             }
         }
 
-        // 2. Right-aligned numeric columns (measured right-to-left in mathFont)
-        float xRight = rowMin.x + availW - padX;
+        // 2. Right-aligned numeric columns
+        const float xRight = drawRightColumns(
+            dl, midY, rowMin.x + availW - padX,
+            row.rounded_machines, row.exact_machines,
+            row.has_inline_metric, row.inline_metric);
 
-        if (secDef.row.show_rounded) {
-            const std::string roundText = numfmt::formatNumber(
-                row.rounded_machines, numfmt::DisplayPrecision::Fixed0);
-            const ImVec2 sz = mathFont
-                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, roundText.c_str())
-                : ImGui::CalcTextSize(roundText.c_str());
-            xRight -= sz.x;
-            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
-                        ImGui::GetColorU32(pal.textPrimary), roundText.c_str());
-            xRight -= 8.0f;
-        }
-
-        if (secDef.row.show_exact) {
-            const std::string exactText = numfmt::formatNumber(
-                row.exact_machines, m_graph->getDisplayPrecision());
-            const ImVec2 sz = mathFont
-                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, exactText.c_str())
-                : ImGui::CalcTextSize(exactText.c_str());
-            xRight -= sz.x;
-            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
-                        ImGui::GetColorU32(pal.textMuted), exactText.c_str());
-            xRight -= 8.0f;
-        }
-
-        if (inlineMetricDef != nullptr && row.has_inline_metric) {
-            const std::string mText = row.inline_metric.has_value
-                ? formatMetricValueString(
-                      *inlineMetricDef,
-                      row.inline_metric.split_sign ? row.inline_metric.net_sum : row.inline_metric.value,
-                      *m_graph)
-                : std::string("-");
-            const ImVec2 sz = mathFont
-                ? mathFont->CalcTextSizeA(fontSize * 0.92f, FLT_MAX, 0.0f, mText.c_str())
-                : ImGui::CalcTextSize(mText.c_str());
-            xRight -= sz.x;
-            dl->AddText(mathFont, fontSize * 0.92f, ImVec2(xRight, midY - sz.y * 0.5f),
-                        ImGui::GetColorU32(pal.textMuted), mText.c_str());
-            xRight -= 8.0f;
-        }
-
-        // 3. Optional Badge Pill placed right after label (only if horizontal budget allows)
+        // 3. Label / Badge Pill
         float badgeTotalW = 0.0f;
         ImVec2 badgeTextSize(0.0f, 0.0f);
         ImTextureID badgeOptIcon = 0;
@@ -13238,56 +13316,256 @@ void FactoryNodeEditor::drawGroupBreakdownBlock(
             badgeTotalW = badgeTextSize.x + extraIconW + 10.0f;
         }
 
-        const ImVec2 labelSize = uiFont
-            ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, row.label.c_str())
-            : ImGui::CalcTextSize(row.label.c_str());
-        const bool drawBadge = (badgeTotalW > 0.0f) && (xLeft + 28.0f + badgeTotalW + 6.0f < xRight);
-        const float labelMaxX = drawBadge
-            ? std::min(xLeft + labelSize.x, xRight - badgeTotalW - 6.0f)
-            : std::max(xLeft, xRight - 4.0f);
-
-        const ImVec4 labelClip(xLeft, rowMin.y, std::max(xLeft, labelMaxX), rowMin.y + rowH);
-        dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - labelSize.y * 0.5f),
-                    ImGui::GetColorU32(pal.textPrimary),
-                    row.label.c_str(), nullptr, 0.0f, &labelClip);
-
-        if (drawBadge) {
-            const float bx = labelMaxX + 5.0f;
-            const float pillH = badgeTextSize.y + 3.0f;
-            const float by = midY - pillH * 0.5f;
-            ImVec4 accent = pal.textMuted;
-            ImVec4 bgCol = pal.frameBg;
-            ImVec4 borderCol = pal.borderStrong;
-            ImVec4 parsed;
-            if (parseHexColorRgb(row.badge_color, parsed)) {
-                bgCol = ImVec4(parsed.x, parsed.y, parsed.z, pal.isDark ? 0.24f : 0.16f);
-                borderCol = ImVec4(parsed.x, parsed.y, parsed.z, 0.72f);
-                if (pal.isDark) {
-                    accent = ImVec4(
-                        std::min(1.0f, parsed.x * 0.75f + 0.25f),
-                        std::min(1.0f, parsed.y * 0.75f + 0.25f),
-                        std::min(1.0f, parsed.z * 0.75f + 0.25f),
-                        1.0f);
-                } else {
-                    accent = ImVec4(parsed.x * 0.65f, parsed.y * 0.65f, parsed.z * 0.65f, 1.0f);
-                }
+        if (isTreeChild) {
+            if (badgeTotalW > 0.0f) {
+                drawBadgePill(dl, xLeft, midY, row.badge_text, row.badge_color,
+                              row.badge_option_set, row.badge_option_key,
+                              badgeTextSize, badgeTotalW, badgeOptIcon, badgeMiniIcon);
+            } else {
+                const char* fallbackLbl = "(Default)";
+                const ImVec2 sz = uiFont
+                    ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, fallbackLbl)
+                    : ImGui::CalcTextSize(fallbackLbl);
+                const ImVec4 clip(xLeft, rowMin.y, std::max(xLeft, xRight - 4.0f), rowMin.y + curRowH);
+                dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - sz.y * 0.5f),
+                            ImGui::GetColorU32(pal.textMuted), fallbackLbl, nullptr, 0.0f, &clip);
             }
-            dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + badgeTotalW, by + pillH),
-                              ImGui::GetColorU32(bgCol), 3.0f);
-            dl->AddRect(ImVec2(bx, by), ImVec2(bx + badgeTotalW, by + pillH),
-                        ImGui::GetColorU32(borderCol), 3.0f, 0, 1.0f);
-            float tx = bx + 5.0f;
-            if (badgeOptIcon != 0) {
-                const float iy = midY - badgeMiniIcon * 0.5f;
-                dl->AddImage(badgeOptIcon, ImVec2(tx, iy), ImVec2(tx + badgeMiniIcon, iy + badgeMiniIcon));
-                tx += badgeMiniIcon + 3.0f;
+        } else {
+            const ImVec2 labelSize = uiFont
+                ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, row.label.c_str())
+                : ImGui::CalcTextSize(row.label.c_str());
+            const bool drawBadge = (badgeTotalW > 0.0f) && (xLeft + 28.0f + badgeTotalW + 6.0f < xRight);
+            const float labelMaxX = drawBadge
+                ? std::min(xLeft + labelSize.x, xRight - badgeTotalW - 6.0f)
+                : std::max(xLeft, xRight - 4.0f);
+
+            const ImVec4 labelClip(xLeft, rowMin.y, std::max(xLeft, labelMaxX), rowMin.y + curRowH);
+            dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - labelSize.y * 0.5f),
+                        ImGui::GetColorU32(pal.textPrimary),
+                        row.label.c_str(), nullptr, 0.0f, &labelClip);
+
+            if (drawBadge) {
+                drawBadgePill(dl, labelMaxX + 5.0f, midY, row.badge_text, row.badge_color,
+                              row.badge_option_set, row.badge_option_key,
+                              badgeTextSize, badgeTotalW, badgeOptIcon, badgeMiniIcon);
             }
-            dl->AddText(uiFont, badgeFontSize, ImVec2(tx, midY - badgeTextSize.y * 0.5f),
-                        ImGui::GetColorU32(accent), row.badge_text.c_str());
         }
 
         ImGui::PopID();
+    };
+
+    ImGui::PushID(panelSlot * 1024 + static_cast<int>(sectionIdx));
+
+    // When multi-key group_by is active (e.g. [machine.id, param.voltage_tier]), group rows
+    // sharing a primary bucket key into a collapsible tree whenever a parent has 2+ sub-buckets.
+    if (secDef.group_by.size() > 1) {
+        struct ParentGroup {
+            std::string primary_key;
+            std::string label;
+            std::string machine_key;
+            gamedata::GroupRowIconMode icon_mode = gamedata::GroupRowIconMode::NodeIcon;
+            std::vector<size_t> child_indices;
+            double total_exact = 0.0;
+            double total_rounded = 0.0;
+            bool has_inline_metric = false;
+            gamedata::MetricTotal inline_metric;
+            std::vector<uint64_t> all_node_ids;
+        };
+
+        std::unordered_map<std::string, size_t> parentIndex;
+        std::vector<ParentGroup> parents;
+        parents.reserve(groups.size());
+
+        for (size_t ri = 0; ri < groups.size(); ++ri) {
+            const GroupBreakdownRow& row = groups[ri];
+            const size_t sep = row.bucket_key.find('\0');
+            const std::string primaryKey = (sep == std::string::npos)
+                ? row.bucket_key
+                : row.bucket_key.substr(0, sep);
+
+            auto [it, inserted] = parentIndex.emplace(primaryKey, parents.size());
+            if (inserted) {
+                ParentGroup pg;
+                pg.primary_key = primaryKey;
+                pg.label = row.label;
+                pg.machine_key = row.machine_key;
+                pg.icon_mode = row.icon_mode;
+                parents.push_back(std::move(pg));
+            }
+            ParentGroup& pg = parents[it->second];
+            pg.child_indices.push_back(ri);
+            pg.total_exact += row.exact_machines;
+            pg.total_rounded += row.rounded_machines;
+            pg.all_node_ids.insert(pg.all_node_ids.end(), row.node_ids.begin(), row.node_ids.end());
+            if (row.has_inline_metric) {
+                if (!pg.has_inline_metric) {
+                    pg.has_inline_metric = true;
+                    pg.inline_metric = row.inline_metric;
+                } else if (row.inline_metric.has_value) {
+                    pg.inline_metric.has_value = true;
+                    pg.inline_metric.value += row.inline_metric.value;
+                    pg.inline_metric.net_sum += row.inline_metric.net_sum;
+                    pg.inline_metric.positive_sum += row.inline_metric.positive_sum;
+                    pg.inline_metric.negative_sum += row.inline_metric.negative_sum;
+                }
+            }
+        }
+
+        // Re-sort parent groups according to the section's configured sort order
+        std::sort(parents.begin(), parents.end(), [&](const ParentGroup& a, const ParentGroup& b) {
+            constexpr double kEps = 1e-9;
+            auto tieBreak = [&]() {
+                if (a.label != b.label) return a.label < b.label;
+                return a.primary_key < b.primary_key;
+            };
+            switch (secDef.sort) {
+                case gamedata::GroupBreakdownSort::RoundedDesc:
+                    if (std::abs(a.total_rounded - b.total_rounded) > kEps) return a.total_rounded > b.total_rounded;
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact > b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::RoundedAsc:
+                    if (std::abs(a.total_rounded - b.total_rounded) > kEps) return a.total_rounded < b.total_rounded;
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact < b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::ExactDesc:
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact > b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::ExactAsc:
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact < b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::LabelAsc:
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::LabelDesc:
+                    if (a.label != b.label) return a.label > b.label;
+                    return a.primary_key > b.primary_key;
+                case gamedata::GroupBreakdownSort::MetricDesc: {
+                    const double va = a.inline_metric.split_sign ? a.inline_metric.net_sum : a.inline_metric.value;
+                    const double vb = b.inline_metric.split_sign ? b.inline_metric.net_sum : b.inline_metric.value;
+                    if (std::abs(va - vb) > kEps) return va > vb;
+                    return tieBreak();
+                }
+                case gamedata::GroupBreakdownSort::MetricAsc: {
+                    const double va = a.inline_metric.split_sign ? a.inline_metric.net_sum : a.inline_metric.value;
+                    const double vb = b.inline_metric.split_sign ? b.inline_metric.net_sum : b.inline_metric.value;
+                    if (std::abs(va - vb) > kEps) return va < vb;
+                    return tieBreak();
+                }
+            }
+            return tieBreak();
+        });
+
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        for (size_t pi = 0; pi < parents.size(); ++pi) {
+            const ParentGroup& pg = parents[pi];
+            if (pg.child_indices.size() == 1) {
+                const size_t ci = pg.child_indices[0];
+                drawLeafRow(groups[ci], static_cast<int>(ci), false, false, 0.0f);
+                continue;
+            }
+
+            // Collapsible parent row for machines spanning 2+ tiers / sub-buckets
+            ImGui::PushID(pg.primary_key.c_str());
+            const ImGuiID openKey = ImGui::GetID("##gb_tree_open");
+            bool isOpen = storage->GetBool(openKey, true);
+
+            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+            const float availW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+            const float chevronZoneW = 18.0f;
+
+            const bool clicked = ImGui::Selectable(
+                "##gb_parent", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, rowH));
+            const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            if (clicked) {
+                const float relX = ImGui::GetMousePos().x - rowMin.x;
+                if (relX <= chevronZoneW + 4.0f) {
+                    isOpen = !isOpen;
+                    storage->SetBool(openKey, isOpen);
+                } else {
+                    handleNodeListClick(pg.all_node_ids, doubleClicked);
+                }
+            }
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s (%zu %s · %zu tiers)",
+                            pg.label.c_str(),
+                            pg.all_node_ids.size(),
+                            pg.all_node_ids.size() == 1 ? "node" : "nodes",
+                            pg.child_indices.size());
+                {
+                    ScopedFont mf(mathFont);
+                    const std::string exactStr = numfmt::formatNumber(
+                        pg.total_exact, m_graph->getDisplayPrecision());
+                    const std::string roundStr = numfmt::formatNumber(
+                        pg.total_rounded, numfmt::DisplayPrecision::Fixed0);
+                    ImGui::TextDisabled("Total: %s exact  /  %s rounded",
+                                        exactStr.c_str(), roundStr.c_str());
+                }
+                ImGui::Separator();
+                for (size_t ci : pg.child_indices) {
+                    const GroupBreakdownRow& child = groups[ci];
+                    const std::string subLbl = child.badge_text.empty() ? "(Default)" : child.badge_text;
+                    const std::string rStr = numfmt::formatNumber(
+                        child.rounded_machines, numfmt::DisplayPrecision::Fixed0);
+                    const std::string eStr = numfmt::formatNumber(
+                        child.exact_machines, m_graph->getDisplayPrecision());
+                    ImGui::BulletText("%s: %s (%s)", subLbl.c_str(), rStr.c_str(), eStr.c_str());
+                }
+                ImGui::Separator();
+                ImGui::TextDisabled("Click arrow to expand/collapse · Click row to select all");
+                ImGui::EndTooltip();
+            }
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float padX = 4.0f;
+            const float midY = rowMin.y + rowH * 0.5f;
+            const float chevronCenterX = rowMin.x + padX + 6.0f;
+            ui_icons::drawChevron(
+                dl, ImVec2(chevronCenterX, midY), 8.0f,
+                ImGui::GetColorU32(pal.textMuted),
+                isOpen ? ui_icons::ChevronDir::Down : ui_icons::ChevronDir::Right,
+                1.4f);
+
+            float xLeft = rowMin.x + chevronZoneW;
+            if (pg.icon_mode == gamedata::GroupRowIconMode::NodeIcon ||
+                pg.icon_mode == gamedata::GroupRowIconMode::Machine) {
+                if (const Machine* mach = gameData.findMachine(pg.machine_key)) {
+                    ImTextureID icon = IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
+                    const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + iconSize, iconY + iconSize));
+                    xLeft += iconSize + 6.0f;
+                }
+            }
+
+            const float xRight = drawRightColumns(
+                dl, midY, rowMin.x + availW - padX,
+                pg.total_rounded, pg.total_exact,
+                pg.has_inline_metric, pg.inline_metric);
+
+            const ImVec2 labelSize = uiFont
+                ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, pg.label.c_str())
+                : ImGui::CalcTextSize(pg.label.c_str());
+            const ImVec4 labelClip(xLeft, rowMin.y, std::max(xLeft, xRight - 4.0f), rowMin.y + rowH);
+            dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - labelSize.y * 0.5f),
+                        ImGui::GetColorU32(pal.textPrimary),
+                        pg.label.c_str(), nullptr, 0.0f, &labelClip);
+
+            if (isOpen) {
+                for (size_t k = 0; k < pg.child_indices.size(); ++k) {
+                    const size_t ci = pg.child_indices[k];
+                    const bool isLast = (k + 1 == pg.child_indices.size());
+                    drawLeafRow(groups[ci], static_cast<int>(ci), true, isLast, chevronCenterX);
+                }
+            }
+
+            ImGui::PopID();
+        }
+    } else {
+        for (size_t ri = 0; ri < groups.size(); ++ri) {
+            drawLeafRow(groups[ri], static_cast<int>(ri), false, false, 0.0f);
+        }
     }
+
     ImGui::PopID();
 }
 
