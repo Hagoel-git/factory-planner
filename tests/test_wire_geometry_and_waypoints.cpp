@@ -146,6 +146,25 @@ TEST(WireGeometryTest, StraightStubsCornerRoundingAndBounds) {
     const WirePath shortPath = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {16.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Straight);
     EXPECT_NEAR(shortPath.totalLength, 16.0f, 0.5f);
+
+    // Backward almost-horizontal Straight link omits backward-fighting stubs (no 180-deg hairpin spike)
+    const Vec2 bStart{300.0f, 100.0f};
+    const Vec2 bEnd{0.0f, 112.0f};
+    const WirePath backPath = wire_geom::computeWirePath(
+        bStart, bEnd, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Straight);
+    ASSERT_EQ(backPath.polyline.size(), 2u);
+    EXPECT_EQ(backPath.polyline.front(), bStart);
+    EXPECT_EQ(backPath.polyline.back(), bEnd);
+    EXPECT_GE(backPath.bounds.min.x, bEnd.x - 1e-3f);
+    EXPECT_LE(backPath.bounds.max.x, bStart.x + 1e-3f);
+    EXPECT_NEAR(backPath.totalLength, vecLen(bEnd - bStart), 1e-3f);
+
+    // Backward waypoint behind start pin also suppresses the start stub without hairpin overshoot
+    const std::vector<Vec2> backWp{{120.0f, 105.0f}};
+    const WirePath backWpPath = wire_geom::computeWirePath(
+        bStart, bEnd, {1.0f, 0.0f}, {-1.0f, 0.0f}, backWp, LinkStyle::Straight);
+    EXPECT_GE(backWpPath.bounds.min.x, bEnd.x - 1e-3f);
+    EXPECT_LE(backWpPath.bounds.max.x, bStart.x + 1e-3f);
 }
 
 TEST(WireGeometryTest, RightAngleForwardLoopbackAndWaypointsAxisAligned) {

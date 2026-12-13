@@ -536,9 +536,37 @@ void ed::Link::Draw(ImDrawList* drawList, ImU32 color, float extraThickness) con
     }
     else if (m_Path.polyline.size() >= 2)
     {
+        // Split PathStroke at sharp turns (> 120 deg, dot < -0.5) with a round cap so
+        // ImGui's AddPolyline miter join never twists or thins hairpin/self-overlapping segments.
+        const auto& pts = m_Path.polyline;
+        const size_t n = pts.size();
         drawList->PathClear();
-        for (const auto& pt : m_Path.polyline)
-            drawList->PathLineTo(ImVec2(pt.x, pt.y));
+        drawList->PathLineTo(ImVec2(pts[0].x, pts[0].y));
+        for (size_t i = 1; i + 1 < n; ++i)
+        {
+            const ImVec2 pPrev(pts[i - 1].x, pts[i - 1].y);
+            const ImVec2 pCurr(pts[i].x, pts[i].y);
+            const ImVec2 pNext(pts[i + 1].x, pts[i + 1].y);
+            drawList->PathLineTo(pCurr);
+
+            const float dx1 = pCurr.x - pPrev.x;
+            const float dy1 = pCurr.y - pPrev.y;
+            const float dx2 = pNext.x - pCurr.x;
+            const float dy2 = pNext.y - pCurr.y;
+            const float l1Sq = dx1 * dx1 + dy1 * dy1;
+            const float l2Sq = dx2 * dx2 + dy2 * dy2;
+            if (l1Sq > 1e-6f && l2Sq > 1e-6f)
+            {
+                const float cosTurn = (dx1 * dx2 + dy1 * dy2) / sqrtf(l1Sq * l2Sq);
+                if (cosTurn < -0.5f)
+                {
+                    drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
+                    drawList->AddCircleFilled(pCurr, strokeThickness * 0.5f, color, 8);
+                    drawList->PathLineTo(pCurr);
+                }
+            }
+        }
+        drawList->PathLineTo(ImVec2(pts[n - 1].x, pts[n - 1].y));
         drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
     }
     else

@@ -37,6 +37,7 @@ This document holds the user-facing changelog that is also used in release notes
 
 ### Fixed
 - **Crisp Canvas Fonts at Close Zoom:** Dynamic font rasterizer density now scales in quantized steps (`1.5×`–`8×`) with the node-editor canvas zoom level (for both active and explicitly drawn fonts, restoring base density during popups/tooltips), eliminating blurry or pixelated text when zoomed in.
+- **Backward Straight Link Routing:** Straight links heading backwards (right-to-left) or steeply off-axis now fade out backward-fighting pin stubs instead of folding 180°, eliminating sharp pin spikes and miter-join line collapse.
 - **No-Op Enter on Rate-Unit Switched Formulas:** Pressing `Enter` without editing in the Pin Context Menu or Subgraph Proxy Pin constraint popover after switching project rate units no longer overwrites the stored formula with a `/60` or `/3600` conversion wrapper, and `rewriteScaledExpr` now cancels exact inverse trailing factors/divisors so repeated unit round-trips never stack `((...)/3600)*3600`.
 - Fixed middle-clicking on a node, link, or waypoint unintentionally selecting it (or deleting a link when holding `Alt`) instead of restricting selection clicks to the configured select mouse button.
 

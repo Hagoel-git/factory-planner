@@ -432,25 +432,35 @@ void buildStraightWirePath(
     const Vec2 sDir = normalizeOr(startDir, {1.0f, 0.0f});
     const Vec2 eDir = normalizeOr(endDir, {-1.0f, 0.0f});
 
-    float stubStart = kStraightPinStub;
-    float stubEnd = kStraightPinStub;
+    auto computePinStub = [&](Vec2 pinPos, Vec2 pinDir, Vec2 targetPos, bool directNoWaypoints) -> float {
+        const Vec2 toTarget = targetPos - pinPos;
+        const float dist = length(toTarget);
+        if (dist <= kEps) {
+            return 0.0f;
+        }
+        const float cosForward = dot(toTarget, pinDir) / dist;
+        // Fade stub smoothly to 0 as the wire turns perpendicular or backwards,
+        // preventing 180-degree hairpin spikes and ImGui polyline miter collapse.
+        const float angleScale = std::clamp((cosForward - 0.15f) / 0.35f, 0.0f, 1.0f);
+        if (angleScale <= 0.0f) {
+            return 0.0f;
+        }
+        float stub = kStraightPinStub;
+        if (directNoWaypoints) {
+            const float proj = dot(toTarget, pinDir);
+            if (proj < 2.0f * kStraightPinStub) {
+                stub = std::max(0.0f, proj * 0.4f);
+            }
+        } else if (dist < kStraightPinStub) {
+            stub = dist * 0.4f;
+        }
+        return stub * angleScale;
+    };
 
-    if (waypoints.empty()) {
-        const float proj = dot(end - start, sDir);
-        if (proj > 0.0f && proj < 2.0f * kStraightPinStub) {
-            stubStart = std::max(0.0f, proj * 0.4f);
-            stubEnd = stubStart;
-        }
-    } else {
-        const float dFirst = length(waypoints.front() - start);
-        if (dFirst < kStraightPinStub) {
-            stubStart = dFirst * 0.4f;
-        }
-        const float dLast = length(end - waypoints.back());
-        if (dLast < kStraightPinStub) {
-            stubEnd = dLast * 0.4f;
-        }
-    }
+    const Vec2 firstTarget = waypoints.empty() ? end : waypoints.front();
+    const Vec2 lastTarget = waypoints.empty() ? start : waypoints.back();
+    const float stubStart = computePinStub(start, sDir, firstTarget, waypoints.empty());
+    const float stubEnd = computePinStub(end, eDir, lastTarget, waypoints.empty());
 
     const Vec2 startStub = start + sDir * stubStart;
     const Vec2 endStub = end + eDir * stubEnd;
