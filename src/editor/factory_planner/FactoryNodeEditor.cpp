@@ -5879,7 +5879,7 @@ void FactoryNodeEditor::drawNodes() {
             const size_t totalNodesCount = card->total_recipe_nodes + card->total_virtual_terminals;
             const bool isEmptySubgraph = (totalNodesCount == 0 && card->total_nested_subgraphs == 0);
 
-            // Count / Minimal badge line
+            // Node count summary line (omits cross-tier total_machines sum)
             {
                 const ImVec2 mcMin(cardOrigin.x + layout.machineCountRect.min.x,
                                    cardOrigin.y + layout.machineCountRect.min.y);
@@ -5887,20 +5887,22 @@ void FactoryNodeEditor::drawNodes() {
                 const float mcMidY = cardOrigin.y + (layout.machineCountRect.min.y + layout.machineCountRect.max.y) * 0.5f;
                 std::string countText;
                 ImVec4 countCol = pal.textPrimary;
-                ImFont* countFont = mathFont;
-                float countFontSize = kCanvasMathFontSize;
+                ImFont* countFont = uiFont;
+                float countFontSize = kCanvasMicroFontSize + 0.5f;
 
                 if (isEmptySubgraph) {
                     countText = "(Empty)";
                     countCol = pal.textMuted;
-                    countFont = uiFont;
                     countFontSize = kCanvasMicroFontSize;
-                } else if (density == NodeDensity::Minimal) {
-                    countText = std::to_string(totalNodesCount) + "n · " +
-                                numfmt::formatNumber(card->total_machines, m_graph->getDisplayPrecision()) + "m";
-                    countFontSize = kCanvasMicroFontSize + 0.5f;
                 } else {
-                    countText = numfmt::formatNumber(card->total_machines, m_graph->getDisplayPrecision());
+                    if (density == NodeDensity::Minimal) {
+                        countFontSize = kCanvasMicroFontSize;
+                    }
+                    countText = std::to_string(totalNodesCount) +
+                                (totalNodesCount == 1 ? " node" : " nodes");
+                    if (card->total_nested_subgraphs > 0) {
+                        countText += " · " + std::to_string(card->total_nested_subgraphs) + " sub";
+                    }
                 }
 
                 const std::string truncCount = truncateForFont(countFont, countFontSize, countText, mcW - 2.0f);
@@ -5908,24 +5910,6 @@ void FactoryNodeEditor::drawNodes() {
                 dl->AddText(countFont, countFontSize,
                             ImVec2(mcMin.x + std::max(0.0f, (mcW - cSz.x) * 0.5f), mcMidY - cSz.y * 0.5f),
                             toU32Alpha(countCol, cardBaseAlpha), truncCount.c_str());
-            }
-
-            // Subtitle line (Default & Detailed): "12 nodes" or "12 nodes · 2 sub"
-            if (layout.showMachineSubtitle && layout.machineSubtitleRect.height() > 0.0f) {
-                const ImVec2 subMin(cardOrigin.x + layout.machineSubtitleRect.min.x,
-                                    cardOrigin.y + layout.machineSubtitleRect.min.y);
-                const float subW = layout.machineSubtitleRect.width();
-                const float subMidY = cardOrigin.y + (layout.machineSubtitleRect.min.y + layout.machineSubtitleRect.max.y) * 0.5f;
-                std::string subStr = std::to_string(totalNodesCount) +
-                                     (totalNodesCount == 1 ? " node" : " nodes");
-                if (card->total_nested_subgraphs > 0) {
-                    subStr += " · " + std::to_string(card->total_nested_subgraphs) + " sub";
-                }
-                const std::string truncSub = truncateForFont(uiFont, kCanvasMicroFontSize, subStr, subW - 2.0f);
-                const ImVec2 sSz = calcTextSize(uiFont, kCanvasMicroFontSize, truncSub);
-                dl->AddText(uiFont, kCanvasMicroFontSize,
-                            ImVec2(subMin.x + std::max(0.0f, (subW - sSz.x) * 0.5f), subMidY - sSz.y * 0.5f),
-                            toU32Alpha(pal.textMuted, cardBaseAlpha), truncSub.c_str());
             }
 
             // Compact Default-density primary metrics in middle column (up to 2)
@@ -9454,7 +9438,7 @@ void FactoryNodeEditor::confirmRecipeSelection(
                 if (rKey == targetKey) target_idx = count;
 
                 float w = 24.0f + 30.0f + space_x;
-                if (SettingsManager::instance().getSettings().showResourceNames) {
+                if (SettingsManager::instance().getSettings().nodeDensity == NodeDensity::Detailed) {
                     if (const Resource* res = gameData.findResource(rKey)) {
                         w += space_x + ImGui::CalcTextSize(res->name.c_str()).x;
                     }
@@ -12283,7 +12267,6 @@ std::string FactoryNodeEditor::buildSubgraphCardTooltipText(
     if (card.total_nested_subgraphs > 0) {
         tip += " · Subgraphs: " + std::to_string(card.total_nested_subgraphs);
     }
-    tip += " · Machines: " + numfmt::formatNumber(card.total_machines, m_graph->getDisplayPrecision());
 
     if (card.is_effectively_muted) {
         if (!sg.muted) {
@@ -14937,18 +14920,15 @@ void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
     // 3. Summary: recursive counts + totals metrics
     if (card) {
         const size_t totalNodes = card->total_recipe_nodes + card->total_virtual_terminals;
-        const std::string machStr = numfmt::formatNumber(card->total_machines, m_graph->getDisplayPrecision());
         {
             ScopedFont mf(FontRegistry::resolveMathFont());
             if (card->total_nested_subgraphs > 0) {
-                ImGui::Text("%zu %s · %zu %s · %s machines",
+                ImGui::Text("%zu %s · %zu %s",
                             totalNodes, totalNodes == 1 ? "node" : "nodes",
-                            card->total_nested_subgraphs, card->total_nested_subgraphs == 1 ? "subgraph" : "subgraphs",
-                            machStr.c_str());
+                            card->total_nested_subgraphs, card->total_nested_subgraphs == 1 ? "subgraph" : "subgraphs");
             } else {
-                ImGui::Text("%zu %s · %s machines",
-                            totalNodes, totalNodes == 1 ? "node" : "nodes",
-                            machStr.c_str());
+                ImGui::Text("%zu %s",
+                            totalNodes, totalNodes == 1 ? "node" : "nodes");
             }
         }
         if (!card->summary_metrics.empty()) {

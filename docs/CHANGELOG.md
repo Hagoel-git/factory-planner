@@ -33,6 +33,7 @@ This document holds the user-facing changelog that is also used in release notes
 
 ### Removed
 - Removed the hardcoded per-tab `Summary & Inspector` side panel in favor of the dockable workbench panels.
+- Removed the redundant **Show Resource Names in Node Editor** toggle from **Settings → Appearance** (now controlled by **Node Density → Detailed**).
 
 ### Fixed
 - **Crisp Canvas Fonts at Close Zoom:** Dynamic font rasterizer density now scales in quantized steps (`1.5×`–`8×`) with the node-editor canvas zoom level (for both active and explicitly drawn fonts, restoring base density during popups/tooltips), eliminating blurry or pixelated text when zoomed in.

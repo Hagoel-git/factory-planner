@@ -1062,6 +1062,9 @@ TEST(SubgraphViewTest, AutoIconHealthPriorityMetricsCardAndPortalLayout) {
     EXPECT_FALSE(layMin.showResourceNames);
     EXPECT_FALSE(layDef.showResourceNames);
     EXPECT_TRUE(layDet.showResourceNames);
+    EXPECT_FALSE(layMin.showMachineSubtitle);
+    EXPECT_FALSE(layDef.showMachineSubtitle);
+    EXPECT_FALSE(layDet.showMachineSubtitle);
     EXPECT_EQ(layDef.inputPinRects.size(), cProd->input_pins.size());
     EXPECT_EQ(layDef.outputPinRects.size(), cProd->output_pins.size());
     EXPECT_TRUE(layMin.middleMetricRects.empty());

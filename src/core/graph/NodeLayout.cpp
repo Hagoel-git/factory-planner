@@ -335,7 +335,7 @@ NodeLayout computeSubgraphCardLayout(const SubgraphCardView& card,
     // Subgraph Cards always show their header (name is the container's identity, §4.2).
     layout.showHeader = true;
     layout.showResourceNames = (density == NodeDensity::Detailed);
-    layout.showMachineSubtitle = (density != NodeDensity::Minimal);
+    layout.showMachineSubtitle = false;
     layout.showBodyExtras = (density == NodeDensity::Detailed);
 
     bool hasInputGlyph = false;

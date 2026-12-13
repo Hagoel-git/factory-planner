@@ -311,12 +311,6 @@ void SettingsEditor::drawRightPanel() {
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Routing style for wires between pins (Bezier, Straight, or Orthogonal Right-Angle).");
 
-        if (ImGui::Checkbox("Show Resource Names in Node Editor", &m_editSettings.showResourceNames)) {
-            m_isDirty = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle display of resource names next to their icons in the node editor.");
-
         ImGui::Spacing();
         ImGuiIO& io = ImGui::GetIO();
 

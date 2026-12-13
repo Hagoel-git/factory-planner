@@ -131,7 +131,6 @@ struct AppSettings {
     SnapModifierMode snapModifierMode = SnapModifierMode::TapToggle;
     NodeDensity nodeDensity = NodeDensity::Default;
     LinkStyle linkStyle = LinkStyle::Bezier;
-    bool showResourceNames = false;
     bool showDebugInfo = false;
     bool autoSaveEnabled = true;
     int autoSaveIntervalMinutes = 5;
