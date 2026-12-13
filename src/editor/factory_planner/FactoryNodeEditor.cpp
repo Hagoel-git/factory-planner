@@ -5586,18 +5586,6 @@ void FactoryNodeEditor::drawNodes() {
                                         glyphSz >= 24.0f ? 1.8f : 1.4f);
         };
 
-        // Stacked-card visual container cue (2.5px offset bottom-right L-edge outside card bounds)
-        if (dl && !useSimplifiedCardLod) {
-            constexpr float kStackOff = 3.0f;
-            const ImVec2 stackPts[3] = {
-                ImVec2(cardOrigin.x + 6.0f, cardOrigin.y + layout.size.y + kStackOff),
-                ImVec2(cardOrigin.x + layout.size.x + kStackOff, cardOrigin.y + layout.size.y + kStackOff),
-                ImVec2(cardOrigin.x + layout.size.x + kStackOff, cardOrigin.y + 6.0f)
-            };
-            dl->AddPolyline(stackPts, 3, toU32Alpha(pal.subgraphStackedBorder, cardBaseAlpha),
-                            ImDrawFlags_None, 2.0f);
-        }
-
         auto drawProxyPinRow = [&](const ProxyPinView& pin, const Rect& rowRect, bool isInput, bool showLabel) {
             const uint64_t internId = m_subgraphHandles.internProxyPin(
                 ProxyPinHandleKey{sg->id, pin.is_output, pin.resource_key});
@@ -5791,13 +5779,10 @@ void FactoryNodeEditor::drawNodes() {
                 dl->AddRectFilled(hdrMin, hdrMax, toU32Alpha(pal.subgraphHeaderBg, cardBaseAlpha),
                                   5.0f, ImDrawFlags_RoundCornersTop);
                 dl->AddRectFilled(hdrMin, hdrMax,
-                                  toU32Alpha(accentCol, (pal.isDark ? 0.14f : 0.10f) * cardBaseAlpha),
+                                  toU32Alpha(accentCol, (pal.isDark ? 0.18f : 0.12f) * cardBaseAlpha),
                                   5.0f, ImDrawFlags_RoundCornersTop);
-                // Crisp 3px left accent stripe
-                dl->AddRectFilled(hdrMin, ImVec2(hdrMin.x + 3.0f, hdrMax.y),
-                                  toU32Alpha(accentCol, cardBaseAlpha), 5.0f, ImDrawFlags_RoundCornersTopLeft);
                 dl->AddLine(ImVec2(hdrMin.x, hdrMax.y), ImVec2(hdrMax.x, hdrMax.y),
-                            toU32Alpha(pal.border, cardBaseAlpha), 1.0f);
+                            toU32Alpha(accentCol, (pal.isDark ? 0.55f : 0.50f) * cardBaseAlpha), 1.0f);
 
                 // Left header icon (15px inside 22px header)
                 constexpr float kHdrIconSz = 15.0f;
