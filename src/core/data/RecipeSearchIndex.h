@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace gamedata {
@@ -149,6 +150,16 @@ public:
     const std::vector<uint32_t>& byCategory(std::string_view categoryId) const;
     int32_t recipeCategoryIndex(uint32_t recipeIdx) const;
 
+    // Static metadata about profile `extra_ports` so packs without extra ports (or queries
+    // unrelated to any static extra-port resource) incur zero evaluation overhead.
+    bool hasAnyExtraPorts() const { return m_hasAnyExtraPorts; }
+    bool couldExtraPortsMatchResource(std::string_view resourceId) const;
+    bool couldExtraPortsMatchToken(const RecipeSearchToken& token) const;
+    const std::vector<uint32_t>& recipesWithExtraPorts() const { return m_recipesWithExtraPorts; }
+    bool machineHasExtraPorts(uint32_t machineIdx) const {
+        return machineIdx < m_machineHasExtraPorts.size() && m_machineHasExtraPorts[machineIdx] != 0;
+    }
+
 private:
     struct RecipeSpans {
         uint32_t name_off = 0;
@@ -177,6 +188,13 @@ private:
     std::unordered_map<std::string, uint32_t> m_categoryIndex;
     std::vector<std::vector<uint32_t>> m_byCategory;
     std::vector<int32_t> m_recipeCategoryIdx;
+
+    bool m_hasAnyExtraPorts = false;
+    bool m_hasDynamicExtraPortResource = false;
+    std::unordered_set<std::string> m_staticExtraPortResources;
+    std::string m_staticExtraPortHaystack;
+    std::vector<uint8_t> m_machineHasExtraPorts;
+    std::vector<uint32_t> m_recipesWithExtraPorts;
 };
 
 struct RecipePickerRequest {
@@ -202,6 +220,7 @@ struct RecipeSearchStats {
     size_t filter_eval_runs = 0;
     size_t sort_eval_runs = 0;
     size_t custom_tab_eval_runs = 0;
+    size_t extra_ports_eval_runs = 0;
     size_t fast_path_runs = 0;
     size_t fallback_eval_runs = 0;
     size_t row_meta_evaluations = 0;
@@ -233,6 +252,29 @@ public:
         uint32_t recipeIdx,
         const ResolvedGlobals* globals = nullptr,
         uint64_t globalsRevision = 0);
+
+    // Evaluates active profile `extra_ports` for a single visible row & machine (cached by
+    // (recipeIdx, machineId) & globals revision). Returns an empty vector when the package or
+    // machine has no active extra ports.
+    const std::vector<EvaluatedPort>& evaluateVisibleExtraPorts(
+        const GamePackage& pkg,
+        const RecipeSearchIndex& index,
+        uint32_t recipeIdx,
+        const std::string& machineId,
+        const ResolvedGlobals* globals = nullptr,
+        uint64_t globalsRevision = 0);
+
+    // Returns the first visible compatible machine ID for `recipeIdx` that yields an active
+    // extra port matching `(contextKind, resourceId)` (or empty if none / static ports suffice).
+    std::string findCompatibleMachineForContext(
+        const GamePackage& pkg,
+        const RecipeSearchIndex& index,
+        uint32_t recipeIdx,
+        RecipeSearchContextKind contextKind,
+        std::string_view resourceId,
+        const ResolvedGlobals* globals = nullptr,
+        uint64_t globalsRevision = 0,
+        const EntityVisibility* visibility = nullptr);
 
     // Clears query/selection state while optionally keeping lazy pack expression caches warm.
     void reset();
@@ -271,7 +313,43 @@ private:
         std::vector<double> values;
     };
 
+    struct RecipeExtraPortSummary {
+        std::string resource_id;
+        std::string lower_name;
+        std::string lower_id;
+        bool is_input = true;
+        double amount_per_craft = 0.0;
+        std::string machine_id;
+    };
+
+    struct CachedExtraPorts {
+        bool valid = false;
+        uint64_t globals_revision = 0;
+        bool had_visibility_filter = false;
+        uint64_t visibility_revision = 0;
+        std::unordered_map<std::string, std::vector<uint32_t>> producing;
+        std::unordered_map<std::string, std::vector<uint32_t>> consuming;
+        std::unordered_map<uint32_t, std::vector<RecipeExtraPortSummary>> per_recipe;
+    };
+
     void ensureCachePackage(const GamePackage& pkg, const RecipeSearchIndex& index);
+    void ensureExtraPortsCache(
+        const GamePackage& pkg,
+        const RecipeSearchIndex& index,
+        const ResolvedGlobals& globals,
+        uint64_t globalsRevision,
+        const EntityVisibility* visibility);
+    bool matchesQueryWithExtraPorts(
+        const RecipeSearchIndex& index,
+        uint32_t recipeIdx,
+        const ParsedRecipeQuery& query,
+        bool useExtraPorts) const;
+    double effectiveContextResourceQuantity(
+        const GamePackage& pkg,
+        uint32_t recipeIdx,
+        RecipeSearchContextKind contextKind,
+        std::string_view resourceId,
+        bool useExtraPorts) const;
     const std::vector<uint8_t>& ensureCustomTabMask(
         const GamePackage& pkg,
         size_t tabIdx,
@@ -311,10 +389,16 @@ private:
     std::vector<CachedNumbers> m_customSortValues;
     std::vector<uint32_t> m_nameSortRank;
 
-    // Visible-row-only row_meta cache (bounded size)
+    // Visible-row-only row_meta & extra_ports caches (bounded size)
     const GamePackage* m_rowMetaPkg = nullptr;
     uint64_t m_rowMetaGlobalsRev = 0;
     std::unordered_map<uint32_t, std::vector<EvaluatedRecipeRowMeta>> m_rowMetaCache;
+    const GamePackage* m_visibleExtraPortsPkg = nullptr;
+    uint64_t m_visibleExtraPortsGlobalsRev = 0;
+    std::unordered_map<std::string, std::vector<EvaluatedPort>> m_visibleExtraPortsCache;
+
+    // Lazy package-wide active extra_ports index (populated only when needed by context/query)
+    CachedExtraPorts m_extraPorts;
 
     // Previous query & stage state
     const RecipeSearchIndex* m_lastIndex = nullptr;
@@ -323,6 +407,7 @@ private:
     bool m_lastHadVisibilityFilter = false;
     uint64_t m_lastVisibilityRevision = 0;
     uint64_t m_lastGlobalsRevision = 0;
+    bool m_lastUsedExtraPorts = false;
     ParsedRecipeQuery m_lastQuery;
     RecipeSearchScope m_lastQuickScope = RecipeSearchScope::Any;
     RecipeSearchContextKind m_lastContextKind = RecipeSearchContextKind::All;

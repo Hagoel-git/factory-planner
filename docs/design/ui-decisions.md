@@ -469,7 +469,7 @@ Comparing Factory Planner against the four strongest factory-planning tools clar
   - Behavior across commands:
     - `pack-icons`: packs every present variant PNG into `icons.pak`.
     - `prune-icons`: treats `optional` keys as referenced — **never deletes** variant PNGs.
-    - `check-icons` / `validate`: validates `V-ICON-1` (valid square PNG ≤ 64×64) on every *present* variant PNG; skips `V-W-1` missing-icon warnings for `optional` variants when base `machines/<machine.id>.png` exists.
+    - `check-icons` / `validate`: validates `V-ICON-1` (valid square PNG ≤ 128×128) on every *present* variant PNG; skips `V-W-1` missing-icon warnings for `optional` variants when base `machines/<machine.id>.png` exists.
 
 ##### 2. Optional `resource_kinds.<kind>.color`
 - Optional `"color": "#RRGGBB"` on `resource_kinds.<kind>` (`V-UI-2`), used for subtle socket/wire kind tinting (e.g., blue for `fluid`, amber for `power`). Omitting it uses the neutral theme color.

@@ -99,7 +99,7 @@ Flags: `--id`, `--name`, `--data-version`, `--time s|tick`, `--tps N`, `--rate t
 1. `loadGamePackage(..., ignoreErrors = --ignore-errors)`: the same code path as the app, including every spec §9.2 rule and V-W-2.
 2. Icon checks (skipped with `--no-icons`):
    - **"No icons" mode** (neither pak exists and `<icon_root>/` is missing): adds one note, `package has no icons: 3,412 resources and 210 machines use fallback icons`. No V-W-1.
-   - Otherwise every referenced key (`resources/<id>`, `machines/<id>`, `options/<set>/<key>`) is resolved in the T8 order. Missing keys → **V-W-1** (grouped). Each found icon is checked with `PngInfo` (or with the pak index's `w`/`h` for pak entries) → **V-ICON-1** (error) if it is not a PNG, not square, or larger than 64×64.
+   - Otherwise every referenced key (`resources/<id>`, `machines/<id>`, `options/<set>/<key>`) is resolved in the T8 order. Missing keys → **V-W-1** (grouped). Each found icon is checked with `PngInfo` (or with the pak index's `w`/`h` for pak entries) → **V-ICON-1** (error) if it is not a PNG, not square, or larger than 128×128.
 3. Root-cause grouping (§2.3) and output.
 
 Flags: `--json`, `--werror`, `--no-icons`, `--ignore-errors` (report what "Load anyway" would drop), `--max-groups N` (default 50), `--examples N` (default 3), `--all` (flat, ungrouped list), `--timing`.
@@ -182,7 +182,7 @@ All three accept `--from <dir>`: the directory with loose PNGs laid out as `reso
 
 | Command | Behaviour |
 |---|---|
-| `check-icons <pkg> [--from D]` | Reports referenced-but-missing (V-W-1), **unreferenced files**, V-ICON-1 (not a PNG, not square, > 64×64), filename case mismatches (`Iron-Ore.png` vs `iron-ore.png`, which matters on Linux), and a stale `icons.pak` (missing entries, or older than the newest file in `--from`). Exits 1 on V-ICON-1; with `--werror`, also on missing or unreferenced icons. In "no icons" mode it prints the note and exits 0. `--json` is available. |
+| `check-icons <pkg> [--from D]` | Reports referenced-but-missing (V-W-1), **unreferenced files**, V-ICON-1 (not a PNG, not square, > 128×128), filename case mismatches (`Iron-Ore.png` vs `iron-ore.png`, which matters on Linux), and a stale `icons.pak` (missing entries, or older than the newest file in `--from`). Exits 1 on V-ICON-1; with `--werror`, also on missing or unreferenced icons. In "no icons" mode it prints the note and exits 0. `--json` is available. |
 | `prune-icons <pkg> [--from D] [--apply]` | Lists unreferenced PNGs. **Deletes them only with `--apply`**. Never touches `icons.pak`. |
 | `pack-icons <pkg> [--from D] [-o FILE] [--verify]` | Writes `<package_root>/icons.pak` (the default `-o`) containing **only referenced** icons, plus each entry's `name_slug` (§3). It fails if any packed icon violates V-ICON-1. With no icons found, it writes nothing and exits 0 with a note. `--verify` reads the pak back and compares every blob byte for byte with its source. `pack-icons --list FILE` prints the index. |
 
@@ -323,7 +323,7 @@ The same layout is used for a standalone folder and for the `factory-planner-pac
 4. **No silent drops:** every skipped raw record is listed in `report.json` with a reason, and `gamedata_tool stats` counts must reconcile with `report.json`.
 5. **Pure data:** formulas live only in `template/` profiles. The converter emits attributes and short tuple ports, sharded by category or recipe map.
 6. **Warning-free output:** release validation uses `--werror`, so the converter prunes unreferenced entities, merges duplicate ports (V-W-3) and fixes the template rather than shipping warnings.
-7. **Icons are optional:** if there are no icons, the converter writes no `icons/` directory (T9). If there are icons, the icon step converts them to square PNGs ≤ 64×64, padding transparently and downscaling with an area filter, into `icons/` or `.tmp_icons/`. It loops on `check-icons --from …` until V-ICON-1 is clean.
+7. **Icons are optional:** if there are no icons, the converter writes no `icons/` directory (T9). If there are icons, the icon step converts them to square PNGs ≤ 128×128 (64×64 recommended for resources/options/UI, up to 128×128 for machines), padding transparently and downscaling with an area filter, into `icons/` or `.tmp_icons/`. It loops on `check-icons --from …` until V-ICON-1 is clean.
 8. **Dependencies (T3):** standard library first. Python's standard library covers `json`, `csv`, `xml.etree`, `zipfile` (mod jars), `gzip`, `sqlite3`, `struct` and `zlib` (enough for PNG decoding, box downscaling and encoding of small icons). An already-installed tool such as ImageMagick is fine. Project-local packages (`.venv/`, pinned `requirements.txt`) are allowed only after the user confirms, and are recorded in `PACK_NOTES.md`. **Never:** global or `--user` pip, `--break-system-packages`, `sudo`, global npm or cargo installs. The packs repo may provide shared standard-library helpers in `common/` (e.g. `png_resize.py`).
 
 ### 5.3 Phases

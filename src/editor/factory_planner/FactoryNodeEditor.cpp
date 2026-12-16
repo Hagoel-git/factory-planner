@@ -9725,10 +9725,34 @@ void FactoryNodeEditor::confirmRecipeSelection(
                 const float node_w = pad_x + in_w + space_x + 48.0f + space_x + out_w + pad_x;
                 nodePos.x -= node_w;
             }
+        } else {
+            // Matching port comes from a profile extra_port (e.g. xout:power_out / xin:power_in).
+            const float node_h = std::max(48.0f, std::max(in_h, out_h));
+            nodePos.y -= pad_y + node_h * 0.5f;
+            if (!is_target_input) {
+                const float node_w = pad_x + in_w + space_x + 48.0f + space_x + out_w + pad_x;
+                nodePos.x -= node_w;
+            }
         }
     }
 
-    const std::string selectedMachineId = resolveSelectedPickerMachineId(recipe);
+    std::string selectedMachineId = resolveSelectedPickerMachineId(recipe);
+    if (selectedMachineId.empty() && hasActiveContext && !portResourceKey.empty()) {
+        if (auto rit = gameData.recipe_index.find(recipe.id); rit != gameData.recipe_index.end()) {
+            const gamedata::RecipeSearchContextKind ctxKind = portIsInput
+                ? gamedata::RecipeSearchContextKind::ProducingResource
+                : gamedata::RecipeSearchContextKind::ConsumingResource;
+            selectedMachineId = m_recipeSearchState.findCompatibleMachineForContext(
+                gameData,
+                m_recipeSearchIndex,
+                static_cast<uint32_t>(rit->second),
+                ctxKind,
+                portResourceKey,
+                &m_graph->getResolvedGlobals(),
+                m_graph->getGlobalsRevision(),
+                &m_graph->getEntityVisibility());
+        }
+    }
     const std::optional<ProxyPinHandleKey> proxyCtx =
         hasActiveContext ? m_recipePickerProxyContext : std::nullopt;
     m_selectedPortId = static_cast<uint64_t>(-1);
@@ -10806,6 +10830,37 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                     ImGui::PushID(static_cast<int>(recipeIdx));
                     ImGui::TableNextRow(ImGuiTableRowFlags_None, rowHeight);
 
+                    // Resolve visible compatible machines once per visible row (shared by extra_ports & Column 1).
+                    std::string activeMachId = resolveSelectedPickerMachineId(recipe);
+                    if (activeMachId.empty() && hasActiveContext && !m_recipePicker.contextDismissed &&
+                        !portResourceKey.empty()) {
+                        const gamedata::RecipeSearchContextKind ctxKind = portIsInput
+                            ? gamedata::RecipeSearchContextKind::ProducingResource
+                            : gamedata::RecipeSearchContextKind::ConsumingResource;
+                        activeMachId = m_recipeSearchState.findCompatibleMachineForContext(
+                            gameData, m_recipeSearchIndex, recipeIdx, ctxKind, portResourceKey,
+                            &resolvedGlobals, globalsRevision, &visibility);
+                    }
+                    std::vector<const Machine*> compatMachines;
+                    compatMachines.reserve(recipe.compatible_machine_ids.size());
+                    for (uint32_t mIdx : m_recipeSearchIndex.recipeMachines(recipeIdx)) {
+                        if (mIdx < gameData.machines.size() && visibility.isMachineVisible(mIdx)) {
+                            compatMachines.push_back(&gameData.machines[mIdx]);
+                        }
+                    }
+                    if (!activeMachId.empty()) {
+                        for (size_t mi = 1; mi < compatMachines.size(); ++mi) {
+                            if (compatMachines[mi]->id == activeMachId) {
+                                std::swap(compatMachines[0], compatMachines[mi]);
+                                break;
+                            }
+                        }
+                    }
+                    const std::string primaryMachId = !compatMachines.empty() ? compatMachines[0]->id : std::string{};
+                    const auto& visibleExtraPorts = m_recipeSearchState.evaluateVisibleExtraPorts(
+                        gameData, m_recipeSearchIndex, recipeIdx, primaryMachId,
+                        &resolvedGlobals, globalsRevision);
+
                     // ---- Column 0: Full-row Selectable + Per-Craft Inputs & Setup ----
                     ImGui::TableNextColumn();
                     const ImVec2 col0Screen = ImGui::GetCursorScreenPos();
@@ -10825,9 +10880,17 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                     const float midY = col0Screen.y + rowHeight * 0.5f;
                     {
                         std::vector<PortChipLayout> inChips;
-                        inChips.reserve(recipe.in.size());
+                        inChips.reserve(recipe.in.size() + visibleExtraPorts.size());
                         for (const auto& p : recipe.in) {
                             inChips.push_back(measurePortChip(p));
+                        }
+                        for (const auto& ep : visibleExtraPorts) {
+                            if (ep.dir == "out") continue;
+                            gamedata::RecipePort synth;
+                            synth.res = ep.resource;
+                            synth.amount = ep.amount_per_craft;
+                            synth.chance = 1.0;
+                            inChips.push_back(measurePortChip(synth));
                         }
                         std::vector<PortChipLayout> setupChips;
                         setupChips.reserve(recipe.setup.size());
@@ -10958,23 +11021,6 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
 
                     // Line 2: Compatible machine icons (selected machine first!) + primary machine name + "+N" + Per-Craft time
                     {
-                        const std::string activeMachId = resolveSelectedPickerMachineId(recipe);
-                        std::vector<const Machine*> compatMachines;
-                        compatMachines.reserve(recipe.compatible_machine_ids.size());
-                        for (uint32_t mIdx : m_recipeSearchIndex.recipeMachines(recipeIdx)) {
-                            if (mIdx < gameData.machines.size() && visibility.isMachineVisible(mIdx)) {
-                                compatMachines.push_back(&gameData.machines[mIdx]);
-                            }
-                        }
-                        if (!activeMachId.empty()) {
-                            for (size_t mi = 1; mi < compatMachines.size(); ++mi) {
-                                if (compatMachines[mi]->id == activeMachId) {
-                                    std::swap(compatMachines[0], compatMachines[mi]);
-                                    break;
-                                }
-                            }
-                        }
-
                         const std::string timeStr = gamedata::formatRecipeCraftTime(gameData, recipe);
                         const float timeW = ImGui::CalcTextSize(timeStr.c_str()).x;
                         const float timeX = col1Screen.x + col1W - timeW;
@@ -11040,9 +11086,17 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                     const float col2W = ImGui::GetContentRegionAvail().x;
                     {
                         std::vector<PortChipLayout> outChips;
-                        outChips.reserve(recipe.out.size());
+                        outChips.reserve(recipe.out.size() + visibleExtraPorts.size());
                         for (const auto& p : recipe.out) {
                             outChips.push_back(measurePortChip(p));
+                        }
+                        for (const auto& ep : visibleExtraPorts) {
+                            if (ep.dir != "out") continue;
+                            gamedata::RecipePort synth;
+                            synth.res = ep.resource;
+                            synth.amount = ep.amount_per_craft;
+                            synth.chance = 1.0;
+                            outChips.push_back(measurePortChip(synth));
                         }
 
                         const float gap = 4.0f;

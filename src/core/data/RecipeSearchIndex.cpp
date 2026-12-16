@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 
@@ -18,6 +19,7 @@ namespace {
 const std::vector<uint32_t> kEmptyIndexList;
 const std::string kEmptyString;
 const std::vector<EvaluatedRecipeRowMeta> kEmptyRowMeta;
+const std::vector<EvaluatedPort> kEmptyEvaluatedPorts;
 
 void appendAsciiLower(std::string& dst, std::string_view text) {
     const size_t base = dst.size();
@@ -837,6 +839,30 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
         lowerMachineIds[i] = toAsciiLower(pkg.machines[i].id);
     }
 
+    // Precompute static extra_ports metadata (O(profiles + machines)).
+    index.m_machineHasExtraPorts.assign(numMachines, 0);
+    for (const Profile& prof : pkg.profiles) {
+        if (prof.extra_ports.empty()) {
+            continue;
+        }
+        index.m_hasAnyExtraPorts = true;
+        for (const auto& ep : prof.extra_ports) {
+            if (ep.resource.has_value() && !ep.resource->empty()) {
+                index.m_staticExtraPortResources.insert(*ep.resource);
+            } else if (ep.resource_param.has_value() || ep.resource_expr.has_value()) {
+                index.m_hasDynamicExtraPortResource = true;
+            }
+        }
+    }
+    if (index.m_hasAnyExtraPorts) {
+        for (size_t i = 0; i < numMachines; ++i) {
+            if (const Profile* prof = pkg.findProfile(pkg.machines[i].profile);
+                prof != nullptr && !prof->extra_ports.empty()) {
+                index.m_machineHasExtraPorts[i] = 1;
+            }
+        }
+    }
+
     if (numRecipes == 0) {
         index.m_recipeMachineOffsets.push_back(0);
         return index;
@@ -848,6 +874,24 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
     for (size_t i = 0; i < pkg.resources.size(); ++i) {
         lowerResourceNames[i] = toAsciiLower(pkg.resources[i].name);
         lowerResourceIds[i] = toAsciiLower(pkg.resources[i].id);
+    }
+
+    if (index.m_hasAnyExtraPorts && !index.m_staticExtraPortResources.empty()) {
+        for (const std::string& resId : index.m_staticExtraPortResources) {
+            if (auto rit = pkg.resource_index.find(resId); rit != pkg.resource_index.end()) {
+                const std::string& rName = lowerResourceNames[rit->second];
+                const std::string& rId = lowerResourceIds[rit->second];
+                index.m_staticExtraPortHaystack.append(rName);
+                index.m_staticExtraPortHaystack.push_back('\0');
+                if (rId != rName) {
+                    index.m_staticExtraPortHaystack.append(rId);
+                    index.m_staticExtraPortHaystack.push_back('\0');
+                }
+            } else {
+                appendAsciiLower(index.m_staticExtraPortHaystack, resId);
+                index.m_staticExtraPortHaystack.push_back('\0');
+            }
+        }
     }
 
     // Collect distinct non-empty categories sorted deterministically with naturalLess.
@@ -948,12 +992,16 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
         // 4. Compatible machines (CSR + posting list + lowered names/ids)
         span.machine_off = static_cast<uint32_t>(index.m_buf.size());
         index.m_recipeMachineOffsets.push_back(static_cast<uint32_t>(index.m_recipeMachineIndices.size()));
+        bool anyMachineHasExtraPorts = false;
         for (const std::string& mId : recipe.compatible_machine_ids) {
             auto mit = index.m_machineIndex.find(mId);
             if (mit == index.m_machineIndex.end()) {
                 continue;
             }
             const uint32_t mIdx = mit->second;
+            if (index.m_machineHasExtraPorts[mIdx] != 0) {
+                anyMachineHasExtraPorts = true;
+            }
             pushUniqueSorted(index.m_byMachine[mIdx], recipeIdx);
             index.m_recipeMachineIndices.push_back(mIdx);
             const std::string& mName = lowerMachineNames[mIdx];
@@ -964,6 +1012,9 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
                 index.m_buf.append(mIdLower);
                 index.m_buf.push_back('\0');
             }
+        }
+        if (anyMachineHasExtraPorts) {
+            index.m_recipesWithExtraPorts.push_back(recipeIdx);
         }
 
         // 5. Category
@@ -1138,6 +1189,31 @@ int32_t RecipeSearchIndex::recipeCategoryIndex(uint32_t recipeIdx) const {
     return m_recipeCategoryIdx[recipeIdx];
 }
 
+bool RecipeSearchIndex::couldExtraPortsMatchResource(std::string_view resourceId) const {
+    if (!m_hasAnyExtraPorts || resourceId.empty()) {
+        return false;
+    }
+    if (m_hasDynamicExtraPortResource) {
+        return true;
+    }
+    return m_staticExtraPortResources.find(std::string(resourceId)) != m_staticExtraPortResources.end();
+}
+
+bool RecipeSearchIndex::couldExtraPortsMatchToken(const RecipeSearchToken& token) const {
+    if (!m_hasAnyExtraPorts || token.text.empty()) {
+        return false;
+    }
+    if (token.field != RecipeSearchField::Any &&
+        token.field != RecipeSearchField::Input &&
+        token.field != RecipeSearchField::Output) {
+        return false;
+    }
+    if (m_hasDynamicExtraPortResource) {
+        return true;
+    }
+    return m_staticExtraPortHaystack.find(token.text) != std::string::npos;
+}
+
 // ============================================================================
 // RecipeSearchState
 // ============================================================================
@@ -1149,6 +1225,7 @@ void RecipeSearchState::reset() {
     m_lastHadVisibilityFilter = false;
     m_lastVisibilityRevision = 0;
     m_lastGlobalsRevision = 0;
+    m_lastUsedExtraPorts = false;
     m_lastQuery = ParsedRecipeQuery{};
     m_lastQuickScope = RecipeSearchScope::Any;
     m_lastContextKind = RecipeSearchContextKind::All;
@@ -1182,6 +1259,10 @@ void RecipeSearchState::clearAllCaches() {
     m_rowMetaPkg = nullptr;
     m_rowMetaGlobalsRev = 0;
     m_rowMetaCache.clear();
+    m_visibleExtraPortsPkg = nullptr;
+    m_visibleExtraPortsGlobalsRev = 0;
+    m_visibleExtraPortsCache.clear();
+    m_extraPorts = CachedExtraPorts{};
     m_stats = RecipeSearchStats{};
 }
 
@@ -1200,6 +1281,175 @@ void RecipeSearchState::ensureCachePackage(const GamePackage& pkg, const RecipeS
     m_rowMetaCache.clear();
     m_rowMetaPkg = nullptr;
     m_rowMetaGlobalsRev = 0;
+    m_visibleExtraPortsCache.clear();
+    m_visibleExtraPortsPkg = nullptr;
+    m_visibleExtraPortsGlobalsRev = 0;
+    m_extraPorts = CachedExtraPorts{};
+}
+
+void RecipeSearchState::ensureExtraPortsCache(
+    const GamePackage& pkg,
+    const RecipeSearchIndex& index,
+    const ResolvedGlobals& globals,
+    uint64_t globalsRevision,
+    const EntityVisibility* visibility) {
+    const bool hasVis = (visibility != nullptr && !visibility->all_visible);
+    const uint64_t visRev = hasVis ? visibility->revision : 0;
+    if (m_extraPorts.valid &&
+        m_extraPorts.globals_revision == globalsRevision &&
+        m_extraPorts.had_visibility_filter == hasVis &&
+        (!hasVis || m_extraPorts.visibility_revision == visRev)) {
+        return;
+    }
+
+    m_extraPorts.valid = true;
+    m_extraPorts.globals_revision = globalsRevision;
+    m_extraPorts.had_visibility_filter = hasVis;
+    m_extraPorts.visibility_revision = visRev;
+    m_extraPorts.producing.clear();
+    m_extraPorts.consuming.clear();
+    m_extraPorts.per_recipe.clear();
+
+    if (!index.hasAnyExtraPorts() || index.recipesWithExtraPorts().empty()) {
+        return;
+    }
+
+    ++m_stats.extra_ports_eval_runs;
+    const std::unordered_map<std::string, ParamValue> emptyParams;
+
+    for (uint32_t recipeIdx : index.recipesWithExtraPorts()) {
+        if (recipeIdx >= pkg.recipes.size()) continue;
+        if (hasVis && !visibility->isRecipeVisible(recipeIdx)) continue;
+        const Recipe& recipe = pkg.recipes[recipeIdx];
+        const size_t extraStart = recipe.in.size() + recipe.out.size();
+
+        for (uint32_t mIdx : index.recipeMachines(recipeIdx)) {
+            if (!index.machineHasExtraPorts(mIdx)) continue;
+            if (mIdx >= pkg.machines.size()) continue;
+            if (hasVis && !visibility->isMachineVisible(mIdx)) continue;
+
+            const Machine& mach = pkg.machines[mIdx];
+            const NodeEval eval = evaluateNode(pkg, mach.id, recipe.id, emptyParams, globals);
+            if (eval.ports.size() <= extraStart) continue;
+
+            // Aggregate active extra ports per (resource_id, is_input) for this machine.
+            struct MachineSidePort {
+                std::string resource_id;
+                bool is_input = true;
+                double amount = 0.0;
+            };
+            std::vector<MachineSidePort> machPorts;
+            for (size_t pi = extraStart; pi < eval.ports.size(); ++pi) {
+                const EvaluatedPort& ep = eval.ports[pi];
+                if (!ep.active || ep.resource.empty()) continue;
+                const bool isIn = (ep.dir != "out");
+                bool merged = false;
+                for (auto& mp : machPorts) {
+                    if (mp.is_input == isIn && mp.resource_id == ep.resource) {
+                        mp.amount += ep.amount_per_craft;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    machPorts.push_back(MachineSidePort{ep.resource, isIn, ep.amount_per_craft});
+                }
+            }
+
+            if (machPorts.empty()) continue;
+
+            auto& recipeList = m_extraPorts.per_recipe[recipeIdx];
+            for (const auto& mp : machPorts) {
+                if (mp.is_input) {
+                    pushUniqueSorted(m_extraPorts.consuming[mp.resource_id], recipeIdx);
+                } else {
+                    pushUniqueSorted(m_extraPorts.producing[mp.resource_id], recipeIdx);
+                }
+
+                bool found = false;
+                for (auto& existing : recipeList) {
+                    if (existing.is_input == mp.is_input && existing.resource_id == mp.resource_id) {
+                        if (mp.amount > existing.amount_per_craft) {
+                            existing.amount_per_craft = mp.amount;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    RecipeExtraPortSummary summary;
+                    summary.resource_id = mp.resource_id;
+                    if (const Resource* res = pkg.findResource(mp.resource_id)) {
+                        summary.lower_name = RecipeSearchIndex::toAsciiLower(res->name);
+                    }
+                    summary.lower_id = RecipeSearchIndex::toAsciiLower(mp.resource_id);
+                    summary.is_input = mp.is_input;
+                    summary.amount_per_craft = mp.amount;
+                    summary.machine_id = mach.id;
+                    recipeList.push_back(std::move(summary));
+                }
+            }
+        }
+    }
+}
+
+bool RecipeSearchState::matchesQueryWithExtraPorts(
+    const RecipeSearchIndex& index,
+    uint32_t recipeIdx,
+    const ParsedRecipeQuery& query,
+    bool useExtraPorts) const {
+    if (!useExtraPorts) {
+        return index.matchesQuery(recipeIdx, query);
+    }
+    const auto extraIt = m_extraPorts.per_recipe.find(recipeIdx);
+    const bool hasExtra = (extraIt != m_extraPorts.per_recipe.end() && !extraIt->second.empty());
+    for (const auto& tok : query.tokens) {
+        if (index.matchesToken(recipeIdx, tok)) {
+            continue;
+        }
+        bool matchedExtra = false;
+        if (hasExtra &&
+            (tok.field == RecipeSearchField::Any ||
+             tok.field == RecipeSearchField::Input ||
+             tok.field == RecipeSearchField::Output)) {
+            for (const auto& ep : extraIt->second) {
+                if (tok.field == RecipeSearchField::Input && !ep.is_input) continue;
+                if (tok.field == RecipeSearchField::Output && ep.is_input) continue;
+                if ((!ep.lower_name.empty() && ep.lower_name.find(tok.text) != std::string::npos) ||
+                    ep.lower_id.find(tok.text) != std::string::npos) {
+                    matchedExtra = true;
+                    break;
+                }
+            }
+        }
+        if (!matchedExtra) {
+            return false;
+        }
+    }
+    return true;
+}
+
+double RecipeSearchState::effectiveContextResourceQuantity(
+    const GamePackage& pkg,
+    uint32_t recipeIdx,
+    RecipeSearchContextKind contextKind,
+    std::string_view resourceId,
+    bool useExtraPorts) const {
+    double qty = computeContextResourceQuantity(pkg.recipes[recipeIdx], contextKind, resourceId);
+    if (!useExtraPorts || contextKind == RecipeSearchContextKind::All || resourceId.empty()) {
+        return qty;
+    }
+    const auto it = m_extraPorts.per_recipe.find(recipeIdx);
+    if (it == m_extraPorts.per_recipe.end()) {
+        return qty;
+    }
+    const bool wantInput = (contextKind == RecipeSearchContextKind::ConsumingResource);
+    for (const auto& ep : it->second) {
+        if (ep.is_input == wantInput && ep.resource_id == resourceId) {
+            qty += ep.amount_per_craft;
+        }
+    }
+    return qty;
 }
 
 const std::vector<uint8_t>& RecipeSearchState::ensureCustomTabMask(
@@ -1353,6 +1603,95 @@ const std::vector<EvaluatedRecipeRowMeta>& RecipeSearchState::evaluateVisibleRow
     return it->second;
 }
 
+const std::vector<EvaluatedPort>& RecipeSearchState::evaluateVisibleExtraPorts(
+    const GamePackage& pkg,
+    const RecipeSearchIndex& index,
+    uint32_t recipeIdx,
+    const std::string& machineId,
+    const ResolvedGlobals* globals,
+    uint64_t globalsRevision) {
+    if (!index.hasAnyExtraPorts() || recipeIdx >= pkg.recipes.size() || machineId.empty()) {
+        return kEmptyEvaluatedPorts;
+    }
+    const Machine* mach = pkg.findMachine(machineId);
+    if (mach == nullptr) {
+        return kEmptyEvaluatedPorts;
+    }
+    const Profile* prof = pkg.findProfile(mach->profile);
+    if (prof == nullptr || prof->extra_ports.empty()) {
+        return kEmptyEvaluatedPorts;
+    }
+
+    if (m_visibleExtraPortsPkg != &pkg || m_visibleExtraPortsGlobalsRev != globalsRevision) {
+        m_visibleExtraPortsCache.clear();
+        m_visibleExtraPortsPkg = &pkg;
+        m_visibleExtraPortsGlobalsRev = globalsRevision;
+    }
+
+    std::string cacheKey = std::to_string(recipeIdx);
+    cacheKey.push_back(':');
+    cacheKey.append(machineId);
+
+    if (auto it = m_visibleExtraPortsCache.find(cacheKey); it != m_visibleExtraPortsCache.end()) {
+        return it->second;
+    }
+    if (m_visibleExtraPortsCache.size() >= 512) {
+        m_visibleExtraPortsCache.clear();
+    }
+
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobalsRef(pkg, globals, fallbackGlobals);
+    const Recipe& recipe = pkg.recipes[recipeIdx];
+    const size_t extraStart = recipe.in.size() + recipe.out.size();
+    const std::unordered_map<std::string, ParamValue> emptyParams;
+    const NodeEval eval = evaluateNode(pkg, machineId, recipe.id, emptyParams, activeGlobals);
+
+    std::vector<EvaluatedPort> activeExtra;
+    for (size_t pi = extraStart; pi < eval.ports.size(); ++pi) {
+        const EvaluatedPort& ep = eval.ports[pi];
+        if (ep.active && !ep.resource.empty()) {
+            activeExtra.push_back(ep);
+        }
+    }
+    auto [it, _] = m_visibleExtraPortsCache.emplace(std::move(cacheKey), std::move(activeExtra));
+    return it->second;
+}
+
+std::string RecipeSearchState::findCompatibleMachineForContext(
+    const GamePackage& pkg,
+    const RecipeSearchIndex& index,
+    uint32_t recipeIdx,
+    RecipeSearchContextKind contextKind,
+    std::string_view resourceId,
+    const ResolvedGlobals* globals,
+    uint64_t globalsRevision,
+    const EntityVisibility* visibility) {
+    if (contextKind == RecipeSearchContextKind::All || resourceId.empty() ||
+        recipeIdx >= pkg.recipes.size() || !index.couldExtraPortsMatchResource(resourceId)) {
+        return {};
+    }
+    // If the recipe already matches statically, default machine selection is fine.
+    if (computeContextResourceQuantity(pkg.recipes[recipeIdx], contextKind, resourceId) > 0.0) {
+        return {};
+    }
+    ensureCachePackage(pkg, index);
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobalsRef(pkg, globals, fallbackGlobals);
+    ensureExtraPortsCache(pkg, index, activeGlobals, globalsRevision, visibility);
+
+    const auto it = m_extraPorts.per_recipe.find(recipeIdx);
+    if (it == m_extraPorts.per_recipe.end()) {
+        return {};
+    }
+    const bool wantInput = (contextKind == RecipeSearchContextKind::ConsumingResource);
+    for (const auto& ep : it->second) {
+        if (ep.is_input == wantInput && ep.resource_id == resourceId && !ep.machine_id.empty()) {
+            return ep.machine_id;
+        }
+    }
+    return {};
+}
+
 bool RecipeSearchState::update(
     const GamePackage& pkg,
     const RecipeSearchIndex& index,
@@ -1418,9 +1757,23 @@ bool RecipeSearchState::update(
         effectiveSort = RecipePickerSortKind::Relevance;
     }
 
-    // Determine whether active filters / custom tabs / custom sort depend on globals
-    bool stageADependsOnGlobals = false;
-    if (hasTabs && tabMode == RecipePickerTabMode::Custom) {
+    // Determine whether active profile `extra_ports` could contribute to context or query.
+    const bool needExtraPortsForContext =
+        hasPinContext && index.couldExtraPortsMatchResource(request.context_resource_id);
+    bool needExtraPortsForQuery = false;
+    if (index.hasAnyExtraPorts()) {
+        for (const auto& tok : query.tokens) {
+            if (index.couldExtraPortsMatchToken(tok)) {
+                needExtraPortsForQuery = true;
+                break;
+            }
+        }
+    }
+    const bool needExtraPorts = needExtraPortsForContext || needExtraPortsForQuery;
+
+    // Determine whether active filters / custom tabs / custom sort / extra_ports depend on globals
+    bool stageADependsOnGlobals = needExtraPorts || m_lastUsedExtraPorts;
+    if (!stageADependsOnGlobals && hasTabs && tabMode == RecipePickerTabMode::Custom) {
         for (const auto& ctab : pkg.recipe_picker.tabs.custom_tabs) {
             if (!ctab.compiled_match.referenced_globals.empty()) {
                 stageADependsOnGlobals = true;
@@ -1440,8 +1793,9 @@ bool RecipeSearchState::update(
         }
     }
     const bool sortDependsOnGlobals =
-        (effectiveSort == RecipePickerSortKind::Custom) &&
-        !pkg.recipe_picker.sorts[static_cast<size_t>(effectiveCustomSort)].compiled_expr.referenced_globals.empty();
+        needExtraPortsForContext ||
+        ((effectiveSort == RecipePickerSortKind::Custom) &&
+         !pkg.recipe_picker.sorts[static_cast<size_t>(effectiveCustomSort)].compiled_expr.referenced_globals.empty());
 
     const bool sameIndex = m_initialized && m_lastIndex == &index && m_lastRecipeCount == totalRecipes;
     const bool sameVisibility = (m_lastHadVisibilityFilter == hasVisFilter) &&
@@ -1478,6 +1832,10 @@ bool RecipeSearchState::update(
     // ------------------------------------------------------------------------
     // Stage A: Pre-Tab Filtering (visibility + context + pack filters + query)
     // ------------------------------------------------------------------------
+    if (needExtraPorts) {
+        ensureExtraPortsCache(pkg, index, getGlobals(), request.globals_revision, request.visibility);
+    }
+
     if (!sameStageA) {
         // Prepare lazy-cached masks/arrays ONLY for currently active pack filters.
         struct ActiveMaskFilter {
@@ -1533,6 +1891,7 @@ bool RecipeSearchState::update(
 
         const bool canIncremental =
             sameContext && samePackFilters && sameStageAGlobals &&
+            (m_lastUsedExtraPorts == needExtraPorts || m_lastQuery.empty()) &&
             isQueryStrictNarrowing(m_lastQuery, query);
 
         if (canIncremental) {
@@ -1541,7 +1900,7 @@ bool RecipeSearchState::update(
             size_t writePos = 0;
             for (size_t i = 0; i < m_preTabResults.size(); ++i) {
                 const uint32_t idx = m_preTabResults[i];
-                if (index.matchesQuery(idx, query)) {
+                if (matchesQueryWithExtraPorts(index, idx, query, needExtraPortsForQuery)) {
                     m_preTabResults[writePos++] = idx;
                 }
             }
@@ -1569,17 +1928,36 @@ bool RecipeSearchState::update(
                         if (hasPackFilters && !passesPackFilters(idx)) {
                             continue;
                         }
-                        if (!query.empty() && !index.matchesQuery(idx, query)) {
+                        if (!query.empty() &&
+                            !matchesQueryWithExtraPorts(index, idx, query, needExtraPortsForQuery)) {
                             continue;
                         }
                         m_preTabResults.push_back(idx);
                     }
                 }
             } else {
-                const std::vector<uint32_t>& candidates =
+                const std::vector<uint32_t>& staticCandidates =
                     (request.context_kind == RecipeSearchContextKind::ProducingResource)
                         ? index.producing(request.context_resource_id)
                         : index.consuming(request.context_resource_id);
+                std::vector<uint32_t> mergedCandidates;
+                const std::vector<uint32_t>* candidatesPtr = &staticCandidates;
+                if (needExtraPortsForContext) {
+                    const auto& extraMap =
+                        (request.context_kind == RecipeSearchContextKind::ProducingResource)
+                            ? m_extraPorts.producing
+                            : m_extraPorts.consuming;
+                    if (auto eit = extraMap.find(std::string(request.context_resource_id));
+                        eit != extraMap.end() && !eit->second.empty()) {
+                        mergedCandidates.reserve(staticCandidates.size() + eit->second.size());
+                        std::set_union(
+                            staticCandidates.begin(), staticCandidates.end(),
+                            eit->second.begin(), eit->second.end(),
+                            std::back_inserter(mergedCandidates));
+                        candidatesPtr = &mergedCandidates;
+                    }
+                }
+                const std::vector<uint32_t>& candidates = *candidatesPtr;
                 m_lastCandidateCount = candidates.size();
                 if (query.empty() && !hasVisFilter && !hasPackFilters) {
                     m_preTabResults = candidates;
@@ -1592,7 +1970,8 @@ bool RecipeSearchState::update(
                         if (hasPackFilters && !passesPackFilters(idx)) {
                             continue;
                         }
-                        if (!query.empty() && !index.matchesQuery(idx, query)) {
+                        if (!query.empty() &&
+                            !matchesQueryWithExtraPorts(index, idx, query, needExtraPortsForQuery)) {
                             continue;
                         }
                         m_preTabResults.push_back(idx);
@@ -1693,8 +2072,9 @@ bool RecipeSearchState::update(
                             keyed.reserve(m_results.size());
                             for (uint32_t idx : m_results) {
                                 keyed.emplace_back(
-                                    computeContextResourceQuantity(
-                                        pkg.recipes[idx], request.context_kind, request.context_resource_id),
+                                    effectiveContextResourceQuantity(
+                                        pkg, idx, request.context_kind, request.context_resource_id,
+                                        needExtraPortsForContext),
                                     idx);
                             }
                             std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
@@ -1718,8 +2098,9 @@ bool RecipeSearchState::update(
                             for (uint32_t idx : m_results) {
                                 ContextRelevanceKey k;
                                 k.tier = computeRelevanceTier(index, idx, query);
-                                k.qty = computeContextResourceQuantity(
-                                    pkg.recipes[idx], request.context_kind, request.context_resource_id);
+                                k.qty = effectiveContextResourceQuantity(
+                                    pkg, idx, request.context_kind, request.context_resource_id,
+                                    needExtraPortsForContext);
                                 k.nameLen = static_cast<uint32_t>(
                                     std::min<size_t>(index.nameOnlyField(idx).size(), 0xFFFFu));
                                 k.idx = idx;
@@ -1757,8 +2138,9 @@ bool RecipeSearchState::update(
                     keyed.reserve(m_results.size());
                     for (uint32_t idx : m_results) {
                         keyed.emplace_back(
-                            computeContextResourceQuantity(
-                                pkg.recipes[idx], request.context_kind, request.context_resource_id),
+                            effectiveContextResourceQuantity(
+                                pkg, idx, request.context_kind, request.context_resource_id,
+                                needExtraPortsForContext),
                             idx);
                     }
                     const bool desc = request.sort_descending;
@@ -1839,6 +2221,7 @@ bool RecipeSearchState::update(
     m_lastHadVisibilityFilter = hasVisFilter;
     m_lastVisibilityRevision = visRevision;
     m_lastGlobalsRevision = request.globals_revision;
+    m_lastUsedExtraPorts = needExtraPorts;
     m_lastQuery = query;
     m_lastQuickScope = request.quick_scope;
     m_lastContextKind = request.context_kind;

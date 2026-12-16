@@ -73,7 +73,7 @@ data/game_data/<game>/<package>/
 - `"icon_root"` in the manifest (default `"icons"`) may point to a shared directory such as `"../icons"`. It must resolve to a path inside `<game>/`.
 - All entity `id`s and option `key`s are lowercase slugs matching `[a-z0-9_-]+` (generated via `StringUtils::slugify()` by importers and converters, V-ID-1), so `<id>.png` and `<key>.png` are always flat, cross-platform filenames on both Windows and Linux.
 - Icons are optional and **loaded lazily** (on first UI display, falling back to the placeholder texture if absent). The v3 loader loads every texture eagerly, which does not scale to 50k entries. Missing-icon warnings (`V-W-1`) are checked on demand (e.g. in `gamedata_tool validate` or when an icon is first requested), not by `stat()`-scanning every entity at package load.
-- Icons must be **square PNGs of at most 64×64** (`V-ICON-1`, checked by `gamedata_tool` only). Release packages ship them packed in **`<package_root>/icons.pak`** (index + raw PNG bytes, no atlases, D13). Lookup order: `<package_root>/icons.pak` → `<icon_root>/icons.pak` → loose `<icon_root>/<key>.png` (local authoring).
+- Icons must be **square PNGs of at most 128×128** (`V-ICON-1`, checked by `gamedata_tool` only). Release packages ship them packed in **`<package_root>/icons.pak`** (index + raw PNG bytes, no atlases, D13). Lookup order: `<package_root>/icons.pak` → `<icon_root>/icons.pak` → loose `<icon_root>/<key>.png` (local authoring).
 - A package with neither `icons.pak` nor `<icon_root>/` is in valid **"no icons" mode** (one info note, no `V-W-1`). Borrowing icons from other installed packs is an app setting, not game data. See `docs/design/gamedata-tool.md`.
 
 ### 2.2 Manifest (`game.json`) top level
@@ -821,7 +821,7 @@ Severity: **F** = fatal, **E** = error (droppable), **W** = warning. "Drops" = w
 | V-OVR-2 | E | Override or recipe port formula/parameter fails to compile, changes the result type of an overridden `let` variable, or introduces a `let` cycle for any compatible machine profile | the recipe | `recipes/py.json: /recipes/3/overrides/craft_time: 'param.clock' unknown in profile 'py_furnace' (machine 'stone-furnace')` |
 | V-MET-1 | E | Bad `aggregate`/`display`; `split_sign` with `aggregate` ≠ `sum`; `positive_label`/`negative_label` when `split_sign` is `false` | the metric (removed from profiles/overrides) | `game.json: /metrics/power/split_sign: requires aggregate 'sum'` |
 | V-W-1 | W | Icon file missing (checked on demand / in `gamedata_tool validate`; not emitted in "no icons" mode, §2.1) | — | `icons/machines/foundry.png not found` |
-| V-ICON-1 | E | Icon is not a PNG, not square, or larger than 64×64 (`gamedata_tool` only; the app never checks it at load) | — | `icons/resources/iron-ore.png: 128x96 (must be square and <= 64x64)` |
+| V-ICON-1 | E | Icon is not a PNG, not square, or larger than 128×128 (`gamedata_tool` only; the app never checks it at load) | — | `icons/resources/iron-ore.png: 128x96 (must be square and <= 128x128)` |
 | V-W-2 | W | Unused parameter, option set, table or metric; machine that no recipe can use; resource not referenced by any recipe (`in`, `out`, `setup`), profile (`extra_ports`), or parameter (`resource_choice`) | — | `game.json: /parameters/old_clock: defined but not used by any profile` |
 | V-W-3 | W | Same static resource twice in one recipe's `in` (or `out`) with identical `chance`, `catalyst`, `attrs`, `enabled`, and `amount_expr` | — | `recipes/gt.json: /recipes/88/out: resource 'stone_dust' listed twice` |
 

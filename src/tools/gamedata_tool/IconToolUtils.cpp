@@ -113,7 +113,11 @@ std::string formatVIcon1Message(
     out += std::to_string(w);
     out += "x";
     out += std::to_string(h);
-    out += " (must be square and <= 64x64)";
+    out += " (must be square and <= ";
+    out += std::to_string(gamedata::kMaxIconDimension);
+    out += "x";
+    out += std::to_string(gamedata::kMaxIconDimension);
+    out += ")";
     return out;
 }
 

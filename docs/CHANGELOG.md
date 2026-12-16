@@ -14,8 +14,10 @@ This document holds the user-facing changelog that is also used in release notes
 
 ### Changed
 - **Deterministic Game-Pack Discovery:** `scanForGameData()` now sorts discovered packs deterministically by game name, ID, and newest natural version first (improving New Project listing, version fallback, and icon fallback consistency).
+- **Higher-Resolution Pack Icons (`V-ICON-1`):** Raised the `gamedata_tool` maximum square PNG icon dimension from `64×64` to `128×128`, enabling crisp `128×128` machine icons alongside compact `64×64` resource/option/UI icons.
 
 ### Fixed
+- **Recipe Picker `extra_ports` Lookup & Display:** Dragging from a resource pin, searching with `in:`/`out:` or general queries, sorting by pin-context quantity, and rendering recipe picker row port chips now include active profile `extra_ports` (such as fuel and nuclear generators emitting `power` when `power_mode` is `resource` or `both`, or burner fuel inputs), automatically selecting a compatible machine that exposes the matching extra port when placing multi-machine recipes.
 - **Icon Pack Hot-Reload:** Repacking or replacing a game pack's `icons.pak` while the app is open now automatically invalidates cached pak readers and stale textures when opening/reloading projects or clicking **Settings → Appearance → Icons → Rescan**.
 - **Hide Inactive Summary Metrics:** Disabled or unused `sum`-aggregated metrics (0 contributing nodes, such as GTNH Pollution when turned off or unused Computation) are now omitted from Subgraph Cards, Totals `metrics_summary` blocks, and Machine Breakdown hover tooltips until at least one active node contributes.
 - **Node Card Proportions & Header Badges:** Scaled up base node card resolution (`44×44` machine icons, `22×22` resource icons, `176 px` Default width) while keeping a slim `20 px` single-line header (~20% of card height) so node width and height never change across parameter/badge edits; `node_view.header_badges` render option/UI/resource icons with colors and tooltips and progressively compact lower-priority icon badges (and overflow into a `+N` tooltip pill) when 3–4+ badges are active.

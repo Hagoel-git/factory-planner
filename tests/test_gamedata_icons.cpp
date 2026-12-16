@@ -262,7 +262,7 @@ std::filesystem::path writeMinimalTestPackage(
 // ============================================================================
 
 TEST(PngInfoTest, ParsesValidSquareAndBoundaryDimensions) {
-    for (uint32_t sz : {1u, 16u, 32u, 64u}) {
+    for (uint32_t sz : {1u, 16u, 32u, 64u, 128u}) {
         const auto png = makeTestPng(sz, sz, 10, 20, 30, 6, 8);
         const auto res = gamedata::readPngInfoFromMemory(png.data(), png.size());
         ASSERT_TRUE(res.ok) << res.error;
@@ -291,11 +291,11 @@ TEST(PngInfoTest, DetectsNonSquareAndOversizeDimensions) {
     EXPECT_EQ(nsRes.info.height, 16u);
     EXPECT_FALSE(gamedata::isValidIconDimensions(nsRes.info.width, nsRes.info.height));
 
-    const auto oversize65 = makeTestPng(65, 65);
-    const auto osRes = gamedata::readPngInfoFromMemory(oversize65.data(), oversize65.size());
+    const auto oversize129 = makeTestPng(129, 129);
+    const auto osRes = gamedata::readPngInfoFromMemory(oversize129.data(), oversize129.size());
     ASSERT_TRUE(osRes.ok) << osRes.error;
-    EXPECT_EQ(osRes.info.width, 65u);
-    EXPECT_EQ(osRes.info.height, 65u);
+    EXPECT_EQ(osRes.info.width, 129u);
+    EXPECT_EQ(osRes.info.height, 129u);
     EXPECT_FALSE(gamedata::isValidIconDimensions(osRes.info.width, osRes.info.height));
 
     const auto oversize128 = makeTestPng(128, 96);
@@ -688,12 +688,12 @@ TEST(GameDataToolIconsTest, PackIconsDeterministicVerifyFromListAndNoIcons) {
     const std::filesystem::path scratchIcons = tmp.path() / ".tmp_icons";
     const auto png16 = makeTestPng(16, 16, 10, 20, 30);
     const auto png32 = makeTestPng(32, 32, 40, 50, 60);
-    const auto png64 = makeTestPng(64, 64, 70, 80, 90);
-    const auto pngBad = makeTestPng(96, 96);
+    const auto png128 = makeTestPng(128, 128, 70, 80, 90);
+    const auto pngBad = makeTestPng(160, 160);
 
     writeFileBytes(scratchIcons / "resources" / "iron-ore.png", png16);
     writeFileBytes(scratchIcons / "resources" / "copper-plate.png", png32);
-    writeFileBytes(scratchIcons / "machines" / "arc-furnace.png", png64);
+    writeFileBytes(scratchIcons / "machines" / "arc-furnace.png", png128);
     writeFileBytes(scratchIcons / "options" / "tiers" / "lv.png", png16);
     // Unreferenced icon must be ignored by pack-icons (even if oversize!)
     writeFileBytes(scratchIcons / "resources" / "unreferenced-item.png", pngBad);

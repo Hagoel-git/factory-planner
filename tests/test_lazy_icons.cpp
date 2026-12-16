@@ -2417,4 +2417,261 @@ TEST(IconSourceResolverTest, ResolveUiIconFromLoosePngAndPak) {
     }
 }
 
+TEST(RecipeSearchIndexTest, ExtraPortsProducerConsumerSearchQuantityAndGlobalsToggle) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ep_test", "name": "ExtraPorts Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "attributes": {
+        "machine": {
+          "power": { "type": "number", "default": 0 }
+        }
+      },
+      "option_sets": {
+        "power_modes": {
+          "options": [
+            { "key": "metric", "label": "Metric" },
+            { "key": "resource", "label": "Resource" },
+            { "key": "both", "label": "Both" }
+          ]
+        }
+      },
+      "globals": {
+        "power_mode": { "type": "enum", "option_set": "power_modes", "default": "metric" }
+      },
+      "resources": [
+        { "id": "power", "name": "Power", "kind": "item" },
+        { "id": "coal", "name": "Coal", "kind": "item" },
+        { "id": "iron-ore", "name": "Iron Ore", "kind": "item" },
+        { "id": "iron-ingot", "name": "Iron Ingot", "kind": "item" }
+      ],
+      "profiles": {
+        "base": {
+          "let": {
+            "use_power_ports": "global.power_mode != 'metric'",
+            "net_power": "machine.power",
+            "native_power_out": "false"
+          },
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            {
+              "id": "power_in",
+              "dir": "in",
+              "resource": "power",
+              "amount": "net_power * craft_time",
+              "enabled": "use_power_ports && net_power > 0"
+            },
+            {
+              "id": "power_out",
+              "dir": "out",
+              "resource": "power",
+              "amount": "-net_power * craft_time",
+              "enabled": "use_power_ports && !native_power_out && net_power < 0"
+            }
+          ]
+        },
+        "geo": {
+          "extends": "base",
+          "let": { "native_power_out": "true" }
+        }
+      },
+      "machines": [
+        { "id": "geothermal", "name": "Geothermal Generator", "profile": "geo", "attrs": { "power": -100 } },
+        { "id": "coal-gen", "name": "Coal Generator", "profile": "base", "attrs": { "power": -75 } },
+        { "id": "smelter", "name": "Smelter", "profile": "base", "attrs": { "power": 4 } }
+      ],
+      "recipes": [
+        { "id": "r-geo", "name": "Geothermal Power", "machines": ["geothermal"], "time": 1.0, "in": [], "out": [["power", 10]] },
+        { "id": "r-coal-power", "name": "Coal Power", "machines": ["coal-gen"], "time": 4.0, "in": [["coal", 1]], "out": [] },
+        { "id": "r-smelt", "name": "Iron Ingot", "machines": ["smelter"], "time": 2.0, "in": [["iron-ore", 1]], "out": [["iron-ingot", 1]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    const auto index = gamedata::RecipeSearchIndex::build(pkg);
+    EXPECT_TRUE(index.hasAnyExtraPorts());
+    EXPECT_TRUE(index.couldExtraPortsMatchResource("power"));
+    EXPECT_FALSE(index.couldExtraPortsMatchResource("iron-ore"));
+
+    gamedata::RecipeSearchState state;
+
+    // 1. Unrelated resource lookup must NOT trigger extra_ports evaluation at all.
+    const auto globalsMetric = gamedata::resolveProjectGlobals(pkg, {});
+    {
+        gamedata::RecipePickerRequest req;
+        req.context_kind = gamedata::RecipeSearchContextKind::ProducingResource;
+        req.context_resource_id = "iron-ingot";
+        req.globals = &globalsMetric;
+        req.globals_revision = 1;
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{2}));
+        EXPECT_EQ(state.stats().extra_ports_eval_runs, 0u);
+    }
+
+    // 2. In metric mode, only Geothermal statically produces power; no power consumers.
+    {
+        gamedata::RecipePickerRequest req;
+        req.context_kind = gamedata::RecipeSearchContextKind::ProducingResource;
+        req.context_resource_id = "power";
+        req.globals = &globalsMetric;
+        req.globals_revision = 1;
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+        EXPECT_EQ(state.stats().extra_ports_eval_runs, 1u);
+
+        req.context_kind = gamedata::RecipeSearchContextKind::ConsumingResource;
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_TRUE(state.results().empty());
+        EXPECT_EQ(state.stats().extra_ports_eval_runs, 1u); // Cached for globals_revision == 1
+
+        req.context_kind = gamedata::RecipeSearchContextKind::All;
+        req.context_resource_id = "";
+        req.raw_query = "out:power";
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+        EXPECT_EQ(state.stats().extra_ports_eval_runs, 1u);
+
+        EXPECT_TRUE(state.evaluateVisibleExtraPorts(pkg, index, 1, "coal-gen", &globalsMetric, 1).empty());
+    }
+
+    // 3. Switch global.power_mode -> "resource" (globals_revision = 2):
+    //    Coal Generator now emits xout:power_out = 75 * 4 = 300 MJ, Smelter consumes xin:power_in = 8 MJ.
+    const auto globalsResource = gamedata::resolveProjectGlobals(
+        pkg, {{"power_mode", gamedata::ParamValue::string("resource")}});
+    ASSERT_EQ(globalsResource.status_by_global.at("power_mode"), gamedata::EvalStatus::OK);
+    {
+        gamedata::RecipePickerRequest req;
+        req.context_kind = gamedata::RecipeSearchContextKind::ProducingResource;
+        req.context_resource_id = "power";
+        req.globals = &globalsResource;
+        req.globals_revision = 2;
+        EXPECT_TRUE(state.update(pkg, index, req));
+        // Coal Power (300 MJ) sorts ahead of Geothermal Power (10 MJ) by context quantity!
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 0}));
+        EXPECT_EQ(state.stats().extra_ports_eval_runs, 2u);
+
+        req.context_kind = gamedata::RecipeSearchContextKind::ConsumingResource;
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{2}));
+        EXPECT_EQ(state.stats().extra_ports_eval_runs, 2u); // Cached
+
+        // Searching by output resource (`out:power` and Output quick scope) surfaces both!
+        // Same relevance tier -> shorter name ("Coal Power") sorts before "Geothermal Power".
+        req.context_kind = gamedata::RecipeSearchContextKind::All;
+        req.context_resource_id = "";
+        req.raw_query = "out:power";
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 0}));
+
+        req.raw_query = "power";
+        req.quick_scope = gamedata::RecipeSearchScope::Output;
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{1, 0}));
+
+        req.raw_query = "in:power";
+        req.quick_scope = gamedata::RecipeSearchScope::Any;
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{2}));
+
+        // Narrowing from "out:power" -> "out:power coal" keeps Coal Power.
+        req.raw_query = "out:power";
+        EXPECT_TRUE(state.update(pkg, index, req));
+        req.raw_query = "out:power coal";
+        EXPECT_TRUE(state.update(pkg, index, req));
+        EXPECT_EQ(state.results(), (std::vector<uint32_t>{1}));
+
+        // Visible row extra ports expose Coal Generator's active xout:power_out (300 MJ).
+        const auto& coalExtra = state.evaluateVisibleExtraPorts(
+            pkg, index, 1, "coal-gen", &globalsResource, 2);
+        ASSERT_EQ(coalExtra.size(), 1u);
+        EXPECT_EQ(coalExtra[0].dir, "out");
+        EXPECT_EQ(coalExtra[0].resource, "power");
+        EXPECT_DOUBLE_EQ(coalExtra[0].amount_per_craft, 300.0);
+    }
+}
+
+TEST(RecipeSearchIndexTest, DynamicExtraPortsResourceParamAndMultiMachineSelection) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "dyn_ep", "name": "Dynamic ExtraPorts", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "resources": [
+        { "id": "iron-ore", "name": "Iron Ore", "kind": "item" },
+        { "id": "iron-plate", "name": "Iron Plate", "kind": "item" },
+        { "id": "coal", "name": "Coal", "kind": "item", "tags": ["fuel"] },
+        { "id": "power", "name": "Power", "kind": "item" }
+      ],
+      "parameters": {
+        "fuel": {
+          "type": "resource_choice",
+          "default": "coal",
+          "tag": "fuel"
+        }
+      },
+      "profiles": {
+        "burner": {
+          "params": ["fuel"],
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "fuel_in", "dir": "in", "resource_param": "fuel", "amount": "0.5" }
+          ]
+        },
+        "electric": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "power_in", "dir": "in", "resource": "power", "amount": "18" }
+          ]
+        }
+      },
+      "machines": [
+        { "id": "burner-furnace", "name": "Stone Furnace", "profile": "burner" },
+        { "id": "electric-furnace", "name": "Electric Furnace", "profile": "electric" }
+      ],
+      "recipes": [
+        {
+          "id": "r-plate",
+          "name": "Iron Plate",
+          "machines": ["burner-furnace", "electric-furnace"],
+          "time": 3.2,
+          "in": [["iron-ore", 1]],
+          "out": [["iron-plate", 1]]
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    const auto index = gamedata::RecipeSearchIndex::build(pkg);
+    const auto globals = gamedata::resolveProjectGlobals(pkg, {});
+    gamedata::RecipeSearchState state;
+
+    // Multi-machine recipe appears as a consumer of both coal (via burner) and power (via electric).
+    gamedata::RecipePickerRequest req;
+    req.context_kind = gamedata::RecipeSearchContextKind::ConsumingResource;
+    req.context_resource_id = "coal";
+    req.globals = &globals;
+    req.globals_revision = 1;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(
+        state.findCompatibleMachineForContext(
+            pkg, index, 0, gamedata::RecipeSearchContextKind::ConsumingResource, "coal", &globals, 1),
+        "burner-furnace");
+
+    req.context_resource_id = "power";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(
+        state.findCompatibleMachineForContext(
+            pkg, index, 0, gamedata::RecipeSearchContextKind::ConsumingResource, "power", &globals, 1),
+        "electric-furnace");
+}
+
 } // namespace
