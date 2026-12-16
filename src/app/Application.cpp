@@ -1328,7 +1328,7 @@ void Application::drawShortcutsModal() {
             {"Double-Click Label / Waypoint", "Delete Waypoint"},
             {"Drag Link Label / Waypoint", "Route Wire / Move Waypoint"},
             {"Double-Click Pin", "Quick Pin Constraint Popover"},
-            {"Click Machine Count", "Inline Edit Machine Count (Right-Click to Clear)"},
+            {"Right-Click Machine Count", "Open Machine Constraint Popover (or Double-Click)"},
             {"Enter (Math Input)", "Evaluate Formula (e.g. 144*16) and Commit"}
         });
         drawCategory("Recipe Picker", {

@@ -13,6 +13,7 @@ This document holds the user-facing changelog that is also used in release notes
 - **`gamedata_tool` UI Testing, Coverage & Fast Icon Commands:** `check-icons`, `pack-icons`, and `prune-icons` now use fast metadata-only loading (skipping recipe parsing/compilation); `eval --cases` supports `expect.icon` and `expect.node_view` assertions and lists available evaluated slot keys on port mismatches; `stats` reports `ui_icons`, optional dynamic variant coverage, and declarative UI extension usage.
 
 ### Changed
+- **Machine Count Constraint Popover UX:** Replaced inline on-body machine count editing and right-click-to-clear with the **Machine Constraint Popover** on right-click or double-click (matching pin constraint UX), adding a hover background highlight, underline, pointer cursor, and tooltip hint to make machine constraints intuitive to edit.
 - **Deterministic Game-Pack Discovery:** `scanForGameData()` now sorts discovered packs deterministically by game name, ID, and newest natural version first (improving New Project listing, version fallback, and icon fallback consistency).
 - **Higher-Resolution Pack Icons (`V-ICON-1`):** Raised the `gamedata_tool` maximum square PNG icon dimension from `64×64` to `128×128`, enabling crisp `128×128` machine icons alongside compact `64×64` resource/option/UI icons.
 

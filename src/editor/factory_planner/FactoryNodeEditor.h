@@ -152,8 +152,7 @@ public:
 
     bool hasActiveAnimations() const {
         double now = glfwGetTime();
-        return now < m_flowAnimationUntil || now < m_navigationAnimationUntil ||
-               now < m_machineClearFeedbackUntil;
+        return now < m_flowAnimationUntil || now < m_navigationAnimationUntil;
     }
     double getFlowAnimationUntil() const { return m_flowAnimationUntil; }
     double getNavigationAnimationUntil() const { return m_navigationAnimationUntil; }
@@ -289,24 +288,12 @@ private:
     std::string m_machineConstraintCurrentExpr;
     bool m_machineConstraintEdited = false;
     bool m_machineConstraintCurrentValid = true;
-    bool m_suppressNodeContextMenuThisFrame = false;
+    uint64_t m_rightClickMachineCountNodeId = static_cast<uint64_t>(-1);
+    uint64_t m_pendingMachineContextMenuNodeId = static_cast<uint64_t>(-1);
     MathEditSession m_machineMathSession;
     MathEditSession m_inspectorMachineMathSession;
     MathEditSession m_paramMathSession;
     MathEditSession m_bulkParamMathSession;
-
-    // Inline node-body machine count editing state (REV-5, Task 6.9)
-    uint64_t m_inlineMachineEditNodeId = static_cast<uint64_t>(-1);
-    bool m_inlineMachineEditJustOpened = false;
-    char m_inlineMachineEditBuf[256] = {0};
-    std::string m_inlineMachineEditOriginalExpr;
-    std::string m_inlineMachineEditCurrentExpr;
-    bool m_inlineMachineEditEdited = false;
-    bool m_inlineMachineEditCurrentValid = true;
-    MathEditSession m_inlineMachineMathSession;
-    bool m_rightClickStartedOnMachineCount = false;
-    uint64_t m_machineClearFeedbackNodeId = static_cast<uint64_t>(-1);
-    double m_machineClearFeedbackUntil = 0.0;
 
     // Deferred pin constraint popover open (e.g. after Shift+Drag virtual terminal creation)
     bool m_openPinContextMenuDeferred = false;
@@ -668,9 +655,6 @@ private:
     void resetProjectGlobals();
     std::string formatNodeMachineCountText(const Node& node) const;
     void openMachineConstraintPopover(uint64_t nodeId, const ImVec2& anchorScreenPos);
-    void beginInlineMachineEdit(const Node& node);
-    void commitInlineMachineEdit();
-    void cancelInlineMachineEdit();
     void openPinConstraintPopover(uint64_t portId, const ImVec2& screenPos);
     void createConnectedVirtualTerminal(uint64_t fromPortId, const Vec2& canvasPos);
     void createConnectedVirtualTerminalForPorts(NodeKind kind,

@@ -212,8 +212,12 @@ protected:
         editor.m_selectedPortId = portId;
     }
 
-    uint64_t getInlineMachineEditNodeId(const FactoryNodeEditor& editor) const {
-        return editor.m_inlineMachineEditNodeId;
+    bool isMachineConstraintPopoverOpen(const FactoryNodeEditor& editor) const {
+        return editor.m_isMachineConstraintPopoverInitialized;
+    }
+
+    bool isNodeContextMenuOpen(const FactoryNodeEditor& editor) const {
+        return editor.m_isNodeContextMenuInitialized;
     }
 
     void handleApplicationShortcuts(Application& app) {
@@ -5372,10 +5376,10 @@ TEST_F(ApplicationLifecycleTest, NodeEditor_MiddleClickOnNodeDoesNotSelectNode) 
     ax::NodeEditor::DestroyEditor(ctx);
 }
 
-TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMachineConstraintEditAndRightClickClear) {
+TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_MachineCountOpensConstraintPopover) {
     const std::string manifest = R"JSON({
       "schema_version": 4,
-      "game": { "id": "inline_mc_pack", "name": "Inline MC Pack" },
+      "game": { "id": "mc_popover_pack", "name": "MC Popover Pack" },
       "units": { "recipe_time": "s", "default_rate": "s" },
       "resources": [
         { "id": "ore",   "name": "Iron Ore" },
@@ -5392,7 +5396,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMachineConstraintEditAn
     ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, gd, report))
         << (report.errors.empty() ? "" : report.errors.front().formatted);
 
-    FactoryNodeEditor editor(gd, dirA / "inline_mc.fpp", "InlineMcTest");
+    FactoryNodeEditor editor(gd, dirA / "mc_popover.fpp", "McPopoverTest");
     ASSERT_TRUE(editor.isLoadedSuccessfully());
 
     auto* graph = editor.getGraph();
@@ -5403,20 +5407,25 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMachineConstraintEditAn
     node->position = {120.0, 120.0};
 
     ImVec2 mcCenterScreen(0.0f, 0.0f);
+    ImVec2 iconCenterScreen(0.0f, 0.0f);
     auto renderFrame = [&]() {
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
         ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f));
-        ImGui::Begin("InlineMcHost", nullptr, ImGuiWindowFlags_NoDecoration);
+        ImGui::Begin("McPopoverHost", nullptr, ImGuiWindowFlags_NoDecoration);
         editor.draw();
 
         const NodeLayout layout = computeNodeLayout(*node, gd, NodeDensity::Default);
         const ImVec2 mcCanvasCenter(
             static_cast<float>(node->position.x) + (layout.machineCountRect.min.x + layout.machineCountRect.max.x) * 0.5f,
             static_cast<float>(node->position.y) + (layout.machineCountRect.min.y + layout.machineCountRect.max.y) * 0.5f);
+        const ImVec2 iconCanvasCenter(
+            static_cast<float>(node->position.x) + (layout.machineIconRect.min.x + layout.machineIconRect.max.x) * 0.5f,
+            static_cast<float>(node->position.y) + (layout.machineIconRect.min.y + layout.machineIconRect.max.y) * 0.5f);
 
         ax::NodeEditor::SetCurrentEditor(editor.getContext());
         mcCenterScreen = ax::NodeEditor::CanvasToScreen(mcCanvasCenter);
+        iconCenterScreen = ax::NodeEditor::CanvasToScreen(iconCanvasCenter);
         ax::NodeEditor::SetCurrentEditor(nullptr);
 
         ImGui::End();
@@ -5435,16 +5444,36 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMachineConstraintEditAn
         renderFrame();
         io.AddMouseButtonEvent(button, false);
         renderFrame();
+        renderFrame();
+    };
+    auto pressEscape = [&]() {
+        io.AddKeyEvent(ImGuiKey_Escape, true);
+        renderFrame();
+        io.AddKeyEvent(ImGuiKey_Escape, false);
+        renderFrame();
     };
 
-    // 1. Left-click directly on machine count in node body -> opens inline edit!
+    // 1. Single left-click on machine count does NOT start inline on-body editing or open a popup.
     clickAt(mcCenterScreen, ImGuiMouseButton_Left);
-    EXPECT_EQ(getInlineMachineEditNodeId(editor), nodeId);
+    EXPECT_EQ(findOpenPopupWindow(), nullptr);
+    EXPECT_FALSE(isMachineConstraintPopoverOpen(editor));
+    EXPECT_FALSE(isNodeContextMenuOpen(editor));
+    EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+    io.AddInputCharacter('9');
+    renderFrame();
+    node = graph->getNode(nodeId);
+    ASSERT_NE(node, nullptr);
+    EXPECT_TRUE(node->machine_constraint_expr.empty());
+    EXPECT_LT(node->machine_constraint, 0.0);
 
-    // Frame 1: SetKeyboardFocusHere submits nav activation; Frame 2: InputText activates.
+    // 2. Right-click directly on machine count opens Machine Constraint Popover (not Node Context Menu).
+    clickAt(mcCenterScreen, ImGuiMouseButton_Right);
+    EXPECT_NE(findOpenPopupWindow(), nullptr);
+    EXPECT_TRUE(isMachineConstraintPopoverOpen(editor));
+    EXPECT_FALSE(isNodeContextMenuOpen(editor));
+
+    // Focus settles; type "5" + Enter to set machine constraint = 5.
     renderFrame();
-    renderFrame();
-    EXPECT_EQ(getInlineMachineEditNodeId(editor), nodeId);
     io.AddInputCharacter('5');
     renderFrame();
     io.AddKeyEvent(ImGuiKey_Enter, true);
@@ -5452,19 +5481,50 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_InlineMachineConstraintEditAn
     io.AddKeyEvent(ImGuiKey_Enter, false);
     renderFrame();
 
-    EXPECT_EQ(getInlineMachineEditNodeId(editor), static_cast<uint64_t>(-1));
+    EXPECT_EQ(findOpenPopupWindow(), nullptr);
+    EXPECT_FALSE(isMachineConstraintPopoverOpen(editor));
     node = graph->getNode(nodeId);
     ASSERT_NE(node, nullptr);
     EXPECT_EQ(node->machine_constraint_expr, "5");
     EXPECT_DOUBLE_EQ(node->machine_constraint, 5.0);
 
-    // 2. Right-click directly on machine count -> clears constraint and does not open Node Context Menu.
+    // 3. Right-clicking machine count again does NOT clear the constraint; it reopens the popover.
     clickAt(mcCenterScreen, ImGuiMouseButton_Right);
+    EXPECT_NE(findOpenPopupWindow(), nullptr);
+    EXPECT_TRUE(isMachineConstraintPopoverOpen(editor));
+    EXPECT_FALSE(isNodeContextMenuOpen(editor));
     node = graph->getNode(nodeId);
     ASSERT_NE(node, nullptr);
-    EXPECT_TRUE(node->machine_constraint_expr.empty());
-    EXPECT_LT(node->machine_constraint, 0.0);
-    EXPECT_FALSE(ImGui::IsPopupOpen("Node Context Menu", ImGuiPopupFlags_AnyPopupId));
+    EXPECT_EQ(node->machine_constraint_expr, "5");
+    EXPECT_DOUBLE_EQ(node->machine_constraint, 5.0);
+    pressEscape();
+    EXPECT_EQ(findOpenPopupWindow(), nullptr);
+    EXPECT_FALSE(isMachineConstraintPopoverOpen(editor));
+
+    // 4. Double-clicking machine count opens Machine Constraint Popover (matching pin constraint UX).
+    io.AddMousePosEvent(mcCenterScreen.x, mcCenterScreen.y);
+    renderFrame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    renderFrame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    renderFrame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    renderFrame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    renderFrame();
+    renderFrame();
+    EXPECT_NE(findOpenPopupWindow(), nullptr);
+    EXPECT_TRUE(isMachineConstraintPopoverOpen(editor));
+    EXPECT_FALSE(isNodeContextMenuOpen(editor));
+    pressEscape();
+    EXPECT_EQ(findOpenPopupWindow(), nullptr);
+
+    // 5. Right-clicking the node outside the machine count (on the machine icon) still opens Node Context Menu.
+    clickAt(iconCenterScreen, ImGuiMouseButton_Right);
+    EXPECT_NE(findOpenPopupWindow(), nullptr);
+    EXPECT_TRUE(isNodeContextMenuOpen(editor));
+    EXPECT_FALSE(isMachineConstraintPopoverOpen(editor));
+    pressEscape();
 }
 
 TEST_F(ApplicationLifecycleTest, FontRegistry_LoadsBundledJetBrainsMonoAndExcludesFromUiFonts) {
