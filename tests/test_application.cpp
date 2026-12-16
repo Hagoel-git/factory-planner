@@ -4686,6 +4686,130 @@ TEST_F(ApplicationLifecycleTest, NodeEditor_ExplicitSizeBoundsAndEndNodeMeasured
     ed::DestroyEditor(ctx);
 }
 
+TEST_F(ApplicationLifecycleTest, NodeEditor_ExplicitPinGroupsDoNotInflateEndNodeMeasuredSize) {
+    ed::Config cfg;
+    ed::EditorContext* ctx = ed::CreateEditor(&cfg);
+    ed::SetCurrentEditor(ctx);
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(ctx);
+    ed::GetStyle().NodePadding = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1280, 720);
+    io.DeltaTime = 1.0f / 60.0f;
+
+    ImVec2 measuredFirst(0.0f, 0.0f);
+    ImVec2 measuredNegative(0.0f, 0.0f);
+    ImVec2 measuredFar(0.0f, 0.0f);
+    ImVec2 measuredAfterFar(0.0f, 0.0f);
+    ImVec2 measuredManyPins(0.0f, 0.0f);
+    ImVec2 measuredEmpty(0.0f, 0.0f);
+    ImVec2 measuredOverflow(0.0f, 0.0f);
+    ImVec2 measuredWidgetPin(0.0f, 0.0f);
+
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(1280, 720));
+    ImGui::Begin("MeasuredSizeIsolationCanvas");
+    ed::Begin("Canvas", ImVec2(1200, 680));
+
+    auto drawCardWithExplicitPins = [](ed::NodeId nodeId, ImVec2 origin, ImVec2 size,
+                                       uintptr_t basePinId, int pinCount, ImVec2* outMeasured) {
+        ed::BeginNode(nodeId, origin, size);
+        for (int i = 0; i < pinCount; ++i) {
+            const bool isInput = (i % 2 == 0);
+            const float yOff = 10.0f + static_cast<float>(i / 2) * 16.0f;
+            const ImVec2 hitMin(origin.x + (isInput ? 0.0f : size.x - 36.0f), origin.y + yOff);
+            const ImVec2 hitMax(hitMin.x + 36.0f, hitMin.y + 14.0f);
+            const ImVec2 pivot(isInput ? origin.x : origin.x + size.x, hitMin.y + 7.0f);
+            ed::BeginPin(ed::PinId(basePinId + static_cast<uintptr_t>(i)),
+                         isInput ? ed::PinKind::Input : ed::PinKind::Output);
+            ed::PinRect(hitMin, hitMax);
+            ed::PinPivotRect(pivot, pivot);
+            ed::EndPin();
+        }
+        ImGui::SetCursorScreenPos(origin);
+        ImGui::Dummy(size);
+        ed::EndNode(outMeasured);
+    };
+
+    // Node 1 right after Canvas::Begin()'s m_ViewRect dummy
+    drawCardWithExplicitPins(ed::NodeId(1), ImVec2(50.0f, 40.0f), ImVec2(176.0f, 96.0f), 100, 2, &measuredFirst);
+    // Node 2 at negative coordinates (far above/left of m_ViewRect.Max)
+    drawCardWithExplicitPins(ed::NodeId(2), ImVec2(-320.0f, -180.0f), ImVec2(176.0f, 96.0f), 200, 4, &measuredNegative);
+    // Node 3 far down/right to set a large LastItemData.Rect.Max
+    drawCardWithExplicitPins(ed::NodeId(3), ImVec2(900.0f, 500.0f), ImVec2(190.0f, 120.0f), 300, 2, &measuredFar);
+    // Node 4 rendered AFTER Node 3 at a smaller origin (must not inherit Node 3's max)
+    drawCardWithExplicitPins(ed::NodeId(4), ImVec2(10.0f, 10.0f), ImVec2(176.0f, 96.0f), 400, 4, &measuredAfterFar);
+    // Node 5 with 20 draw-list-only pins inside a compact 176x96 card (must not accumulate ItemSpacing.y)
+    drawCardWithExplicitPins(ed::NodeId(5), ImVec2(240.0f, 40.0f), ImVec2(176.0f, 96.0f), 500, 20, &measuredManyPins);
+
+    // Node 6 completely empty (no pins, no widgets): must measure 0x0, not leak prior rects
+    ed::BeginNode(ed::NodeId(6), ImVec2(20.0f, 20.0f), ImVec2(176.0f, 96.0f));
+    ed::EndNode(&measuredEmpty);
+
+    // Node 7 with genuinely overflowing ImGui widget content: EndNode must still report real overflow
+    const ImVec2 overflowOrigin(30.0f, 200.0f);
+    ed::BeginNode(ed::NodeId(7), overflowOrigin, ImVec2(176.0f, 96.0f));
+    ed::BeginPin(ed::PinId(700), ed::PinKind::Input);
+    ed::PinRect(ImVec2(30.0f, 210.0f), ImVec2(66.0f, 224.0f));
+    ed::PinPivotRect(ImVec2(30.0f, 217.0f), ImVec2(30.0f, 217.0f));
+    ed::EndPin();
+    ImGui::SetCursorScreenPos(overflowOrigin);
+    ImGui::Dummy(ImVec2(260.0f, 150.0f));
+    ImGui::SetCursorScreenPos(overflowOrigin);
+    ImGui::Dummy(ImVec2(176.0f, 96.0f));
+    ed::EndNode(&measuredOverflow);
+
+    // Node 8 with widget-based pin (no PinRect): pin bounds and node measurement still track widget
+    ed::BeginNode(ed::NodeId(8), ImVec2(500.0f, 100.0f));
+    ed::BeginPin(ed::PinId(800), ed::PinKind::Output);
+    ImGui::Dummy(ImVec2(24.0f, 18.0f));
+    ed::EndPin();
+    ed::EndNode(&measuredWidgetPin);
+
+    ed::End();
+    ImGui::End();
+    ImGui::EndFrame();
+
+    EXPECT_FLOAT_EQ(measuredFirst.x, 176.0f);
+    EXPECT_FLOAT_EQ(measuredFirst.y, 96.0f);
+    EXPECT_FLOAT_EQ(measuredNegative.x, 176.0f);
+    EXPECT_FLOAT_EQ(measuredNegative.y, 96.0f);
+    EXPECT_FLOAT_EQ(measuredFar.x, 190.0f);
+    EXPECT_FLOAT_EQ(measuredFar.y, 120.0f);
+    EXPECT_FLOAT_EQ(measuredAfterFar.x, 176.0f);
+    EXPECT_FLOAT_EQ(measuredAfterFar.y, 96.0f);
+    EXPECT_FLOAT_EQ(measuredManyPins.x, 176.0f);
+    EXPECT_FLOAT_EQ(measuredManyPins.y, 96.0f);
+
+    EXPECT_FLOAT_EQ(measuredEmpty.x, 0.0f);
+    EXPECT_FLOAT_EQ(measuredEmpty.y, 0.0f);
+
+    EXPECT_FLOAT_EQ(measuredOverflow.x, 260.0f);
+    EXPECT_FLOAT_EQ(measuredOverflow.y, 150.0f);
+
+    EXPECT_FLOAT_EQ(measuredWidgetPin.x, 24.0f);
+    EXPECT_FLOAT_EQ(measuredWidgetPin.y, 18.0f);
+
+    // Verify explicit PinRect/PinPivotRect and widget-based pin bounds remain intact
+    auto* explicitPin = detail->FindPin(ed::PinId(100));
+    ASSERT_NE(explicitPin, nullptr);
+    EXPECT_FLOAT_EQ(explicitPin->m_Bounds.Min.x, 50.0f);
+    EXPECT_FLOAT_EQ(explicitPin->m_Bounds.Min.y, 50.0f);
+    EXPECT_FLOAT_EQ(explicitPin->m_Bounds.Max.x, 86.0f);
+    EXPECT_FLOAT_EQ(explicitPin->m_Bounds.Max.y, 64.0f);
+    EXPECT_FLOAT_EQ(explicitPin->m_Pivot.Min.x, 50.0f);
+    EXPECT_FLOAT_EQ(explicitPin->m_Pivot.Min.y, 57.0f);
+
+    auto* widgetPin = detail->FindPin(ed::PinId(800));
+    ASSERT_NE(widgetPin, nullptr);
+    EXPECT_FLOAT_EQ(widgetPin->m_Bounds.GetWidth(), 24.0f);
+    EXPECT_FLOAT_EQ(widgetPin->m_Bounds.GetHeight(), 18.0f);
+
+    ed::SetCurrentEditor(nullptr);
+    ed::DestroyEditor(ctx);
+}
+
 TEST_F(ApplicationLifecycleTest, NodeEditor_CameraViewStateRoundTripViaProjectIO) {
     GameData gd;
     gd.game.id = "cam_game";

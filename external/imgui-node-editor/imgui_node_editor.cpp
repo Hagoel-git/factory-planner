@@ -4881,7 +4881,8 @@ ed::NodeBuilder::NodeBuilder(EditorContext* editor):
     Editor(editor),
     m_CurrentNode(nullptr),
     m_CurrentPin(nullptr),
-    m_HasExplicitSize(false)
+    m_HasExplicitSize(false),
+    m_PinSavedLastItemRect(0.0f, 0.0f, 0.0f, 0.0f)
 {
 }
 
@@ -4946,6 +4947,15 @@ void ed::NodeBuilder::Begin(NodeId nodeId, const ImVec2& position, const ImVec2&
     {
         ImGui::SetCursorPos(ImGui::GetCursorPos() + ImVec2(editorStyle.NodePadding.x, editorStyle.NodePadding.y));
         ImGui::BeginGroup();
+    }
+
+    // Isolate LastItemData.Rect from any preceding canvas/node item (such as Canvas::Begin()'s
+    // m_ViewRect dummy or a previous node) so ImGui::EndGroup() — which incorporates
+    // g.LastItemData.Rect.Max since ImGui #7543 — cannot leak outside bounds into this node.
+    if (auto* g = ImGui::GetCurrentContext())
+    {
+        const ImVec2 cursorPos = ImGui::GetCursorScreenPos();
+        g->LastItemData.Rect = ImRect(cursorPos, cursorPos);
     }
 }
 
@@ -5031,6 +5041,16 @@ void ed::NodeBuilder::BeginPin(PinId pinId, PinKind kind)
     }
 
     ImGui::BeginGroup();
+
+    // Isolate LastItemData.Rect from any preceding item so an empty draw-list-only pin group
+    // cannot leak prior bounds (e.g. m_ViewRect or a previous node) into the enclosing node's
+    // CursorMaxPos via ImGui::EndGroup() (ImGui #7543).
+    if (auto* g = ImGui::GetCurrentContext())
+    {
+        m_PinSavedLastItemRect = g->LastItemData.Rect;
+        const ImVec2 cursorPos = ImGui::GetCursorScreenPos();
+        g->LastItemData.Rect = ImRect(cursorPos, cursorPos);
+    }
 }
 
 void ed::NodeBuilder::EndPin()
@@ -5043,7 +5063,47 @@ void ed::NodeBuilder::EndPin()
         ImDrawList_SwapSplitter(drawList, m_PinSplitter);
     }
 
+    // If the caller provided an explicit PinRect() and submitted no ImGui items inside
+    // BeginPin..EndPin (draw-list-only pin), skip emitting a 0x0 layout item and restore
+    // the enclosing node group's CursorMaxPos/LastItemData.Rect so repeated pins never
+    // accumulate ItemSpacing.y into measured node content bounds.
+    bool skippedEmptyExplicitPin = false;
+    ImVec2 savedParentCursorMaxPos(0.0f, 0.0f);
+    if (!m_ResolvePinRect)
+    {
+        if (auto* g = ImGui::GetCurrentContext(); g && g->CurrentWindow && !g->GroupStack.empty())
+        {
+            ImGuiGroupData& groupData = g->GroupStack.back();
+            ImGuiWindow* window = g->CurrentWindow;
+            const ImVec2 origin = groupData.BackupCursorPos;
+            const bool noItemsSubmitted =
+                window->DC.CursorPos.x == origin.x &&
+                window->DC.CursorPos.y == origin.y &&
+                window->DC.CursorMaxPos.x == origin.x &&
+                window->DC.CursorMaxPos.y == origin.y &&
+                g->LastItemData.Rect.Min.x == origin.x &&
+                g->LastItemData.Rect.Min.y == origin.y &&
+                g->LastItemData.Rect.Max.x == origin.x &&
+                g->LastItemData.Rect.Max.y == origin.y;
+            if (noItemsSubmitted)
+            {
+                skippedEmptyExplicitPin = true;
+                savedParentCursorMaxPos = groupData.BackupCursorMaxPos;
+                groupData.EmitItem = false;
+            }
+        }
+    }
+
     ImGui::EndGroup();
+
+    if (skippedEmptyExplicitPin)
+    {
+        if (auto* g = ImGui::GetCurrentContext(); g && g->CurrentWindow)
+        {
+            g->CurrentWindow->DC.CursorMaxPos = savedParentCursorMaxPos;
+            g->LastItemData.Rect = m_PinSavedLastItemRect;
+        }
+    }
 
     if (m_ResolvePinRect)
         m_CurrentPin->m_Bounds = ImGui_GetItemRect();

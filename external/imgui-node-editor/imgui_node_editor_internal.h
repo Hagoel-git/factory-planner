@@ -1122,6 +1122,8 @@ struct NodeBuilder
     ImRect m_NodeRect;
     bool   m_HasExplicitSize;
 
+    ImRect m_PinSavedLastItemRect;
+
     ImRect m_PivotRect;
     ImVec2 m_PivotAlignment;
     ImVec2 m_PivotSize;
