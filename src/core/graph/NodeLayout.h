@@ -21,40 +21,40 @@ enum class NodeDensity {
 struct NodeLayoutMetrics {
     static constexpr float kLayoutEm = 16.0f;
     static constexpr float kOutsideLabelGutter = 72.0f;
-    static constexpr float kPaddingX = 5.0f;
-    static constexpr float kPaddingY = 4.0f;
-    static constexpr float kHeaderHeight = 22.0f;
-    static constexpr float kHeaderGap = 4.0f;
-    static constexpr float kPinRowHeight = 22.0f;
-    static constexpr float kPinRowSpacing = 2.0f;
-    static constexpr float kPinSocketRadius = 4.0f;
+    static constexpr float kPaddingX = 6.0f;
+    static constexpr float kPaddingY = 5.0f;
+    static constexpr float kHeaderHeight = 20.0f;
+    static constexpr float kHeaderGap = 5.0f;
+    static constexpr float kPinRowHeight = 28.0f;
+    static constexpr float kPinRowSpacing = 3.0f;
+    static constexpr float kPinSocketRadius = 4.5f;
     static constexpr float kPinAccentWidth = 2.0f;
-    static constexpr float kPinAccentHeight = 18.0f;
-    static constexpr float kPinIconInnerSize = 17.0f;
+    static constexpr float kPinAccentHeight = 22.0f;
+    static constexpr float kPinIconInnerSize = 22.0f;
     static constexpr float kPinIconFramePad = 1.5f;
-    static constexpr float kPinIconOuterSize = kPinIconInnerSize + 2.0f * kPinIconFramePad; // 20
-    static constexpr float kPinGlyphSize = 11.5f;
-    static constexpr float kPinColWidthCompact = 30.0f;      // Tight icon-only column (no pin constraints on side)
-    static constexpr float kPinColWidthCompactGlyph = 43.0f; // Expanded only when side has >=1 constraint glyph
-    static constexpr float kPinColWidthDetailed = 122.0f;
-    static constexpr float kMachineIconSize = 32.0f;         // Uniform across all nodes & densities (2:1 vs resource icons)
-    static constexpr float kMachineCountHeight = 19.0f;
+    static constexpr float kPinIconOuterSize = kPinIconInnerSize + 2.0f * kPinIconFramePad; // 25
+    static constexpr float kPinGlyphSize = 12.5f;
+    static constexpr float kPinColWidthCompact = 38.0f;      // Tight icon-only column (no pin constraints on side)
+    static constexpr float kPinColWidthCompactGlyph = 52.0f; // Expanded only when side has >=1 constraint glyph
+    static constexpr float kPinColWidthDetailed = 144.0f;
+    static constexpr float kMachineIconSize = 44.0f;         // Uniform across all nodes & densities (2:1 vs resource icons)
+    static constexpr float kMachineCountHeight = 20.0f;
     static constexpr float kMachineSubtitleHeight = 15.0f;
-    static constexpr float kMiddleMinWidth = 54.0f;
-    static constexpr float kMinFooterWidth = 136.0f;         // Full-width bottom band for body params / metrics / setup
-    static constexpr float kMinHeaderWidth = 116.0f;
-    static constexpr float kColumnGap = 3.0f;
+    static constexpr float kMiddleMinWidth = 92.0f;
+    static constexpr float kMinFooterWidth = 176.0f;         // Full-width bottom band for body params / metrics / setup
+    static constexpr float kMinHeaderWidth = 168.0f;
+    static constexpr float kColumnGap = 4.0f;
     static constexpr float kBodyRowHeight = 20.0f;
     static constexpr float kBodyRowSpacing = 2.0f;
     static constexpr float kFooterPaddingY = 4.0f;
 
     // Compact virtual ResourceSource / ResourceSink terminal cards (ADD-10)
-    static constexpr float kTerminalHeight = 30.0f;
-    static constexpr float kTerminalWidthCompact = 62.0f;   // Minimal (unconstrained)
-    static constexpr float kTerminalWidthDefault = 136.0f;  // Default / Detailed (unconstrained)
+    static constexpr float kTerminalHeight = 36.0f;
+    static constexpr float kTerminalWidthCompact = 74.0f;   // Minimal (unconstrained)
+    static constexpr float kTerminalWidthDefault = 164.0f;  // Default / Detailed (unconstrained)
 
     // Subgraph Card metrics (Subgraphs spec §4.2)
-    static constexpr float kSubgraphMinimalIconSize = 28.0f;
+    static constexpr float kSubgraphMinimalIconSize = 34.0f;
     static constexpr float kSubgraphMetricLineHeight = 15.0f;
     static constexpr size_t kSubgraphDefaultMaxMetrics = 2u;
 };

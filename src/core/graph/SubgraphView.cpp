@@ -13,7 +13,7 @@
 namespace {
 
 constexpr float kPortalAutoMarginX = 220.0f;
-constexpr float kPortalCardHeight = 30.0f; // Matches NodeLayoutMetrics::kTerminalHeight
+constexpr float kPortalCardHeight = 36.0f; // Matches NodeLayoutMetrics::kTerminalHeight
 constexpr float kPortalDeoverlapStrideY = kPortalCardHeight + 10.0f;
 constexpr Vec2 kFallbackNodeSize{140.0f, 70.0f};
 constexpr Vec2 kFallbackSubgraphCardSize{160.0f, 80.0f};

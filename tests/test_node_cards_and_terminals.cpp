@@ -640,7 +640,9 @@ TEST(NodeCardsAndTerminalsTest, HeaderBadgesReserveModestWidthWithoutBreakingDen
           "node_view": {
             "header_badges": [
               { "expr": "param.clock", "format": "%.4g%%", "visible_if": "param.clock != 100" },
-              { "param": "somersloops", "visible_if": "param.somersloops != '0'" }
+              { "param": "somersloops", "visible_if": "param.somersloops != '0'" },
+              { "expr": "'Shards x3'", "visible_if": "param.clock > 200" },
+              { "expr": "'Boosted'", "visible_if": "param.clock > 200" }
             ],
             "rows": []
           }
@@ -664,36 +666,44 @@ TEST(NodeCardsAndTerminalsTest, HeaderBadgesReserveModestWidthWithoutBreakingDen
     const uint64_t nid = graph.addNode("Alternate: Pure Iron Ingot", "pure_iron", "ref");
     ASSERT_NE(nid, static_cast<uint64_t>(-1));
 
-    // Default params (0 visible header badges): compact base width (120 px)
+    // Default params (0 visible header badges): higher-res 176 px Default card with slim 20 px header
     const Node* node = graph.getNode(nid);
     const gamedata::NodeEval* evalNoBadges = graph.getNodeEval(nid);
     const NodeLayout layNoBadges = computeNodeLayout(*node, pkg, NodeDensity::Default, evalNoBadges);
-    EXPECT_FLOAT_EQ(layNoBadges.size.x, 120.0f);
+    const NodeLayout layMin = computeNodeLayout(*node, pkg, NodeDensity::Minimal, evalNoBadges);
+    EXPECT_FLOAT_EQ(layNoBadges.size.x, 176.0f);
+    EXPECT_FLOAT_EQ(layNoBadges.headerRect.height(), NodeLayoutMetrics::kHeaderHeight);
+    EXPECT_LT(layMin.size.x, layNoBadges.size.x);
 
-    // Slotting a somersloop (1 badge) and changing clock speed across integer/fractional percentages
-    // (2 badges) must NEVER change the node's compact Default-density width (stays strictly 120 px).
+    // 1 badge (somersloop), 2 badges across integer/fractional clock speeds, and 4 badges
+    // must NEVER change either card width (176 px) OR card height (single slim 20 px header)!
     ASSERT_TRUE(graph.setNodeParam(nid, "somersloops", gamedata::ParamValue::string("2")));
-    const NodeLayout laySloopOnly = computeNodeLayout(
+    const NodeLayout layOneBadge = computeNodeLayout(
         *node, pkg, NodeDensity::Default, graph.getNodeEval(nid));
-    EXPECT_FLOAT_EQ(laySloopOnly.size.x, layNoBadges.size.x);
+    EXPECT_FLOAT_EQ(layOneBadge.size.x, layNoBadges.size.x);
+    EXPECT_FLOAT_EQ(layOneBadge.size.y, layNoBadges.size.y);
 
     for (double clockVal : {101.0, 101.2, 101.25, 150.1234, 224.1, 250.0}) {
         ASSERT_TRUE(graph.setNodeParam(nid, "clock", gamedata::ParamValue::number(clockVal)));
         const gamedata::NodeEval* evalCur = graph.getNodeEval(nid);
         const gamedata::EvaluatedNodeView nvCur = gamedata::evaluateNodeView(
             pkg, node->machine_key, node->selected_recipe_key, *evalCur);
-        ASSERT_EQ(nvCur.header_badges.size(), 2u);
+        ASSERT_GE(nvCur.header_badges.size(), 2u);
         const NodeLayout layPre = computeNodeLayout(*node, pkg, NodeDensity::Default, evalCur, &nvCur);
         const NodeLayout layNoPre = computeNodeLayout(*node, pkg, NodeDensity::Default, evalCur);
         EXPECT_FLOAT_EQ(layPre.size.x, layNoBadges.size.x) << "clock=" << clockVal;
         EXPECT_FLOAT_EQ(layNoPre.size.x, layNoBadges.size.x) << "clock=" << clockVal;
+        EXPECT_FLOAT_EQ(layPre.size.y, layNoBadges.size.y) << "clock=" << clockVal;
+        EXPECT_FLOAT_EQ(layNoPre.size.y, layNoBadges.size.y) << "clock=" << clockVal;
     }
 
-    const gamedata::NodeEval* evalTwoBadges = graph.getNodeEval(nid);
-    const gamedata::EvaluatedNodeView nv = gamedata::evaluateNodeView(
-        pkg, node->machine_key, node->selected_recipe_key, *evalTwoBadges);
-    const NodeLayout layWithBadges = computeNodeLayout(*node, pkg, NodeDensity::Default, evalTwoBadges, &nv);
-    const NodeLayout layDetailed = computeNodeLayout(*node, pkg, NodeDensity::Detailed, evalTwoBadges, &nv);
-    EXPECT_FLOAT_EQ(layWithBadges.size.x, layNoBadges.size.x);
-    EXPECT_LT(layWithBadges.size.x, layDetailed.size.x);
+    const gamedata::NodeEval* evalFourBadges = graph.getNodeEval(nid);
+    const gamedata::EvaluatedNodeView nvFour = gamedata::evaluateNodeView(
+        pkg, node->machine_key, node->selected_recipe_key, *evalFourBadges);
+    ASSERT_EQ(nvFour.header_badges.size(), 4u);
+    const NodeLayout layFourDefault = computeNodeLayout(*node, pkg, NodeDensity::Default, evalFourBadges, &nvFour);
+    const NodeLayout layFourDetailed = computeNodeLayout(*node, pkg, NodeDensity::Detailed, evalFourBadges, &nvFour);
+    EXPECT_FLOAT_EQ(layFourDefault.size.x, layNoBadges.size.x);
+    EXPECT_FLOAT_EQ(layFourDefault.size.y, layNoBadges.size.y);
+    EXPECT_LT(layFourDefault.size.x, layFourDetailed.size.x);
 }

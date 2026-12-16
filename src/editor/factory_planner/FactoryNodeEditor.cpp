@@ -4892,7 +4892,7 @@ void FactoryNodeEditor::drawNodes() {
             // Branch B: Deterministic Recipe Node Card (REM-3, REV-5, D-UI-14)
             // ----------------------------------------------------------------
 
-            // 1. Compact Header Strip (Default / Detailed)
+            // 1. Slim Single-Line Header Strip (Default / Detailed)
             if (layout.showHeader && dl) {
                 const float borderW = ed::GetStyle().NodeBorderWidth;
                 const float borderInset = 0.5f + 0.5f * borderW;
@@ -4909,27 +4909,34 @@ void FactoryNodeEditor::drawNodes() {
                     ImVec2(hdrMax.x - borderInset, hdrMax.y + 1.0f),
                     toU32Alpha(pal.border, nodeBaseAlpha));
 
-                float rightCursor = hdrMax.x - 5.0f;
+                constexpr float kHeaderTitleFontSz = 12.5f;
+                constexpr float kHeaderBadgeFontSz = 10.0f;
+                constexpr float kHeaderPillH = 14.0f;
+                constexpr float kHeaderChipIconSz = 11.0f;
+                constexpr float kHeaderChipGap = 3.0f;
+                constexpr float kHeaderPadX = 5.0f;
+                constexpr float kMinTitleSpace = 68.0f;
+
+                float rightCursor = hdrMax.x - kHeaderPadX;
                 const float hdrMidY = (hdrMin.y + hdrMax.y) * 0.5f;
-                const float minTitleSpace = 34.0f;
 
                 auto drawHeaderPill = [&](const std::string& label, const ImVec4& bgCol, const ImVec4& fgCol,
                                           std::string_view tipText) {
                     if (label.empty()) return;
-                    const ImVec2 tSz = calcTextSize(uiFont, kCanvasMicroFontSize, label);
+                    const ImVec2 tSz = calcTextSize(uiFont, kHeaderBadgeFontSz, label);
                     const float pillW = tSz.x + 6.0f;
-                    const float pillH = std::min(16.0f, tSz.y + 3.0f);
-                    if (rightCursor - pillW < hdrMin.x + 5.0f + minTitleSpace) return;
+                    const float pillH = std::min(kHeaderPillH, tSz.y + 2.5f);
+                    if (rightCursor - pillW < hdrMin.x + kHeaderPadX + kMinTitleSpace) return;
                     const ImVec2 pMin(rightCursor - pillW, hdrMidY - pillH * 0.5f);
                     const ImVec2 pMax(rightCursor, hdrMidY + pillH * 0.5f);
                     dl->AddRectFilled(pMin, pMax, toU32Alpha(bgCol, nodeBaseAlpha), 3.0f);
-                    dl->AddText(uiFont, kCanvasMicroFontSize,
+                    dl->AddText(uiFont, kHeaderBadgeFontSz,
                                 ImVec2(pMin.x + 3.0f, hdrMidY - tSz.y * 0.5f),
                                 toU32Alpha(fgCol, nodeBaseAlpha), label.c_str());
                     if (canvasHoverAllowed && !tipText.empty() && ImGui::IsMouseHoveringRect(pMin, pMax)) {
                         nodeDeferredTip = std::string(tipText);
                     }
-                    rightCursor = pMin.x - 3.0f;
+                    rightCursor = pMin.x - kHeaderChipGap;
                 };
 
                 // Status badge (Muted / Unresolved / Blocked / Error / Warning)
@@ -4944,9 +4951,9 @@ void FactoryNodeEditor::drawNodes() {
                     drawHeaderPill(stLbl, ImVec4(stCol.x, stCol.y, stCol.z, 0.22f), stCol, {});
                 }
 
-                // GameData node_view.header_badges: evaluate in declaration priority order so
-                // earlier (higher-priority) badges survive header overflow, and render option
-                // icons together with their label, color, and hover tooltip.
+                // GameData node_view.header_badges: inline in the slim 20px header with progressive
+                // auto-compacting (full [icon + text] -> tinted [icon] chip -> +N overflow pill) so
+                // 1-2 badges display in full, 3-4+ badges remain visible/hoverable, and card size never changes.
                 if (hasNodeView && !nodeView.header_badges.empty()) {
                     struct HeaderBadgeChip {
                         ImTextureID icon = 0;
@@ -4956,16 +4963,17 @@ void FactoryNodeEditor::drawNodes() {
                         ImVec4 borderCol;
                         ImVec4 fgCol;
                         std::string tooltip;
-                        float width = 0.0f;
-                        float height = 16.0f;
+                        std::string compactTooltip;
+                        float fullWidth = 0.0f;
+                        float compactWidth = 15.0f;
+                        float height = kHeaderPillH;
                         bool hasBorder = false;
                         bool iconOnly = false;
+                        bool canCompact = false;
                     };
 
                     std::vector<HeaderBadgeChip> chips;
                     chips.reserve(nodeView.header_badges.size());
-                    constexpr float kChipIconSz = 12.0f;
-                    constexpr float kChipGap = 3.0f;
 
                     for (const auto& badge : nodeView.header_badges) {
                         if (!badge.visible) continue;
@@ -4976,15 +4984,18 @@ void FactoryNodeEditor::drawNodes() {
                                     HeaderBadgeChip chip;
                                     chip.font = mathFont;
                                     chip.text = "x" + formatDoubleScalar("%.4g", sit.amount);
-                                    const ImVec2 tSz = calcTextSize(mathFont, kCanvasMicroFontSize, chip.text);
+                                    const ImVec2 tSz = calcTextSize(mathFont, kHeaderBadgeFontSz, chip.text);
                                     if (const Resource* sRes = gameDataRef.findResource(sit.resource)) {
                                         chip.icon = IconCache::instance().getResourceIcon(m_iconPackageId, *sRes);
                                     }
                                     chip.bgCol = pal.frameBg;
                                     chip.fgCol = pal.textPrimary;
                                     chip.tooltip = buildSetupChipTooltip(gameDataRef, sit);
-                                    chip.width = kChipIconSz + 2.0f + tSz.x + 6.0f;
-                                    chip.height = 16.0f;
+                                    chip.compactTooltip = chip.tooltip;
+                                    chip.fullWidth = 2.0f + kHeaderChipIconSz + 1.5f + tSz.x + 3.0f;
+                                    chip.compactWidth = 15.0f;
+                                    chip.canCompact = (chip.icon != 0);
+                                    chip.height = kHeaderPillH;
                                     chips.push_back(std::move(chip));
                                 }
                             }
@@ -5032,6 +5043,20 @@ void FactoryNodeEditor::drawNodes() {
                             chip.tooltip = badge.tooltip;
                         }
 
+                        // Ensure compacted icon chips always expose the exact value in their hover tooltip
+                        if (!chip.text.empty()) {
+                            if (chip.tooltip.empty()) {
+                                chip.tooltip = chip.text;
+                                chip.compactTooltip = chip.text;
+                            } else if (chip.tooltip.find(chip.text) == std::string::npos) {
+                                chip.compactTooltip = chip.tooltip + ": " + chip.text;
+                            } else {
+                                chip.compactTooltip = chip.tooltip;
+                            }
+                        } else {
+                            chip.compactTooltip = chip.tooltip;
+                        }
+
                         ImVec4 parsedHex;
                         if (!badge.color.empty() && ui_icons::parseHexColor(badge.color, parsedHex)) {
                             chip.bgCol = ImVec4(parsedHex.x, parsedHex.y, parsedHex.z, pal.isDark ? 0.24f : 0.16f);
@@ -5053,82 +5078,163 @@ void FactoryNodeEditor::drawNodes() {
                         }
 
                         if (chip.icon != 0 && !chip.text.empty()) {
-                            const ImVec2 tSz = calcTextSize(chip.font, kCanvasMicroFontSize, chip.text);
-                            chip.width = 2.0f + kChipIconSz + 1.5f + tSz.x + 3.0f;
-                            chip.height = 16.0f;
+                            const ImVec2 tSz = calcTextSize(chip.font, kHeaderBadgeFontSz, chip.text);
+                            chip.fullWidth = 2.0f + kHeaderChipIconSz + 1.5f + tSz.x + 3.0f;
+                            chip.compactWidth = 15.0f;
+                            chip.canCompact = true;
+                            chip.height = kHeaderPillH;
                             chips.push_back(std::move(chip));
                         } else if (chip.icon != 0) {
                             chip.iconOnly = true;
-                            chip.width = 14.0f;
-                            chip.height = 14.0f;
+                            chip.fullWidth = 15.0f;
+                            chip.compactWidth = 15.0f;
+                            chip.height = kHeaderPillH;
                             chips.push_back(std::move(chip));
                         } else if (!chip.text.empty()) {
-                            const ImVec2 tSz = calcTextSize(chip.font, kCanvasMicroFontSize, chip.text);
-                            chip.width = tSz.x + 6.0f;
-                            chip.height = std::min(16.0f, tSz.y + 3.0f);
+                            const ImVec2 tSz = calcTextSize(chip.font, kHeaderBadgeFontSz, chip.text);
+                            chip.fullWidth = tSz.x + 6.0f;
+                            chip.compactWidth = chip.fullWidth;
+                            chip.height = std::min(kHeaderPillH, tSz.y + 2.5f);
                             chips.push_back(std::move(chip));
                         }
                     }
 
-                    // Select highest-priority prefix that fits within header budget
-                    const float badgeBudget = std::max(0.0f, rightCursor - (hdrMin.x + 5.0f + minTitleSpace));
-                    size_t fitCount = 0;
-                    float totalChipsW = 0.0f;
-                    for (const auto& chip : chips) {
-                        const float gap = (fitCount > 0) ? kChipGap : 0.0f;
-                        if (totalChipsW + gap + chip.width > badgeBudget) {
-                            break;
-                        }
-                        totalChipsW += gap + chip.width;
-                        ++fitCount;
-                    }
+                    if (!chips.empty()) {
+                        const float badgeBudget = std::max(0.0f, rightCursor - (hdrMin.x + kHeaderPadX + kMinTitleSpace));
+                        std::vector<bool> useCompact(chips.size(), false);
+                        size_t fitCount = chips.size();
 
-                    if (fitCount > 0) {
-                        float x = rightCursor - totalChipsW;
-                        const ImU32 iconTint = IM_COL32(255, 255, 255, static_cast<int>(nodeBaseAlpha * 255.0f));
-                        for (size_t ci = 0; ci < fitCount; ++ci) {
-                            const auto& chip = chips[ci];
-                            const ImVec2 pMin(x, hdrMidY - chip.height * 0.5f);
-                            const ImVec2 pMax(x + chip.width, hdrMidY + chip.height * 0.5f);
-                            if (chip.iconOnly) {
-                                dl->AddImage(chip.icon, pMin, pMax, ImVec2(0, 0), ImVec2(1, 1), iconTint);
-                            } else {
-                                dl->AddRectFilled(pMin, pMax, toU32Alpha(chip.bgCol, nodeBaseAlpha), 3.0f);
-                                if (chip.hasBorder) {
-                                    dl->AddRect(pMin, pMax, toU32Alpha(chip.borderCol, nodeBaseAlpha), 3.0f, 0, 1.0f);
-                                }
-                                float tx = pMin.x + (chip.icon != 0 ? 2.0f : 3.0f);
-                                if (chip.icon != 0) {
-                                    dl->AddImage(
-                                        chip.icon,
-                                        ImVec2(tx, hdrMidY - kChipIconSz * 0.5f),
-                                        ImVec2(tx + kChipIconSz, hdrMidY + kChipIconSz * 0.5f),
-                                        ImVec2(0, 0), ImVec2(1, 1), iconTint);
-                                    tx += kChipIconSz + 1.5f;
-                                }
-                                if (!chip.text.empty()) {
-                                    const ImVec2 tSz = calcTextSize(chip.font, kCanvasMicroFontSize, chip.text);
-                                    dl->AddText(chip.font, kCanvasMicroFontSize,
-                                                ImVec2(tx, hdrMidY - tSz.y * 0.5f),
-                                                toU32Alpha(chip.fgCol, nodeBaseAlpha), chip.text.c_str());
+                        auto calcUsedWidth = [&](size_t count, size_t overflowCount, float& outOverflowW) -> float {
+                            float w = 0.0f;
+                            for (size_t i = 0; i < count; ++i) {
+                                if (i > 0) w += kHeaderChipGap;
+                                w += useCompact[i] ? chips[i].compactWidth : chips[i].fullWidth;
+                            }
+                            outOverflowW = 0.0f;
+                            if (overflowCount > 0) {
+                                const std::string ovLbl = "+" + std::to_string(overflowCount);
+                                const ImVec2 ovSz = calcTextSize(uiFont, kHeaderBadgeFontSz, ovLbl);
+                                outOverflowW = ovSz.x + 6.0f;
+                                if (count > 0) w += kHeaderChipGap;
+                                w += outOverflowW;
+                            }
+                            return w;
+                        };
+
+                        float overflowPillW = 0.0f;
+                        float totalW = calcUsedWidth(fitCount, 0, overflowPillW);
+
+                        // Step 1: Compact lowest-priority icon-bearing chips first so all badges remain visible
+                        while (totalW > badgeBudget) {
+                            bool compactedOne = false;
+                            for (size_t i = fitCount; i-- > 0;) {
+                                if (chips[i].canCompact && !useCompact[i]) {
+                                    useCompact[i] = true;
+                                    compactedOne = true;
+                                    break;
                                 }
                             }
-                            if (canvasHoverAllowed && !chip.tooltip.empty() && ImGui::IsMouseHoveringRect(pMin, pMax)) {
-                                nodeDeferredTip = chip.tooltip;
+                            if (!compactedOne) {
+                                break;
                             }
-                            x += chip.width + kChipGap;
+                            totalW = calcUsedWidth(fitCount, chips.size() - fitCount, overflowPillW);
                         }
-                        rightCursor = rightCursor - totalChipsW - kChipGap;
+
+                        // Step 2: If still over budget, drop lowest-priority chips into a "+N" hover pill
+                        while (totalW > badgeBudget && fitCount > 0) {
+                            --fitCount;
+                            totalW = calcUsedWidth(fitCount, chips.size() - fitCount, overflowPillW);
+                        }
+
+                        const size_t overflowCount = chips.size() - fitCount;
+                        const bool drawOverflow = (overflowCount > 0 && totalW <= badgeBudget);
+                        if (fitCount > 0 || drawOverflow) {
+                            float x = rightCursor - totalW;
+                            const ImU32 iconTint = IM_COL32(255, 255, 255, static_cast<int>(nodeBaseAlpha * 255.0f));
+                            for (size_t ci = 0; ci < fitCount; ++ci) {
+                                const auto& chip = chips[ci];
+                                const bool compact = useCompact[ci];
+                                const float cw = compact ? chip.compactWidth : chip.fullWidth;
+                                const ImVec2 pMin(x, hdrMidY - chip.height * 0.5f);
+                                const ImVec2 pMax(x + cw, hdrMidY + chip.height * 0.5f);
+
+                                if (chip.iconOnly || compact) {
+                                    dl->AddRectFilled(pMin, pMax, toU32Alpha(chip.bgCol, nodeBaseAlpha), 3.0f);
+                                    if (chip.hasBorder) {
+                                        dl->AddRect(pMin, pMax, toU32Alpha(chip.borderCol, nodeBaseAlpha), 3.0f, 0, 1.0f);
+                                    }
+                                    const float ix = pMin.x + (cw - kHeaderChipIconSz) * 0.5f;
+                                    const float iy = hdrMidY - kHeaderChipIconSz * 0.5f;
+                                    dl->AddImage(chip.icon, ImVec2(ix, iy),
+                                                 ImVec2(ix + kHeaderChipIconSz, iy + kHeaderChipIconSz),
+                                                 ImVec2(0, 0), ImVec2(1, 1), iconTint);
+                                } else {
+                                    dl->AddRectFilled(pMin, pMax, toU32Alpha(chip.bgCol, nodeBaseAlpha), 3.0f);
+                                    if (chip.hasBorder) {
+                                        dl->AddRect(pMin, pMax, toU32Alpha(chip.borderCol, nodeBaseAlpha), 3.0f, 0, 1.0f);
+                                    }
+                                    float tx = pMin.x + (chip.icon != 0 ? 2.0f : 3.0f);
+                                    if (chip.icon != 0) {
+                                        dl->AddImage(
+                                            chip.icon,
+                                            ImVec2(tx, hdrMidY - kHeaderChipIconSz * 0.5f),
+                                            ImVec2(tx + kHeaderChipIconSz, hdrMidY + kHeaderChipIconSz * 0.5f),
+                                            ImVec2(0, 0), ImVec2(1, 1), iconTint);
+                                        tx += kHeaderChipIconSz + 1.5f;
+                                    }
+                                    if (!chip.text.empty()) {
+                                        const ImVec2 tSz = calcTextSize(chip.font, kHeaderBadgeFontSz, chip.text);
+                                        dl->AddText(chip.font, kHeaderBadgeFontSz,
+                                                    ImVec2(tx, hdrMidY - tSz.y * 0.5f),
+                                                    toU32Alpha(chip.fgCol, nodeBaseAlpha), chip.text.c_str());
+                                    }
+                                }
+
+                                const std::string& tip = compact ? chip.compactTooltip : chip.tooltip;
+                                if (canvasHoverAllowed && !tip.empty() && ImGui::IsMouseHoveringRect(pMin, pMax)) {
+                                    nodeDeferredTip = tip;
+                                }
+                                x += cw + kHeaderChipGap;
+                            }
+
+                            if (drawOverflow) {
+                                const std::string ovLbl = "+" + std::to_string(overflowCount);
+                                const ImVec2 ovSz = calcTextSize(uiFont, kHeaderBadgeFontSz, ovLbl);
+                                const ImVec2 pMin(x, hdrMidY - kHeaderPillH * 0.5f);
+                                const ImVec2 pMax(x + overflowPillW, hdrMidY + kHeaderPillH * 0.5f);
+                                dl->AddRectFilled(pMin, pMax, toU32Alpha(pal.frameBg, nodeBaseAlpha), 3.0f);
+                                dl->AddRect(pMin, pMax, toU32Alpha(pal.border, nodeBaseAlpha), 3.0f, 0, 1.0f);
+                                dl->AddText(uiFont, kHeaderBadgeFontSz,
+                                            ImVec2(pMin.x + 3.0f, hdrMidY - ovSz.y * 0.5f),
+                                            toU32Alpha(pal.textMuted, nodeBaseAlpha), ovLbl.c_str());
+                                if (canvasHoverAllowed && ImGui::IsMouseHoveringRect(pMin, pMax)) {
+                                    std::string ovTip;
+                                    for (size_t oi = fitCount; oi < chips.size(); ++oi) {
+                                        const std::string& line = !chips[oi].compactTooltip.empty()
+                                            ? chips[oi].compactTooltip
+                                            : chips[oi].text;
+                                        if (line.empty()) continue;
+                                        if (!ovTip.empty()) ovTip += "\n";
+                                        ovTip += line;
+                                    }
+                                    if (!ovTip.empty()) {
+                                        nodeDeferredTip = std::move(ovTip);
+                                    }
+                                }
+                            }
+
+                            rightCursor = rightCursor - totalW - kHeaderChipGap;
+                        }
                     }
                 }
 
                 // Recipe / node title on left
-                const float titleAvailW = std::max(0.0f, rightCursor - (hdrMin.x + 5.0f));
+                const float titleAvailW = std::max(0.0f, rightCursor - (hdrMin.x + kHeaderPadX));
                 if (titleAvailW > 8.0f) {
-                    const std::string titleStr = truncateForFont(uiFont, kCanvasUiFontSize, node->name, titleAvailW);
-                    const ImVec2 tSz = calcTextSize(uiFont, kCanvasUiFontSize, titleStr);
-                    dl->AddText(uiFont, kCanvasUiFontSize,
-                                ImVec2(hdrMin.x + 5.0f, hdrMidY - tSz.y * 0.5f),
+                    const std::string titleStr = truncateForFont(uiFont, kHeaderTitleFontSz, node->name, titleAvailW);
+                    const ImVec2 tSz = calcTextSize(uiFont, kHeaderTitleFontSz, titleStr);
+                    dl->AddText(uiFont, kHeaderTitleFontSz,
+                                ImVec2(hdrMin.x + kHeaderPadX, hdrMidY - tSz.y * 0.5f),
                                 toU32Alpha(pal.textPrimary, nodeBaseAlpha), titleStr.c_str());
                 }
             } else if (!layout.showHeader && dl && (nodeEffectivelyMuted || evalStatus != gamedata::EvalStatus::OK)) {
@@ -5201,7 +5307,7 @@ void FactoryNodeEditor::drawNodes() {
                         ImVec2 bMin{};
                         ImVec2 bMax{};
                         if (badgeTex != 0) {
-                            const float bSz = 13.0f;
+                            const float bSz = 15.0f;
                             bMin = anchorCorner(b.position, bSz, bSz);
                             bMax = ImVec2(bMin.x + bSz, bMin.y + bSz);
                             dl->AddRectFilled(bMin - ImVec2(1, 1), bMax + ImVec2(1, 1), cardFillOpaqueU32, 2.5f);
@@ -5209,8 +5315,8 @@ void FactoryNodeEditor::drawNodes() {
                             drewBadge = true;
                         } else if (!b.icon_only && !b.label.empty()) {
                             const ImVec2 tSz = calcTextSize(uiFont, kCanvasMicroFontSize, b.label);
-                            const float bw = std::min(36.0f, tSz.x + 6.0f);
-                            const float bh = 13.0f;
+                            const float bw = std::min(38.0f, tSz.x + 6.0f);
+                            const float bh = 14.0f;
                             bMin = anchorCorner(b.position, bw, bh);
                             bMax = ImVec2(bMin.x + bw, bMin.y + bh);
                             ImVec4 bgCol = pal.accent;

@@ -206,7 +206,9 @@ NodeLayout computeNodeLayout(const Node& node,
     const float leftWidth = (visibleInputs > 0) ? leftPinW : 0.0f;
     const float rightWidth = (visibleOutputs > 0) ? rightPinW : 0.0f;
 
-    float middleWidth = layout.showMachineSubtitle ? 76.0f : M::kMiddleMinWidth;
+    float middleWidth = (density == NodeDensity::Minimal)
+        ? 64.0f
+        : (layout.showMachineSubtitle ? 96.0f : M::kMiddleMinWidth);
 
     auto columnHeightForRows = [](size_t count, float rowH, float spacing) -> float {
         if (count == 0) return 0.0f;
@@ -365,11 +367,11 @@ NodeLayout computeSubgraphCardLayout(const SubgraphCardView& card,
     const float leftWidth = (visibleInputs > 0) ? leftPinW : 0.0f;
     const float rightWidth = (visibleOutputs > 0) ? rightPinW : 0.0f;
 
-    float middleWidth = 68.0f;
+    float middleWidth = 76.0f;
     if (density == NodeDensity::Default) {
-        middleWidth = 84.0f;
+        middleWidth = 98.0f;
     } else if (density == NodeDensity::Detailed) {
-        middleWidth = 88.0f;
+        middleWidth = 104.0f;
     }
 
     auto columnHeightForRows = [](size_t count, float rowH, float spacing) -> float {
@@ -583,17 +585,17 @@ PinRowGeometry computePinRowGeometry(const Rect& rowRect,
     if (isInput) {
         // Left edge socket -> 2px accent -> framed icon -> optional constraint glyph -> optional detailed name
         g.socketCenter = Vec2{0.0f, midY};
-        const float accentLeft = 4.5f;
-        const float accentRight = accentLeft + M::kPinAccentWidth; // 6.5
+        const float accentLeft = 5.0f;
+        const float accentRight = accentLeft + M::kPinAccentWidth; // 7.0
         g.accentRect = Rect{accentLeft, midY - accentHalfH, accentRight, midY + accentHalfH};
 
-        const float frameLeft = 8.0f;
-        const float frameRight = frameLeft + M::kPinIconOuterSize; // 28.0
+        const float frameLeft = 9.0f;
+        const float frameRight = frameLeft + M::kPinIconOuterSize; // 34.0
         g.iconFrameRect = Rect{frameLeft, midY - frameHalf, frameRight, midY + frameHalf};
         g.iconInnerRect = Rect{frameLeft + M::kPinIconFramePad, midY - innerHalf,
                                frameRight - M::kPinIconFramePad, midY + innerHalf};
 
-        g.glyphCenter = Vec2{frameRight + 2.0f + M::kPinGlyphSize * 0.5f, midY}; // 35.75
+        g.glyphCenter = Vec2{frameRight + 2.5f + M::kPinGlyphSize * 0.5f, midY}; // 42.75
 
         const float labelLeft = hasGlyphSpace
             ? (M::kPinColWidthCompactGlyph + 1.0f)
@@ -612,17 +614,17 @@ PinRowGeometry computePinRowGeometry(const Rect& rowRect,
     } else {
         // Exact mirror on right edge
         g.socketCenter = Vec2{cardWidth, midY};
-        const float accentRight = cardWidth - 4.5f;
+        const float accentRight = cardWidth - 5.0f;
         const float accentLeft = accentRight - M::kPinAccentWidth;
         g.accentRect = Rect{accentLeft, midY - accentHalfH, accentRight, midY + accentHalfH};
 
-        const float frameRight = cardWidth - 8.0f;
+        const float frameRight = cardWidth - 9.0f;
         const float frameLeft = frameRight - M::kPinIconOuterSize;
         g.iconFrameRect = Rect{frameLeft, midY - frameHalf, frameRight, midY + frameHalf};
         g.iconInnerRect = Rect{frameLeft + M::kPinIconFramePad, midY - innerHalf,
                                frameRight - M::kPinIconFramePad, midY + innerHalf};
 
-        g.glyphCenter = Vec2{frameLeft - 2.0f - M::kPinGlyphSize * 0.5f, midY};
+        g.glyphCenter = Vec2{frameLeft - 2.5f - M::kPinGlyphSize * 0.5f, midY};
 
         const float labelRight = cardWidth - (hasGlyphSpace
             ? (M::kPinColWidthCompactGlyph + 1.0f)
