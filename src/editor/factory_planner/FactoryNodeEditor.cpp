@@ -14369,7 +14369,8 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
         }
 
         const auto& portIds = isSource ? node->output_ports : node->input_ports;
-        Port* port = portIds.empty() ? nullptr : m_graph->getPort(portIds.front());
+        const uint64_t termPortId = portIds.empty() ? static_cast<uint64_t>(-1) : portIds.front();
+        Port* port = (termPortId == static_cast<uint64_t>(-1)) ? nullptr : m_graph->getPort(termPortId);
         if (port) {
             ImGui::Spacing();
             const std::string rateSuffix = m_graph->formatResourceRateSuffix(port->resource_key);
@@ -14407,7 +14408,7 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
                     port->id, port->constraint_expr, port->constraint_expr_unit,
                     mres.current_text, m_graph->getRateUnit()));
                 node = m_graph->getNode(nodeId);
-                port = (node && !portIds.empty()) ? m_graph->getPort(portIds.front()) : nullptr;
+                port = m_graph->getPort(termPortId);
                 if (!node || !port) {
                     ImGui::PopID();
                     return;
@@ -14423,11 +14424,15 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
                 : constraintModeToString(port->constraint_mode);
             ImGui::SetNextItemWidth(-FLT_MIN);
             if (ImGui::BeginCombo("##inspector_term_mode", modePreview.c_str())) {
+                bool termModeChanged = false;
                 auto modeItem = [&](const char* lbl, ConstraintMode mode) {
+                    if (!port) return;
                     const bool sel = (port->constraint_mode == mode);
                     if (ImGui::Selectable(lbl, sel) && !sel) {
                         executeCommand(std::make_unique<SetPortConstraintModeCommand>(
                             port->id, port->constraint_mode, mode));
+                        termModeChanged = true;
+                        port = m_graph->getPort(termPortId);
                     }
                     if (sel) ImGui::SetItemDefaultFocus();
                 };
@@ -14436,10 +14441,13 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
                 modeItem("Target (Pull)", ConstraintMode::TARGET);
                 modeItem("Push (Force Downstream)", ConstraintMode::PUSH);
                 ImGui::EndCombo();
-                port = m_graph->getPort(portIds.front());
-                if (!port) {
-                    ImGui::PopID();
-                    return;
+                if (termModeChanged) {
+                    node = m_graph->getNode(nodeId);
+                    port = m_graph->getPort(termPortId);
+                    if (!node || !port) {
+                        ImGui::PopID();
+                        return;
+                    }
                 }
             }
 
@@ -14449,8 +14457,9 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
                 executeCommand(std::make_unique<SetPortConstraintCommand>(
                     port->id, port->constraint_expr, port->constraint_expr_unit,
                     "", m_graph->getRateUnit(), port->constraint_mode, ConstraintMode::AUTO));
-                port = m_graph->getPort(portIds.front());
-                if (!port) {
+                node = m_graph->getNode(nodeId);
+                port = m_graph->getPort(termPortId);
+                if (!node || !port) {
                     ImGui::PopID();
                     return;
                 }
@@ -14680,13 +14689,17 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
             const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
                 ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
                 : "Auto";
+            bool modeChanged = false;
             auto modeItem = [&](const char* lbl, ConstraintMode mode, bool disabled) {
+                if (!node) return;
                 const bool sel = (node->machine_constraint_mode == mode);
                 ImGui::BeginDisabled(disabled);
                 if (ImGui::Selectable(lbl, sel) && !sel) {
                     executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
                         node->id, node->machine_constraint_expr, node->machine_constraint_expr,
                         node->machine_constraint_mode, mode));
+                    modeChanged = true;
+                    node = m_graph->getNode(nodeId);
                 }
                 ImGui::EndDisabled();
                 if (disabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -14697,12 +14710,16 @@ void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
             modeItem(autoLbl.c_str(), ConstraintMode::AUTO, false);
             modeItem("Limit (Cap)", ConstraintMode::LIMIT, false);
             modeItem("Target (Pull)", ConstraintMode::TARGET, false);
-            modeItem("Push (Force Downstream)", ConstraintMode::PUSH, node->machine_constraint < 0.0);
+            modeItem("Push (Force Downstream)", ConstraintMode::PUSH, !node || node->machine_constraint < 0.0);
             ImGui::EndCombo();
-            node = m_graph->getNode(nodeId);
-            if (!node) {
-                ImGui::PopID();
-                return;
+            if (modeChanged) {
+                node = m_graph->getNode(nodeId);
+                if (!node) {
+                    ImGui::PopID();
+                    return;
+                }
+                nodeEval = m_graph->getNodeEval(nodeId);
+                nodeMetrics = m_solver->getNodeMetrics(nodeId);
             }
         }
         const double sat = m_solver->getNodeGoalSaturation(node->id);
