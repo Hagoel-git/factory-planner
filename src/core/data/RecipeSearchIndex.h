@@ -152,6 +152,13 @@ public:
 
     // Static metadata about profile `extra_ports` so packs without extra ports (or queries
     // unrelated to any static extra-port resource) incur zero evaluation overhead.
+    struct StaticExtraPortResourceMeta {
+        std::string resource_id;
+        std::string lower_name;
+        std::string lower_id;
+        std::vector<uint32_t> machine_indices;
+    };
+
     bool hasAnyExtraPorts() const { return m_hasAnyExtraPorts; }
     bool couldExtraPortsMatchResource(std::string_view resourceId) const;
     bool couldExtraPortsMatchToken(const RecipeSearchToken& token) const;
@@ -159,6 +166,13 @@ public:
     bool machineHasExtraPorts(uint32_t machineIdx) const {
         return machineIdx < m_machineHasExtraPorts.size() && m_machineHasExtraPorts[machineIdx] != 0;
     }
+    const std::vector<StaticExtraPortResourceMeta>& staticExtraPortResources() const {
+        return m_staticExtraPortMeta;
+    }
+    const std::vector<uint32_t>& dynamicExtraPortMachines() const {
+        return m_dynamicExtraPortMachines;
+    }
+    const std::vector<uint32_t>& staticExtraPortMachinesForResource(std::string_view resourceId) const;
 
 private:
     struct RecipeSpans {
@@ -193,6 +207,9 @@ private:
     bool m_hasDynamicExtraPortResource = false;
     std::unordered_set<std::string> m_staticExtraPortResources;
     std::string m_staticExtraPortHaystack;
+    std::vector<StaticExtraPortResourceMeta> m_staticExtraPortMeta;
+    std::unordered_map<std::string, uint32_t> m_staticExtraPortMetaByResId;
+    std::vector<uint32_t> m_dynamicExtraPortMachines;
     std::vector<uint8_t> m_machineHasExtraPorts;
     std::vector<uint32_t> m_recipesWithExtraPorts;
 };
@@ -313,13 +330,25 @@ private:
         std::vector<double> values;
     };
 
-    struct RecipeExtraPortSummary {
+    struct ExtraPortResourceInfo {
         std::string resource_id;
         std::string lower_name;
         std::string lower_id;
+    };
+
+    struct RecipeExtraPortEntry {
+        uint32_t res_slot = 0;    // Index into CachedExtraPorts::resources
+        uint32_t machine_idx = 0; // Earliest compatible machine index in pkg.machines
         bool is_input = true;
         double amount_per_craft = 0.0;
-        std::string machine_id;
+    };
+
+    struct RawRecipeExtraPort {
+        uint32_t recipe_idx = 0;
+        uint32_t res_slot = 0;
+        uint32_t machine_idx = 0;
+        bool is_input = true;
+        double amount_per_craft = 0.0;
     };
 
     struct CachedExtraPorts {
@@ -327,9 +356,16 @@ private:
         uint64_t globals_revision = 0;
         bool had_visibility_filter = false;
         uint64_t visibility_revision = 0;
+        std::vector<uint8_t> machine_evaluated;
+        std::vector<RawRecipeExtraPort> raw_entries;
+        std::vector<ExtraPortResourceInfo> resources;
+        std::unordered_map<std::string, uint32_t> resource_slot_by_id;
         std::unordered_map<std::string, std::vector<uint32_t>> producing;
         std::unordered_map<std::string, std::vector<uint32_t>> consuming;
-        std::unordered_map<uint32_t, std::vector<RecipeExtraPortSummary>> per_recipe;
+        // Flat CSR table indexed by recipeIdx (size == recipeCount + 1 when non-empty):
+        // entries for recipeIdx live in flat_entries[recipe_offsets[recipeIdx]..recipe_offsets[recipeIdx + 1]).
+        std::vector<uint32_t> recipe_offsets;
+        std::vector<RecipeExtraPortEntry> flat_entries;
     };
 
     void ensureCachePackage(const GamePackage& pkg, const RecipeSearchIndex& index);
@@ -338,12 +374,14 @@ private:
         const RecipeSearchIndex& index,
         const ResolvedGlobals& globals,
         uint64_t globalsRevision,
-        const EntityVisibility* visibility);
+        const EntityVisibility* visibility,
+        std::string_view contextResourceId,
+        const ParsedRecipeQuery* query);
     bool matchesQueryWithExtraPorts(
         const RecipeSearchIndex& index,
         uint32_t recipeIdx,
         const ParsedRecipeQuery& query,
-        bool useExtraPorts) const;
+        const std::vector<uint8_t>& tokenExtraResMatch) const;
     double effectiveContextResourceQuantity(
         const GamePackage& pkg,
         uint32_t recipeIdx,

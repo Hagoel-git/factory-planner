@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -374,6 +375,15 @@ struct ParameterDef {
     std::vector<std::string> resources;
     std::string tag;
     std::vector<std::string> candidate_resources; // Resolved candidate resource IDs in declaration order
+    std::unordered_set<std::string> candidate_resource_set; // O(1) membership index for candidate_resources
+
+    bool hasCandidateResource(std::string_view resId) const {
+        if (!candidate_resource_set.empty()) {
+            return candidate_resource_set.find(std::string(resId)) != candidate_resource_set.end();
+        }
+        return std::find(candidate_resources.begin(), candidate_resources.end(), resId) !=
+               candidate_resources.end();
+    }
 
     bool allow_none = false;
 

@@ -3,6 +3,7 @@
 
 #include "core/data/GameDataV4.h"
 
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -66,6 +67,34 @@ NodeEval evaluateNode(
     std::string_view recipeId,
     const std::unordered_map<std::string, ParamValue>& nodeParams = {},
     std::string_view nodeLabel = {});
+
+struct EvaluatedExtraPortEntry {
+    std::string resource_id;
+    bool is_input = true;
+    double amount_per_craft = 0.0;
+};
+
+// Evaluates active profile `extra_ports` for a single `(machineId, recipeId)` pair using
+// default (empty) node parameters and `globals`, skipping UI dropdown metadata, recipe ports,
+// and metrics. Returns only active extra ports with non-empty resources.
+std::vector<EvaluatedPort> evaluateNodeExtraPorts(
+    const GamePackage& pkg,
+    std::string_view machineId,
+    std::string_view recipeId,
+    const ResolvedGlobals& globals);
+
+// Batch-evaluates active profile `extra_ports` for one machine across `recipeIndices` using
+// default (empty) node parameters and `globals`. Pre-evaluates machine-invariant parameters,
+// lets, requires, and extra_port enable gates once per machine, invoking `onRecipeExtraPorts`
+// for each visible recipe with >= 1 active extra port.
+void evaluateMachineExtraPortsBatch(
+    const GamePackage& pkg,
+    const Machine& machine,
+    std::span<const uint32_t> recipeIndices,
+    const ResolvedGlobals& globals,
+    const EntityVisibility* visibility,
+    const std::function<void(uint32_t recipeIdx, const std::vector<EvaluatedExtraPortEntry>&)>&
+        onRecipeExtraPorts);
 
 // Evaluates post-solve metrics for a single node (§6.2, §7.6) given its pre-solve `NodeEval`
 // and LP-solved `solvedMachines` (M_n) and `solvedCraftsPerSec` (crafts_n).

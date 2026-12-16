@@ -3077,7 +3077,9 @@ private:
                             }
                         } else {
                             out_def.resources.push_back(r_id);
-                            addUnique(out_def.candidate_resources, r_id);
+                            if (out_def.candidate_resource_set.insert(r_id).second) {
+                                out_def.candidate_resources.push_back(r_id);
+                            }
                             m_usedResources.insert(r_id);
                         }
                     }
@@ -3097,7 +3099,9 @@ private:
                     } else {
                         for (const auto& res : m_pkg.resources) {
                             if (res.tag_set.count(out_def.tag)) {
-                                out_def.candidate_resources.push_back(res.id);
+                                if (out_def.candidate_resource_set.insert(res.id).second) {
+                                    out_def.candidate_resources.push_back(res.id);
+                                }
                                 m_usedResources.insert(res.id);
                             }
                         }
@@ -3140,9 +3144,7 @@ private:
                             ok = false;
                         }
                     } else if (!out_def.candidate_resources.empty() &&
-                               std::find(out_def.candidate_resources.begin(),
-                                         out_def.candidate_resources.end(),
-                                         def_res) == out_def.candidate_resources.end()) {
+                               !out_def.hasCandidateResource(def_res)) {
                         addError("V-REF-5", raw.file, raw.json_pointer + "/default",
                                  "default resource '" + def_res + "' is not in the candidate set for '" + id + "'");
                         ok = false;

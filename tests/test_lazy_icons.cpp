@@ -2674,4 +2674,368 @@ TEST(RecipeSearchIndexTest, DynamicExtraPortsResourceParamAndMultiMachineSelecti
         "electric-furnace");
 }
 
+TEST(RecipeSearchIndexTest, ExtraPortsBatchEquivalenceSpecializationOverridesAndTargetedCaching) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ep_batch_eq", "name": "ExtraPorts Batch Equivalence", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "attributes": {
+        "machine": {
+          "min_tier": { "type": "number", "default": 1 },
+          "max_tier": { "type": "number", "default": 4 },
+          "uses_pyro": { "type": "bool", "default": false }
+        },
+        "recipe": {
+          "eut": { "type": "number", "default": 32 }
+        },
+        "port": {
+          "oredict_tag": { "type": "string", "default": "" }
+        }
+      },
+      "option_sets": {
+        "power_modes": {
+          "options": [
+            { "key": "metric", "label": "Metric" },
+            { "key": "resource", "label": "Resource" }
+          ]
+        },
+        "tiers": {
+          "attrs": {
+            "t": { "type": "number", "default": 1 },
+            "v": { "type": "number", "default": 32 }
+          },
+          "options": [
+            { "key": "ulv", "label": "ULV", "attrs": { "t": 0, "v": 8 } },
+            { "key": "lv",  "label": "LV",  "attrs": { "t": 1, "v": 32 } },
+            { "key": "mv",  "label": "MV",  "attrs": { "t": 2, "v": 128 } },
+            { "key": "hv",  "label": "HV",  "attrs": { "t": 3, "v": 512 } }
+          ]
+        }
+      },
+      "globals": {
+        "power_mode": { "type": "enum", "option_set": "power_modes", "default": "metric" }
+      },
+      "parameters": {
+        "voltage_tier": {
+          "type": "enum",
+          "option_set": "tiers",
+          "allowed_if": "option.t >= machine.min_tier && option.t <= machine.max_tier && option.v >= recipe.eut"
+        },
+        "input_slot_1": {
+          "type": "resource_choice",
+          "tag": "oredict_choice",
+          "allowed_if": "port.oredict_tag == '' || has_tag(option, port.oredict_tag)"
+        }
+      },
+      "resources": [
+        { "id": "eu", "name": "EU", "kind": "item" },
+        { "id": "fluid-steam", "name": "Steam", "kind": "item" },
+        { "id": "fluid-pyro", "name": "Pyrotheum", "kind": "item" },
+        { "id": "iron-ore", "name": "Iron Ore", "kind": "item", "tags": ["oredict_choice", "ore_iron"] },
+        { "id": "iron-dust", "name": "Iron Dust", "kind": "item", "tags": ["oredict_choice", "dust_iron"] },
+        { "id": "iron-ingot", "name": "Iron Ingot", "kind": "item" }
+      ],
+      "profiles": {
+        "electric": {
+          "params": ["input_slot_1", "voltage_tier"],
+          "let": {
+            "eu_in": "if(recipe.eut > 0, param.voltage_tier.v, 0)",
+            "pyro_rate": "if(machine.uses_pyro, 10, 0)"
+          },
+          "requires": [
+            { "expr": "param.voltage_tier.v >= recipe.eut", "message": "tier too low" }
+          ],
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            {
+              "id": "eu_in",
+              "dir": "in",
+              "resource": "eu",
+              "amount": "eu_in * craft_time",
+              "enabled": "global.power_mode != 'metric' && eu_in > 0"
+            },
+            {
+              "id": "pyro",
+              "dir": "in",
+              "resource": "fluid-pyro",
+              "amount": "pyro_rate * craft_time",
+              "enabled": "pyro_rate > 0"
+            }
+          ]
+        },
+        "steam": {
+          "params": ["input_slot_1"],
+          "let": { "steam_rate": "recipe.eut * 2" },
+          "requires": [
+            { "expr": "recipe.eut <= 32", "message": "too high tier for steam" }
+          ],
+          "craft_time": "recipe.time * 2",
+          "extra_ports": [
+            {
+              "id": "steam",
+              "dir": "in",
+              "resource": "fluid-steam",
+              "amount": "steam_rate * craft_time",
+              "enabled": "steam_rate > 0"
+            }
+          ]
+        }
+      },
+      "machines": [
+        { "id": "lv-smelter", "name": "LV Smelter", "profile": "electric", "attrs": { "min_tier": 1, "max_tier": 2, "uses_pyro": false } },
+        { "id": "volcanus", "name": "Volcanus", "profile": "electric", "attrs": { "min_tier": 2, "max_tier": 3, "uses_pyro": true } },
+        { "id": "steam-smelter", "name": "Steam Smelter", "profile": "steam" }
+      ],
+      "recipes": [
+        {
+          "id": "r-lv-oredict",
+          "name": "Smelt OreDict Iron",
+          "machines": ["lv-smelter", "volcanus", "steam-smelter"],
+          "time": 2.0,
+          "attrs": { "eut": 32 },
+          "in": [{ "resource_param": "input_slot_1", "amount": 1, "attrs": { "oredict_tag": "ore_iron" } }],
+          "out": [["iron-ingot", 1]]
+        },
+        {
+          "id": "r-hv-only",
+          "name": "HV Smelt",
+          "machines": ["lv-smelter", "volcanus", "steam-smelter"],
+          "time": 3.0,
+          "attrs": { "eut": 512 },
+          "in": [["iron-dust", 1]],
+          "out": [["iron-ingot", 1]]
+        },
+        {
+          "id": "r-override-pyro",
+          "name": "Override Pyro On LV",
+          "machines": ["lv-smelter"],
+          "time": 4.0,
+          "attrs": { "eut": 32 },
+          "in": [["iron-ore", 1]],
+          "out": [["iron-ingot", 1]],
+          "overrides": {
+            "let": { "pyro_rate": "25" }
+          }
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    const auto index = gamedata::RecipeSearchIndex::build(pkg);
+    const std::unordered_map<std::string, gamedata::ParamValue> emptyParams;
+
+    // Verify 100% equivalence between evaluateMachineExtraPortsBatch, evaluateNodeExtraPorts,
+    // and full evaluateNode in both metric and resource modes (including overrides & BLOCKED recipes).
+    for (const std::string& mode : {std::string("metric"), std::string("resource")}) {
+        const auto globals = gamedata::resolveProjectGlobals(
+            pkg, {{"power_mode", gamedata::ParamValue::string(mode)}});
+
+        for (size_t mi = 0; mi < pkg.machines.size(); ++mi) {
+            const auto& mach = pkg.machines[mi];
+            const auto& mRecipes = index.byMachine(mi);
+            std::unordered_map<uint32_t, std::vector<gamedata::EvaluatedExtraPortEntry>> batchByRecipe;
+            gamedata::evaluateMachineExtraPortsBatch(
+                pkg, mach, mRecipes, globals, nullptr,
+                [&](uint32_t rIdx, const std::vector<gamedata::EvaluatedExtraPortEntry>& entries) {
+                    batchByRecipe[rIdx] = entries;
+                });
+
+            for (uint32_t rIdx : mRecipes) {
+                const auto& r = pkg.recipes[rIdx];
+                const auto full = gamedata::evaluateNode(pkg, mach.id, r.id, emptyParams, globals);
+                const auto single = gamedata::evaluateNodeExtraPorts(pkg, mach.id, r.id, globals);
+                const size_t extraStart = r.in.size() + r.out.size();
+                std::vector<gamedata::EvaluatedPort> fullExtra;
+                for (size_t pi = extraStart; pi < full.ports.size(); ++pi) {
+                    if (full.ports[pi].active && !full.ports[pi].resource.empty()) {
+                        fullExtra.push_back(full.ports[pi]);
+                    }
+                }
+                ASSERT_EQ(single.size(), fullExtra.size()) << "mode=" << mode << " m=" << mach.id << " r=" << r.id;
+                const auto batchIt = batchByRecipe.find(rIdx);
+                if (fullExtra.empty()) {
+                    EXPECT_EQ(batchIt, batchByRecipe.end()) << "mode=" << mode << " m=" << mach.id << " r=" << r.id;
+                } else {
+                    ASSERT_NE(batchIt, batchByRecipe.end()) << "mode=" << mode << " m=" << mach.id << " r=" << r.id;
+                    ASSERT_EQ(batchIt->second.size(), fullExtra.size());
+                    for (size_t k = 0; k < fullExtra.size(); ++k) {
+                        EXPECT_EQ(batchIt->second[k].resource_id, fullExtra[k].resource);
+                        EXPECT_EQ(batchIt->second[k].is_input, (fullExtra[k].dir != "out"));
+                        EXPECT_NEAR(batchIt->second[k].amount_per_craft, fullExtra[k].amount_per_craft, 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify targeted per-machine lazy caching in RecipeSearchState:
+    // Querying "fluid-steam" evaluates only steam-smelter, then "fluid-pyro" incrementally
+    // evaluates electric machines (and picks up r-override-pyro via overrides.let!).
+    const auto globalsMetric = gamedata::resolveProjectGlobals(pkg, {});
+    gamedata::RecipeSearchState state;
+
+    gamedata::RecipePickerRequest req;
+    req.context_kind = gamedata::RecipeSearchContextKind::ConsumingResource;
+    req.context_resource_id = "fluid-steam";
+    req.globals = &globalsMetric;
+    req.globals_revision = 1;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    // r-hv-only (512 EU/t) is blocked by steam requires (<= 32), so only r-lv-oredict (idx 0) matches.
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(state.stats().extra_ports_eval_runs, 1u);
+
+    req.context_resource_id = "fluid-pyro";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    // r-lv-oredict (volcanus: 20), r-hv-only (volcanus: 30), r-override-pyro (lv-smelter override: 100).
+    // Context quantity sorting orders descending: idx 2 (100), idx 1 (30), idx 0 (20).
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{2, 1, 0}));
+    EXPECT_EQ(state.stats().extra_ports_eval_runs, 2u);
+
+    // Re-querying fluid-steam and fluid-pyro must now hit the cache (no further eval runs).
+    req.context_resource_id = "fluid-steam";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results(), (std::vector<uint32_t>{0}));
+    EXPECT_EQ(state.stats().extra_ports_eval_runs, 2u);
+}
+
+TEST(RecipeSearchIndexTest, LargeResourceChoiceAndParallelExtraPortsBatchPerformance) {
+    // Stress-test the two compounding bottlenecks from GTNH 2.9.2:
+    // 1. A resource_choice parameter with 1,000 tagged candidates (formerly O(K^2) std::find).
+    // 2. > 4,096 recipes on machines with extra_ports + recipe-dependent Enum param (parallel path).
+    nlohmann::json j = {
+        {"schema_version", 4},
+        {"game", {{"id", "perf_ep"}, {"name", "Perf ExtraPorts"}, {"data_version", "1.0"}}},
+        {"units", {{"recipe_time", "s"}, {"default_rate", "min"}}},
+        {"attributes", {
+            {"machine", {{"min_tier", {{"type", "number"}, {"default", 1}}},
+                         {"max_tier", {{"type", "number"}, {"default", 3}}}}},
+            {"recipe", {{"eut", {{"type", "number"}, {"default", 32}}}}},
+            {"port", {{"oredict_tag", {{"type", "string"}, {"default", ""}}}}}
+        }},
+        {"option_sets", {
+            {"tiers", {
+                {"attrs", {{"t", {{"type", "number"}, {"default", 1}}},
+                           {"v", {{"type", "number"}, {"default", 32}}}}},
+                {"options", {
+                    {{"key", "ulv"}, {"label", "ULV"}, {"attrs", {{"t", 0}, {"v", 8}}}},
+                    {{"key", "lv"},  {"label", "LV"},  {"attrs", {{"t", 1}, {"v", 32}}}},
+                    {{"key", "mv"},  {"label", "MV"},  {"attrs", {{"t", 2}, {"v", 128}}}},
+                    {{"key", "hv"},  {"label", "HV"},  {"attrs", {{"t", 3}, {"v", 512}}}}
+                }}
+            }}
+        }},
+        {"parameters", {
+            {"input_slot_1", {
+                {"type", "resource_choice"},
+                {"tag", "oredict_choice"},
+                {"allowed_if", "port.oredict_tag == '' || has_tag(option, port.oredict_tag)"}
+            }},
+            {"voltage_tier", {
+                {"type", "enum"},
+                {"option_set", "tiers"},
+                {"allowed_if", "option.t >= machine.min_tier && option.t <= machine.max_tier && option.v >= recipe.eut"}
+            }}
+        }},
+        {"profiles", {
+            {"elec", {
+                {"params", {"input_slot_1", "voltage_tier"}},
+                {"let", {{"eu_in", "param.voltage_tier.v"}}},
+                {"craft_time", "recipe.time"},
+                {"extra_ports", {
+                    {{"id", "eu_in"}, {"dir", "in"}, {"resource", "eu"},
+                     {"amount", "eu_in * craft_time"}, {"enabled", "eu_in > 0"}}
+                }}
+            }}
+        }},
+        {"machines", {
+            {{"id", "elec-m"}, {"name", "Electric Machine"}, {"profile", "elec"},
+             {"attrs", {{"min_tier", 1}, {"max_tier", 3}}}}
+        }}
+    };
+
+    nlohmann::json resources = nlohmann::json::array();
+    resources.push_back({{"id", "eu"}, {"name", "EU"}, {"kind", "item"}});
+    resources.push_back({{"id", "out-item"}, {"name", "Output"}, {"kind", "item"}});
+    for (int i = 0; i < 1000; ++i) {
+        nlohmann::json tags = nlohmann::json::array({"oredict_choice"});
+        if (i == 998 || i == 999) {
+            tags.push_back("rare_ore");
+        }
+        resources.push_back({
+            {"id", "cand-" + std::to_string(i)},
+            {"name", "Candidate " + std::to_string(i)},
+            {"kind", "item"},
+            {"tags", tags}
+        });
+    }
+    j["resources"] = std::move(resources);
+
+    constexpr int kNumRecipes = 6000; // Exceeds kParallelThreshold (4096)
+    nlohmann::json recipes = nlohmann::json::array();
+    for (int i = 0; i < kNumRecipes; ++i) {
+        const double eut = (i % 3 == 0) ? 32.0 : ((i % 3 == 1) ? 128.0 : 512.0);
+        recipes.push_back({
+            {"id", "r-" + std::to_string(i)},
+            {"name", "Recipe " + std::to_string(i)},
+            {"machines", nlohmann::json::array({"elec-m"})},
+            {"time", 1.0},
+            {"attrs", {{"eut", eut}}},
+            {"in", nlohmann::json::array({nlohmann::json{
+                {"resource_param", "input_slot_1"},
+                {"amount", 1},
+                {"attrs", {{"oredict_tag", "rare_ore"}}}
+            }})},
+            {"out", nlohmann::json::array({nlohmann::json::array({"out-item", 1})})}
+        });
+    }
+    j["recipes"] = std::move(recipes);
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(j.dump(), {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    // 1. Verify O(1) candidate_resource_set and fast O(K) full evaluateNode on 1,000 candidates.
+    const gamedata::ParameterDef* slotParam = pkg.findParameter("input_slot_1");
+    ASSERT_NE(slotParam, nullptr);
+    EXPECT_EQ(slotParam->candidate_resources.size(), 1000u);
+    EXPECT_EQ(slotParam->candidate_resource_set.size(), 1000u);
+    EXPECT_TRUE(slotParam->hasCandidateResource("cand-999"));
+    EXPECT_FALSE(slotParam->hasCandidateResource("nonexistent"));
+
+    const auto globals = gamedata::resolveProjectGlobals(pkg, {});
+    const auto fullEval = gamedata::evaluateNode(pkg, "elec-m", "r-0", {}, globals);
+    EXPECT_EQ(fullEval.status, gamedata::EvalStatus::OK);
+    ASSERT_TRUE(fullEval.resolved_params.contains("input_slot_1"));
+    EXPECT_EQ(fullEval.resolved_params.at("input_slot_1").asString(), "cand-998");
+    ASSERT_TRUE(fullEval.param_ui.contains("input_slot_1"));
+    EXPECT_EQ(fullEval.param_ui.at("input_slot_1").allowed_resources,
+              (std::vector<std::string>{"cand-998", "cand-999"}));
+
+    // 2. Verify parallel extra_ports indexing across all 6,000 OreDict recipes is accurate & fast.
+    const auto index = gamedata::RecipeSearchIndex::build(pkg);
+    gamedata::RecipeSearchState state;
+    gamedata::RecipePickerRequest req;
+    req.raw_query = "in:eu";
+    req.globals = &globals;
+    req.globals_revision = 1;
+    EXPECT_TRUE(state.update(pkg, index, req));
+    EXPECT_EQ(state.results().size(), static_cast<size_t>(kNumRecipes));
+
+    // Verify context quantity sorting reflects the resolved voltage_tier (512 > 128 > 32).
+    req.raw_query = "";
+    req.context_kind = gamedata::RecipeSearchContextKind::ConsumingResource;
+    req.context_resource_id = "eu";
+    EXPECT_TRUE(state.update(pkg, index, req));
+    ASSERT_EQ(state.results().size(), static_cast<size_t>(kNumRecipes));
+    // Recipes with i % 3 == 2 have eut=512 (first), i % 3 == 1 have 128 (middle), i % 3 == 0 have 32 (last).
+    EXPECT_EQ(state.results().front() % 3u, 2u);
+    EXPECT_EQ(state.results().back() % 3u, 0u);
+    EXPECT_EQ(state.stats().extra_ports_eval_runs, 1u);
+}
+
 } // namespace

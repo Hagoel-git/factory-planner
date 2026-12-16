@@ -316,19 +316,29 @@ SingleParamResolution resolveSingleParamOrGlobal(
     expr::EvalEnv& env,
     std::string_view nodeLabel,
     std::string_view recipeId,
-    const std::unordered_set<std::string>* failedParams = nullptr) {
+    const std::unordered_set<std::string>* failedParams = nullptr,
+    bool collectUi = true) {
     SingleParamResolution out;
-    const std::string sourcePrefix = (isGlobal ? "globals/" : "parameters/") + pdef.id;
-    const std::string displayLabel = pdef.label.empty() ? pdef.id : pdef.label;
+    const std::string& displayLabel = pdef.label.empty() ? pdef.id : pdef.label;
+
+    auto makeSourcePrefix = [&]() -> std::string {
+        return std::string(isGlobal ? "globals/" : "parameters/") + pdef.id;
+    };
 
     auto addMsg = [&](EvalStatus sev, std::string text, std::string subField = {}) {
         upgradeStatus(out.status, sev);
-        std::string src = subField.empty() ? sourcePrefix : (sourcePrefix + "/" + subField);
+        std::string src = makeSourcePrefix();
+        if (!subField.empty()) {
+            src.push_back('/');
+            src.append(subField);
+        }
         out.messages.push_back(EvalMessage{sev, std::move(text), std::move(src)});
     };
 
     auto addRuntimeError = [&](std::string errText, std::string subField) {
-        std::string src = sourcePrefix + "/" + subField;
+        std::string src = makeSourcePrefix();
+        src.push_back('/');
+        src.append(subField);
         std::string formatted = expr::formatRuntimeError(nodeLabel, errText, src, recipeId);
         addMsg(EvalStatus::ERROR, std::move(formatted), std::move(subField));
     };
@@ -534,22 +544,23 @@ SingleParamResolution resolveSingleParamOrGlobal(
             }
             const OptionSet* os = pkg.findOptionSet(pdef.option_set);
             bool fatalSubExpr = false;
+            bool allowedGlobalsChecked = false;
 
-            auto isOptionAllowed = [&](std::string_view key) -> bool {
-                if (os == nullptr || os->findOption(key) == nullptr) {
-                    return false;
-                }
+            auto isKnownOptionAllowed = [&](std::string_view key) -> bool {
                 if (!pdef.allowed_if.is_present) {
                     return true;
                 }
                 if (pdef.allowed_if.is_literal) {
                     return pdef.allowed_if.literal_value;
                 }
-                if (!propagateReferencedGlobalStatuses(
-                        pdef.allowed_if.compiled_expr, resolvedGlobalsSoFar,
-                        warnedGlobals, out.status, out.messages)) {
-                    fatalSubExpr = true;
-                    return false;
+                if (!allowedGlobalsChecked) {
+                    allowedGlobalsChecked = true;
+                    if (!propagateReferencedGlobalStatuses(
+                            pdef.allowed_if.compiled_expr, resolvedGlobalsSoFar,
+                            warnedGlobals, out.status, out.messages)) {
+                        fatalSubExpr = true;
+                        return false;
+                    }
                 }
                 env.option_value = expr::EvalValue::option(pdef.option_set, std::string(key));
                 expr::EvalResult ares = expr::evaluate(pdef.allowed_if.compiled_expr, env);
@@ -560,6 +571,13 @@ SingleParamResolution resolveSingleParamOrGlobal(
                     return false;
                 }
                 return ares.value.asBool();
+            };
+
+            auto isOptionAllowed = [&](std::string_view key) -> bool {
+                if (os == nullptr || os->findOption(key) == nullptr) {
+                    return false;
+                }
+                return isKnownOptionAllowed(key);
             };
 
             bool resolved = false;
@@ -608,7 +626,7 @@ SingleParamResolution resolveSingleParamOrGlobal(
             if (!resolved && os != nullptr) {
                 // Step F2: Try first option in declaration order passing allowed_if
                 for (const auto& opt : os->options) {
-                    if (isOptionAllowed(opt.key)) {
+                    if (isKnownOptionAllowed(opt.key)) {
                         resolved = true;
                         chosenKey = opt.key;
                         break;
@@ -637,12 +655,12 @@ SingleParamResolution resolveSingleParamOrGlobal(
                            "' is not allowed; using fallback value");
             }
 
-            if (os != nullptr && !collectAllowedUiKeys(
+            if (collectUi && os != nullptr && !collectAllowedUiKeys(
                     os->options,
                     pdef.allowed_if,
                     false,
                     [](const auto& opt) -> const std::string& { return opt.key; },
-                    [&](std::string_view key) { return isOptionAllowed(key); },
+                    [&](std::string_view key) { return isKnownOptionAllowed(key); },
                     fatalSubExpr,
                     out.ui.allowed_options)) {
                 return out;
@@ -664,15 +682,9 @@ SingleParamResolution resolveSingleParamOrGlobal(
                 return out;
             }
             bool fatalSubExpr = false;
+            bool allowedGlobalsChecked = false;
 
-            auto isResourceAllowed = [&](std::string_view resId) -> bool {
-                auto candIt = std::find(
-                    pdef.candidate_resources.begin(),
-                    pdef.candidate_resources.end(),
-                    resId);
-                if (candIt == pdef.candidate_resources.end()) {
-                    return false;
-                }
+            auto isCandidateResourceAllowed = [&](std::string_view resId) -> bool {
                 if (pkg.findResource(resId) == nullptr) {
                     return false;
                 }
@@ -682,11 +694,14 @@ SingleParamResolution resolveSingleParamOrGlobal(
                 if (pdef.allowed_if.is_literal) {
                     return pdef.allowed_if.literal_value;
                 }
-                if (!propagateReferencedGlobalStatuses(
-                        pdef.allowed_if.compiled_expr, resolvedGlobalsSoFar,
-                        warnedGlobals, out.status, out.messages)) {
-                    fatalSubExpr = true;
-                    return false;
+                if (!allowedGlobalsChecked) {
+                    allowedGlobalsChecked = true;
+                    if (!propagateReferencedGlobalStatuses(
+                            pdef.allowed_if.compiled_expr, resolvedGlobalsSoFar,
+                            warnedGlobals, out.status, out.messages)) {
+                        fatalSubExpr = true;
+                        return false;
+                    }
                 }
                 env.option_value = expr::EvalValue::resource(std::string(resId));
                 expr::EvalResult ares = expr::evaluate(pdef.allowed_if.compiled_expr, env);
@@ -697,6 +712,13 @@ SingleParamResolution resolveSingleParamOrGlobal(
                     return false;
                 }
                 return ares.value.asBool();
+            };
+
+            auto isResourceAllowed = [&](std::string_view resId) -> bool {
+                if (!pdef.hasCandidateResource(resId)) {
+                    return false;
+                }
+                return isCandidateResourceAllowed(resId);
             };
 
             bool resolved = false;
@@ -745,7 +767,7 @@ SingleParamResolution resolveSingleParamOrGlobal(
             if (!resolved) {
                 // Step F2: Try first candidate resource in declaration order passing allowed_if
                 for (const std::string& cand : pdef.candidate_resources) {
-                    if (isResourceAllowed(cand)) {
+                    if (isCandidateResourceAllowed(cand)) {
                         resolved = true;
                         chosenRes = cand;
                         break;
@@ -779,12 +801,12 @@ SingleParamResolution resolveSingleParamOrGlobal(
                            "' is not allowed; using fallback value");
             }
 
-            if (!collectAllowedUiKeys(
+            if (collectUi && !collectAllowedUiKeys(
                     pdef.candidate_resources,
                     pdef.allowed_if,
                     true,
                     [](const std::string& cand) -> const std::string& { return cand; },
-                    [&](std::string_view resId) { return isResourceAllowed(resId); },
+                    [&](std::string_view resId) { return isCandidateResourceAllowed(resId); },
                     fatalSubExpr,
                     out.ui.allowed_resources)) {
                 return out;
@@ -867,22 +889,23 @@ SingleParamResolution resolveSingleParamOrGlobal(
 
             const OptionSet* os = pkg.findOptionSet(pdef.option_set);
             bool fatalSubExpr = false;
+            bool allowedGlobalsChecked = false;
 
-            auto isSlotOptionAllowed = [&](std::string_view key) -> bool {
-                if (os == nullptr || os->findOption(key) == nullptr) {
-                    return false;
-                }
+            auto isKnownSlotOptionAllowed = [&](std::string_view key) -> bool {
                 if (!pdef.allowed_if.is_present) {
                     return true;
                 }
                 if (pdef.allowed_if.is_literal) {
                     return pdef.allowed_if.literal_value;
                 }
-                if (!propagateReferencedGlobalStatuses(
-                        pdef.allowed_if.compiled_expr, resolvedGlobalsSoFar,
-                        warnedGlobals, out.status, out.messages)) {
-                    fatalSubExpr = true;
-                    return false;
+                if (!allowedGlobalsChecked) {
+                    allowedGlobalsChecked = true;
+                    if (!propagateReferencedGlobalStatuses(
+                            pdef.allowed_if.compiled_expr, resolvedGlobalsSoFar,
+                            warnedGlobals, out.status, out.messages)) {
+                        fatalSubExpr = true;
+                        return false;
+                    }
                 }
                 env.option_value = expr::EvalValue::option(pdef.option_set, std::string(key));
                 expr::EvalResult ares = expr::evaluate(pdef.allowed_if.compiled_expr, env);
@@ -893,6 +916,13 @@ SingleParamResolution resolveSingleParamOrGlobal(
                     return false;
                 }
                 return ares.value.asBool();
+            };
+
+            auto isSlotOptionAllowed = [&](std::string_view key) -> bool {
+                if (os == nullptr || os->findOption(key) == nullptr) {
+                    return false;
+                }
+                return isKnownSlotOptionAllowed(key);
             };
 
             ParamValue::SlotsArray resolvedSlots(activeCount, std::nullopt);
@@ -914,12 +944,12 @@ SingleParamResolution resolveSingleParamOrGlobal(
                 }
             }
 
-            if (os != nullptr && !collectAllowedUiKeys(
+            if (collectUi && os != nullptr && !collectAllowedUiKeys(
                     os->options,
                     pdef.allowed_if,
                     false,
                     [](const auto& opt) -> const std::string& { return opt.key; },
-                    [&](std::string_view key) { return isSlotOptionAllowed(key); },
+                    [&](std::string_view key) { return isKnownSlotOptionAllowed(key); },
                     fatalSubExpr,
                     out.ui.allowed_options)) {
                 return out;
@@ -1025,7 +1055,7 @@ std::unordered_map<std::string, ParamValue> resolveInitialNodeParams(
         }
         SingleParamResolution pres = resolveSingleParamOrGlobal(
             pkg, *pdef, false, recipe, emptyStored,
-            *globals, warnedGlobals, env, machine->name, recipe->id);
+            *globals, warnedGlobals, env, machine->name, recipe->id, nullptr, false);
         if (pres.status == EvalStatus::OK || pres.status == EvalStatus::WARNING) {
             initialParams[pid] = pres.resolved_param;
             env.params[pid] = pres.eval_value;
@@ -1622,6 +1652,1528 @@ NodeEval evaluateNode(
     }
 
     return nodeEval;
+}
+
+namespace {
+
+bool hasFailedReferencedGlobal(
+    const expr::CompiledExpr& cexpr,
+    const ResolvedGlobals& globals) {
+    for (const std::string& gid : cexpr.referenced_globals) {
+        auto it = globals.status_by_global.find(gid);
+        if (it != globals.status_by_global.end() &&
+            (it->second == EvalStatus::ERROR || it->second == EvalStatus::BLOCKED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool astReferencesRecipeOrPort(const expr::AstNode* node, bool includeCraftTime) {
+    if (node == nullptr) {
+        return false;
+    }
+    switch (node->access_kind) {
+        case expr::ResolvedAccessKind::RecipeId:
+        case expr::ResolvedAccessKind::RecipeTime:
+        case expr::ResolvedAccessKind::RecipeTimeRaw:
+        case expr::ResolvedAccessKind::RecipeInputItemsTotal:
+        case expr::ResolvedAccessKind::RecipeInputFluidsTotal:
+        case expr::ResolvedAccessKind::RecipeOutputItemsTotal:
+        case expr::ResolvedAccessKind::RecipeOutputFluidsTotal:
+        case expr::ResolvedAccessKind::RecipeAttr:
+        case expr::ResolvedAccessKind::PortDir:
+        case expr::ResolvedAccessKind::PortAmount:
+        case expr::ResolvedAccessKind::PortChance:
+        case expr::ResolvedAccessKind::PortCatalyst:
+        case expr::ResolvedAccessKind::PortIndex:
+        case expr::ResolvedAccessKind::PortBaseResource:
+        case expr::ResolvedAccessKind::PortResource:
+        case expr::ResolvedAccessKind::PortAttr:
+            return true;
+        case expr::ResolvedAccessKind::CraftTime:
+            if (includeCraftTime) {
+                return true;
+            }
+            break;
+        default:
+            break;
+    }
+    if (astReferencesRecipeOrPort(node->left.get(), includeCraftTime) ||
+        astReferencesRecipeOrPort(node->right.get(), includeCraftTime)) {
+        return true;
+    }
+    for (const auto& arg : node->args) {
+        if (astReferencesRecipeOrPort(arg.get(), includeCraftTime)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool astReferencesRecipeId(const expr::AstNode* node) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->access_kind == expr::ResolvedAccessKind::RecipeId) {
+        return true;
+    }
+    if (astReferencesRecipeId(node->left.get()) || astReferencesRecipeId(node->right.get())) {
+        return true;
+    }
+    for (const auto& arg : node->args) {
+        if (astReferencesRecipeId(arg.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool astDependsOnDynamicSet(
+    const expr::AstNode* node,
+    const std::unordered_set<std::string>& recDepParams,
+    const std::unordered_set<std::string>& recDepLets,
+    bool craftTimeIsRecDep,
+    bool optionIsDynamic = true) {
+    if (node == nullptr) {
+        return false;
+    }
+    switch (node->access_kind) {
+        case expr::ResolvedAccessKind::RecipeId:
+        case expr::ResolvedAccessKind::RecipeTime:
+        case expr::ResolvedAccessKind::RecipeTimeRaw:
+        case expr::ResolvedAccessKind::RecipeInputItemsTotal:
+        case expr::ResolvedAccessKind::RecipeInputFluidsTotal:
+        case expr::ResolvedAccessKind::RecipeOutputItemsTotal:
+        case expr::ResolvedAccessKind::RecipeOutputFluidsTotal:
+        case expr::ResolvedAccessKind::RecipeAttr:
+        case expr::ResolvedAccessKind::PortDir:
+        case expr::ResolvedAccessKind::PortAmount:
+        case expr::ResolvedAccessKind::PortChance:
+        case expr::ResolvedAccessKind::PortCatalyst:
+        case expr::ResolvedAccessKind::PortIndex:
+        case expr::ResolvedAccessKind::PortBaseResource:
+        case expr::ResolvedAccessKind::PortResource:
+        case expr::ResolvedAccessKind::PortAttr:
+            return true;
+        case expr::ResolvedAccessKind::OptionCandidate:
+            if (optionIsDynamic) {
+                return true;
+            }
+            break;
+        case expr::ResolvedAccessKind::CraftTime:
+            if (craftTimeIsRecDep) {
+                return true;
+            }
+            break;
+        case expr::ResolvedAccessKind::ParamAccess:
+            if (recDepParams.count(node->resolved_key) > 0) {
+                return true;
+            }
+            break;
+        case expr::ResolvedAccessKind::LetVar:
+            if (recDepLets.count(node->resolved_key) > 0) {
+                return true;
+            }
+            break;
+        default:
+            break;
+    }
+    if (astDependsOnDynamicSet(
+            node->left.get(), recDepParams, recDepLets, craftTimeIsRecDep, optionIsDynamic) ||
+        astDependsOnDynamicSet(
+            node->right.get(), recDepParams, recDepLets, craftTimeIsRecDep, optionIsDynamic)) {
+        return true;
+    }
+    for (const auto& arg : node->args) {
+        if (astDependsOnDynamicSet(
+                arg.get(), recDepParams, recDepLets, craftTimeIsRecDep, optionIsDynamic)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool compiledDependsOnRecipe(
+    const expr::CompiledExpr& cexpr,
+    const std::unordered_set<std::string>& recDepParams,
+    const std::unordered_set<std::string>& recDepLets,
+    bool craftTimeIsRecDep) {
+    if (!cexpr.isValid()) {
+        return false;
+    }
+    if (cexpr.references_port || !cexpr.referenced_recipe_attrs.empty()) {
+        return true;
+    }
+    for (const std::string& pid : cexpr.referenced_params) {
+        if (recDepParams.count(pid) > 0) {
+            return true;
+        }
+    }
+    for (const std::string& lname : cexpr.referenced_lets) {
+        if (recDepLets.count(lname) > 0) {
+            return true;
+        }
+    }
+    return astReferencesRecipeOrPort(cexpr.root.get(), craftTimeIsRecDep);
+}
+
+bool boolOrExprDependsOnRecipe(
+    const BoolOrExpr& be,
+    const std::unordered_set<std::string>& recDepParams,
+    const std::unordered_set<std::string>& recDepLets,
+    bool craftTimeIsRecDep) {
+    if (!be.is_present || be.is_literal) {
+        return false;
+    }
+    return compiledDependsOnRecipe(be.compiled_expr, recDepParams, recDepLets, craftTimeIsRecDep);
+}
+
+bool scalarOrExprDependsOnRecipe(
+    const ScalarOrExpr& se,
+    const std::unordered_set<std::string>& recDepParams,
+    const std::unordered_set<std::string>& recDepLets) {
+    if (!se.is_present || se.is_literal) {
+        return false;
+    }
+    return compiledDependsOnRecipe(se.compiled_expr, recDepParams, recDepLets, false);
+}
+
+expr::EvalResult evalAstSubtree(const expr::AstNode& sub, const expr::EvalEnv& env) {
+    expr::CompiledExpr tmp;
+    tmp.root = std::make_unique<expr::AstNode>(sub);
+    tmp.type = sub.resolved_type;
+    return expr::evaluate(tmp, env);
+}
+
+// Conservative machine-level satisfiability check for a boolean AST:
+// returns false only when the expression is provably false for all non-overriding recipes
+// on `machineEnv` (e.g. `global.power_mode != 'metric' && eu_in > 0` in metric mode).
+bool canBoolAstBeTrueForMachine(
+    const expr::AstNode* node,
+    const std::unordered_set<std::string>& recDepParams,
+    const std::unordered_set<std::string>& recDepLets,
+    bool craftTimeIsRecDep,
+    const expr::EvalEnv& machineEnv,
+    bool optionIsDynamic = true) {
+    if (node == nullptr) {
+        return true;
+    }
+    if (!astDependsOnDynamicSet(
+            node, recDepParams, recDepLets, craftTimeIsRecDep, optionIsDynamic)) {
+        const expr::EvalResult res = evalAstSubtree(*node, machineEnv);
+        return res.ok && res.value.isBool() && res.value.asBool();
+    }
+    if (node->kind == expr::AstKind::BinaryOp) {
+        if (node->binary_op == expr::BinaryOpKind::And) {
+            return canBoolAstBeTrueForMachine(
+                       node->left.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+                       machineEnv, optionIsDynamic) &&
+                   canBoolAstBeTrueForMachine(
+                       node->right.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+                       machineEnv, optionIsDynamic);
+        }
+        if (node->binary_op == expr::BinaryOpKind::Or) {
+            return canBoolAstBeTrueForMachine(
+                       node->left.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+                       machineEnv, optionIsDynamic) ||
+                   canBoolAstBeTrueForMachine(
+                       node->right.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+                       machineEnv, optionIsDynamic);
+        }
+    }
+    return true;
+}
+
+std::unique_ptr<expr::AstNode> makeScalarLiteralAst(const expr::EvalValue& val) {
+    if (val.isNumber()) {
+        auto lit = std::make_unique<expr::AstNode>();
+        lit->kind = expr::AstKind::NumberLit;
+        lit->number_value = val.asNumber();
+        lit->resolved_type = expr::ExprType::number();
+        return lit;
+    }
+    if (val.isBool()) {
+        auto lit = std::make_unique<expr::AstNode>();
+        lit->kind = expr::AstKind::BoolLit;
+        lit->bool_value = val.asBool();
+        lit->resolved_type = expr::ExprType::boolean();
+        return lit;
+    }
+    if (val.isString()) {
+        auto lit = std::make_unique<expr::AstNode>();
+        lit->kind = expr::AstKind::StringLit;
+        lit->string_value = val.asString();
+        lit->resolved_type = expr::ExprType::string();
+        return lit;
+    }
+    return nullptr;
+}
+
+// Partially evaluates a compiled AST against `machineEnv` once per machine:
+// folds recipe-invariant subtrees to scalar literals, eliminates dead `if(const, a, b)`
+// branches, and simplifies short-circuit `&&` / `||` operators.
+std::unique_ptr<expr::AstNode> specializeAstForMachine(
+    const expr::AstNode* node,
+    const std::unordered_set<std::string>& recDepParams,
+    const std::unordered_set<std::string>& recDepLets,
+    bool craftTimeIsRecDep,
+    const expr::EvalEnv& machineEnv,
+    bool optionIsDynamic = true) {
+    if (node == nullptr) {
+        return nullptr;
+    }
+    if (!astDependsOnDynamicSet(
+            node, recDepParams, recDepLets, craftTimeIsRecDep, optionIsDynamic)) {
+        const expr::EvalResult res = evalAstSubtree(*node, machineEnv);
+        if (res.ok) {
+            if (auto lit = makeScalarLiteralAst(res.value)) {
+                return lit;
+            }
+        }
+        return std::make_unique<expr::AstNode>(*node);
+    }
+
+    if (node->kind == expr::AstKind::Call &&
+        node->builtin_func == expr::BuiltinFunc::If &&
+        node->args.size() == 3) {
+        auto cond = specializeAstForMachine(
+            node->args[0].get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic);
+        if (cond && cond->kind == expr::AstKind::BoolLit) {
+            return specializeAstForMachine(
+                cond->bool_value ? node->args[1].get() : node->args[2].get(),
+                recDepParams, recDepLets, craftTimeIsRecDep, machineEnv, optionIsDynamic);
+        }
+        auto out = std::make_unique<expr::AstNode>();
+        out->kind = node->kind;
+        out->name = node->name;
+        out->resolved_type = node->resolved_type;
+        out->access_kind = node->access_kind;
+        out->resolved_key = node->resolved_key;
+        out->builtin_func = node->builtin_func;
+        out->args.reserve(3);
+        out->args.push_back(std::move(cond));
+        out->args.push_back(specializeAstForMachine(
+            node->args[1].get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic));
+        out->args.push_back(specializeAstForMachine(
+            node->args[2].get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic));
+        return out;
+    }
+
+    if (node->kind == expr::AstKind::BinaryOp &&
+        (node->binary_op == expr::BinaryOpKind::And ||
+         node->binary_op == expr::BinaryOpKind::Or)) {
+        auto lhs = specializeAstForMachine(
+            node->left.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic);
+        if (lhs && lhs->kind == expr::AstKind::BoolLit) {
+            if (node->binary_op == expr::BinaryOpKind::And) {
+                if (!lhs->bool_value) {
+                    return lhs; // false && X -> false
+                }
+                return specializeAstForMachine(
+                    node->right.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+                    machineEnv, optionIsDynamic); // true && X -> X
+            } else {
+                if (lhs->bool_value) {
+                    return lhs; // true || X -> true
+                }
+                return specializeAstForMachine(
+                    node->right.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+                    machineEnv, optionIsDynamic); // false || X -> X
+            }
+        }
+        auto rhs = specializeAstForMachine(
+            node->right.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic);
+        if (rhs && rhs->kind == expr::AstKind::BoolLit) {
+            if (node->binary_op == expr::BinaryOpKind::And && rhs->bool_value) {
+                return lhs; // X && true -> X
+            }
+            if (node->binary_op == expr::BinaryOpKind::Or && !rhs->bool_value) {
+                return lhs; // X || false -> X
+            }
+        }
+        auto out = std::make_unique<expr::AstNode>();
+        out->kind = node->kind;
+        out->binary_op = node->binary_op;
+        out->resolved_type = node->resolved_type;
+        out->left = std::move(lhs);
+        out->right = std::move(rhs);
+        return out;
+    }
+
+    if (node->kind == expr::AstKind::UnaryOp && node->unary_op == expr::UnaryOpKind::Not) {
+        auto sub = specializeAstForMachine(
+            node->left.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic);
+        if (sub && sub->kind == expr::AstKind::BoolLit) {
+            sub->bool_value = !sub->bool_value;
+            return sub;
+        }
+        auto out = std::make_unique<expr::AstNode>();
+        out->kind = node->kind;
+        out->unary_op = node->unary_op;
+        out->resolved_type = node->resolved_type;
+        out->left = std::move(sub);
+        return out;
+    }
+
+    auto out = std::make_unique<expr::AstNode>();
+    out->kind = node->kind;
+    out->line = node->line;
+    out->column = node->column;
+    out->number_value = node->number_value;
+    out->bool_value = node->bool_value;
+    out->string_value = node->string_value;
+    out->name = node->name;
+    out->unary_op = node->unary_op;
+    out->binary_op = node->binary_op;
+    out->field_line = node->field_line;
+    out->field_column = node->field_column;
+    out->resolved_type = node->resolved_type;
+    out->access_kind = node->access_kind;
+    out->resolved_key = node->resolved_key;
+    out->builtin_func = node->builtin_func;
+    if (node->left) {
+        out->left = specializeAstForMachine(
+            node->left.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic);
+    }
+    if (node->right) {
+        out->right = specializeAstForMachine(
+            node->right.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+            machineEnv, optionIsDynamic);
+    }
+    if (!node->args.empty()) {
+        out->args.reserve(node->args.size());
+        for (const auto& arg : node->args) {
+            out->args.push_back(specializeAstForMachine(
+                arg.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+                machineEnv, optionIsDynamic));
+        }
+    }
+    return out;
+}
+
+expr::CompiledExpr buildSpecializedCompiledExpr(
+    const expr::CompiledExpr& original,
+    const std::unordered_set<std::string>& recDepParams,
+    const std::unordered_set<std::string>& recDepLets,
+    bool craftTimeIsRecDep,
+    const expr::EvalEnv& machineEnv,
+    bool optionIsDynamic = true) {
+    expr::CompiledExpr spec;
+    spec.type = original.type;
+    spec.root = specializeAstForMachine(
+        original.root.get(), recDepParams, recDepLets, craftTimeIsRecDep,
+        machineEnv, optionIsDynamic);
+    return spec;
+}
+
+bool astIsLiteralConstant(const expr::AstNode* node, expr::EvalValue& outVal) {
+    if (node == nullptr) return false;
+    if (node->kind == expr::AstKind::NumberLit) {
+        outVal = expr::EvalValue::number(node->number_value);
+        return true;
+    }
+    if (node->kind == expr::AstKind::BoolLit) {
+        outVal = expr::EvalValue::boolean(node->bool_value);
+        return true;
+    }
+    if (node->kind == expr::AstKind::StringLit) {
+        outVal = expr::EvalValue::string(node->string_value);
+        return true;
+    }
+    return false;
+}
+
+void collectReferencedParams(
+    const expr::CompiledExpr& cexpr,
+    std::unordered_set<std::string>& outParams) {
+    for (const std::string& pid : cexpr.referenced_params) {
+        outParams.insert(pid);
+    }
+}
+
+void collectReferencedLets(
+    const expr::CompiledExpr& cexpr,
+    std::unordered_set<std::string>& outLets) {
+    for (const std::string& lname : cexpr.referenced_lets) {
+        outLets.insert(lname);
+    }
+}
+
+bool paramUsesRecipeId(const ParameterDef& pdef) {
+    auto checkBool = [](const BoolOrExpr& be) {
+        return be.is_present && !be.is_literal && astReferencesRecipeId(be.compiled_expr.root.get());
+    };
+    auto checkScalar = [](const ScalarOrExpr& se) {
+        return se.is_present && !se.is_literal && astReferencesRecipeId(se.compiled_expr.root.get());
+    };
+    return checkBool(pdef.visible_if) || checkBool(pdef.allowed_if) ||
+           checkScalar(pdef.min) || checkScalar(pdef.max) || checkScalar(pdef.count);
+}
+
+void mergeExtraPortEntry(
+    std::vector<EvaluatedExtraPortEntry>& ports,
+    const std::string& resourceId,
+    bool isInput,
+    double amount) {
+    for (auto& existing : ports) {
+        if (existing.is_input == isInput && existing.resource_id == resourceId) {
+            existing.amount_per_craft += amount;
+            return;
+        }
+    }
+    ports.push_back(EvaluatedExtraPortEntry{resourceId, isInput, amount});
+}
+
+void populateRecipeEnvZeroCopy(const Recipe& recipe, bool copyId, expr::EvalEnv& env) {
+    if (copyId) {
+        env.recipe.id = recipe.id;
+    }
+    env.recipe.time = recipe.time_seconds;
+    env.recipe.time_raw = recipe.time_raw;
+    env.recipe.input_items_total = recipe.input_items_total;
+    env.recipe.input_fluids_total = recipe.input_fluids_total;
+    env.recipe.output_items_total = recipe.output_items_total;
+    env.recipe.output_fluids_total = recipe.output_fluids_total;
+    env.recipe.attrs_ptr = &recipe.attrs;
+}
+
+} // namespace
+
+std::vector<EvaluatedPort> evaluateNodeExtraPorts(
+    const GamePackage& pkg,
+    std::string_view machineId,
+    std::string_view recipeId,
+    const ResolvedGlobals& globals) {
+    std::vector<EvaluatedPort> activeExtra;
+
+    const Machine* machine = pkg.findMachine(machineId);
+    const Recipe* recipe = pkg.findRecipe(recipeId);
+    if (machine == nullptr || recipe == nullptr) {
+        return activeExtra;
+    }
+    const Profile* profile = pkg.findProfile(machine->profile);
+    if (profile == nullptr || profile->extra_ports.empty()) {
+        return activeExtra;
+    }
+
+    static const CompiledRecipeProfile kEmptyCrp;
+    const CompiledRecipeProfile* crpPtr = nullptr;
+    auto crpIt = recipe->compiled_by_profile.find(profile->id);
+    if (crpIt != recipe->compiled_by_profile.end()) {
+        crpPtr = &crpIt->second;
+    } else if (std::find(recipe->compatible_profile_ids.begin(),
+                         recipe->compatible_profile_ids.end(),
+                         profile->id) != recipe->compatible_profile_ids.end()) {
+        crpPtr = &kEmptyCrp;
+    } else {
+        return activeExtra;
+    }
+    const CompiledRecipeProfile& crp = *crpPtr;
+
+    const auto& letOrder = crp.has_let_overrides
+        ? crp.let_evaluation_order
+        : profile->let_evaluation_order;
+    const auto& compiledLets = crp.has_let_overrides
+        ? crp.compiled_lets
+        : profile->compiled_lets;
+    const expr::CompiledExpr& ctExpr = crp.craft_time_override.has_value()
+        ? *crp.craft_time_override
+        : profile->compiled_craft_time;
+
+    // Collect parameters referenced by lets, requires, craft_time, or extra_ports so we can
+    // skip unreferenced port-bound resource_choice params (e.g. OreDict ingredient slots).
+    std::unordered_set<std::string> referencedParams;
+    for (const std::string& lname : letOrder) {
+        collectReferencedParams(compiledLets.at(lname), referencedParams);
+    }
+    for (const auto& req : profile->requires_rules) {
+        collectReferencedParams(req.compiled_expr, referencedParams);
+    }
+    for (const auto& req : crp.extra_requires) {
+        collectReferencedParams(req.compiled_expr, referencedParams);
+    }
+    collectReferencedParams(ctExpr, referencedParams);
+    for (const auto& ep : profile->extra_ports) {
+        if (ep.enabled.is_present && !ep.enabled.is_literal) {
+            collectReferencedParams(ep.enabled.compiled_expr, referencedParams);
+        }
+        if (ep.resource_param.has_value()) {
+            referencedParams.insert(*ep.resource_param);
+        }
+        if (ep.resource_expr.has_value()) {
+            collectReferencedParams(ep.compiled_resource_expr, referencedParams);
+        }
+        collectReferencedParams(ep.compiled_amount, referencedParams);
+    }
+    for (const std::string& pid : profile->params) {
+        const ParameterDef* pdef = pkg.findParameter(pid);
+        if (pdef == nullptr || pdef->is_port_bound) {
+            continue;
+        }
+        if (pdef->visible_if.is_present && !pdef->visible_if.is_literal) {
+            collectReferencedParams(pdef->visible_if.compiled_expr, referencedParams);
+        }
+        if (pdef->allowed_if.is_present && !pdef->allowed_if.is_literal) {
+            collectReferencedParams(pdef->allowed_if.compiled_expr, referencedParams);
+        }
+        if (pdef->min.is_present && !pdef->min.is_literal) {
+            collectReferencedParams(pdef->min.compiled_expr, referencedParams);
+        }
+        if (pdef->max.is_present && !pdef->max.is_literal) {
+            collectReferencedParams(pdef->max.compiled_expr, referencedParams);
+        }
+        if (pdef->count.is_present && !pdef->count.is_literal) {
+            collectReferencedParams(pdef->count.compiled_expr, referencedParams);
+        }
+    }
+
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    populateMachineEnv(*machine, env);
+    populateRecipeEnvZeroCopy(*recipe, true, env);
+    env.globals = globals.eval_values;
+
+    const std::unordered_map<std::string, ParamValue> emptyParams;
+    std::unordered_set<std::string> warnedGlobals;
+
+    // Step 1: Resolve params (skipping unreferenced port-bound resource_choice params & UI lists)
+    for (const std::string& pid : profile->params) {
+        const ParameterDef* pdef = pkg.findParameter(pid);
+        if (pdef == nullptr) {
+            continue;
+        }
+        if (pdef->is_port_bound && referencedParams.count(pid) == 0) {
+            continue;
+        }
+        SingleParamResolution pres = resolveSingleParamOrGlobal(
+            pkg, *pdef, false, recipe, emptyParams,
+            globals, warnedGlobals, env, machine->name, recipe->id, nullptr, false);
+        if (pres.status == EvalStatus::BLOCKED ||
+            pres.status == EvalStatus::ERROR ||
+            pres.deferred_by_failed_param) {
+            return activeExtra;
+        }
+        env.params[pid] = std::move(pres.eval_value);
+    }
+
+    // Step 2: Evaluate lets
+    for (const std::string& lname : letOrder) {
+        const expr::CompiledExpr& lexpr = compiledLets.at(lname);
+        if (hasFailedReferencedGlobal(lexpr, globals)) {
+            return activeExtra;
+        }
+        expr::EvalResult lres = expr::evaluate(lexpr, env);
+        if (!lres.ok) {
+            return activeExtra;
+        }
+        env.lets[lname] = std::move(lres.value);
+    }
+
+    // Step 3: Evaluate requires
+    for (const auto& req : profile->requires_rules) {
+        if (hasFailedReferencedGlobal(req.compiled_expr, globals)) {
+            return activeExtra;
+        }
+        expr::EvalResult rres = expr::evaluate(req.compiled_expr, env);
+        if (!rres.ok || !rres.value.asBool()) {
+            return activeExtra;
+        }
+    }
+    for (const auto& req : crp.extra_requires) {
+        if (hasFailedReferencedGlobal(req.compiled_expr, globals)) {
+            return activeExtra;
+        }
+        expr::EvalResult rres = expr::evaluate(req.compiled_expr, env);
+        if (!rres.ok || !rres.value.asBool()) {
+            return activeExtra;
+        }
+    }
+
+    // Step 4: Evaluate craft_time
+    if (hasFailedReferencedGlobal(ctExpr, globals)) {
+        return activeExtra;
+    }
+    {
+        expr::EvalResult ctRes = expr::evaluate(ctExpr, env);
+        if (!ctRes.ok) {
+            return activeExtra;
+        }
+        const double ct = ctRes.value.asNumber();
+        if (!std::isfinite(ct) || ct <= 0.0) {
+            return activeExtra;
+        }
+        env.craft_time = expr::normalizeZero(ct);
+    }
+
+    // Step 6: Evaluate extra_ports
+    activeExtra.reserve(profile->extra_ports.size());
+    for (const ExtraPortDef& ep : profile->extra_ports) {
+        bool epEnabled = true;
+        if (ep.enabled.is_present) {
+            if (ep.enabled.is_literal) {
+                epEnabled = ep.enabled.literal_value;
+            } else {
+                if (hasFailedReferencedGlobal(ep.enabled.compiled_expr, globals)) {
+                    activeExtra.clear();
+                    return activeExtra;
+                }
+                expr::EvalResult eres = expr::evaluate(ep.enabled.compiled_expr, env);
+                if (!eres.ok) {
+                    activeExtra.clear();
+                    return activeExtra;
+                }
+                epEnabled = eres.value.asBool();
+            }
+        }
+        if (!epEnabled) {
+            continue;
+        }
+
+        std::string resolvedRes;
+        if (ep.resource.has_value()) {
+            resolvedRes = *ep.resource;
+        } else if (ep.resource_param.has_value()) {
+            auto pit = env.params.find(*ep.resource_param);
+            if (pit != env.params.end() && pit->second.isResource() &&
+                pit->second.asResource().id.has_value()) {
+                resolvedRes = *pit->second.asResource().id;
+            }
+        } else if (ep.resource_expr.has_value()) {
+            if (hasFailedReferencedGlobal(ep.compiled_resource_expr, globals)) {
+                activeExtra.clear();
+                return activeExtra;
+            }
+            expr::EvalResult rres = expr::evaluate(ep.compiled_resource_expr, env);
+            if (!rres.ok) {
+                activeExtra.clear();
+                return activeExtra;
+            }
+            if (rres.value.isString()) {
+                resolvedRes = rres.value.asString();
+            } else if (rres.value.isResource() && rres.value.asResource().id.has_value()) {
+                resolvedRes = *rres.value.asResource().id;
+            }
+        }
+
+        if (resolvedRes.empty()) {
+            continue;
+        }
+        if (pkg.findResource(resolvedRes) == nullptr) {
+            activeExtra.clear();
+            return activeExtra;
+        }
+
+        if (hasFailedReferencedGlobal(ep.compiled_amount, globals)) {
+            activeExtra.clear();
+            return activeExtra;
+        }
+        expr::EvalResult ares = expr::evaluate(ep.compiled_amount, env);
+        if (!ares.ok) {
+            activeExtra.clear();
+            return activeExtra;
+        }
+        const double amt = ares.value.asNumber();
+        if (!std::isfinite(amt) || amt < -1e-9) {
+            activeExtra.clear();
+            return activeExtra;
+        }
+        if (amt > 1e-9) {
+            activeExtra.push_back(EvaluatedPort{
+                ep.slot_key,
+                0,
+                ep.dir,
+                std::move(resolvedRes),
+                true,
+                expr::normalizeZero(amt)
+            });
+        }
+    }
+
+    return activeExtra;
+}
+
+void evaluateMachineExtraPortsBatch(
+    const GamePackage& pkg,
+    const Machine& machine,
+    std::span<const uint32_t> recipeIndices,
+    const ResolvedGlobals& globals,
+    const EntityVisibility* visibility,
+    const std::function<void(uint32_t recipeIdx, const std::vector<EvaluatedExtraPortEntry>&)>&
+        onRecipeExtraPorts) {
+    if (recipeIndices.empty()) {
+        return;
+    }
+    const Profile* profile = pkg.findProfile(machine.profile);
+    if (profile == nullptr || profile->extra_ports.empty()) {
+        return;
+    }
+
+    const bool hasVis = (visibility != nullptr && !visibility->all_visible);
+    std::vector<EvaluatedExtraPortEntry> machPorts;
+    machPorts.reserve(profile->extra_ports.size());
+
+    auto evalSingleRecipeFallback = [&](uint32_t recipeIdx, const Recipe& recipe) {
+        const auto active = evaluateNodeExtraPorts(pkg, machine.id, recipe.id, globals);
+        if (active.empty()) {
+            return;
+        }
+        machPorts.clear();
+        for (const auto& ep : active) {
+            mergeExtraPortEntry(machPorts, ep.resource, ep.dir != "out", ep.amount_per_craft);
+        }
+        if (!machPorts.empty()) {
+            onRecipeExtraPorts(recipeIdx, machPorts);
+        }
+    };
+
+    auto evalOverridesOnly = [&]() {
+        for (uint32_t recipeIdx : recipeIndices) {
+            if (recipeIdx >= pkg.recipes.size()) continue;
+            if (hasVis && !visibility->isRecipeVisible(recipeIdx)) continue;
+            const Recipe& recipe = pkg.recipes[recipeIdx];
+            if (recipe.compiled_by_profile.empty()) continue;
+            auto crpIt = recipe.compiled_by_profile.find(profile->id);
+            if (crpIt == recipe.compiled_by_profile.end()) continue;
+            const CompiledRecipeProfile& crp = crpIt->second;
+            if (!crp.has_let_overrides && !crp.craft_time_override.has_value() &&
+                crp.extra_requires.empty()) {
+                continue;
+            }
+            evalSingleRecipeFallback(recipeIdx, recipe);
+        }
+    };
+
+    // 1. Initialize one machine-level EvalEnv and pre-evaluate all recipe-invariant params/lets.
+    expr::EvalEnv machineEnv = expr::EvalEnv::withBase(pkg.base_eval_env);
+    populateMachineEnv(machine, machineEnv);
+    machineEnv.globals = globals.eval_values;
+
+    const std::unordered_map<std::string, ParamValue> emptyParams;
+    std::unordered_set<std::string> warnedGlobals;
+    std::unordered_set<std::string> recDepParams;
+    std::unordered_set<std::string> recDepLets;
+    std::vector<const ParameterDef*> recDepParamDefs;
+
+    for (const std::string& pid : profile->params) {
+        const ParameterDef* pdef = pkg.findParameter(pid);
+        if (pdef == nullptr) {
+            continue;
+        }
+        const bool isRecDep =
+            pdef->is_port_bound ||
+            pdef->uses_port_in_static ||
+            boolOrExprDependsOnRecipe(pdef->visible_if, recDepParams, recDepLets, false) ||
+            boolOrExprDependsOnRecipe(pdef->allowed_if, recDepParams, recDepLets, false) ||
+            scalarOrExprDependsOnRecipe(pdef->min, recDepParams, recDepLets) ||
+            scalarOrExprDependsOnRecipe(pdef->max, recDepParams, recDepLets) ||
+            scalarOrExprDependsOnRecipe(pdef->count, recDepParams, recDepLets);
+        if (isRecDep) {
+            recDepParams.insert(pid);
+            recDepParamDefs.push_back(pdef);
+            continue;
+        }
+        SingleParamResolution pres = resolveSingleParamOrGlobal(
+            pkg, *pdef, false, nullptr, emptyParams,
+            globals, warnedGlobals, machineEnv, machine.name, {}, nullptr, false);
+        if (pres.status == EvalStatus::BLOCKED ||
+            pres.status == EvalStatus::ERROR ||
+            pres.deferred_by_failed_param) {
+            // Machine-invariant param failed: no recipe on this machine can succeed.
+            return;
+        }
+        machineEnv.params[pid] = std::move(pres.eval_value);
+    }
+
+    std::unordered_map<std::string, expr::CompiledExpr> specializedLets;
+    for (const std::string& lname : profile->let_evaluation_order) {
+        const expr::CompiledExpr& lexpr = profile->compiled_lets.at(lname);
+        if (hasFailedReferencedGlobal(lexpr, globals)) {
+            if (!compiledDependsOnRecipe(lexpr, recDepParams, recDepLets, false)) {
+                evalOverridesOnly();
+                return;
+            }
+            recDepLets.insert(lname);
+            continue;
+        }
+        if (!compiledDependsOnRecipe(lexpr, recDepParams, recDepLets, false)) {
+            expr::EvalResult lres = expr::evaluate(lexpr, machineEnv);
+            if (!lres.ok) {
+                evalOverridesOnly();
+                return;
+            }
+            machineEnv.lets[lname] = std::move(lres.value);
+            continue;
+        }
+        // Partially evaluate against machineEnv; if dead-branch elimination collapses it to a
+        // scalar constant (e.g. `if(uses_heat, ..., 1)` when `uses_heat == false`), bind it as
+        // machine-invariant so downstream lets/requires fold further!
+        expr::CompiledExpr spec = buildSpecializedCompiledExpr(
+            lexpr, recDepParams, recDepLets, false, machineEnv, true);
+        expr::EvalValue foldedVal;
+        if (astIsLiteralConstant(spec.root.get(), foldedVal)) {
+            machineEnv.lets[lname] = std::move(foldedVal);
+            continue;
+        }
+        recDepLets.insert(lname);
+        specializedLets.emplace(lname, std::move(spec));
+    }
+
+    std::vector<const RequireRule*> recDepRequires;
+    std::vector<expr::CompiledExpr> specializedRequires;
+    for (const RequireRule& req : profile->requires_rules) {
+        if (hasFailedReferencedGlobal(req.compiled_expr, globals)) {
+            evalOverridesOnly();
+            return;
+        }
+        if (!compiledDependsOnRecipe(req.compiled_expr, recDepParams, recDepLets, false)) {
+            expr::EvalResult rres = expr::evaluate(req.compiled_expr, machineEnv);
+            if (!rres.ok || !rres.value.asBool()) {
+                evalOverridesOnly();
+                return;
+            }
+            continue;
+        }
+        expr::CompiledExpr spec = buildSpecializedCompiledExpr(
+            req.compiled_expr, recDepParams, recDepLets, false, machineEnv, true);
+        expr::EvalValue foldedVal;
+        if (astIsLiteralConstant(spec.root.get(), foldedVal) && foldedVal.isBool()) {
+            if (!foldedVal.asBool()) {
+                evalOverridesOnly();
+                return;
+            }
+            continue; // Always satisfied for this machine!
+        }
+        recDepRequires.push_back(&req);
+        specializedRequires.push_back(std::move(spec));
+    }
+
+    bool craftTimeIsRecDep =
+        compiledDependsOnRecipe(profile->compiled_craft_time, recDepParams, recDepLets, false);
+    expr::CompiledExpr specializedCraftTime;
+    if (hasFailedReferencedGlobal(profile->compiled_craft_time, globals)) {
+        evalOverridesOnly();
+        return;
+    }
+    if (!craftTimeIsRecDep) {
+        expr::EvalResult ctRes = expr::evaluate(profile->compiled_craft_time, machineEnv);
+        if (!ctRes.ok) {
+            evalOverridesOnly();
+            return;
+        }
+        const double ct = ctRes.value.asNumber();
+        if (!std::isfinite(ct) || ct <= 0.0) {
+            evalOverridesOnly();
+            return;
+        }
+        machineEnv.craft_time = expr::normalizeZero(ct);
+    } else {
+        specializedCraftTime = buildSpecializedCompiledExpr(
+            profile->compiled_craft_time, recDepParams, recDepLets, false, machineEnv, true);
+        expr::EvalValue foldedCt;
+        if (astIsLiteralConstant(specializedCraftTime.root.get(), foldedCt) && foldedCt.isNumber()) {
+            const double ct = foldedCt.asNumber();
+            if (!std::isfinite(ct) || ct <= 0.0) {
+                evalOverridesOnly();
+                return;
+            }
+            machineEnv.craft_time = expr::normalizeZero(ct);
+            craftTimeIsRecDep = false;
+        }
+    }
+
+    // 2. Analyze profile extra_ports at the machine level to prune provably-disabled ports
+    //    and pre-resolve machine-constant resources / amounts.
+    struct ExtraPortPlan {
+        const ExtraPortDef* def = nullptr;
+        bool is_input = true;
+        bool enabled_always_true = false;
+        bool has_fixed_resource = false;
+        std::string fixed_resource;
+        bool resource_expr_failed_global = false;
+        bool has_fixed_amount = false;
+        double fixed_amount = 0.0;
+        bool amount_failed_global = false;
+    };
+    std::vector<ExtraPortPlan> activePlans;
+    activePlans.reserve(profile->extra_ports.size());
+
+    for (const ExtraPortDef& ep : profile->extra_ports) {
+        bool enabledAlwaysTrue = true;
+        if (ep.enabled.is_present) {
+            if (ep.enabled.is_literal) {
+                if (!ep.enabled.literal_value) {
+                    continue;
+                }
+                enabledAlwaysTrue = true;
+            } else {
+                if (hasFailedReferencedGlobal(ep.enabled.compiled_expr, globals)) {
+                    // evaluateNode locks all ports inactive when any extra_port.enabled hits a failed global.
+                    evalOverridesOnly();
+                    return;
+                }
+                if (!canBoolAstBeTrueForMachine(
+                        ep.enabled.compiled_expr.root.get(),
+                        recDepParams, recDepLets, craftTimeIsRecDep, machineEnv)) {
+                    continue;
+                }
+                if (!compiledDependsOnRecipe(
+                        ep.enabled.compiled_expr, recDepParams, recDepLets, craftTimeIsRecDep)) {
+                    // Already evaluated true via canBoolAstBeTrueForMachine.
+                    enabledAlwaysTrue = true;
+                } else {
+                    enabledAlwaysTrue = false;
+                }
+            }
+        }
+
+        ExtraPortPlan plan;
+        plan.def = &ep;
+        plan.is_input = (ep.dir != "out");
+        plan.enabled_always_true = enabledAlwaysTrue;
+
+        if (ep.resource.has_value()) {
+            if (ep.resource->empty()) {
+                continue;
+            }
+            if (pkg.findResource(*ep.resource) == nullptr) {
+                if (enabledAlwaysTrue) {
+                    evalOverridesOnly();
+                    return;
+                }
+            } else {
+                plan.has_fixed_resource = true;
+                plan.fixed_resource = *ep.resource;
+            }
+        } else if (ep.resource_param.has_value() && recDepParams.count(*ep.resource_param) == 0) {
+            std::string resolved;
+            auto pit = machineEnv.params.find(*ep.resource_param);
+            if (pit != machineEnv.params.end() && pit->second.isResource() &&
+                pit->second.asResource().id.has_value()) {
+                resolved = *pit->second.asResource().id;
+            }
+            if (resolved.empty()) {
+                continue;
+            }
+            if (pkg.findResource(resolved) == nullptr) {
+                if (enabledAlwaysTrue) {
+                    evalOverridesOnly();
+                    return;
+                }
+            } else {
+                plan.has_fixed_resource = true;
+                plan.fixed_resource = std::move(resolved);
+            }
+        } else if (ep.resource_expr.has_value()) {
+            plan.resource_expr_failed_global =
+                hasFailedReferencedGlobal(ep.compiled_resource_expr, globals);
+            if (!plan.resource_expr_failed_global &&
+                !compiledDependsOnRecipe(
+                    ep.compiled_resource_expr, recDepParams, recDepLets, craftTimeIsRecDep)) {
+                expr::EvalResult rres = expr::evaluate(ep.compiled_resource_expr, machineEnv);
+                if (!rres.ok) {
+                    if (enabledAlwaysTrue) {
+                        evalOverridesOnly();
+                        return;
+                    }
+                } else {
+                    std::string resolved;
+                    if (rres.value.isString()) {
+                        resolved = rres.value.asString();
+                    } else if (rres.value.isResource() && rres.value.asResource().id.has_value()) {
+                        resolved = *rres.value.asResource().id;
+                    }
+                    if (resolved.empty()) {
+                        continue;
+                    }
+                    if (pkg.findResource(resolved) != nullptr) {
+                        plan.has_fixed_resource = true;
+                        plan.fixed_resource = std::move(resolved);
+                    }
+                }
+            }
+        }
+
+        plan.amount_failed_global = hasFailedReferencedGlobal(ep.compiled_amount, globals);
+        if (!plan.amount_failed_global &&
+            !compiledDependsOnRecipe(
+                ep.compiled_amount, recDepParams, recDepLets, craftTimeIsRecDep)) {
+            expr::EvalResult ares = expr::evaluate(ep.compiled_amount, machineEnv);
+            if (!ares.ok) {
+                if (enabledAlwaysTrue) {
+                    evalOverridesOnly();
+                    return;
+                }
+            } else {
+                const double amt = ares.value.asNumber();
+                if (!std::isfinite(amt) || amt < -1e-9) {
+                    if (enabledAlwaysTrue) {
+                        evalOverridesOnly();
+                        return;
+                    }
+                } else if (amt <= 1e-9) {
+                    // Always zero / inactive.
+                    continue;
+                } else {
+                    plan.has_fixed_amount = true;
+                    plan.fixed_amount = expr::normalizeZero(amt);
+                }
+            }
+        }
+
+        activePlans.push_back(std::move(plan));
+    }
+
+    if (activePlans.empty()) {
+        // Fast path: no extra_ports can be active for non-overriding recipes on this machine.
+        evalOverridesOnly();
+        return;
+    }
+
+    // 3. Backward dependency slice: evaluate only the recipe-dependent lets & params needed by
+    //    requires, craft_time, non-port-bound params, and potentially active extra_ports.
+    std::unordered_set<std::string> neededLets;
+    std::unordered_set<std::string> neededPortBoundParams;
+
+    auto seedExpr = [&](const expr::CompiledExpr& cexpr) {
+        collectReferencedLets(cexpr, neededLets);
+        collectReferencedParams(cexpr, neededPortBoundParams);
+    };
+
+    for (const RequireRule* req : recDepRequires) {
+        seedExpr(req->compiled_expr);
+    }
+    if (craftTimeIsRecDep) {
+        seedExpr(profile->compiled_craft_time);
+    }
+    for (const auto& plan : activePlans) {
+        const ExtraPortDef& ep = *plan.def;
+        if (!plan.enabled_always_true && ep.enabled.is_present && !ep.enabled.is_literal) {
+            seedExpr(ep.enabled.compiled_expr);
+        }
+        if (!plan.has_fixed_resource) {
+            if (ep.resource_param.has_value()) {
+                neededPortBoundParams.insert(*ep.resource_param);
+            } else if (ep.resource_expr.has_value()) {
+                seedExpr(ep.compiled_resource_expr);
+            }
+        }
+        if (!plan.has_fixed_amount) {
+            seedExpr(ep.compiled_amount);
+        }
+    }
+
+    // Transitive closure over profile->let_evaluation_order (walk backwards so a single pass suffices).
+    for (auto it = profile->let_evaluation_order.rbegin();
+         it != profile->let_evaluation_order.rend();
+         ++it) {
+        if (neededLets.count(*it) == 0) {
+            continue;
+        }
+        const expr::CompiledExpr& lexpr = profile->compiled_lets.at(*it);
+        collectReferencedLets(lexpr, neededLets);
+        collectReferencedParams(lexpr, neededPortBoundParams);
+    }
+
+    // Also include any port-bound params referenced by non-port-bound recipe-dependent params.
+    for (const ParameterDef* pdef : recDepParamDefs) {
+        if (pdef->is_port_bound) {
+            continue;
+        }
+        if (pdef->visible_if.is_present && !pdef->visible_if.is_literal) {
+            collectReferencedParams(pdef->visible_if.compiled_expr, neededPortBoundParams);
+        }
+        if (pdef->allowed_if.is_present && !pdef->allowed_if.is_literal) {
+            collectReferencedParams(pdef->allowed_if.compiled_expr, neededPortBoundParams);
+        }
+        if (pdef->min.is_present && !pdef->min.is_literal) {
+            collectReferencedParams(pdef->min.compiled_expr, neededPortBoundParams);
+        }
+        if (pdef->max.is_present && !pdef->max.is_literal) {
+            collectReferencedParams(pdef->max.compiled_expr, neededPortBoundParams);
+        }
+        if (pdef->count.is_present && !pdef->count.is_literal) {
+            collectReferencedParams(pdef->count.compiled_expr, neededPortBoundParams);
+        }
+    }
+
+    // Pre-insert slots in evalEnv.params and evalEnv.lets so the per-recipe inner loop performs
+    // zero map insertions or hash lookups when updating values.
+    struct ParamStep {
+        const ParameterDef* pdef = nullptr;
+        expr::EvalValue* slot = nullptr;
+        bool fast_enum = false;
+        bool enum_default_is_null = false;
+        bool has_enum_default_candidate = false;
+        expr::EvalValue enum_default_val;
+        expr::EvalValue enum_null_val;
+        std::vector<expr::EvalValue> enum_candidates;
+        expr::CompiledExpr specialized_allowed_if;
+    };
+    struct LetStep {
+        expr::CompiledExpr expr;
+        expr::EvalValue* slot = nullptr;
+    };
+    struct PlanRuntime {
+        const ExtraPortDef* def = nullptr;
+        bool is_input = true;
+        bool enabled_always_true = false;
+        expr::CompiledExpr specialized_enabled;
+        bool has_fixed_resource = false;
+        std::string fixed_resource;
+        bool resource_expr_failed_global = false;
+        expr::CompiledExpr specialized_resource_expr;
+        bool has_fixed_amount = false;
+        double fixed_amount = 0.0;
+        bool amount_failed_global = false;
+        expr::CompiledExpr specialized_amount;
+    };
+
+    std::vector<ParamStep> paramSteps;
+    std::vector<LetStep> letSteps;
+    std::vector<PlanRuntime> planRuntimes;
+    planRuntimes.reserve(activePlans.size());
+    bool needsRecipeId = false;
+
+    for (const auto& plan : activePlans) {
+        const ExtraPortDef& ep = *plan.def;
+        PlanRuntime rt;
+        rt.def = plan.def;
+        rt.is_input = plan.is_input;
+        rt.enabled_always_true = plan.enabled_always_true;
+        if (!rt.enabled_always_true && ep.enabled.is_present && !ep.enabled.is_literal) {
+            rt.specialized_enabled = buildSpecializedCompiledExpr(
+                ep.enabled.compiled_expr, recDepParams, recDepLets, craftTimeIsRecDep, machineEnv);
+            if (!needsRecipeId && astReferencesRecipeId(rt.specialized_enabled.root.get())) {
+                needsRecipeId = true;
+            }
+        }
+        rt.has_fixed_resource = plan.has_fixed_resource;
+        rt.fixed_resource = plan.fixed_resource;
+        rt.resource_expr_failed_global = plan.resource_expr_failed_global;
+        if (!rt.has_fixed_resource && ep.resource_expr.has_value() && !rt.resource_expr_failed_global) {
+            rt.specialized_resource_expr = buildSpecializedCompiledExpr(
+                ep.compiled_resource_expr, recDepParams, recDepLets, craftTimeIsRecDep, machineEnv);
+            if (!needsRecipeId && astReferencesRecipeId(rt.specialized_resource_expr.root.get())) {
+                needsRecipeId = true;
+            }
+        }
+        rt.has_fixed_amount = plan.has_fixed_amount;
+        rt.fixed_amount = plan.fixed_amount;
+        rt.amount_failed_global = plan.amount_failed_global;
+        if (!rt.has_fixed_amount && !rt.amount_failed_global) {
+            rt.specialized_amount = buildSpecializedCompiledExpr(
+                ep.compiled_amount, recDepParams, recDepLets, craftTimeIsRecDep, machineEnv);
+            if (!needsRecipeId && astReferencesRecipeId(rt.specialized_amount.root.get())) {
+                needsRecipeId = true;
+            }
+        }
+        planRuntimes.push_back(std::move(rt));
+    }
+
+    // Build fast Enum parameter steps while machineEnv is still populated with invariant values.
+    std::vector<ParamStep> pendingParamSteps;
+    pendingParamSteps.reserve(recDepParamDefs.size());
+    for (const ParameterDef* pdef : recDepParamDefs) {
+        if (pdef->is_port_bound && neededPortBoundParams.count(pdef->id) == 0) {
+            continue;
+        }
+        ParamStep pstep;
+        pstep.pdef = pdef;
+        const bool alwaysVisible =
+            !pdef->visible_if.is_present ||
+            (pdef->visible_if.is_literal && pdef->visible_if.literal_value);
+        if (alwaysVisible &&
+            pdef->type == ParameterType::Enum &&
+            pdef->allowed_if.is_present && !pdef->allowed_if.is_literal &&
+            !hasFailedReferencedGlobal(pdef->allowed_if.compiled_expr, globals)) {
+            if (const OptionSet* os = pkg.findOptionSet(pdef->option_set)) {
+                pstep.specialized_allowed_if = buildSpecializedCompiledExpr(
+                    pdef->allowed_if.compiled_expr, recDepParams, recDepLets, false, machineEnv, true);
+                pstep.enum_null_val = expr::EvalValue::option(pdef->option_set, std::nullopt);
+                pstep.enum_candidates.reserve(os->options.size());
+
+                // Prune enum options that are provably disallowed for this machine (e.g. tiers
+                // outside [machine.min_tier, machine.max_tier]) once per machine.
+                std::string defaultKey;
+                if (pdef->has_default) {
+                    if (pdef->default_value.isNull()) {
+                        pstep.enum_default_is_null = true;
+                    } else if (pdef->default_value.isString()) {
+                        defaultKey = pdef->default_value.asString();
+                    }
+                }
+                for (const auto& opt : os->options) {
+                    expr::EvalValue candVal = expr::EvalValue::option(pdef->option_set, opt.key);
+                    machineEnv.option_value = candVal;
+                    const bool possible = canBoolAstBeTrueForMachine(
+                        pstep.specialized_allowed_if.root.get(),
+                        recDepParams, recDepLets, false, machineEnv, /*optionIsDynamic=*/false);
+                    machineEnv.option_value = std::nullopt;
+                    if (!possible) {
+                        continue;
+                    }
+                    if (!defaultKey.empty() && opt.key == defaultKey) {
+                        pstep.has_enum_default_candidate = true;
+                        pstep.enum_default_val = candVal;
+                    }
+                    pstep.enum_candidates.push_back(std::move(candVal));
+                }
+                pstep.fast_enum = true;
+                if (!needsRecipeId && astReferencesRecipeId(pstep.specialized_allowed_if.root.get())) {
+                    needsRecipeId = true;
+                }
+            }
+        }
+        if (!pstep.fast_enum && !needsRecipeId && paramUsesRecipeId(*pdef)) {
+            needsRecipeId = true;
+        }
+        pendingParamSteps.push_back(std::move(pstep));
+    }
+
+    expr::EvalEnv evalEnv = std::move(machineEnv);
+
+    paramSteps.reserve(pendingParamSteps.size());
+    for (auto& pstep : pendingParamSteps) {
+        auto [it, _] = evalEnv.params.emplace(pstep.pdef->id, expr::EvalValue::number(0.0));
+        pstep.slot = &it->second;
+        paramSteps.push_back(std::move(pstep));
+    }
+
+    for (const std::string& lname : profile->let_evaluation_order) {
+        if (recDepLets.count(lname) == 0 || neededLets.count(lname) == 0) {
+            continue;
+        }
+        const expr::CompiledExpr& lexpr = profile->compiled_lets.at(lname);
+        if (hasFailedReferencedGlobal(lexpr, globals)) {
+            evalOverridesOnly();
+            return;
+        }
+        auto [it, _] = evalEnv.lets.emplace(lname, expr::EvalValue::number(0.0));
+        auto specIt = specializedLets.find(lname);
+        expr::CompiledExpr chosenExpr =
+            (specIt != specializedLets.end()) ? std::move(specIt->second) : lexpr;
+        if (!needsRecipeId && astReferencesRecipeId(chosenExpr.root.get())) {
+            needsRecipeId = true;
+        }
+        letSteps.push_back(LetStep{std::move(chosenExpr), &it->second});
+    }
+
+    if (!needsRecipeId) {
+        for (const auto& sreq : specializedRequires) {
+            if (astReferencesRecipeId(sreq.root.get())) {
+                needsRecipeId = true;
+                break;
+            }
+        }
+    }
+    if (!needsRecipeId && craftTimeIsRecDep &&
+        astReferencesRecipeId(specializedCraftTime.root.get())) {
+        needsRecipeId = true;
+    }
+
+    // 4. Inner hot loop over recipes compatible with this machine.
+    for (uint32_t recipeIdx : recipeIndices) {
+        if (recipeIdx >= pkg.recipes.size()) continue;
+        if (hasVis && !visibility->isRecipeVisible(recipeIdx)) continue;
+        const Recipe& recipe = pkg.recipes[recipeIdx];
+
+        if (!recipe.compiled_by_profile.empty()) {
+            auto crpIt = recipe.compiled_by_profile.find(profile->id);
+            if (crpIt != recipe.compiled_by_profile.end()) {
+                const CompiledRecipeProfile& crp = crpIt->second;
+                if (crp.has_let_overrides || crp.craft_time_override.has_value() ||
+                    !crp.extra_requires.empty()) {
+                    evalSingleRecipeFallback(recipeIdx, recipe);
+                    continue;
+                }
+            }
+        }
+
+        populateRecipeEnvZeroCopy(recipe, needsRecipeId, evalEnv);
+
+        bool recipeOk = true;
+        for (const auto& pstep : paramSteps) {
+            if (pstep.fast_enum) {
+                bool found = false;
+                if (pstep.enum_default_is_null && pstep.pdef->allow_none) {
+                    *pstep.slot = pstep.enum_null_val;
+                    found = true;
+                } else if (pstep.has_enum_default_candidate) {
+                    evalEnv.option_value = pstep.enum_default_val;
+                    expr::EvalResult ares = expr::evaluate(pstep.specialized_allowed_if, evalEnv);
+                    evalEnv.option_value = std::nullopt;
+                    if (!ares.ok) {
+                        recipeOk = false;
+                        break;
+                    }
+                    if (ares.value.asBool()) {
+                        *pstep.slot = pstep.enum_default_val;
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    for (const auto& candVal : pstep.enum_candidates) {
+                        evalEnv.option_value = candVal;
+                        expr::EvalResult ares = expr::evaluate(pstep.specialized_allowed_if, evalEnv);
+                        evalEnv.option_value = std::nullopt;
+                        if (!ares.ok) {
+                            recipeOk = false;
+                            break;
+                        }
+                        if (ares.value.asBool()) {
+                            *pstep.slot = candVal;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!recipeOk) {
+                    break;
+                }
+                if (!found) {
+                    if (pstep.pdef->allow_none) {
+                        *pstep.slot = pstep.enum_null_val;
+                    } else {
+                        recipeOk = false;
+                        break;
+                    }
+                }
+                continue;
+            }
+            SingleParamResolution pres = resolveSingleParamOrGlobal(
+                pkg, *pstep.pdef, false, &recipe, emptyParams,
+                globals, warnedGlobals, evalEnv, machine.name,
+                needsRecipeId ? std::string_view(recipe.id) : std::string_view{},
+                nullptr, false);
+            if (pres.status == EvalStatus::BLOCKED ||
+                pres.status == EvalStatus::ERROR ||
+                pres.deferred_by_failed_param) {
+                recipeOk = false;
+                break;
+            }
+            *pstep.slot = std::move(pres.eval_value);
+        }
+        if (!recipeOk) continue;
+
+        for (const auto& lstep : letSteps) {
+            expr::EvalResult lres = expr::evaluate(lstep.expr, evalEnv);
+            if (!lres.ok) {
+                recipeOk = false;
+                break;
+            }
+            *lstep.slot = std::move(lres.value);
+        }
+        if (!recipeOk) continue;
+
+        for (const auto& sreq : specializedRequires) {
+            expr::EvalResult rres = expr::evaluate(sreq, evalEnv);
+            if (!rres.ok || !rres.value.asBool()) {
+                recipeOk = false;
+                break;
+            }
+        }
+        if (!recipeOk) continue;
+
+        if (craftTimeIsRecDep) {
+            expr::EvalResult ctRes = expr::evaluate(specializedCraftTime, evalEnv);
+            if (!ctRes.ok) continue;
+            const double ct = ctRes.value.asNumber();
+            if (!std::isfinite(ct) || ct <= 0.0) continue;
+            evalEnv.craft_time = expr::normalizeZero(ct);
+        }
+
+        machPorts.clear();
+        bool extraPortsFatal = false;
+        for (const auto& plan : planRuntimes) {
+            const ExtraPortDef& ep = *plan.def;
+            if (!plan.enabled_always_true) {
+                expr::EvalResult eres = expr::evaluate(plan.specialized_enabled, evalEnv);
+                if (!eres.ok) {
+                    extraPortsFatal = true;
+                    break;
+                }
+                if (!eres.value.asBool()) {
+                    continue;
+                }
+            }
+
+            const std::string* resPtr = nullptr;
+            std::string dynamicRes;
+            if (plan.has_fixed_resource) {
+                resPtr = &plan.fixed_resource;
+            } else {
+                if (ep.resource.has_value()) {
+                    dynamicRes = *ep.resource;
+                } else if (ep.resource_param.has_value()) {
+                    auto pit = evalEnv.params.find(*ep.resource_param);
+                    if (pit != evalEnv.params.end() && pit->second.isResource() &&
+                        pit->second.asResource().id.has_value()) {
+                        dynamicRes = *pit->second.asResource().id;
+                    }
+                } else if (ep.resource_expr.has_value()) {
+                    if (plan.resource_expr_failed_global) {
+                        extraPortsFatal = true;
+                        break;
+                    }
+                    expr::EvalResult rres = expr::evaluate(plan.specialized_resource_expr, evalEnv);
+                    if (!rres.ok) {
+                        extraPortsFatal = true;
+                        break;
+                    }
+                    if (rres.value.isString()) {
+                        dynamicRes = rres.value.asString();
+                    } else if (rres.value.isResource() && rres.value.asResource().id.has_value()) {
+                        dynamicRes = *rres.value.asResource().id;
+                    }
+                }
+                if (dynamicRes.empty()) {
+                    continue;
+                }
+                if (pkg.findResource(dynamicRes) == nullptr) {
+                    extraPortsFatal = true;
+                    break;
+                }
+                resPtr = &dynamicRes;
+            }
+
+            double amt = 0.0;
+            if (plan.has_fixed_amount) {
+                amt = plan.fixed_amount;
+            } else {
+                if (plan.amount_failed_global) {
+                    extraPortsFatal = true;
+                    break;
+                }
+                expr::EvalResult ares = expr::evaluate(plan.specialized_amount, evalEnv);
+                if (!ares.ok) {
+                    extraPortsFatal = true;
+                    break;
+                }
+                amt = ares.value.asNumber();
+                if (!std::isfinite(amt) || amt < -1e-9) {
+                    extraPortsFatal = true;
+                    break;
+                }
+                if (amt <= 1e-9) {
+                    continue;
+                }
+                amt = expr::normalizeZero(amt);
+            }
+
+            mergeExtraPortEntry(machPorts, *resPtr, plan.is_input, amt);
+        }
+
+        if (!extraPortsFatal && !machPorts.empty()) {
+            onRecipeExtraPorts(recipeIdx, machPorts);
+        }
+    }
 }
 
 NodeMetricsResult evaluateNodeMetrics(

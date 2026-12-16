@@ -5,12 +5,14 @@
 #include "core/expr/ExprEvaluator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <thread>
 
 namespace gamedata {
 
@@ -877,19 +879,52 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
     }
 
     if (index.m_hasAnyExtraPorts && !index.m_staticExtraPortResources.empty()) {
+        index.m_staticExtraPortMeta.reserve(index.m_staticExtraPortResources.size());
         for (const std::string& resId : index.m_staticExtraPortResources) {
+            RecipeSearchIndex::StaticExtraPortResourceMeta meta;
+            meta.resource_id = resId;
             if (auto rit = pkg.resource_index.find(resId); rit != pkg.resource_index.end()) {
-                const std::string& rName = lowerResourceNames[rit->second];
-                const std::string& rId = lowerResourceIds[rit->second];
-                index.m_staticExtraPortHaystack.append(rName);
+                meta.lower_name = lowerResourceNames[rit->second];
+                meta.lower_id = lowerResourceIds[rit->second];
+                index.m_staticExtraPortHaystack.append(meta.lower_name);
                 index.m_staticExtraPortHaystack.push_back('\0');
-                if (rId != rName) {
-                    index.m_staticExtraPortHaystack.append(rId);
+                if (meta.lower_id != meta.lower_name) {
+                    index.m_staticExtraPortHaystack.append(meta.lower_id);
                     index.m_staticExtraPortHaystack.push_back('\0');
                 }
             } else {
-                appendAsciiLower(index.m_staticExtraPortHaystack, resId);
+                meta.lower_id = toAsciiLower(resId);
+                index.m_staticExtraPortHaystack.append(meta.lower_id);
                 index.m_staticExtraPortHaystack.push_back('\0');
+            }
+            const uint32_t slot = static_cast<uint32_t>(index.m_staticExtraPortMeta.size());
+            index.m_staticExtraPortMetaByResId.emplace(resId, slot);
+            index.m_staticExtraPortMeta.push_back(std::move(meta));
+        }
+    }
+    if (index.m_hasAnyExtraPorts) {
+        for (size_t i = 0; i < numMachines; ++i) {
+            if (index.m_machineHasExtraPorts[i] == 0) {
+                continue;
+            }
+            const Profile* prof = pkg.findProfile(pkg.machines[i].profile);
+            if (prof == nullptr) {
+                continue;
+            }
+            const uint32_t mIdx = static_cast<uint32_t>(i);
+            bool hasDynamic = false;
+            for (const auto& ep : prof->extra_ports) {
+                if (ep.resource.has_value() && !ep.resource->empty()) {
+                    if (auto mit = index.m_staticExtraPortMetaByResId.find(*ep.resource);
+                        mit != index.m_staticExtraPortMetaByResId.end()) {
+                        pushUniqueSorted(index.m_staticExtraPortMeta[mit->second].machine_indices, mIdx);
+                    }
+                } else if (ep.resource_param.has_value() || ep.resource_expr.has_value()) {
+                    hasDynamic = true;
+                }
+            }
+            if (hasDynamic) {
+                pushUniqueSorted(index.m_dynamicExtraPortMachines, mIdx);
             }
         }
     }
@@ -1214,6 +1249,18 @@ bool RecipeSearchIndex::couldExtraPortsMatchToken(const RecipeSearchToken& token
     return m_staticExtraPortHaystack.find(token.text) != std::string::npos;
 }
 
+const std::vector<uint32_t>& RecipeSearchIndex::staticExtraPortMachinesForResource(
+    std::string_view resourceId) const {
+    if (resourceId.empty()) {
+        return kEmptyIndexList;
+    }
+    auto it = m_staticExtraPortMetaByResId.find(std::string(resourceId));
+    if (it == m_staticExtraPortMetaByResId.end()) {
+        return kEmptyIndexList;
+    }
+    return m_staticExtraPortMeta[it->second].machine_indices;
+}
+
 // ============================================================================
 // RecipeSearchState
 // ============================================================================
@@ -1292,104 +1339,306 @@ void RecipeSearchState::ensureExtraPortsCache(
     const RecipeSearchIndex& index,
     const ResolvedGlobals& globals,
     uint64_t globalsRevision,
-    const EntityVisibility* visibility) {
+    const EntityVisibility* visibility,
+    std::string_view contextResourceId,
+    const ParsedRecipeQuery* query) {
     const bool hasVis = (visibility != nullptr && !visibility->all_visible);
     const uint64_t visRev = hasVis ? visibility->revision : 0;
-    if (m_extraPorts.valid &&
-        m_extraPorts.globals_revision == globalsRevision &&
-        m_extraPorts.had_visibility_filter == hasVis &&
-        (!hasVis || m_extraPorts.visibility_revision == visRev)) {
-        return;
-    }
+    const bool cacheStale =
+        !m_extraPorts.valid ||
+        m_extraPorts.globals_revision != globalsRevision ||
+        m_extraPorts.had_visibility_filter != hasVis ||
+        (hasVis && m_extraPorts.visibility_revision != visRev);
 
-    m_extraPorts.valid = true;
-    m_extraPorts.globals_revision = globalsRevision;
-    m_extraPorts.had_visibility_filter = hasVis;
-    m_extraPorts.visibility_revision = visRev;
-    m_extraPorts.producing.clear();
-    m_extraPorts.consuming.clear();
-    m_extraPorts.per_recipe.clear();
+    if (cacheStale) {
+        m_extraPorts.valid = true;
+        m_extraPorts.globals_revision = globalsRevision;
+        m_extraPorts.had_visibility_filter = hasVis;
+        m_extraPorts.visibility_revision = visRev;
+        m_extraPorts.machine_evaluated.assign(pkg.machines.size(), 0);
+        m_extraPorts.raw_entries.clear();
+        m_extraPorts.resources.clear();
+        m_extraPorts.resource_slot_by_id.clear();
+        m_extraPorts.producing.clear();
+        m_extraPorts.consuming.clear();
+        m_extraPorts.recipe_offsets.clear();
+        m_extraPorts.flat_entries.clear();
+    }
 
     if (!index.hasAnyExtraPorts() || index.recipesWithExtraPorts().empty()) {
         return;
     }
 
-    ++m_stats.extra_ports_eval_runs;
-    const std::unordered_map<std::string, ParamValue> emptyParams;
+    // Collect only the machines whose profile can actually produce/consume a relevant
+    // extra_port for the active context resource or query tokens and have not yet been
+    // evaluated for this (globalsRevision, visibilityRevision).
+    std::vector<uint32_t> targetMachines;
+    auto considerMachine = [&](uint32_t mIdx) {
+        if (mIdx >= pkg.machines.size()) return;
+        if (!index.machineHasExtraPorts(mIdx)) return;
+        if (m_extraPorts.machine_evaluated[mIdx] != 0) return;
+        if (hasVis && !visibility->isMachineVisible(mIdx)) return;
+        if (index.byMachine(mIdx).empty()) {
+            m_extraPorts.machine_evaluated[mIdx] = 1;
+            return;
+        }
+        targetMachines.push_back(mIdx);
+    };
 
-    for (uint32_t recipeIdx : index.recipesWithExtraPorts()) {
-        if (recipeIdx >= pkg.recipes.size()) continue;
-        if (hasVis && !visibility->isRecipeVisible(recipeIdx)) continue;
-        const Recipe& recipe = pkg.recipes[recipeIdx];
-        const size_t extraStart = recipe.in.size() + recipe.out.size();
-
-        for (uint32_t mIdx : index.recipeMachines(recipeIdx)) {
-            if (!index.machineHasExtraPorts(mIdx)) continue;
-            if (mIdx >= pkg.machines.size()) continue;
-            if (hasVis && !visibility->isMachineVisible(mIdx)) continue;
-
-            const Machine& mach = pkg.machines[mIdx];
-            const NodeEval eval = evaluateNode(pkg, mach.id, recipe.id, emptyParams, globals);
-            if (eval.ports.size() <= extraStart) continue;
-
-            // Aggregate active extra ports per (resource_id, is_input) for this machine.
-            struct MachineSidePort {
-                std::string resource_id;
-                bool is_input = true;
-                double amount = 0.0;
-            };
-            std::vector<MachineSidePort> machPorts;
-            for (size_t pi = extraStart; pi < eval.ports.size(); ++pi) {
-                const EvaluatedPort& ep = eval.ports[pi];
-                if (!ep.active || ep.resource.empty()) continue;
-                const bool isIn = (ep.dir != "out");
-                bool merged = false;
-                for (auto& mp : machPorts) {
-                    if (mp.is_input == isIn && mp.resource_id == ep.resource) {
-                        mp.amount += ep.amount_per_craft;
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged) {
-                    machPorts.push_back(MachineSidePort{ep.resource, isIn, ep.amount_per_craft});
-                }
+    bool needDynamicMachines = false;
+    if (!contextResourceId.empty()) {
+        for (uint32_t mIdx : index.staticExtraPortMachinesForResource(contextResourceId)) {
+            considerMachine(mIdx);
+        }
+        needDynamicMachines = true;
+    }
+    if (query != nullptr && !query->tokens.empty()) {
+        for (const auto& tok : query->tokens) {
+            if (tok.text.empty()) continue;
+            if (tok.field != RecipeSearchField::Any &&
+                tok.field != RecipeSearchField::Input &&
+                tok.field != RecipeSearchField::Output) {
+                continue;
             }
-
-            if (machPorts.empty()) continue;
-
-            auto& recipeList = m_extraPorts.per_recipe[recipeIdx];
-            for (const auto& mp : machPorts) {
-                if (mp.is_input) {
-                    pushUniqueSorted(m_extraPorts.consuming[mp.resource_id], recipeIdx);
-                } else {
-                    pushUniqueSorted(m_extraPorts.producing[mp.resource_id], recipeIdx);
-                }
-
-                bool found = false;
-                for (auto& existing : recipeList) {
-                    if (existing.is_input == mp.is_input && existing.resource_id == mp.resource_id) {
-                        if (mp.amount > existing.amount_per_craft) {
-                            existing.amount_per_craft = mp.amount;
-                        }
-                        found = true;
-                        break;
+            needDynamicMachines = true;
+            for (const auto& meta : index.staticExtraPortResources()) {
+                if ((!meta.lower_name.empty() && meta.lower_name.find(tok.text) != std::string::npos) ||
+                    meta.lower_id.find(tok.text) != std::string::npos) {
+                    for (uint32_t mIdx : meta.machine_indices) {
+                        considerMachine(mIdx);
                     }
-                }
-                if (!found) {
-                    RecipeExtraPortSummary summary;
-                    summary.resource_id = mp.resource_id;
-                    if (const Resource* res = pkg.findResource(mp.resource_id)) {
-                        summary.lower_name = RecipeSearchIndex::toAsciiLower(res->name);
-                    }
-                    summary.lower_id = RecipeSearchIndex::toAsciiLower(mp.resource_id);
-                    summary.is_input = mp.is_input;
-                    summary.amount_per_craft = mp.amount;
-                    summary.machine_id = mach.id;
-                    recipeList.push_back(std::move(summary));
                 }
             }
         }
+    }
+    if (needDynamicMachines) {
+        for (uint32_t mIdx : index.dynamicExtraPortMachines()) {
+            considerMachine(mIdx);
+        }
+    }
+
+    if (targetMachines.empty()) {
+        return;
+    }
+    std::sort(targetMachines.begin(), targetMachines.end());
+    targetMachines.erase(std::unique(targetMachines.begin(), targetMachines.end()), targetMachines.end());
+
+    for (uint32_t mIdx : targetMachines) {
+        m_extraPorts.machine_evaluated[mIdx] = 1;
+    }
+    ++m_stats.extra_ports_eval_runs;
+
+    // Partition target machines into bounded recipe slices so heavy machines (e.g. 25k recipes)
+    // load-balance evenly across worker threads when total work is large.
+    struct WorkChunk {
+        uint32_t machine_idx = 0;
+        size_t offset = 0;
+        size_t count = 0;
+    };
+    constexpr size_t kChunkSize = 4096;
+    constexpr size_t kParallelThreshold = 4096;
+    std::vector<WorkChunk> chunks;
+    size_t totalPairs = 0;
+    for (uint32_t mIdx : targetMachines) {
+        const auto& recs = index.byMachine(mIdx);
+        totalPairs += recs.size();
+        for (size_t off = 0; off < recs.size(); off += kChunkSize) {
+            chunks.push_back(WorkChunk{
+                mIdx,
+                off,
+                std::min(kChunkSize, recs.size() - off)
+            });
+        }
+    }
+
+    struct LocalRawEntry {
+        uint32_t recipe_idx = 0;
+        uint32_t machine_idx = 0;
+        bool is_input = true;
+        double amount_per_craft = 0.0;
+        std::string resource_id;
+    };
+
+    unsigned workerCount = 1;
+    if (totalPairs >= kParallelThreshold && chunks.size() > 1) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw > 1) {
+            workerCount = std::min<unsigned>({hw, 8u, static_cast<unsigned>(chunks.size())});
+        }
+    }
+
+    std::vector<std::vector<LocalRawEntry>> threadResults(workerCount);
+    std::atomic<size_t> nextChunk{0};
+
+    auto runWorker = [&](unsigned tid) {
+        auto& outVec = threadResults[tid];
+        while (true) {
+            const size_t ci = nextChunk.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= chunks.size()) {
+                break;
+            }
+            const WorkChunk& ch = chunks[ci];
+            const auto& recs = index.byMachine(ch.machine_idx);
+            const std::span<const uint32_t> slice(recs.data() + ch.offset, ch.count);
+            evaluateMachineExtraPortsBatch(
+                pkg,
+                pkg.machines[ch.machine_idx],
+                slice,
+                globals,
+                visibility,
+                [&](uint32_t recipeIdx, const std::vector<EvaluatedExtraPortEntry>& machPorts) {
+                    for (const auto& mp : machPorts) {
+                        outVec.push_back(LocalRawEntry{
+                            recipeIdx,
+                            ch.machine_idx,
+                            mp.is_input,
+                            mp.amount_per_craft,
+                            mp.resource_id
+                        });
+                    }
+                });
+        }
+    };
+
+    if (workerCount == 1) {
+        runWorker(0);
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(workerCount - 1);
+        for (unsigned t = 1; t < workerCount; ++t) {
+            threads.emplace_back(runWorker, t);
+        }
+        runWorker(0);
+        for (auto& th : threads) {
+            th.join();
+        }
+    }
+
+    size_t addedEntries = 0;
+    for (const auto& vec : threadResults) {
+        addedEntries += vec.size();
+    }
+    if (addedEntries == 0) {
+        return;
+    }
+
+    auto internResource = [&](const std::string& resId) -> uint32_t {
+        if (auto it = m_extraPorts.resource_slot_by_id.find(resId);
+            it != m_extraPorts.resource_slot_by_id.end()) {
+            return it->second;
+        }
+        const uint32_t slot = static_cast<uint32_t>(m_extraPorts.resources.size());
+        ExtraPortResourceInfo info;
+        info.resource_id = resId;
+        if (const Resource* res = pkg.findResource(resId)) {
+            info.lower_name = RecipeSearchIndex::toAsciiLower(res->name);
+        }
+        info.lower_id = RecipeSearchIndex::toAsciiLower(resId);
+        m_extraPorts.resources.push_back(std::move(info));
+        m_extraPorts.resource_slot_by_id.emplace(resId, slot);
+        return slot;
+    };
+
+    m_extraPorts.raw_entries.reserve(m_extraPorts.raw_entries.size() + addedEntries);
+    for (const auto& vec : threadResults) {
+        for (const auto& e : vec) {
+            const uint32_t resSlot = internResource(e.resource_id);
+            m_extraPorts.raw_entries.push_back(RawRecipeExtraPort{
+                e.recipe_idx,
+                resSlot,
+                e.machine_idx,
+                e.is_input,
+                e.amount_per_craft
+            });
+        }
+    }
+
+    // Rebuild the compact CSR table & per-resource posting lists from accumulated raw_entries.
+    auto& rawEntries = m_extraPorts.raw_entries;
+    std::sort(rawEntries.begin(), rawEntries.end(), [](const RawRecipeExtraPort& a, const RawRecipeExtraPort& b) {
+        if (a.recipe_idx != b.recipe_idx) return a.recipe_idx < b.recipe_idx;
+        if (a.res_slot != b.res_slot) return a.res_slot < b.res_slot;
+        if (a.is_input != b.is_input) return a.is_input > b.is_input;
+        return a.machine_idx < b.machine_idx;
+    });
+
+    auto machineOrderRank = [&](uint32_t recipeIdx, uint32_t mIdx) -> uint32_t {
+        const auto compat = index.recipeMachines(recipeIdx);
+        for (size_t i = 0; i < compat.size(); ++i) {
+            if (compat[i] == mIdx) {
+                return static_cast<uint32_t>(i);
+            }
+        }
+        return std::numeric_limits<uint32_t>::max();
+    };
+
+    const size_t numRecipes = pkg.recipes.size();
+    m_extraPorts.producing.clear();
+    m_extraPorts.consuming.clear();
+    m_extraPorts.recipe_offsets.assign(numRecipes + 1, 0);
+    m_extraPorts.flat_entries.clear();
+    m_extraPorts.flat_entries.reserve(rawEntries.size());
+
+    size_t i = 0;
+    uint32_t cursorRecipe = 0;
+    while (i < rawEntries.size()) {
+        const uint32_t recipeIdx = rawEntries[i].recipe_idx;
+        while (cursorRecipe < recipeIdx) {
+            ++cursorRecipe;
+            m_extraPorts.recipe_offsets[cursorRecipe] =
+                static_cast<uint32_t>(m_extraPorts.flat_entries.size());
+        }
+
+        size_t j = i;
+        while (j < rawEntries.size() && rawEntries[j].recipe_idx == recipeIdx) {
+            const uint32_t resSlot = rawEntries[j].res_slot;
+            const bool isInput = rawEntries[j].is_input;
+            double maxAmount = rawEntries[j].amount_per_craft;
+            uint32_t bestMachine = rawEntries[j].machine_idx;
+            uint32_t bestRank = std::numeric_limits<uint32_t>::max();
+            bool rankComputed = false;
+
+            size_t k = j + 1;
+            while (k < rawEntries.size() &&
+                   rawEntries[k].recipe_idx == recipeIdx &&
+                   rawEntries[k].res_slot == resSlot &&
+                   rawEntries[k].is_input == isInput) {
+                if (rawEntries[k].amount_per_craft > maxAmount) {
+                    maxAmount = rawEntries[k].amount_per_craft;
+                }
+                if (!rankComputed) {
+                    bestRank = machineOrderRank(recipeIdx, bestMachine);
+                    rankComputed = true;
+                }
+                const uint32_t candRank = machineOrderRank(recipeIdx, rawEntries[k].machine_idx);
+                if (candRank < bestRank) {
+                    bestRank = candRank;
+                    bestMachine = rawEntries[k].machine_idx;
+                }
+                ++k;
+            }
+
+            m_extraPorts.flat_entries.push_back(RecipeExtraPortEntry{
+                resSlot,
+                bestMachine,
+                isInput,
+                maxAmount
+            });
+            const std::string& resId = m_extraPorts.resources[resSlot].resource_id;
+            if (isInput) {
+                pushUniqueSorted(m_extraPorts.consuming[resId], recipeIdx);
+            } else {
+                pushUniqueSorted(m_extraPorts.producing[resId], recipeIdx);
+            }
+            j = k;
+        }
+        i = j;
+    }
+
+    while (cursorRecipe < numRecipes) {
+        ++cursorRecipe;
+        m_extraPorts.recipe_offsets[cursorRecipe] =
+            static_cast<uint32_t>(m_extraPorts.flat_entries.size());
     }
 }
 
@@ -1397,13 +1646,18 @@ bool RecipeSearchState::matchesQueryWithExtraPorts(
     const RecipeSearchIndex& index,
     uint32_t recipeIdx,
     const ParsedRecipeQuery& query,
-    bool useExtraPorts) const {
-    if (!useExtraPorts) {
+    const std::vector<uint8_t>& tokenExtraResMatch) const {
+    if (tokenExtraResMatch.empty()) {
         return index.matchesQuery(recipeIdx, query);
     }
-    const auto extraIt = m_extraPorts.per_recipe.find(recipeIdx);
-    const bool hasExtra = (extraIt != m_extraPorts.per_recipe.end() && !extraIt->second.empty());
-    for (const auto& tok : query.tokens) {
+    const size_t resCount = m_extraPorts.resources.size();
+    const bool hasOffsets = (recipeIdx + 1 < m_extraPorts.recipe_offsets.size());
+    const uint32_t begin = hasOffsets ? m_extraPorts.recipe_offsets[recipeIdx] : 0;
+    const uint32_t end = hasOffsets ? m_extraPorts.recipe_offsets[recipeIdx + 1] : 0;
+    const bool hasExtra = (begin < end);
+
+    for (size_t ti = 0; ti < query.tokens.size(); ++ti) {
+        const auto& tok = query.tokens[ti];
         if (index.matchesToken(recipeIdx, tok)) {
             continue;
         }
@@ -1412,11 +1666,12 @@ bool RecipeSearchState::matchesQueryWithExtraPorts(
             (tok.field == RecipeSearchField::Any ||
              tok.field == RecipeSearchField::Input ||
              tok.field == RecipeSearchField::Output)) {
-            for (const auto& ep : extraIt->second) {
+            const size_t rowBase = ti * resCount;
+            for (uint32_t ei = begin; ei < end; ++ei) {
+                const RecipeExtraPortEntry& ep = m_extraPorts.flat_entries[ei];
                 if (tok.field == RecipeSearchField::Input && !ep.is_input) continue;
                 if (tok.field == RecipeSearchField::Output && ep.is_input) continue;
-                if ((!ep.lower_name.empty() && ep.lower_name.find(tok.text) != std::string::npos) ||
-                    ep.lower_id.find(tok.text) != std::string::npos) {
+                if (tokenExtraResMatch[rowBase + ep.res_slot] != 0) {
                     matchedExtra = true;
                     break;
                 }
@@ -1436,16 +1691,24 @@ double RecipeSearchState::effectiveContextResourceQuantity(
     std::string_view resourceId,
     bool useExtraPorts) const {
     double qty = computeContextResourceQuantity(pkg.recipes[recipeIdx], contextKind, resourceId);
-    if (!useExtraPorts || contextKind == RecipeSearchContextKind::All || resourceId.empty()) {
+    if (!useExtraPorts || contextKind == RecipeSearchContextKind::All || resourceId.empty() ||
+        recipeIdx + 1 >= m_extraPorts.recipe_offsets.size()) {
         return qty;
     }
-    const auto it = m_extraPorts.per_recipe.find(recipeIdx);
-    if (it == m_extraPorts.per_recipe.end()) {
+    const uint32_t begin = m_extraPorts.recipe_offsets[recipeIdx];
+    const uint32_t end = m_extraPorts.recipe_offsets[recipeIdx + 1];
+    if (begin >= end) {
         return qty;
     }
+    const auto slotIt = m_extraPorts.resource_slot_by_id.find(std::string(resourceId));
+    if (slotIt == m_extraPorts.resource_slot_by_id.end()) {
+        return qty;
+    }
+    const uint32_t targetSlot = slotIt->second;
     const bool wantInput = (contextKind == RecipeSearchContextKind::ConsumingResource);
-    for (const auto& ep : it->second) {
-        if (ep.is_input == wantInput && ep.resource_id == resourceId) {
+    for (uint32_t ei = begin; ei < end; ++ei) {
+        const RecipeExtraPortEntry& ep = m_extraPorts.flat_entries[ei];
+        if (ep.is_input == wantInput && ep.res_slot == targetSlot) {
             qty += ep.amount_per_craft;
         }
     }
@@ -1642,17 +1905,8 @@ const std::vector<EvaluatedPort>& RecipeSearchState::evaluateVisibleExtraPorts(
     ResolvedGlobals fallbackGlobals;
     const ResolvedGlobals& activeGlobals = resolveEffectiveGlobalsRef(pkg, globals, fallbackGlobals);
     const Recipe& recipe = pkg.recipes[recipeIdx];
-    const size_t extraStart = recipe.in.size() + recipe.out.size();
-    const std::unordered_map<std::string, ParamValue> emptyParams;
-    const NodeEval eval = evaluateNode(pkg, machineId, recipe.id, emptyParams, activeGlobals);
-
-    std::vector<EvaluatedPort> activeExtra;
-    for (size_t pi = extraStart; pi < eval.ports.size(); ++pi) {
-        const EvaluatedPort& ep = eval.ports[pi];
-        if (ep.active && !ep.resource.empty()) {
-            activeExtra.push_back(ep);
-        }
-    }
+    std::vector<EvaluatedPort> activeExtra =
+        evaluateNodeExtraPorts(pkg, machineId, recipe.id, activeGlobals);
     auto [it, _] = m_visibleExtraPortsCache.emplace(std::move(cacheKey), std::move(activeExtra));
     return it->second;
 }
@@ -1677,16 +1931,25 @@ std::string RecipeSearchState::findCompatibleMachineForContext(
     ensureCachePackage(pkg, index);
     ResolvedGlobals fallbackGlobals;
     const ResolvedGlobals& activeGlobals = resolveEffectiveGlobalsRef(pkg, globals, fallbackGlobals);
-    ensureExtraPortsCache(pkg, index, activeGlobals, globalsRevision, visibility);
+    ensureExtraPortsCache(
+        pkg, index, activeGlobals, globalsRevision, visibility, resourceId, nullptr);
 
-    const auto it = m_extraPorts.per_recipe.find(recipeIdx);
-    if (it == m_extraPorts.per_recipe.end()) {
+    if (recipeIdx + 1 >= m_extraPorts.recipe_offsets.size()) {
         return {};
     }
+    const auto slotIt = m_extraPorts.resource_slot_by_id.find(std::string(resourceId));
+    if (slotIt == m_extraPorts.resource_slot_by_id.end()) {
+        return {};
+    }
+    const uint32_t targetSlot = slotIt->second;
+    const uint32_t begin = m_extraPorts.recipe_offsets[recipeIdx];
+    const uint32_t end = m_extraPorts.recipe_offsets[recipeIdx + 1];
     const bool wantInput = (contextKind == RecipeSearchContextKind::ConsumingResource);
-    for (const auto& ep : it->second) {
-        if (ep.is_input == wantInput && ep.resource_id == resourceId && !ep.machine_id.empty()) {
-            return ep.machine_id;
+    for (uint32_t ei = begin; ei < end; ++ei) {
+        const RecipeExtraPortEntry& ep = m_extraPorts.flat_entries[ei];
+        if (ep.is_input == wantInput && ep.res_slot == targetSlot &&
+            ep.machine_idx < pkg.machines.size()) {
+            return pkg.machines[ep.machine_idx].id;
         }
     }
     return {};
@@ -1833,7 +2096,14 @@ bool RecipeSearchState::update(
     // Stage A: Pre-Tab Filtering (visibility + context + pack filters + query)
     // ------------------------------------------------------------------------
     if (needExtraPorts) {
-        ensureExtraPortsCache(pkg, index, getGlobals(), request.globals_revision, request.visibility);
+        ensureExtraPortsCache(
+            pkg,
+            index,
+            getGlobals(),
+            request.globals_revision,
+            request.visibility,
+            needExtraPortsForContext ? request.context_resource_id : std::string_view{},
+            needExtraPortsForQuery ? &query : nullptr);
     }
 
     if (!sameStageA) {
@@ -1889,6 +2159,33 @@ bool RecipeSearchState::update(
             return true;
         };
 
+        // Precompute once per update which interned active extra-port resources match each token.
+        std::vector<uint8_t> tokenExtraResMatch;
+        if (needExtraPortsForQuery && !query.tokens.empty() && !m_extraPorts.resources.empty()) {
+            const size_t resCount = m_extraPorts.resources.size();
+            tokenExtraResMatch.assign(query.tokens.size() * resCount, 0);
+            bool anyMatch = false;
+            for (size_t ti = 0; ti < query.tokens.size(); ++ti) {
+                const auto& tok = query.tokens[ti];
+                if (tok.field != RecipeSearchField::Any &&
+                    tok.field != RecipeSearchField::Input &&
+                    tok.field != RecipeSearchField::Output) {
+                    continue;
+                }
+                for (size_t ri = 0; ri < resCount; ++ri) {
+                    const auto& info = m_extraPorts.resources[ri];
+                    if ((!info.lower_name.empty() && info.lower_name.find(tok.text) != std::string::npos) ||
+                        info.lower_id.find(tok.text) != std::string::npos) {
+                        tokenExtraResMatch[ti * resCount + ri] = 1;
+                        anyMatch = true;
+                    }
+                }
+            }
+            if (!anyMatch) {
+                tokenExtraResMatch.clear();
+            }
+        }
+
         const bool canIncremental =
             sameContext && samePackFilters && sameStageAGlobals &&
             (m_lastUsedExtraPorts == needExtraPorts || m_lastQuery.empty()) &&
@@ -1900,7 +2197,7 @@ bool RecipeSearchState::update(
             size_t writePos = 0;
             for (size_t i = 0; i < m_preTabResults.size(); ++i) {
                 const uint32_t idx = m_preTabResults[i];
-                if (matchesQueryWithExtraPorts(index, idx, query, needExtraPortsForQuery)) {
+                if (matchesQueryWithExtraPorts(index, idx, query, tokenExtraResMatch)) {
                     m_preTabResults[writePos++] = idx;
                 }
             }
@@ -1929,7 +2226,7 @@ bool RecipeSearchState::update(
                             continue;
                         }
                         if (!query.empty() &&
-                            !matchesQueryWithExtraPorts(index, idx, query, needExtraPortsForQuery)) {
+                            !matchesQueryWithExtraPorts(index, idx, query, tokenExtraResMatch)) {
                             continue;
                         }
                         m_preTabResults.push_back(idx);
@@ -1971,7 +2268,7 @@ bool RecipeSearchState::update(
                             continue;
                         }
                         if (!query.empty() &&
-                            !matchesQueryWithExtraPorts(index, idx, query, needExtraPortsForQuery)) {
+                            !matchesQueryWithExtraPorts(index, idx, query, tokenExtraResMatch)) {
                             continue;
                         }
                         m_preTabResults.push_back(idx);
