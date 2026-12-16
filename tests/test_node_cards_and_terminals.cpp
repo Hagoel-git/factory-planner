@@ -670,19 +670,30 @@ TEST(NodeCardsAndTerminalsTest, HeaderBadgesReserveModestWidthWithoutBreakingDen
     const NodeLayout layNoBadges = computeNodeLayout(*node, pkg, NodeDensity::Default, evalNoBadges);
     EXPECT_FLOAT_EQ(layNoBadges.size.x, 120.0f);
 
-    // Enable both header badges (224.1% + somersloops 2): Default card widens modestly to prevent badge drops
-    ASSERT_TRUE(graph.setNodeParam(nid, "clock", gamedata::ParamValue::number(224.1)));
+    // Slotting a somersloop (1 badge) and changing clock speed across integer/fractional percentages
+    // (2 badges) must NEVER change the node's compact Default-density width (stays strictly 120 px).
     ASSERT_TRUE(graph.setNodeParam(nid, "somersloops", gamedata::ParamValue::string("2")));
+    const NodeLayout laySloopOnly = computeNodeLayout(
+        *node, pkg, NodeDensity::Default, graph.getNodeEval(nid));
+    EXPECT_FLOAT_EQ(laySloopOnly.size.x, layNoBadges.size.x);
+
+    for (double clockVal : {101.0, 101.2, 101.25, 150.1234, 224.1, 250.0}) {
+        ASSERT_TRUE(graph.setNodeParam(nid, "clock", gamedata::ParamValue::number(clockVal)));
+        const gamedata::NodeEval* evalCur = graph.getNodeEval(nid);
+        const gamedata::EvaluatedNodeView nvCur = gamedata::evaluateNodeView(
+            pkg, node->machine_key, node->selected_recipe_key, *evalCur);
+        ASSERT_EQ(nvCur.header_badges.size(), 2u);
+        const NodeLayout layPre = computeNodeLayout(*node, pkg, NodeDensity::Default, evalCur, &nvCur);
+        const NodeLayout layNoPre = computeNodeLayout(*node, pkg, NodeDensity::Default, evalCur);
+        EXPECT_FLOAT_EQ(layPre.size.x, layNoBadges.size.x) << "clock=" << clockVal;
+        EXPECT_FLOAT_EQ(layNoPre.size.x, layNoBadges.size.x) << "clock=" << clockVal;
+    }
+
     const gamedata::NodeEval* evalTwoBadges = graph.getNodeEval(nid);
     const gamedata::EvaluatedNodeView nv = gamedata::evaluateNodeView(
         pkg, node->machine_key, node->selected_recipe_key, *evalTwoBadges);
-    ASSERT_EQ(nv.header_badges.size(), 2u);
-
     const NodeLayout layWithBadges = computeNodeLayout(*node, pkg, NodeDensity::Default, evalTwoBadges, &nv);
-    const NodeLayout layWithBadgesNoPrecomp = computeNodeLayout(*node, pkg, NodeDensity::Default, evalTwoBadges);
     const NodeLayout layDetailed = computeNodeLayout(*node, pkg, NodeDensity::Detailed, evalTwoBadges, &nv);
-    EXPECT_GT(layWithBadges.size.x, layNoBadges.size.x);
-    EXPECT_LE(layWithBadges.size.x, 176.0f);
-    EXPECT_FLOAT_EQ(layWithBadges.size.x, layWithBadgesNoPrecomp.size.x);
+    EXPECT_FLOAT_EQ(layWithBadges.size.x, layNoBadges.size.x);
     EXPECT_LT(layWithBadges.size.x, layDetailed.size.x);
 }

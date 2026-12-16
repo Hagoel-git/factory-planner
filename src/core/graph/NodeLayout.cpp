@@ -23,93 +23,42 @@ const gamedata::Profile* resolveNodeProfile(const gamedata::GamePackage& pkg, co
     return pkg.findProfile("default");
 }
 
-struct NodeViewLayoutSummary {
-    size_t visible_rows = 0;
-    float header_badges_est_width = 0.0f;
-};
-
-float estimateHeaderBadgesWidth(
-    const gamedata::EvaluatedNodeView& view,
-    const gamedata::Recipe* recipe) {
-    constexpr float kCharWidthEst = 5.8f;
-    constexpr float kBadgeGap = 4.0f;
-    float totalW = 0.0f;
-    size_t chipCount = 0;
-
-    auto addChip = [&](float w) {
-        if (w <= 0.0f) return;
-        if (chipCount > 0) totalW += kBadgeGap;
-        totalW += w;
-        ++chipCount;
-    };
-
-    for (const auto& badge : view.header_badges) {
-        if (!badge.visible) continue;
-        if (badge.kind == gamedata::NodeViewBadgeKind::Setup) {
-            if (recipe != nullptr) {
-                for (size_t i = 0; i < recipe->setup.size(); ++i) {
-                    addChip(34.0f);
-                }
-            }
-            continue;
-        }
-        const float textW = static_cast<float>(badge.text.size()) * kCharWidthEst;
-        const bool hasIcon =
-            (badge.icon_kind != gamedata::BadgeIconRefKind::None && !badge.icon_id.empty()) ||
-            (badge.kind == gamedata::NodeViewBadgeKind::Param &&
-             !badge.option_set.empty() && !badge.option_key.empty());
-        if (hasIcon) {
-            // Reserve room for icon + label (or compact icon-only if label is empty)
-            addChip(badge.text.empty() ? 16.0f : (13.0f + 2.0f + textW + 7.0f));
-        } else if (!badge.text.empty()) {
-            addChip(textW + 8.0f);
-        }
-    }
-    return totalW;
-}
-
-NodeViewLayoutSummary summarizeNodeViewForLayout(
+size_t countVisibleNodeViewRows(
     const Node& node,
     const gamedata::GamePackage& pkg,
     const gamedata::NodeEval* eval,
-    const gamedata::EvaluatedNodeView* precomputedNodeView,
-    bool includeHeaderBadges) {
-    NodeViewLayoutSummary out;
+    const gamedata::EvaluatedNodeView* precomputedNodeView) {
     if (node.is_unresolved) {
-        return out;
+        return 0;
     }
 
-    const gamedata::Recipe* recipe = pkg.findRecipe(node.selected_recipe_key);
-
     if (precomputedNodeView != nullptr) {
+        size_t count = 0;
         for (const auto& r : precomputedNodeView->rows) {
             if (r.visible) {
-                ++out.visible_rows;
+                ++count;
             }
         }
-        if (includeHeaderBadges) {
-            out.header_badges_est_width = estimateHeaderBadgesWidth(*precomputedNodeView, recipe);
-        }
-        return out;
+        return count;
     }
 
     if (eval != nullptr) {
         const gamedata::EvaluatedNodeView view = gamedata::evaluateNodeView(
             pkg, node.machine_key, node.selected_recipe_key, *eval);
+        size_t count = 0;
         for (const auto& r : view.rows) {
             if (r.visible) {
-                ++out.visible_rows;
+                ++count;
             }
         }
-        if (includeHeaderBadges) {
-            out.header_badges_est_width = estimateHeaderBadgesWidth(view, recipe);
-        }
-        return out;
+        return count;
     }
 
     // Static fallback when neither EvaluatedNodeView nor NodeEval is provided (e.g. headless layout tests).
+    const gamedata::Recipe* recipe = pkg.findRecipe(node.selected_recipe_key);
     const gamedata::Profile* profile = resolveNodeProfile(pkg, node);
     if (profile != nullptr && profile->node_view.has_rows) {
+        size_t count = 0;
         for (const auto& r : profile->node_view.rows) {
             if (r.visible_if.is_present && r.visible_if.is_literal && !r.visible_if.literal_value) {
                 continue;
@@ -118,28 +67,29 @@ NodeViewLayoutSummary summarizeNodeViewForLayout(
                 (recipe == nullptr || recipe->setup.empty())) {
                 continue;
             }
-            ++out.visible_rows;
+            ++count;
         }
-        return out;
+        return count;
     }
 
+    size_t count = 0;
     if (profile != nullptr) {
         for (const std::string& pid : profile->params) {
             const gamedata::ParameterDef* pdef = pkg.findParameter(pid);
             if (pdef != nullptr && pdef->ui.placement == gamedata::UiPlacement::Body) {
-                ++out.visible_rows;
+                ++count;
             }
         }
     }
     for (const auto& mdef : pkg.metrics) {
         if (metricHasBodyDisplay(mdef)) {
-            ++out.visible_rows;
+            ++count;
         }
     }
     if (recipe != nullptr && !recipe->setup.empty()) {
-        ++out.visible_rows;
+        ++count;
     }
-    return out;
+    return count;
 }
 
 } // namespace
@@ -243,10 +193,9 @@ NodeLayout computeNodeLayout(const Node& node,
         visibleOutputs = node.output_ports.size();
     }
 
-    const NodeViewLayoutSummary nvSummary = (layout.showBodyExtras || layout.showHeader)
-        ? summarizeNodeViewForLayout(node, pkg, eval, precomputedNodeView, layout.showHeader)
-        : NodeViewLayoutSummary{};
-    const size_t bodyRowCount = layout.showBodyExtras ? nvSummary.visible_rows : 0u;
+    const size_t bodyRowCount = layout.showBodyExtras
+        ? countVisibleNodeViewRows(node, pkg, eval, precomputedNodeView)
+        : 0u;
 
     const float leftPinW = layout.showResourceNames
         ? (M::kPinColWidthDetailed + (hasInputGlyph ? (M::kPinColWidthCompactGlyph - M::kPinColWidthCompact) : 0.0f))
@@ -291,16 +240,6 @@ NodeLayout computeNodeLayout(const Node& node,
     float minCardWidth = layout.showHeader ? M::kMinHeaderWidth : 0.0f;
     if (bodyRowCount > 0) {
         minCardWidth = std::max(minCardWidth, M::kMinFooterWidth);
-    }
-    if (layout.showHeader && nvSummary.header_badges_est_width > 0.0f) {
-        // Reserve room for title + active header badges on compact Default-density cards,
-        // capped below Detailed density so badge-heavy nodes stay compact.
-        constexpr float kHeaderMarginsAndTitle = 12.0f + 58.0f + 4.0f;
-        constexpr float kMaxHeaderBadgeExpandWidth = 176.0f;
-        const float badgeMinW = std::min(
-            kMaxHeaderBadgeExpandWidth,
-            std::ceil(kHeaderMarginsAndTitle + nvSummary.header_badges_est_width));
-        minCardWidth = std::max(minCardWidth, badgeMinW);
     }
     if (totalWidth < minCardWidth) {
         const float extra = minCardWidth - totalWidth;

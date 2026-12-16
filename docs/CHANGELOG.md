@@ -18,7 +18,7 @@ This document holds the user-facing changelog that is also used in release notes
 ### Fixed
 - **Icon Pack Hot-Reload:** Repacking or replacing a game pack's `icons.pak` while the app is open now automatically invalidates cached pak readers and stale textures when opening/reloading projects or clicking **Settings → Appearance → Icons → Rescan**.
 - **Hide Inactive Summary Metrics:** Disabled or unused `sum`-aggregated metrics (0 contributing nodes, such as GTNH Pollution when turned off or unused Computation) are now omitted from Subgraph Cards, Totals `metrics_summary` blocks, and Machine Breakdown hover tooltips until at least one active node contributes.
-- **Node Card Header Badges:** Fixed `node_view.header_badges` so option-icon badges render their icon together with their label, color, and hover tooltip, preserve declaration priority under tight header widths (never dropping badge #0 before later badges), and reserve modest extra header width on Default-density cards when badges are active.
+- **Node Card Header Badges:** Fixed `node_view.header_badges` so option-icon badges render their icon together with their label, color, and hover tooltip, preserve declaration priority under tight header widths (never dropping badge #0 before later badges), and fit compactly inside standard card headers without changing node width.
 - **GameData v4 Member Attributes (`V-ATTR-2`):** Allowed built-in function names (such as `count`, `min`, `max`, and `sum`) as member attributes on options, recipes, machines, ports, resources, and `game.attrs` (e.g. `param.somersloops.count`), while continuing to reject built-in entity fields, lexer keywords (`true`/`false`), and reserved `let` names.
 
 ## v0.13-alpha 2026-Dec-13
