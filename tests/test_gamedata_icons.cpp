@@ -1320,5 +1320,67 @@ TEST(GameDataToolIconsTest, IconParamOptionalVariantsPackPruneCheckAndValidate) 
     }
 }
 
+TEST(GameDataIconsTest, UiIconsCheckPackAndPruneWithMetadataLoad) {
+    TempDirGuard tmp("ui_icons_cli");
+    const std::filesystem::path pkgDir = tmp.path();
+
+    nlohmann::ordered_json m = {
+        {"schema_version", 4},
+        {"game", {{"id", "ui_icon_pack"}, {"name", "UI Icon Pack"}, {"data_version", "1.0"}}},
+        {"units", {{"recipe_time", "s"}, {"default_rate", "s"}}},
+        {"ui_icons", nlohmann::ordered_json::array({"somersloop", nlohmann::ordered_json{{"id", "power_shard"}}})},
+        {"resources", nlohmann::ordered_json::array({nlohmann::ordered_json{{"id", "ore"}, {"name", "Ore"}}})},
+        {"machines", nlohmann::ordered_json::array({nlohmann::ordered_json{{"id", "m1"}, {"name", "M1"}, {"profile", "default"}}})},
+        {"recipes", nlohmann::ordered_json::array({
+            nlohmann::ordered_json{
+                {"id", "r1"}, {"name", "R1"}, {"machines", nlohmann::ordered_json::array({"m1"})},
+                {"time", 1}, {"in", nlohmann::ordered_json::array({nlohmann::ordered_json::array({"ore", 1})})},
+                {"out", nlohmann::ordered_json::array({nlohmann::ordered_json::array({"ore", 1})})}
+            }
+        })}
+    };
+    ASSERT_TRUE(atomicWriteFile(pkgDir / "game.json", m.dump(2)));
+
+    const auto png16 = makeTestPng(16, 16, 120, 80, 200);
+    const std::filesystem::path iconsDir = pkgDir / "icons";
+    writeFileBytes(iconsDir / "resources" / "ore.png", png16);
+    writeFileBytes(iconsDir / "machines" / "m1.png", png16);
+    writeFileBytes(iconsDir / "ui" / "somersloop.png", png16);
+    writeFileBytes(iconsDir / "ui" / "power_shard.png", png16);
+    writeFileBytes(iconsDir / "ui" / "unused_junk.png", png16);
+
+    // prune-icons preserves declared ui_icons and deletes only unused_junk.png
+    {
+        auto pruneRes = runCli({"prune-icons", pathToUtf8(pkgDir), "--apply", "--json"});
+        ASSERT_EQ(pruneRes.code, kExitOk) << pruneRes.err;
+        nlohmann::json jp = nlohmann::json::parse(pruneRes.out);
+        ASSERT_EQ(jp["deleted"].size(), 1u);
+        EXPECT_EQ(jp["deleted"][0], "ui/unused_junk.png");
+        EXPECT_TRUE(std::filesystem::exists(iconsDir / "ui" / "somersloop.png"));
+        EXPECT_TRUE(std::filesystem::exists(iconsDir / "ui" / "power_shard.png"));
+    }
+
+    // check-icons & pack-icons include ui/somersloop and ui/power_shard
+    {
+        auto chkRes = runCli({"check-icons", pathToUtf8(pkgDir), "--werror", "--json"});
+        ASSERT_EQ(chkRes.code, kExitOk) << chkRes.out << chkRes.err;
+        nlohmann::json jc = nlohmann::json::parse(chkRes.out);
+        EXPECT_EQ(jc["counts"]["referenced"], 4);
+        EXPECT_EQ(jc["counts"]["present"], 4);
+
+        auto packRes = runCli({"pack-icons", pathToUtf8(pkgDir), "--verify", "--json"});
+        ASSERT_EQ(packRes.code, kExitOk) << packRes.out << packRes.err;
+        nlohmann::json jp = nlohmann::json::parse(packRes.out);
+        EXPECT_EQ(jp["count"], 4);
+
+        auto statsRes = runCli({"stats", pathToUtf8(pkgDir), "--json"});
+        ASSERT_EQ(statsRes.code, kExitOk) << statsRes.err;
+        nlohmann::json js = nlohmann::json::parse(statsRes.out);
+        EXPECT_EQ(js["counts"]["ui_icons"], 2);
+        EXPECT_EQ(js["icons"]["ui"]["present"], 2);
+        EXPECT_EQ(js["icons"]["ui"]["total"], 2);
+    }
+}
+
 } // namespace
 } // namespace gamedata_tool

@@ -1270,5 +1270,151 @@ TEST(GameDataToolValidateTest, Synthetic50kWithUiCoreExtensionsLoadTimeUnaffecte
               << " ms (parse=" << parseMs << " ms, compile=" << compileMs << " ms)\n";
 }
 
+TEST(GameDataToolTest, EvalCasesUiAssertionsPortHintsAndStatsUiCoverage) {
+    TempDirGuard tmp("eval_ui_and_stats");
+    const std::filesystem::path pkgDir = tmp.path() / "pack";
+    const std::filesystem::path casesPath = tmp.path() / "cases.json";
+    std::filesystem::create_directories(pkgDir);
+
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "eval_ui_test", "name": "Eval UI Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "ui_icons": ["somersloop"],
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "lv", "label": "LV", "badge_color": "#AAAAAA" },
+            { "key": "hv", "label": "HV", "badge_color": "#FFFF1E" }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv" },
+        "sloops": { "label": "Somersloops", "type": "int", "default": 0, "min": "0", "max": "4" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "p_ui": {
+          "params": ["tier", "sloops"],
+          "extra_ports": [
+            { "id": "coolant", "dir": "in", "resource": "ore", "amount": "1", "enabled": "true" }
+          ],
+          "metrics": { "power": { "per_machine": "10" } },
+          "icon_param": "tier",
+          "icon_badge": [
+            { "param": "tier", "position": "top_right", "icon_only": false }
+          ],
+          "node_view": {
+            "header_badges": [
+              { "param": "tier" },
+              { "expr": "param.sloops", "format": "x%.0f", "icon": "ui:somersloop",
+                "color": "#C084FC", "tooltip": "Sloops", "visible_if": "param.sloops > 0" }
+            ],
+            "rows": [
+              { "kind": "metric", "id": "power" }
+            ]
+          }
+        }
+      },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "machines": [{ "id": "m1", "name": "M1", "profile": "p_ui" }],
+      "recipes": [{ "id": "r1", "name": "R1", "machines": ["m1"], "time": 2, "in": [["ore", 1]], "out": [["ore", 2]] }],
+      "totals_sections": [{ "kind": "metrics_summary", "title": "Summary" }],
+      "panels": [{ "id": "p_extra", "title": "Extra", "sections": [{ "kind": "metrics_summary" }] }]
+    })JSON";
+    ASSERT_TRUE(atomicWriteFile(pkgDir / "game.json", manifest));
+
+    // 1. Passing UI assertions in eval --cases (icon + node_view)
+    const std::string passCases = R"JSON([
+      {
+        "name": "hv with 2 sloops",
+        "recipe": "r1",
+        "machine": "m1",
+        "params": { "tier": "hv", "sloops": 2 },
+        "machines": 1,
+        "expect": {
+          "status": "OK",
+          "ports": { "in:0": 1, "xin:coolant": 1, "out:0": 2 },
+          "icon": {
+            "icon_id": "m1_hv",
+            "fallback_icon_id": "m1",
+            "badges": [
+              { "position": "top_right", "param": "tier", "option_key": "hv", "label": "HV", "color": "#FFFF1E", "icon_only": false }
+            ]
+          },
+          "node_view": {
+            "using_fallback": false,
+            "header_badges": [
+              { "kind": "param", "param": "tier", "text": "HV" },
+              { "kind": "expr", "text": "x2", "icon": "ui:somersloop", "color": "#C084FC", "tooltip": "Sloops" }
+            ],
+            "rows": [
+              { "kind": "metric", "id": "power" }
+            ]
+          }
+        }
+      }
+    ])JSON";
+    ASSERT_TRUE(atomicWriteFile(casesPath, passCases));
+    {
+        auto res = runCli({"eval", pathToUtf8(pkgDir), "--cases", pathToUtf8(casesPath), "--json"});
+        ASSERT_EQ(res.code, kExitOk) << res.out << res.err;
+        nlohmann::json j = nlohmann::json::parse(res.out);
+        EXPECT_TRUE(j["ok"].get<bool>());
+        EXPECT_EQ(j["passed"], 1);
+    }
+
+    // 2. Failing port mismatch lists available evaluated slot keys (including xin:coolant)
+    const std::string failCases = R"JSON([
+      {
+        "name": "bad port key",
+        "recipe": "r1",
+        "machine": "m1",
+        "expect": {
+          "ports": { "in:coolant": 1 },
+          "icon": "m1_lv"
+        }
+      }
+    ])JSON";
+    ASSERT_TRUE(atomicWriteFile(casesPath, failCases));
+    {
+        auto res = runCli({"eval", pathToUtf8(pkgDir), "--cases", pathToUtf8(casesPath), "--json"});
+        ASSERT_EQ(res.code, kExitError);
+        nlohmann::json j = nlohmann::json::parse(res.out);
+        EXPECT_FALSE(j["ok"].get<bool>());
+        ASSERT_EQ(j["cases"][0]["diffs"].size(), 1u);
+        const std::string diff = j["cases"][0]["diffs"][0].get<std::string>();
+        EXPECT_NE(diff.find("available:"), std::string::npos) << diff;
+        EXPECT_NE(diff.find("xin:coolant"), std::string::npos) << diff;
+        EXPECT_NE(diff.find("out:0"), std::string::npos) << diff;
+    }
+
+    // 3. stats reports UI extensions, ui_icons, and optional_variants in JSON & human output
+    {
+        auto resJson = runCli({"stats", pathToUtf8(pkgDir), "--json"});
+        ASSERT_EQ(resJson.code, kExitOk) << resJson.err;
+        nlohmann::json j = nlohmann::json::parse(resJson.out);
+        EXPECT_EQ(j["counts"]["ui_icons"], 1);
+        EXPECT_EQ(j["icons"]["ui"]["total"], 1);
+        EXPECT_EQ(j["icons"]["optional_variants"]["total"], 2);
+        EXPECT_EQ(j["ui"]["profiles_with_node_view"], 1);
+        EXPECT_EQ(j["ui"]["profiles_with_icon_param"], 1);
+        EXPECT_EQ(j["ui"]["profiles_with_icon_badge"], 1);
+        EXPECT_EQ(j["ui"]["machines_with_icon_param"], 1);
+        EXPECT_EQ(j["ui"]["machines_with_icon_badge"], 1);
+        EXPECT_EQ(j["ui"]["totals_sections"]["explicit"], true);
+        EXPECT_EQ(j["ui"]["totals_sections"]["count"], 1);
+        EXPECT_EQ(j["ui"]["panels"], 1);
+
+        auto resHuman = runCli({"stats", pathToUtf8(pkgDir)});
+        ASSERT_EQ(resHuman.code, kExitOk) << resHuman.err;
+        EXPECT_NE(resHuman.out.find("ui_icons:"), std::string::npos);
+        EXPECT_NE(resHuman.out.find("UI extensions:"), std::string::npos);
+    }
+}
+
 } // namespace
 } // namespace gamedata_tool

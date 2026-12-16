@@ -192,18 +192,49 @@ std::string cleanNlohmannParseErrorMessage(std::string_view raw_what) {
 
 class DomWithDuplicateKeySax : public nlohmann::json_sax<json> {
 public:
-    explicit DomWithDuplicateKeySax(std::string_view src, SaxParseOutcome& out)
-        : m_src(src), m_out(out) {}
+    explicit DomWithDuplicateKeySax(
+        std::string_view src,
+        SaxParseOutcome& out,
+        bool skip_top_level_recipes = false)
+        : m_src(src),
+          m_out(out),
+          m_skip_top_level_recipes(skip_top_level_recipes) {}
 
-    bool null() override { return acceptPrimitive(json(nullptr)); }
-    bool boolean(bool val) override { return acceptPrimitive(json(val)); }
-    bool number_integer(number_integer_t val) override { return acceptPrimitive(json(val)); }
-    bool number_unsigned(number_unsigned_t val) override { return acceptPrimitive(json(val)); }
-    bool number_float(number_float_t val, const string_t& /*s*/) override {
+    bool null() override {
+        if (m_skip_depth > 0) return true;
+        if (m_skip_next_value) { m_skip_next_value = false; return true; }
+        return acceptPrimitive(json(nullptr));
+    }
+    bool boolean(bool val) override {
+        if (m_skip_depth > 0) return true;
+        if (m_skip_next_value) { m_skip_next_value = false; return true; }
         return acceptPrimitive(json(val));
     }
-    bool string(string_t& val) override { return acceptPrimitive(json(val)); }
-    bool binary(binary_t& val) override { return acceptPrimitive(json(val)); }
+    bool number_integer(number_integer_t val) override {
+        if (m_skip_depth > 0) return true;
+        if (m_skip_next_value) { m_skip_next_value = false; return true; }
+        return acceptPrimitive(json(val));
+    }
+    bool number_unsigned(number_unsigned_t val) override {
+        if (m_skip_depth > 0) return true;
+        if (m_skip_next_value) { m_skip_next_value = false; return true; }
+        return acceptPrimitive(json(val));
+    }
+    bool number_float(number_float_t val, const string_t& /*s*/) override {
+        if (m_skip_depth > 0) return true;
+        if (m_skip_next_value) { m_skip_next_value = false; return true; }
+        return acceptPrimitive(json(val));
+    }
+    bool string(string_t& val) override {
+        if (m_skip_depth > 0) return true;
+        if (m_skip_next_value) { m_skip_next_value = false; return true; }
+        return acceptPrimitive(json(std::move(val)));
+    }
+    bool binary(binary_t& val) override {
+        if (m_skip_depth > 0) return true;
+        if (m_skip_next_value) { m_skip_next_value = false; return true; }
+        return acceptPrimitive(json(val));
+    }
 
     bool start_object(std::size_t /*elements*/) override {
         if (m_skip_depth > 0) {
@@ -232,6 +263,10 @@ public:
         auto [_, inserted] = top.seen_keys.insert(val);
         if (!inserted) {
             m_out.duplicate_keys.push_back(DuplicateKeyInfo{formatCurrentPointer(val), val});
+            m_skip_next_value = true;
+            return true;
+        }
+        if (m_skip_top_level_recipes && m_stack.size() == 1 && val == "recipes") {
             m_skip_next_value = true;
             return true;
         }
@@ -363,12 +398,143 @@ private:
     json* m_object_element = nullptr;
     size_t m_skip_depth = 0;
     bool m_skip_next_value = false;
+    bool m_skip_top_level_recipes = false;
 };
 
-SaxParseOutcome parseJsonWithDuplicateCheck(std::string_view text) {
+// Fast zero-allocation JSON scanner that replaces top-level `"recipes": [ ... ]`
+// values with `[]` while preserving all other top-level sections verbatim.
+// Returns true iff `outFiltered` contains a valid rewritten JSON buffer; returns false
+// on non-object or malformed syntax (falling back to full SAX for exact diagnostics)
+// or when `"recipes"` is not present at all (zero copy).
+bool stripTopLevelRecipesValue(std::string_view src, std::string& outFiltered) {
+    if (src.find("\"recipes\"") == std::string_view::npos) {
+        return false;
+    }
+    const char* p = src.data();
+    const char* end = p + src.size();
+
+    // Skip optional UTF-8 BOM
+    if (end - p >= 3 &&
+        static_cast<unsigned char>(p[0]) == 0xEF &&
+        static_cast<unsigned char>(p[1]) == 0xBB &&
+        static_cast<unsigned char>(p[2]) == 0xBF) {
+        p += 3;
+    }
+
+    auto skipWs = [&]() {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+            ++p;
+        }
+    };
+    auto scanString = [&]() -> bool {
+        if (p >= end || *p != '"') return false;
+        ++p;
+        while (p < end) {
+            const char c = *p++;
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= end) return false;
+                ++p;
+            }
+        }
+        return false;
+    };
+    auto scanValue = [&]() -> bool {
+        if (p >= end) return false;
+        if (*p == '"') {
+            return scanString();
+        }
+        if (*p == '{' || *p == '[') {
+            size_t depth = 1;
+            ++p;
+            while (p < end && depth > 0) {
+                const char c = *p;
+                if (c == '"') {
+                    if (!scanString()) return false;
+                    continue;
+                }
+                if (c == '{' || c == '[') {
+                    ++depth;
+                } else if (c == '}' || c == ']') {
+                    --depth;
+                }
+                ++p;
+            }
+            return depth == 0;
+        }
+        // Primitive token (number, true, false, null)
+        const char* start = p;
+        while (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' &&
+               *p != ',' && *p != '}' && *p != ']') {
+            ++p;
+        }
+        return p > start;
+    };
+
+    skipWs();
+    if (p >= end || *p != '{') {
+        return false;
+    }
+
+    outFiltered.clear();
+    outFiltered.push_back('{');
+    ++p;
+
+    bool strippedAny = false;
+    bool first = true;
+    while (true) {
+        skipWs();
+        if (p >= end) return false;
+        if (*p == '}') {
+            outFiltered.push_back('}');
+            ++p;
+            skipWs();
+            return p == end && strippedAny;
+        }
+        if (!first) {
+            if (*p != ',') return false;
+            outFiltered.push_back(',');
+            ++p;
+            skipWs();
+        }
+        first = false;
+
+        const char* keyStart = p;
+        if (!scanString()) return false;
+        const char* keyEnd = p;
+        const std::string_view keyToken(keyStart, static_cast<size_t>(keyEnd - keyStart));
+
+        skipWs();
+        if (p >= end || *p != ':') return false;
+        ++p;
+        skipWs();
+
+        const char* valStart = p;
+        if (valStart >= end) return false;
+        const bool isRecipesArray = (keyToken == "\"recipes\"" && *valStart == '[');
+        if (!scanValue()) return false;
+        const char* valEnd = p;
+
+        outFiltered.append(keyToken);
+        outFiltered.push_back(':');
+        if (isRecipesArray) {
+            outFiltered.append("[]");
+            strippedAny = true;
+        } else {
+            outFiltered.append(valStart, static_cast<size_t>(valEnd - valStart));
+        }
+    }
+}
+
+SaxParseOutcome parseJsonWithDuplicateCheck(std::string_view text, bool skip_top_level_recipes = false) {
     SaxParseOutcome outcome;
-    DomWithDuplicateKeySax sax(text, outcome);
-    if (!json::sax_parse(text.begin(), text.end(), &sax)) {
+    std::string filtered;
+    std::string_view parseView = text;
+    if (skip_top_level_recipes && stripTopLevelRecipesValue(text, filtered)) {
+        parseView = filtered;
+    }
+    DomWithDuplicateKeySax sax(parseView, outcome, skip_top_level_recipes);
+    if (!json::sax_parse(parseView.begin(), parseView.end(), &sax)) {
         outcome.ok = false;
     }
     return outcome;
@@ -486,11 +652,13 @@ public:
         const std::filesystem::path& package_root,
         const std::unordered_map<std::string, std::string>* virtual_shards,
         GamePackage& out_pkg,
-        LoadReport& out_report)
+        LoadReport& out_report,
+        bool skip_recipes = false)
         : m_packageRoot(package_root),
           m_virtualShards(virtual_shards),
           m_pkg(out_pkg),
-          m_report(out_report) {}
+          m_report(out_report),
+          m_skipRecipes(skip_recipes) {}
 
     bool loadFromManifestText(std::string_view manifest_text, const std::string& manifest_rel_name) {
         using Clock = std::chrono::steady_clock;
@@ -522,14 +690,16 @@ public:
         runStage6();
         // Stage 7: machines
         runStage7();
-        // Stage 8: recipes
-        runStage8();
-        // Stage 8b: recipe_picker UI config (ADD-3 §4, V-UI-4)
-        runStage8bRecipePicker();
-        // Stage 8c: totals_sections & standalone panels UI config (ADD-3 §5, V-UI-5)
-        runStage8cTotalsAndPanels();
-        // Stage 9: V-W-2 unused warnings & base EvalEnv assembly
-        runStage9();
+        if (!m_skipRecipes) {
+            // Stage 8: recipes
+            runStage8();
+            // Stage 8b: recipe_picker UI config (ADD-3 §4, V-UI-4)
+            runStage8bRecipePicker();
+            // Stage 8c: totals_sections & standalone panels UI config (ADD-3 §5, V-UI-5)
+            runStage8cTotalsAndPanels();
+            // Stage 9: V-W-2 unused warnings & base EvalEnv assembly
+            runStage9();
+        }
 
         const auto t2 = Clock::now();
         m_report.timing_ms.compile = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -957,15 +1127,15 @@ private:
         const std::string& file,
         bool is_manifest) {
         static const std::vector<std::string> kManifestKeys = {
-            "attributes", "game", "globals", "icon_root", "include", "machines",
+            "attributes", "game", "globals", "icon_root", "id_aliases", "include", "machines",
             "metrics", "notes", "option_sets", "panels", "parameters", "profiles",
             "recipe_picker", "recipes", "resource_kinds", "resources", "schema_version",
-            "tables", "totals_sections", "units", "waive_warnings"
+            "tables", "totals_sections", "ui_icons", "units", "waive_warnings"
         };
         static const std::vector<std::string> kShardKeys = {
-            "attributes", "globals", "machines", "metrics", "notes",
+            "attributes", "globals", "id_aliases", "machines", "metrics", "notes",
             "option_sets", "panels", "parameters", "profiles", "recipe_picker", "recipes",
-            "resource_kinds", "resources", "tables", "totals_sections", "waive_warnings"
+            "resource_kinds", "resources", "tables", "totals_sections", "ui_icons", "waive_warnings"
         };
         static const std::unordered_set<std::string> kManifestOnlyKeys = {
             "schema_version", "game", "units", "include", "icon_root"
@@ -1036,6 +1206,7 @@ private:
         mergeMapSection("globals", "globals", m_globalOrder, m_rawGlobals);
         mergeMapSection("metrics", "metrics", m_metricOrder, m_rawMetrics);
         mergeMapSection("profiles", "profiles", m_profileOrder, m_rawProfiles);
+        mergeMapSection("id_aliases", "id_aliases", m_idAliasOrder, m_rawIdAliases);
 
         // /attributes is merged at the 2nd level: /attributes/<entity_kind>/<attr> (§2.9, R2-12)
         if (root.contains("attributes")) {
@@ -1107,6 +1278,7 @@ private:
         };
 
         appendArraySection("resources", m_rawResources);
+        appendArraySection("ui_icons", m_rawUiIcons);
         appendArraySection("machines", m_rawMachines);
         appendArraySection("recipes", m_rawRecipes);
         appendArraySection("waive_warnings", m_rawWaivers);
@@ -1145,7 +1317,7 @@ private:
     }
 
     bool runStage0(std::string_view manifest_text, const std::string& manifest_rel_name) {
-        SaxParseOutcome parsed = parseJsonWithDuplicateCheck(manifest_text);
+        SaxParseOutcome parsed = parseJsonWithDuplicateCheck(manifest_text, m_skipRecipes);
         if (!parsed.ok) {
             addFatal(
                 "F-2", manifest_rel_name, "",
@@ -1450,20 +1622,26 @@ private:
     }
 
     void loadSingleShardFile(const std::string& rel_name, const std::filesystem::path& full_path) {
-        std::ifstream ifs(full_path, std::ios::binary);
+        std::ifstream ifs(full_path, std::ios::binary | std::ios::ate);
         if (!ifs) {
             addError("V-INC-1", rel_name, "", "cannot open shard file '" + rel_name + "'");
             markDropped("shards", rel_name);
             return;
         }
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        loadSingleShardText(rel_name, ss.str());
+        const std::streamoff sz = ifs.tellg();
+        std::string text;
+        if (sz > 0) {
+            text.resize(static_cast<size_t>(sz));
+            ifs.seekg(0, std::ios::beg);
+            ifs.read(text.data(), sz);
+            text.resize(static_cast<size_t>(ifs.gcount()));
+        }
+        loadSingleShardText(rel_name, text);
     }
 
     void loadSingleShardText(const std::string& rel_name, std::string_view text) {
         recordLoadedFile(rel_name, text.size());
-        SaxParseOutcome parsed = parseJsonWithDuplicateCheck(text);
+        SaxParseOutcome parsed = parseJsonWithDuplicateCheck(text, m_skipRecipes);
         if (!parsed.ok) {
             addError(
                 "V-INC-2", rel_name, "",
@@ -1530,9 +1708,9 @@ private:
                         markDropped("attributes", "game." + k);
                         continue;
                     }
-                    if (isBuiltinEntityField("game", k) || expr::isReservedIdentifier(k)) {
+                    if (isBuiltinEntityField("game", k) || expr::isLexerKeyword(k)) {
                         addError("V-ATTR-2", "game.json", ptr,
-                                 "'" + k + "' shadows a built-in game field or reserved name");
+                                 "'" + k + "' shadows a built-in game field or reserved keyword");
                         m_failedAttrs["game"].insert(k);
                         markDropped("attributes", "game." + k);
                         continue;
@@ -1790,9 +1968,9 @@ private:
             addError("V-ATTR-2", file, ptr,
                      "'" + attr_name + "' is a built-in " + std::string(entity_kind) + " field");
             ok = false;
-        } else if (expr::isReservedIdentifier(attr_name)) {
+        } else if (expr::isLexerKeyword(attr_name)) {
             addError("V-ATTR-2", file, ptr,
-                     "'" + attr_name + "' is a reserved identifier or built-in function name");
+                     "'" + attr_name + "' is a reserved keyword");
             ok = false;
         }
 
@@ -2158,6 +2336,86 @@ private:
                     markDropped("resources", id);
                 }
             }
+        }
+
+        // Parse standalone UI icon assets (`ui_icons`: icons/ui/<id>.png)
+        static const std::vector<std::string> kUiIconKeys = {"id", "notes"};
+        std::unordered_map<std::string, std::pair<std::string, std::string>> first_seen_ui_icon;
+        for (const auto& item : m_rawUiIcons) {
+            const json& uj = item.value;
+            UiIconDef udef;
+            bool ok = true;
+            if (uj.is_string()) {
+                udef.id = uj.get<std::string>();
+            } else if (uj.is_object()) {
+                if (!checkAllowedKeys(uj, item.file, item.json_pointer, kUiIconKeys)) {
+                    ok = false;
+                }
+                if (!uj.contains("id")) {
+                    addError("V-ID-1", item.file, item.json_pointer + "/id",
+                             "missing required ui_icon 'id'");
+                    ok = false;
+                } else if (!uj["id"].is_string()) {
+                    addError("V-STRUCT-2", item.file, item.json_pointer + "/id",
+                             "expected string for ui_icon 'id', got " + jsonTypeName(uj["id"]));
+                    ok = false;
+                } else {
+                    udef.id = uj["id"].get<std::string>();
+                }
+                if (uj.contains("notes") && uj["notes"].is_string()) {
+                    udef.notes = uj["notes"].get<std::string>();
+                }
+            } else {
+                addError("V-STRUCT-2", item.file, item.json_pointer,
+                         "expected string or object for ui_icon, got " + jsonTypeName(uj));
+                markDropped("ui_icons", std::to_string(item.index_in_file));
+                continue;
+            }
+
+            if (ok) {
+                const std::string id_ptr = uj.is_object() ? (item.json_pointer + "/id") : item.json_pointer;
+                if (!expr::isValidSlugId(udef.id)) {
+                    addError("V-ID-1", item.file, id_ptr,
+                             "invalid ui_icon id '" + udef.id + "' (must match [a-z0-9_-]+)",
+                             0, 0, udef.id);
+                    ok = false;
+                } else if (auto it = first_seen_ui_icon.find(udef.id); it != first_seen_ui_icon.end()) {
+                    addError("V-ID-2", item.file, id_ptr,
+                             "duplicate ui_icon id '" + udef.id + "' (first defined at " +
+                                 it->second.first + ": " + it->second.second + ")",
+                             0, 0, udef.id);
+                    ok = false;
+                } else {
+                    first_seen_ui_icon.emplace(udef.id, std::make_pair(item.file, id_ptr));
+                }
+            }
+
+            if (ok && !udef.id.empty()) {
+                m_pkg.ui_icon_index[udef.id] = m_pkg.ui_icons.size();
+                m_pkg.ui_icons.push_back(std::move(udef));
+            } else {
+                markDropped("ui_icons", udef.id.empty() ? std::to_string(item.index_in_file) : udef.id);
+            }
+        }
+
+        // Parse optional project migration ID aliases (old_id or rec@/mac@/res@old_id -> new_id)
+        for (const std::string& alias_key : m_idAliasOrder) {
+            const RawEntry& raw = m_rawIdAliases.at(alias_key);
+            if (!raw.value.is_string()) {
+                addError("V-STRUCT-2", raw.file, raw.json_pointer,
+                         "expected string target for id_alias '" + alias_key + "', got " +
+                             jsonTypeName(raw.value));
+                markDropped("id_aliases", alias_key);
+                continue;
+            }
+            const std::string target = raw.value.get<std::string>();
+            if (target.empty()) {
+                addError("V-ID-1", raw.file, raw.json_pointer,
+                         "id_alias '" + alias_key + "' target must not be empty");
+                markDropped("id_aliases", alias_key);
+                continue;
+            }
+            m_pkg.id_aliases[alias_key] = target;
         }
     }
 
@@ -3972,15 +4230,80 @@ private:
         return true;
     }
 
+    bool compileIconBadgeVisibleIf(
+        const json& parent_obj,
+        const expr::CompileEnv* prof_env,
+        const std::string& file,
+        const std::string& ptr,
+        BoolOrExpr& out_be,
+        std::string& out_cascade_root) {
+        out_be = BoolOrExpr{};
+        if (!parent_obj.contains("visible_if")) {
+            return true;
+        }
+        const json& vj = parent_obj["visible_if"];
+        if (vj.is_boolean()) {
+            out_be.is_present = true;
+            out_be.is_literal = true;
+            out_be.literal_value = vj.get<bool>();
+            out_be.expr_src = out_be.literal_value ? "true" : "false";
+            return true;
+        }
+        if (!vj.is_string()) {
+            addError("V-STRUCT-2", file, ptr,
+                     "expected bool or expression string for 'visible_if', got " + jsonTypeName(vj));
+            return false;
+        }
+        out_be.is_present = true;
+        out_be.is_literal = false;
+        out_be.expr_src = vj.get<std::string>();
+
+        if (prof_env == nullptr) {
+            return true;
+        }
+        expr::CompileEnv env = *prof_env;
+        env.context = expr::ExprContext::PreSolveLet;
+        expr::CompileResult res = expr::compile(out_be.expr_src, env, expr::ExpectedType::Bool);
+        if (!res.ok) {
+            if (auto cause = findSecondaryCompileCause(res.error)) {
+                setCause(out_cascade_root, *cause);
+                return false;
+            }
+            std::string rule =
+                (res.error.rule_id == "V-EXPR-3" || res.error.rule_id == "V-EXPR-4")
+                    ? "V-UI-1"
+                    : res.error.rule_id;
+            addCompileError(res.error, file, ptr, rule);
+            return false;
+        }
+        if (auto cause = findFailedEntityCause(res.expr)) {
+            setCause(out_cascade_root, *cause);
+            return false;
+        }
+        for (const std::string& rp : res.expr.referenced_params) {
+            const ParameterDef* pdef = m_pkg.findParameter(rp);
+            if (pdef != nullptr && pdef->uses_port_in_static) {
+                addError("V-PROF-4", file, ptr,
+                         "port-bound parameter '" + rp + "' cannot be used in icon_badge visible_if",
+                         0, 0, rp);
+                return false;
+            }
+        }
+        recordExprUsage(res.expr);
+        out_be.compiled_expr = std::move(res.expr);
+        return true;
+    }
+
     bool parseAndValidateIconParamAndBadge(
         const json& obj,
         const std::vector<std::string>* prof_params,
         const std::string& prof_id,
+        const expr::CompileEnv* prof_env,
         const std::string& file,
         const std::string& base_ptr,
         std::optional<std::string>& in_out_icon_param,
         bool* out_icon_param_overridden,
-        std::optional<IconBadgeDef>& in_out_icon_badge,
+        std::vector<IconBadgeDef>& in_out_icon_badges,
         bool* out_icon_badge_overridden,
         std::string& out_cascade_root) {
         bool ok = true;
@@ -4015,66 +4338,141 @@ private:
             }
             const json& ib = obj["icon_badge"];
             const std::string ptr = base_ptr + "/icon_badge";
-            if (ib.is_null()) {
-                in_out_icon_badge = std::nullopt;
-            } else if (!ib.is_object()) {
-                addError("V-STRUCT-2", file, ptr,
-                         "expected object or null for 'icon_badge', got " + jsonTypeName(ib));
-                ok = false;
-            } else {
+
+            auto parseSingleBadge = [&](const json& bj, const std::string& bptr, IconBadgeDef& outBadge) -> bool {
                 static const std::vector<std::string> kIconBadgeKeys = {
-                    "notes", "param", "position"
+                    "icon_only", "notes", "param", "position", "visible_if"
                 };
-                if (!checkAllowedKeys(ib, file, ptr, kIconBadgeKeys)) {
-                    ok = false;
-                }
-                IconBadgeDef badge;
-                if (!ib.contains("param")) {
-                    addError("V-UI-1", file, ptr + "/param", "icon_badge requires 'param'");
-                    ok = false;
-                } else if (!ib["param"].is_string()) {
-                    addError("V-STRUCT-2", file, ptr + "/param",
-                             "expected string for 'icon_badge.param', got " + jsonTypeName(ib["param"]));
-                    ok = false;
+                bool bok = checkAllowedKeys(bj, file, bptr, kIconBadgeKeys);
+                if (!bj.contains("param")) {
+                    addError("V-UI-1", file, bptr + "/param", "icon_badge requires 'param'");
+                    bok = false;
+                } else if (!bj["param"].is_string()) {
+                    addError("V-STRUCT-2", file, bptr + "/param",
+                             "expected string for 'icon_badge.param', got " + jsonTypeName(bj["param"]));
+                    bok = false;
                 } else {
-                    std::string pid = ib["param"].get<std::string>();
+                    std::string pid = bj["param"].get<std::string>();
                     if (prof_params != nullptr) {
-                        if (validateIconEnumParamRef(pid, *prof_params, prof_id, file, ptr + "/param", out_cascade_root)) {
-                            badge.param = std::move(pid);
+                        if (validateIconEnumParamRef(pid, *prof_params, prof_id, file, bptr + "/param", out_cascade_root)) {
+                            outBadge.param = std::move(pid);
                         } else {
-                            ok = false;
+                            bok = false;
                         }
                     }
                 }
 
-                if (ib.contains("position")) {
-                    if (!ib["position"].is_string()) {
-                        addError("V-STRUCT-2", file, ptr + "/position",
-                                 "expected string for 'icon_badge.position', got " + jsonTypeName(ib["position"]));
-                        ok = false;
+                if (bj.contains("position")) {
+                    if (!bj["position"].is_string()) {
+                        addError("V-STRUCT-2", file, bptr + "/position",
+                                 "expected string for 'icon_badge.position', got " + jsonTypeName(bj["position"]));
+                        bok = false;
                     } else {
-                        std::string pos_str = ib["position"].get<std::string>();
+                        std::string pos_str = bj["position"].get<std::string>();
                         auto pos_opt = iconBadgePositionFromString(pos_str);
                         if (!pos_opt.has_value()) {
-                            addError("V-UI-1", file, ptr + "/position",
+                            addError("V-UI-1", file, bptr + "/position",
                                      "invalid icon_badge position '" + pos_str +
                                          "' (expected 'top_left', 'top_right', 'bottom_left', or 'bottom_right')",
                                      0, 0, pos_str);
-                            ok = false;
+                            bok = false;
                         } else {
-                            badge.position = *pos_opt;
+                            outBadge.position = *pos_opt;
                         }
                     }
                 }
-                if (ib.contains("notes") && ib["notes"].is_string()) {
-                    badge.notes = ib["notes"].get<std::string>();
+                if (bj.contains("icon_only")) {
+                    if (!bj["icon_only"].is_boolean()) {
+                        addError("V-STRUCT-2", file, bptr + "/icon_only",
+                                 "expected bool for 'icon_badge.icon_only', got " + jsonTypeName(bj["icon_only"]));
+                        bok = false;
+                    } else {
+                        outBadge.icon_only = bj["icon_only"].get<bool>();
+                    }
                 }
-                if (ok) {
-                    in_out_icon_badge = std::move(badge);
+                if (bj.contains("notes") && bj["notes"].is_string()) {
+                    outBadge.notes = bj["notes"].get<std::string>();
                 }
+                if (!compileIconBadgeVisibleIf(
+                        bj, prof_env, file, bptr + "/visible_if", outBadge.visible_if, out_cascade_root)) {
+                    bok = false;
+                }
+                return bok;
+            };
+
+            if (ib.is_null()) {
+                in_out_icon_badges.clear();
+            } else if (ib.is_object()) {
+                IconBadgeDef badge;
+                if (parseSingleBadge(ib, ptr, badge)) {
+                    in_out_icon_badges.clear();
+                    in_out_icon_badges.push_back(std::move(badge));
+                } else {
+                    ok = false;
+                }
+            } else if (ib.is_array()) {
+                std::vector<IconBadgeDef> parsedBadges;
+                std::unordered_set<int> seenPositions;
+                bool arr_ok = true;
+                for (size_t i = 0; i < ib.size(); ++i) {
+                    const std::string bptr = ptr + "/" + std::to_string(i);
+                    if (!ib[i].is_object()) {
+                        addError("V-STRUCT-2", file, bptr,
+                                 "expected object for icon_badge entry, got " + jsonTypeName(ib[i]));
+                        arr_ok = false;
+                        continue;
+                    }
+                    IconBadgeDef badge;
+                    if (!parseSingleBadge(ib[i], bptr, badge)) {
+                        arr_ok = false;
+                        if (!out_cascade_root.empty()) return false;
+                        continue;
+                    }
+                    if (!seenPositions.insert(static_cast<int>(badge.position)).second) {
+                        addError("V-UI-1", file, bptr + "/position",
+                                 std::string("duplicate icon_badge position '") +
+                                     iconBadgePositionToString(badge.position) + "'",
+                                 0, 0, iconBadgePositionToString(badge.position));
+                        arr_ok = false;
+                        continue;
+                    }
+                    parsedBadges.push_back(std::move(badge));
+                }
+                if (arr_ok) {
+                    in_out_icon_badges = std::move(parsedBadges);
+                } else {
+                    ok = false;
+                }
+            } else {
+                addError("V-STRUCT-2", file, ptr,
+                         "expected object, array, or null for 'icon_badge', got " + jsonTypeName(ib));
+                ok = false;
             }
         }
 
+        return ok;
+    }
+
+    bool recompileInheritedIconBadges(
+        Profile& prof,
+        const expr::CompileEnv& prof_env,
+        const std::string& file,
+        const std::string& base_ptr,
+        std::string& out_cascade_root) {
+        bool ok = true;
+        for (size_t i = 0; i < prof.icon_badges.size(); ++i) {
+            auto& b = prof.icon_badges[i];
+            if (b.visible_if.is_present && !b.visible_if.is_literal) {
+                const std::string bptr = (prof.icon_badges.size() == 1)
+                    ? (base_ptr + "/icon_badge/visible_if")
+                    : (base_ptr + "/icon_badge/" + std::to_string(i) + "/visible_if");
+                json fake = {{"visible_if", b.visible_if.expr_src}};
+                if (!compileIconBadgeVisibleIf(fake, &prof_env, file, bptr, b.visible_if, out_cascade_root)) {
+                    ok = false;
+                    if (!out_cascade_root.empty()) return false;
+                }
+            }
+        }
         return ok;
     }
 
@@ -4201,8 +4599,8 @@ private:
         };
         bool ok = checkAllowedKeys(nv_j, file, nv_ptr, kNodeViewKeys);
 
-        NodeViewDef next;
-        next.is_present = true;
+        // Start from inherited node_view so overriding header_badges or rows alone preserves the other
+        NodeViewDef next = prof.node_view;
         if (nv_j.contains("notes") && nv_j["notes"].is_string()) {
             next.notes = nv_j["notes"].get<std::string>();
         }
@@ -4225,16 +4623,80 @@ private:
             return true;
         };
 
+        auto parseBadgeIconRef = [&](const std::string& raw,
+                                     const std::string& ptr,
+                                     BadgeIconRefKind& out_kind,
+                                     std::string& out_id) -> bool {
+            out_kind = BadgeIconRefKind::None;
+            out_id.clear();
+            std::string ns;
+            std::string target;
+            const size_t colon = raw.find(':');
+            if (colon != std::string::npos) {
+                ns = raw.substr(0, colon);
+                target = raw.substr(colon + 1);
+            } else {
+                ns = "ui";
+                target = raw;
+            }
+            if (ns == "ui") {
+                if (m_pkg.findUiIcon(target) == nullptr) {
+                    std::vector<std::string> cands;
+                    cands.reserve(m_pkg.ui_icons.size());
+                    for (const auto& u : m_pkg.ui_icons) cands.push_back(u.id);
+                    std::string msg = "unknown ui_icon '" + target + "' in header_badge icon '" + raw + "'";
+                    if (auto sug = expr::findBestSuggestion(target, cands, &m_suggestionBudget)) {
+                        msg += " (did you mean 'ui:" + *sug + "'?)";
+                    }
+                    addError("V-UI-3", file, ptr, std::move(msg), 0, 0, raw);
+                    return false;
+                }
+                out_kind = BadgeIconRefKind::Ui;
+                out_id = std::move(target);
+                return true;
+            }
+            if (ns == "resource") {
+                if (m_failedResources.count(target)) {
+                    setCause(out_cascade_root, "resource:" + target);
+                    return false;
+                }
+                if (m_pkg.findResource(target) == nullptr) {
+                    std::vector<std::string> cands;
+                    cands.reserve(m_pkg.resources.size());
+                    for (const auto& r : m_pkg.resources) cands.push_back(r.id);
+                    std::string msg = "unknown resource '" + target + "' in header_badge icon '" + raw + "'";
+                    if (auto sug = expr::findBestSuggestion(target, cands, &m_suggestionBudget)) {
+                        msg += " (did you mean 'resource:" + *sug + "'?)";
+                    }
+                    addError("V-UI-3", file, ptr, std::move(msg), 0, 0, raw);
+                    return false;
+                }
+                m_usedResources.insert(target);
+                out_kind = BadgeIconRefKind::Resource;
+                out_id = std::move(target);
+                return true;
+            }
+            addError("V-UI-3", file, ptr,
+                     "invalid header_badge icon '" + raw + "' (expected 'ui:<id>', 'resource:<id>', or a ui_icons id)",
+                     0, 0, raw);
+            return false;
+        };
+
         if (nv_j.contains("header_badges")) {
             const json& arr = nv_j["header_badges"];
             const std::string arr_ptr = nv_ptr + "/header_badges";
-            if (!arr.is_array()) {
+            if (arr.is_null()) {
+                next.has_header_badges = false;
+                next.header_badges.clear();
+            } else if (!arr.is_array()) {
                 addError("V-STRUCT-2", file, arr_ptr,
-                         "expected array for 'header_badges', got " + jsonTypeName(arr));
+                         "expected array or null for 'header_badges', got " + jsonTypeName(arr));
                 ok = false;
             } else {
+                next.has_header_badges = true;
+                next.header_badges.clear();
                 static const std::vector<std::string> kBadgeKeys = {
-                    "expr", "format", "notes", "param", "setup", "visible_if"
+                    "color", "expr", "format", "icon", "notes", "param", "setup", "tooltip", "visible_if"
                 };
                 for (size_t i = 0; i < arr.size(); ++i) {
                     const json& bj = arr[i];
@@ -4287,6 +4749,21 @@ private:
                                      "'format' is only valid on 'expr' header_badges");
                             badge_ok = false;
                         }
+                        if (bj.contains("icon")) {
+                            addError("V-UI-3", file, bptr + "/icon",
+                                     "'icon' is not valid on 'setup' header_badges");
+                            badge_ok = false;
+                        }
+                        if (bj.contains("color")) {
+                            addError("V-UI-3", file, bptr + "/color",
+                                     "'color' is not valid on 'setup' header_badges");
+                            badge_ok = false;
+                        }
+                        if (bj.contains("tooltip")) {
+                            addError("V-UI-3", file, bptr + "/tooltip",
+                                     "'tooltip' is not valid on 'setup' header_badges");
+                            badge_ok = false;
+                        }
                         if (!bj["setup"].is_boolean()) {
                             addError("V-STRUCT-2", file, bptr + "/setup",
                                      "expected bool for 'setup', got " + jsonTypeName(bj["setup"]));
@@ -4322,6 +4799,47 @@ private:
                         }
                     }
 
+                    if (badge.kind != NodeViewBadgeKind::Setup) {
+                        if (bj.contains("icon")) {
+                            if (!bj["icon"].is_string()) {
+                                addError("V-STRUCT-2", file, bptr + "/icon",
+                                         "expected string for 'icon', got " + jsonTypeName(bj["icon"]));
+                                badge_ok = false;
+                            } else if (!parseBadgeIconRef(
+                                           bj["icon"].get<std::string>(), bptr + "/icon",
+                                           badge.icon_kind, badge.icon_id)) {
+                                badge_ok = false;
+                                if (!out_cascade_root.empty()) return false;
+                            }
+                        }
+                        if (bj.contains("color")) {
+                            if (!bj["color"].is_string()) {
+                                addError("V-STRUCT-2", file, bptr + "/color",
+                                         "expected string for 'color', got " + jsonTypeName(bj["color"]));
+                                badge_ok = false;
+                            } else {
+                                std::string bcol = bj["color"].get<std::string>();
+                                if (!isValidHexColor(bcol)) {
+                                    addError("V-UI-2", file, bptr + "/color",
+                                             "invalid hex color '" + bcol + "' (expected '#RRGGBB')",
+                                             0, 0, bcol);
+                                    badge_ok = false;
+                                } else {
+                                    badge.color = std::move(bcol);
+                                }
+                            }
+                        }
+                        if (bj.contains("tooltip")) {
+                            if (!bj["tooltip"].is_string()) {
+                                addError("V-STRUCT-2", file, bptr + "/tooltip",
+                                         "expected string for 'tooltip', got " + jsonTypeName(bj["tooltip"]));
+                                badge_ok = false;
+                            } else {
+                                badge.tooltip = bj["tooltip"].get<std::string>();
+                            }
+                        }
+                    }
+
                     if (!compileNodeViewVisibleIf(
                             bj, prof_env, file, bptr + "/visible_if",
                             badge.visible_if, out_cascade_root)) {
@@ -4341,11 +4859,16 @@ private:
         if (nv_j.contains("rows")) {
             const json& arr = nv_j["rows"];
             const std::string arr_ptr = nv_ptr + "/rows";
-            if (!arr.is_array()) {
+            if (arr.is_null()) {
+                next.has_rows = false;
+                next.rows.clear();
+            } else if (!arr.is_array()) {
                 addError("V-STRUCT-2", file, arr_ptr,
-                         "expected array for 'rows', got " + jsonTypeName(arr));
+                         "expected array or null for 'rows', got " + jsonTypeName(arr));
                 ok = false;
             } else {
+                next.has_rows = true;
+                next.rows.clear();
                 static const std::vector<std::string> kRowKeys = {
                     "expr", "format", "id", "kind", "label", "notes", "visible_if"
                 };
@@ -4518,6 +5041,7 @@ private:
         }
 
         if (ok) {
+            next.is_present = next.has_header_badges || next.has_rows;
             prof.node_view = std::move(next);
         }
         return ok;
@@ -4528,50 +5052,56 @@ private:
         const expr::CompileEnv& prof_env,
         const std::string& file,
         const std::string& nv_ptr,
-        std::string& out_cascade_root) {
+        std::string& out_cascade_root,
+        bool recompile_badges = true,
+        bool recompile_rows = true) {
         if (!prof.node_view.is_present) {
             return true;
         }
         bool ok = true;
-        for (size_t i = 0; i < prof.node_view.header_badges.size(); ++i) {
-            auto& b = prof.node_view.header_badges[i];
-            const std::string bptr = nv_ptr + "/header_badges/" + std::to_string(i);
-            if (b.kind == NodeViewBadgeKind::Expr) {
-                if (!compileNodeViewDisplayExpr(
-                        b.expr_src, prof_env, file, bptr + "/expr",
-                        b.compiled_expr, out_cascade_root)) {
-                    ok = false;
-                    if (!out_cascade_root.empty()) return false;
+        if (recompile_badges && prof.node_view.has_header_badges) {
+            for (size_t i = 0; i < prof.node_view.header_badges.size(); ++i) {
+                auto& b = prof.node_view.header_badges[i];
+                const std::string bptr = nv_ptr + "/header_badges/" + std::to_string(i);
+                if (b.kind == NodeViewBadgeKind::Expr) {
+                    if (!compileNodeViewDisplayExpr(
+                            b.expr_src, prof_env, file, bptr + "/expr",
+                            b.compiled_expr, out_cascade_root)) {
+                        ok = false;
+                        if (!out_cascade_root.empty()) return false;
+                    }
                 }
-            }
-            if (b.visible_if.is_present && !b.visible_if.is_literal) {
-                json fake = {{"visible_if", b.visible_if.expr_src}};
-                if (!compileNodeViewVisibleIf(
-                        fake, prof_env, file, bptr + "/visible_if",
-                        b.visible_if, out_cascade_root)) {
-                    ok = false;
-                    if (!out_cascade_root.empty()) return false;
+                if (b.visible_if.is_present && !b.visible_if.is_literal) {
+                    json fake = {{"visible_if", b.visible_if.expr_src}};
+                    if (!compileNodeViewVisibleIf(
+                            fake, prof_env, file, bptr + "/visible_if",
+                            b.visible_if, out_cascade_root)) {
+                        ok = false;
+                        if (!out_cascade_root.empty()) return false;
+                    }
                 }
             }
         }
-        for (size_t i = 0; i < prof.node_view.rows.size(); ++i) {
-            auto& r = prof.node_view.rows[i];
-            const std::string rptr = nv_ptr + "/rows/" + std::to_string(i);
-            if (r.kind == NodeViewRowKind::Text) {
-                if (!compileNodeViewDisplayExpr(
-                        r.expr_src, prof_env, file, rptr + "/expr",
-                        r.compiled_expr, out_cascade_root)) {
-                    ok = false;
-                    if (!out_cascade_root.empty()) return false;
+        if (recompile_rows && prof.node_view.has_rows) {
+            for (size_t i = 0; i < prof.node_view.rows.size(); ++i) {
+                auto& r = prof.node_view.rows[i];
+                const std::string rptr = nv_ptr + "/rows/" + std::to_string(i);
+                if (r.kind == NodeViewRowKind::Text) {
+                    if (!compileNodeViewDisplayExpr(
+                            r.expr_src, prof_env, file, rptr + "/expr",
+                            r.compiled_expr, out_cascade_root)) {
+                        ok = false;
+                        if (!out_cascade_root.empty()) return false;
+                    }
                 }
-            }
-            if (r.visible_if.is_present && !r.visible_if.is_literal) {
-                json fake = {{"visible_if", r.visible_if.expr_src}};
-                if (!compileNodeViewVisibleIf(
-                        fake, prof_env, file, rptr + "/visible_if",
-                        r.visible_if, out_cascade_root)) {
-                    ok = false;
-                    if (!out_cascade_root.empty()) return false;
+                if (r.visible_if.is_present && !r.visible_if.is_literal) {
+                    json fake = {{"visible_if", r.visible_if.expr_src}};
+                    if (!compileNodeViewVisibleIf(
+                            fake, prof_env, file, rptr + "/visible_if",
+                            r.visible_if, out_cascade_root)) {
+                        ok = false;
+                        if (!out_cascade_root.empty()) return false;
+                    }
                 }
             }
         }
@@ -5426,18 +5956,35 @@ private:
 
         // 7. UI extensions on Profile: icon_param, icon_badge (V-UI-1) & node_view (V-UI-3)
         if (!parseAndValidateIconParamAndBadge(
-                pj, &prof.params, prof.id, raw.file, raw.json_pointer,
-                prof.icon_param, nullptr, prof.icon_badge, nullptr, out_cascade_root)) {
+                pj, &prof.params, prof.id, &prof_env, raw.file, raw.json_pointer,
+                prof.icon_param, nullptr, prof.icon_badges, nullptr, out_cascade_root)) {
             if (!out_cascade_root.empty()) return false;
             ok = false;
+        } else if (!pj.contains("icon_badge") && !prof.extends.empty() && !prof.icon_badges.empty()) {
+            if (!recompileInheritedIconBadges(prof, prof_env, raw.file, raw.json_pointer, out_cascade_root)) {
+                if (!out_cascade_root.empty()) return false;
+                ok = false;
+            }
         }
 
         if (pj.contains("node_view")) {
+            const json& nv_j = pj["node_view"];
             if (!parseAndCompileNodeView(
-                    prof, pj["node_view"], prof_env, raw.file, raw.json_pointer + "/node_view",
+                    prof, nv_j, prof_env, raw.file, raw.json_pointer + "/node_view",
                     out_cascade_root)) {
                 if (!out_cascade_root.empty()) return false;
                 ok = false;
+            } else if (!prof.extends.empty() && nv_j.is_object()) {
+                const bool recompileBadges = !nv_j.contains("header_badges") && prof.node_view.has_header_badges;
+                const bool recompileRows = !nv_j.contains("rows") && prof.node_view.has_rows;
+                if (recompileBadges || recompileRows) {
+                    if (!recompileInheritedNodeView(
+                            prof, prof_env, raw.file, raw.json_pointer + "/node_view",
+                            out_cascade_root, recompileBadges, recompileRows)) {
+                        if (!out_cascade_root.empty()) return false;
+                        ok = false;
+                    }
+                }
             }
         } else if (!prof.extends.empty() && prof.node_view.is_present) {
             if (!recompileInheritedNodeView(
@@ -5611,15 +6158,25 @@ private:
             }
 
             const Profile* resolved_prof = m_pkg.findProfile(mach.profile);
+            expr::CompileEnv mach_badge_env;
+            const expr::CompileEnv* mach_badge_env_ptr = nullptr;
+            if (resolved_prof != nullptr && mj.contains("icon_badge")) {
+                mach_badge_env = base_env;
+                mach_badge_env.check_profile_params = true;
+                mach_badge_env.profile_params = resolved_prof->params;
+                mach_badge_env.let_types = resolved_prof->let_types;
+                mach_badge_env_ptr = &mach_badge_env;
+            }
             if (!parseAndValidateIconParamAndBadge(
                     mj,
                     resolved_prof != nullptr ? &resolved_prof->params : nullptr,
                     mach.profile,
+                    mach_badge_env_ptr,
                     item.file,
                     item.json_pointer,
                     mach.icon_param,
                     &mach.icon_param_overridden,
-                    mach.icon_badge,
+                    mach.icon_badges,
                     &mach.icon_badge_overridden,
                     cascade_root)) {
                 ok = false;
@@ -7831,11 +8388,11 @@ private:
         }
 
         static const std::vector<std::string> kMetricsSummaryKeys = {
-            "default_open", "kind", "metrics", "notes", "title"
+            "default_open", "kind", "metrics", "notes", "title", "visible_if"
         };
         static const std::vector<std::string> kGroupBreakdownKeys = {
             "count_rounding", "default_open", "filter", "group_by", "kind",
-            "notes", "row", "sort", "title", "tooltip"
+            "notes", "row", "sort", "title", "tooltip", "visible_if"
         };
         static const std::vector<std::string> kGroupRowKeys = {
             "badge", "icon", "inline_metric", "label", "notes", "show_exact", "show_rounded"
@@ -7845,16 +8402,16 @@ private:
         };
         static const std::vector<std::string> kResourceBalanceKeys = {
             "default_open", "kind", "notes", "resource_kinds",
-            "show_excess", "show_inputs", "show_outputs", "title"
+            "show_excess", "show_inputs", "show_outputs", "title", "visible_if"
         };
         static const std::vector<std::string> kGlobalsGroupKeys = {
-            "default_open", "globals", "kind", "notes", "title"
+            "default_open", "globals", "kind", "notes", "title", "visible_if"
         };
         static const std::vector<std::string> kNodeListKeys = {
-            "columns", "default_open", "filter", "kind", "notes", "title"
+            "columns", "default_open", "filter", "kind", "notes", "title", "visible_if"
         };
         static const std::vector<std::string> kPanelKeys = {
-            "default_open", "id", "notes", "sections", "title"
+            "default_open", "id", "notes", "sections", "title", "visible_if"
         };
 
         expr::CompileEnv panel_env = buildBaseCompileEnv();
@@ -7865,6 +8422,15 @@ private:
         panel_env.allow_option = false;
         panel_env.allow_port_in_static = false;
         panel_env.port_has_base_resource = false;
+
+        expr::CompileEnv panel_vis_env = buildBaseCompileEnv();
+        panel_vis_env.context = expr::ExprContext::GlobalStatic;
+        panel_vis_env.check_profile_params = false;
+        panel_vis_env.profile_params.clear();
+        panel_vis_env.let_types.clear();
+        panel_vis_env.allow_option = false;
+        panel_vis_env.allow_port_in_static = false;
+        panel_vis_env.port_has_base_resource = false;
 
         auto collectMetricCandidates = [&]() {
             std::vector<std::string> cands;
@@ -7914,6 +8480,51 @@ private:
                          0, 0, mid);
                 return false;
             }
+            return true;
+        };
+
+        auto compilePanelVisibleIf = [&](const json& obj,
+                                         const std::string& file,
+                                         const std::string& ptr,
+                                         BoolOrExpr& out_be) -> bool {
+            out_be = BoolOrExpr{};
+            if (!obj.contains("visible_if")) {
+                return true;
+            }
+            const json& vj = obj["visible_if"];
+            if (vj.is_boolean()) {
+                out_be.is_present = true;
+                out_be.is_literal = true;
+                out_be.literal_value = vj.get<bool>();
+                out_be.expr_src = out_be.literal_value ? "true" : "false";
+                return true;
+            }
+            if (!vj.is_string()) {
+                addError("V-STRUCT-2", file, ptr,
+                         "expected bool or expression string for 'visible_if', got " + jsonTypeName(vj));
+                return false;
+            }
+            out_be.is_present = true;
+            out_be.is_literal = false;
+            out_be.expr_src = vj.get<std::string>();
+
+            expr::CompileResult res = expr::compile(out_be.expr_src, panel_vis_env, expr::ExpectedType::Bool);
+            if (!res.ok) {
+                if (findSecondaryCompileCause(res.error).has_value()) {
+                    return false;
+                }
+                std::string rule =
+                    (res.error.rule_id == "V-EXPR-3" || res.error.rule_id == "V-EXPR-4")
+                        ? "V-UI-5"
+                        : res.error.rule_id;
+                addCompileError(res.error, file, ptr, rule);
+                return false;
+            }
+            if (findFailedEntityCause(res.expr).has_value()) {
+                return false;
+            }
+            recordExprUsage(res.expr);
+            out_be.compiled_expr = std::move(res.expr);
             return true;
         };
 
@@ -8176,6 +8787,9 @@ private:
                 } else {
                     out_sec.notes = sj["notes"].get<std::string>();
                 }
+            }
+            if (!compilePanelVisibleIf(sj, file, ptr + "/visible_if", out_sec.visible_if)) {
+                ok = false;
             }
 
             if (out_sec.kind == PanelBlockKind::MetricsSummary) {
@@ -8613,11 +9227,43 @@ private:
                             const std::string col = carr[i].get<std::string>();
                             if (col == "machine_count") {
                                 out_sec.columns.push_back(col);
+                            } else if (col.rfind("param.", 0) == 0) {
+                                const std::string pid = col.substr(6);
+                                if (pid.empty()) {
+                                    addError("V-UI-5", file, eptr,
+                                             "invalid parameter column 'param.' in node_list",
+                                             0, 0, col);
+                                    ok = false;
+                                } else if (m_failedParameters.count(pid)) {
+                                    ok = false;
+                                } else {
+                                    const ParameterDef* pdef = m_pkg.findParameter(pid);
+                                    if (pdef == nullptr) {
+                                        auto cands = collectParamCandidates();
+                                        std::string msg = "unknown parameter '" + pid + "' in node_list column '" + col + "'";
+                                        if (auto sug = expr::findBestSuggestion(pid, cands, &m_suggestionBudget)) {
+                                            msg += " (did you mean 'param." + *sug + "'?)";
+                                        }
+                                        addError("V-UI-5", file, eptr, std::move(msg), 0, 0, pid);
+                                        ok = false;
+                                    } else if (pdef->uses_port_in_static) {
+                                        addError("V-UI-5", file, eptr,
+                                                 "port-bound parameter '" + pid + "' cannot be used as a node_list column",
+                                                 0, 0, pid);
+                                        ok = false;
+                                    } else {
+                                        m_usedParameters.insert(pid);
+                                        out_sec.columns.push_back(col);
+                                    }
+                                }
                             } else if (m_failedMetrics.count(col)) {
                                 ok = false;
                             } else if (m_pkg.findMetric(col) == nullptr) {
                                 auto cands = collectMetricCandidates();
                                 cands.push_back("machine_count");
+                                for (const auto& p : m_pkg.parameters) {
+                                    cands.push_back("param." + p.id);
+                                }
                                 std::string msg = "unknown column '" + col + "' in node_list";
                                 if (auto sug = expr::findBestSuggestion(col, cands, &m_suggestionBudget)) {
                                     msg += " (did you mean '" + *sug + "'?)";
@@ -8728,6 +9374,9 @@ private:
                 } else {
                     pdef.notes = pj["notes"].get<std::string>();
                 }
+            }
+            if (!compilePanelVisibleIf(pj, item.file, item.json_pointer + "/visible_if", pdef.visible_if)) {
+                pok = false;
             }
 
             if (!pj.contains("sections")) {
@@ -8955,7 +9604,11 @@ private:
     std::vector<std::string> m_profileOrder;
     std::unordered_map<std::string, RawEntry> m_rawProfiles;
 
+    std::vector<std::string> m_idAliasOrder;
+    std::unordered_map<std::string, RawEntry> m_rawIdAliases;
+
     std::vector<RawArrayItem> m_rawResources;
+    std::vector<RawArrayItem> m_rawUiIcons;
     std::vector<RawArrayItem> m_rawMachines;
     std::vector<RawArrayItem> m_rawRecipes;
     std::vector<RawArrayItem> m_rawWaivers;
@@ -9003,6 +9656,7 @@ private:
 
     // Compiled expression cache (§2.9 item 2)
     std::unordered_map<ExpressionCacheKey, expr::CompileResult, ExpressionCacheKeyHash> m_exprCache;
+    bool m_skipRecipes = false;
 };
 
 } // namespace
@@ -9012,6 +9666,16 @@ bool loadGamePackage(
     GamePackage& outPackage,
     LoadReport& outReport,
     bool ignoreErrors) {
+    LoadOptions opts;
+    opts.ignore_errors = ignoreErrors;
+    return loadGamePackage(manifestOrDir, outPackage, outReport, opts);
+}
+
+bool loadGamePackage(
+    const std::filesystem::path& manifestOrDir,
+    GamePackage& outPackage,
+    LoadReport& outReport,
+    const LoadOptions& options) {
     outPackage = GamePackage{};
     outReport = LoadReport{};
 
@@ -9028,7 +9692,7 @@ bool loadGamePackage(
     working_pkg.package_root = package_root;
     working_pkg.manifest_path = manifest_path;
 
-    PackageLoader loader(package_root, nullptr, working_pkg, outReport);
+    PackageLoader loader(package_root, nullptr, working_pkg, outReport, options.skip_recipes);
 
     if (!std::filesystem::exists(manifest_path, ec) ||
         !std::filesystem::is_regular_file(manifest_path, ec)) {
@@ -9037,13 +9701,19 @@ bool loadGamePackage(
     }
 
     const auto io_start = std::chrono::steady_clock::now();
-    std::ifstream ifs(manifest_path, std::ios::binary);
+    std::ifstream ifs(manifest_path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         loader.addFatal("F-1", manifest_path.generic_string(), "", "cannot open file");
         return false;
     }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
+    const std::streamoff sz = ifs.tellg();
+    std::string manifest_text;
+    if (sz > 0) {
+        manifest_text.resize(static_cast<size_t>(sz));
+        ifs.seekg(0, std::ios::beg);
+        ifs.read(manifest_text.data(), sz);
+        manifest_text.resize(static_cast<size_t>(ifs.gcount()));
+    }
     const double manifest_io_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - io_start).count();
 
@@ -9052,7 +9722,7 @@ bool loadGamePackage(
         rel_name = "game.json";
     }
 
-    const bool stage_ok = loader.loadFromManifestText(ss.str(), rel_name);
+    const bool stage_ok = loader.loadFromManifestText(manifest_text, rel_name);
     outReport.timing_ms.parse += manifest_io_ms;
     outReport.timing_ms.total += manifest_io_ms;
     if (!stage_ok) {
@@ -9060,7 +9730,7 @@ bool loadGamePackage(
     }
 
     if (!outReport.errors.empty()) {
-        if (!ignoreErrors || outReport.fatal) {
+        if (!options.ignore_errors || outReport.fatal) {
             return false;
         }
         outReport.degraded = true;
@@ -9077,6 +9747,18 @@ bool loadGamePackageFromMemory(
     LoadReport& outReport,
     bool ignoreErrors,
     const std::filesystem::path& packageRoot) {
+    LoadOptions opts;
+    opts.ignore_errors = ignoreErrors;
+    return loadGamePackageFromMemory(manifestJson, virtualShards, outPackage, outReport, opts, packageRoot);
+}
+
+bool loadGamePackageFromMemory(
+    std::string_view manifestJson,
+    const std::unordered_map<std::string, std::string>& virtualShards,
+    GamePackage& outPackage,
+    LoadReport& outReport,
+    const LoadOptions& options,
+    const std::filesystem::path& packageRoot) {
     outPackage = GamePackage{};
     outReport = LoadReport{};
 
@@ -9086,13 +9768,13 @@ bool loadGamePackageFromMemory(
         ? std::filesystem::path("game.json")
         : (packageRoot / "game.json");
 
-    PackageLoader loader(packageRoot, &virtualShards, working_pkg, outReport);
+    PackageLoader loader(packageRoot, &virtualShards, working_pkg, outReport, options.skip_recipes);
     if (!loader.loadFromManifestText(manifestJson, "game.json")) {
         return false;
     }
 
     if (!outReport.errors.empty()) {
-        if (!ignoreErrors || outReport.fatal) {
+        if (!options.ignore_errors || outReport.fatal) {
             return false;
         }
         outReport.degraded = true;
@@ -9144,6 +9826,12 @@ void checkMissingIcons(const GamePackage& package, LoadReport& inOutReport) {
                 "options/" + oset.id + "/" + oset.options[i].key,
                 "/option_sets/" + oset.id + "/options/" + std::to_string(i));
         }
+    }
+    for (size_t i = 0; i < package.ui_icons.size(); ++i) {
+        checkFile(
+            std::filesystem::path("ui") / (package.ui_icons[i].id + ".png"),
+            "ui/" + package.ui_icons[i].id,
+            "/ui_icons/" + std::to_string(i));
     }
     inOutReport.syncWaivedWarningsNote();
 }

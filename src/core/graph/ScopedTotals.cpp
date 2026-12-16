@@ -345,22 +345,17 @@ std::vector<gamedata::MetricTotal> filterMetricsForSummary(
     if (sec.has_explicit_metrics) {
         out.reserve(sec.metrics.size());
         for (const std::string& mid : sec.metrics) {
-            if (auto it = byId.find(mid); it != byId.end()) {
+            if (auto it = byId.find(mid);
+                it != byId.end() && it->second->has_value && it->second->contributing_nodes > 0) {
                 out.push_back(*it->second);
-            } else if (const gamedata::MetricDef* mdef = pkg.findMetric(mid)) {
-                gamedata::MetricTotal empty;
-                empty.metric_id = mid;
-                empty.aggregate = mdef->aggregate;
-                empty.split_sign = mdef->split_sign;
-                empty.has_value = false;
-                out.push_back(std::move(empty));
             }
         }
         return out;
     }
 
-    // Default: all metrics with display containing `totals`
+    // Default: all active metrics with display containing `totals`
     for (const auto& mt : aggregated) {
+        if (!mt.has_value || mt.contributing_nodes == 0) continue;
         const gamedata::MetricDef* mdef = pkg.findMetric(mt.metric_id);
         if (mdef == nullptr) continue;
         if (std::find(mdef->display.begin(), mdef->display.end(),
@@ -626,7 +621,8 @@ std::vector<GroupBreakdownRow> computeGroupBreakdown(
             // Icon resolution on representative node
             if (sec.row.icon_mode == gamedata::GroupRowIconMode::NodeIcon) {
                 if (eval != nullptr) {
-                    const gamedata::ResolvedNodeIcon rni = gamedata::resolveNodeIcon(pkg, node->machine_key, *eval);
+                    const gamedata::ResolvedNodeIcon rni = gamedata::resolveNodeIcon(
+    pkg, node->machine_key, *eval, node->selected_recipe_key, &globals);
                     if (!rni.fallback_icon_id.empty()) {
                         acc.row.variant_icon_id = rni.icon_id;
                     }
@@ -830,7 +826,8 @@ std::vector<NodeListRow> computeNodeList(
             row.machine_name = mach->name.empty() ? mach->id : mach->name;
         }
         if (eval != nullptr) {
-            const gamedata::ResolvedNodeIcon rni = gamedata::resolveNodeIcon(pkg, node->machine_key, *eval);
+            const gamedata::ResolvedNodeIcon rni = gamedata::resolveNodeIcon(
+    pkg, node->machine_key, *eval, node->selected_recipe_key, &globals);
             if (!rni.fallback_icon_id.empty()) {
                 row.variant_icon_id = rni.icon_id;
             }
@@ -845,6 +842,38 @@ std::vector<NodeListRow> computeNodeList(
             if (colId == "machine_count") {
                 cell.has_value = true;
                 cell.value = node->machine_count;
+            } else if (colId.rfind("param.", 0) == 0) {
+                cell.is_param = true;
+                const std::string pid = colId.substr(6);
+                const gamedata::ParameterDef* pdef = pkg.findParameter(pid);
+                if (pdef != nullptr && eval != nullptr) {
+                    auto visIt = eval->param_visible.find(pid);
+                    const bool paramVisible = (visIt == eval->param_visible.end() || visIt->second);
+                    if (paramVisible) {
+                        auto valIt = eval->resolved_params.find(pid);
+                        if (valIt != eval->resolved_params.end() && !valIt->second.isNull()) {
+                            cell.has_value = true;
+                            if (valIt->second.isNumber()) {
+                                cell.value = valIt->second.asNumber();
+                            }
+                            if (pdef->type == gamedata::ParameterType::Enum && valIt->second.isString()) {
+                                const std::string& optKey = valIt->second.asString();
+                                cell.option_set = pdef->option_set;
+                                cell.option_key = optKey;
+                                const gamedata::OptionSet* oset = pkg.findOptionSet(pdef->option_set);
+                                if (const gamedata::OptionDef* opt =
+                                        (oset != nullptr) ? oset->findOption(optKey) : nullptr) {
+                                    cell.display_text = opt->effectiveBadgeLabel();
+                                    cell.badge_color = opt->badge_color;
+                                } else {
+                                    cell.display_text = optKey;
+                                }
+                            } else {
+                                cell.display_text = formatParamDisplayValue(pkg, *pdef, valIt->second);
+                            }
+                        }
+                    }
+                }
             } else if (nmRes != nullptr) {
                 if (const gamedata::EvaluatedNodeMetric* nm = nmRes->findMetric(colId);
                     nm != nullptr && nm->enabled) {
@@ -922,31 +951,36 @@ ScopedTotalsResult computeScopedTotals(
         return scopedAllMetrics;
     };
 
+    const gamedata::ResolvedGlobals& globals = graph.getResolvedGlobals();
+
     result.sections.reserve(sections.size());
     for (const gamedata::PanelSectionDef& sec : sections) {
         EvaluatedPanelSection evalSec;
         evalSec.kind = sec.kind;
         evalSec.title = sec.title;
         evalSec.default_open = sec.default_open;
+        evalSec.visible = gamedata::evaluatePanelVisibility(pkg, sec.visible_if, globals);
 
-        switch (sec.kind) {
-            case gamedata::PanelBlockKind::MetricsSummary:
-                evalSec.metrics = filterMetricsForSummary(pkg, getScopedAllMetrics(), sec);
-                break;
-            case gamedata::PanelBlockKind::ResourceBalance:
-                evalSec.balance = computeResourceBalance(graph, scopedNodes, scopedNodeIdSet, sec);
-                break;
-            case gamedata::PanelBlockKind::GroupBreakdown:
-                evalSec.groups = computeGroupBreakdown(graph, solver, scopedNodes, sec);
-                break;
-            case gamedata::PanelBlockKind::GlobalsGroup:
-                evalSec.has_explicit_globals = sec.has_explicit_globals;
-                evalSec.globals = sec.globals;
-                break;
-            case gamedata::PanelBlockKind::NodeList:
-                evalSec.node_list_columns = sec.columns;
-                evalSec.nodes = computeNodeList(graph, solver, scopedNodes, sec);
-                break;
+        if (evalSec.visible) {
+            switch (sec.kind) {
+                case gamedata::PanelBlockKind::MetricsSummary:
+                    evalSec.metrics = filterMetricsForSummary(pkg, getScopedAllMetrics(), sec);
+                    break;
+                case gamedata::PanelBlockKind::ResourceBalance:
+                    evalSec.balance = computeResourceBalance(graph, scopedNodes, scopedNodeIdSet, sec);
+                    break;
+                case gamedata::PanelBlockKind::GroupBreakdown:
+                    evalSec.groups = computeGroupBreakdown(graph, solver, scopedNodes, sec);
+                    break;
+                case gamedata::PanelBlockKind::GlobalsGroup:
+                    evalSec.has_explicit_globals = sec.has_explicit_globals;
+                    evalSec.globals = sec.globals;
+                    break;
+                case gamedata::PanelBlockKind::NodeList:
+                    evalSec.node_list_columns = sec.columns;
+                    evalSec.nodes = computeNodeList(graph, solver, scopedNodes, sec);
+                    break;
+            }
         }
 
         result.sections.push_back(std::move(evalSec));

@@ -29,39 +29,37 @@ inline void trim(std::string &s) {
  * @return The slugified string.
  */
 inline std::string slugify(std::string text) {
-    // Trim leading and trailing whitespace.
     trim(text);
-
     if (text.empty()) {
         return text;
     }
 
-    // Convert the entire string to lowercase.
-    std::transform(text.begin(), text.end(), text.begin(),
-                   [](unsigned char c){ return std::tolower(c); });
+    std::string out;
+    out.reserve(text.size() + 8);
+    bool pendingHyphen = false;
 
-    static const std::regex re_plus("\\+");
-    static const std::regex re_colon_dot("[:./]");
-    static const std::regex re_invalid("[^a-z0-9\\s:._-]");
-    static const std::regex re_hyphens("[\\s-]+");
-    static const std::regex re_trim("^-+|-+$");
+    for (unsigned char uc : text) {
+        const unsigned char c = static_cast<unsigned char>(std::tolower(uc));
+        if (c == '+') {
+            if (pendingHyphen && !out.empty()) {
+                out.push_back('-');
+            }
+            pendingHyphen = false;
+            out.append("plus");
+        } else if (c == ':' || c == '.' || c == '/' || c == '-' || std::isspace(c)) {
+            if (!out.empty()) {
+                pendingHyphen = true;
+            }
+        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            if (pendingHyphen) {
+                out.push_back('-');
+                pendingHyphen = false;
+            }
+            out.push_back(static_cast<char>(c));
+        }
+    }
 
-    // Replace all instances of '+' with 'plus'.
-    text = std::regex_replace(text, re_plus, "plus");
-
-    // Replace all instances of ':', '.' or '/' with '-'.
-    text = std::regex_replace(text, re_colon_dot, "-");
-
-    // Remove characters that are not letters, numbers, whitespace, or specific symbols.
-    text = std::regex_replace(text, re_invalid, "");
-
-    // Collapse consecutive whitespace characters and/or hyphens into a single hyphen.
-    text = std::regex_replace(text, re_hyphens, "-");
-
-    // Remove any leading or trailing hyphens that might have been created.
-    text = std::regex_replace(text, re_trim, "");
-
-    return text;
+    return out;
 }
 
 /**

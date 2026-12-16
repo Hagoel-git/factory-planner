@@ -148,6 +148,7 @@ public:
     size_t getGroupTooltipRecomputeCount() const { return m_groupTooltipRecomputeCount; }
     bool hasAnyGlobalsSectionInTotals() const;
     bool customPanelHasGlobalsSection(size_t panelIndex) const;
+    bool isCustomPanelVisible(size_t panelIndex) const;
 
     bool hasActiveAnimations() const {
         double now = glfwGetTime();

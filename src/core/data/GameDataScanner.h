@@ -1,6 +1,9 @@
 #ifndef FACTORY_PLANNER_GAMEDATASCANNER_H
 #define FACTORY_PLANNER_GAMEDATASCANNER_H
 
+#include "common/StringUtils.h"
+
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -90,6 +93,14 @@ inline std::vector<GameDataPackage> scanForGameData(const std::filesystem::path&
     } catch (const std::filesystem::filesystem_error& e) {
         LOG(WARNING) << "Filesystem error while scanning game data in " << gameDataDir << ": " << e.what();
     }
+    std::sort(packages.begin(), packages.end(), [](const GameDataPackage& a, const GameDataPackage& b) {
+        if (naturalLess(a.gameName, b.gameName)) return true;
+        if (naturalLess(b.gameName, a.gameName)) return false;
+        if (a.uuid != b.uuid) return a.uuid < b.uuid;
+        if (naturalLess(b.dataVersion, a.dataVersion)) return true;
+        if (naturalLess(a.dataVersion, b.dataVersion)) return false;
+        return a.dataFilePath.generic_string() < b.dataFilePath.generic_string();
+    });
     VLOG(2) << "Found " << packages.size() << " game data packages.";
     return packages;
 }

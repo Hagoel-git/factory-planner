@@ -93,9 +93,23 @@ std::vector<MetricTotal> aggregateMetricTotals(
 // UI Core Extension Evaluation Helpers (ADD-3 §1, §3, §4)
 // ============================================================================
 
+struct ResolvedIconBadge {
+    IconBadgePosition position = IconBadgePosition::BottomRight;
+    std::string param_id;
+    std::string option_set; // option_set id for options/<set>/<key>.png lookup
+    std::string option_key; // selected option key
+    std::string label;      // opt.badge_label (fallback: opt.label)
+    std::string color;      // opt.badge_color ("#RRGGBB" or empty)
+    std::string tooltip;    // opt.tooltip (optional)
+    bool icon_only = false; // If true, suppress text pill fallback when option PNG is absent
+};
+
 struct ResolvedNodeIcon {
     std::string icon_id;          // "<machine>_<opt>" when icon_param resolves, else "<machine>"
     std::string fallback_icon_id; // Base "<machine>" when icon_id != machine.id, else ""
+    std::vector<ResolvedIconBadge> badges;
+
+    // Convenience mirrors of badges[0] when !badges.empty() (backward compatibility)
     bool has_badge = false;
     IconBadgePosition badge_position = IconBadgePosition::BottomRight;
     std::string badge_option_set; // option_set id for options/<set>/<key>.png lookup
@@ -104,20 +118,25 @@ struct ResolvedNodeIcon {
     std::string badge_color;      // opt.badge_color ("#RRGGBB" or empty)
 };
 
-// Resolves dynamic machine icon variant and optional corner badge from effective
+// Resolves dynamic machine icon variant and optional corner badge(s) from effective
 // icon_param / icon_badge and pre-solve NodeEval parameter values (ADD-3 §1).
 ResolvedNodeIcon resolveNodeIcon(
     const GamePackage& pkg,
     std::string_view machineId,
-    const NodeEval& nodeEval);
+    const NodeEval& nodeEval,
+    std::string_view recipeId = {},
+    const ResolvedGlobals* globals = nullptr);
 
 struct EvaluatedNodeViewBadge {
     NodeViewBadgeKind kind = NodeViewBadgeKind::Param;
     std::string param_id;
     std::string option_set;
     std::string option_key;
+    BadgeIconRefKind icon_kind = BadgeIconRefKind::None;
+    std::string icon_id;
     std::string text;
     std::string color;
+    std::string tooltip;
     bool visible = true;
 };
 
@@ -199,6 +218,14 @@ bool evaluatePanelNodeFilter(
     const NodeEval* nodeEval,
     double solvedMachines,
     double solvedCraftsPerSec,
+    const ResolvedGlobals& globals = {});
+
+// Evaluates a global-only `visible_if` predicate on `totals_sections[]`, `panels[]`, or
+// `panel.sections[]` (`game.*`, `global.*`). Fails closed as `false` if a referenced global
+// is in `ERROR`/`BLOCKED` or evaluation fails.
+bool evaluatePanelVisibility(
+    const GamePackage& pkg,
+    const BoolOrExpr& visibleIf,
     const ResolvedGlobals& globals = {});
 
 } // namespace gamedata

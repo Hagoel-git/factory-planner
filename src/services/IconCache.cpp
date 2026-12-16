@@ -137,7 +137,12 @@ std::string IconCache::registerPackage(const GameData& pkg) {
         pkg.icon_root,
         pkg.game.id,
         pkg.game.data_version);
-    return m_resolver.registerPackage(desc);
+    bool sourcesChanged = false;
+    const std::string pkgId = m_resolver.registerPackage(desc, &sourcesChanged);
+    if (sourcesChanged && m_loader) {
+        m_loader->invalidate(pkgId);
+    }
+    return pkgId;
 }
 
 ImTextureID IconCache::getResourceIcon(std::string_view packageId, const Resource& res) {
@@ -209,17 +214,52 @@ ImTextureID IconCache::getOptionIconIfReady(
     return isReady ? static_cast<ImTextureID>(handle) : ImTextureID{0};
 }
 
+ImTextureID IconCache::getUiIconIfReady(
+    std::string_view packageId,
+    std::string_view uiIconId) {
+    if (uiIconId.empty()) {
+        return 0;
+    }
+    ensureInitialized();
+    IconRef ref;
+    ref.package_id = std::string(packageId);
+    ref.kind = IconKind::Ui;
+    ref.id = std::string(uiIconId);
+    bool isReady = false;
+    const TextureHandle handle = m_loader->get(ref, &isReady);
+    return isReady ? static_cast<ImTextureID>(handle) : ImTextureID{0};
+}
+
+ImTextureID IconCache::getResourceIconIfReady(
+    std::string_view packageId,
+    const Resource& res) {
+    if (res.id.empty()) {
+        return 0;
+    }
+    ensureInitialized();
+    IconRef ref;
+    ref.package_id = std::string(packageId);
+    ref.kind = IconKind::Resource;
+    ref.id = res.id;
+    ref.name = res.name;
+    bool isReady = false;
+    const TextureHandle handle = m_loader->get(ref, &isReady);
+    return isReady ? static_cast<ImTextureID>(handle) : ImTextureID{0};
+}
+
 bool IconCache::busy() const {
     return m_loader ? m_loader->busy() : false;
 }
 
 void IconCache::invalidate(std::string_view packageId) {
+    m_resolver.invalidatePackage(packageId);
     if (m_loader) {
         m_loader->invalidate(packageId);
     }
 }
 
 void IconCache::invalidateAll() {
+    m_resolver.invalidateAllPackageStates();
     if (m_loader) {
         m_loader->invalidateAll();
     }
@@ -238,7 +278,7 @@ void IconCache::updateSettings(
 void IconCache::refreshScannedPackages(const std::vector<GameDataPackage>& scannedPackages) {
     m_resolver.setScannedPackages(scannedPackages);
     if (m_loader) {
-        m_loader->invalidateFallbackAndMissing();
+        m_loader->invalidateAll();
     }
 }
 

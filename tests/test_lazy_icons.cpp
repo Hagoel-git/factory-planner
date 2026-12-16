@@ -1214,6 +1214,91 @@ TEST(IconSourceResolverTest, FallbackIdPrecedencePrimaryVariantThenPrimaryBaseTh
     EXPECT_EQ(std::find(freed.begin(), freed.end(), hLocal), freed.end());
 }
 
+TEST(IconSourceResolverTest, RegisterPackageAndInvalidateReloadUpdatedIconsPak) {
+    TempDirGuard tmp("pak_hot_reload");
+    const auto pkgRoot = tmp.path() / "satisfactory" / "1.2.4.0";
+    const auto pakPath = pkgRoot / "icons.pak";
+    const auto pngIronV1 = makeTaggedPng1x1(10, 20, 30);
+    const auto pngIronV2 = makeTaggedPng1x1(100, 150, 200);
+    const auto pngSloop = makeTaggedPng1x1(160, 80, 240);
+
+    {
+        std::string err;
+        ASSERT_TRUE(gamedata::IconPakWriter::write(
+            pakPath,
+            {
+                gamedata::IconPakInput{"resources/iron", "iron", {}, pngIronV1, 1, 1},
+            },
+            &err)) << err;
+    }
+
+    IconSourceResolver resolver;
+    const IconPackageDescriptor desc{"", "satisfactory", pkgRoot, pkgRoot / "icons"};
+    bool sourcesChanged = true;
+    const std::string pkgId = resolver.registerPackage(desc, &sourcesChanged);
+    EXPECT_FALSE(sourcesChanged); // First registration, not a reload of an existing package
+
+    WorkerPakStreams streams;
+    auto iron1 = resolver.resolve({pkgId, IconKind::Resource, "iron", "Iron"}, streams);
+    ASSERT_TRUE(iron1.has_value());
+    EXPECT_EQ(iron1->bytes, pngIronV1);
+    EXPECT_FALSE(resolver.resolve({pkgId, IconKind::Option, "sloops/1", ""}, streams).has_value());
+
+    const uint64_t epochBefore = resolver.epoch();
+    const uint64_t pakOpensBefore = resolver.pakOpenCount();
+
+    // Re-registering with unchanged icons.pak does not invalidate or reopen the pak.
+    bool unchangedFlag = true;
+    EXPECT_EQ(resolver.registerPackage(desc, &unchangedFlag), pkgId);
+    EXPECT_FALSE(unchangedFlag);
+    EXPECT_EQ(resolver.epoch(), epochBefore);
+
+    // Repack icons.pak on disk with updated iron PNG and newly added option icon (different size).
+    {
+        std::string err;
+        ASSERT_TRUE(gamedata::IconPakWriter::write(
+            pakPath,
+            {
+                gamedata::IconPakInput{"resources/iron", "iron", {}, pngIronV2, 1, 1},
+                gamedata::IconPakInput{"options/sloops/1", "", {}, pngSloop, 1, 1},
+            },
+            &err)) << err;
+    }
+
+    bool reloadedFlag = false;
+    EXPECT_EQ(resolver.registerPackage(desc, &reloadedFlag), pkgId);
+    EXPECT_TRUE(reloadedFlag);
+    EXPECT_GT(resolver.epoch(), epochBefore);
+
+    auto iron2 = resolver.resolve({pkgId, IconKind::Resource, "iron", "Iron"}, streams);
+    ASSERT_TRUE(iron2.has_value());
+    EXPECT_EQ(iron2->bytes, pngIronV2);
+    auto sloop1 = resolver.resolve({pkgId, IconKind::Option, "sloops/1", ""}, streams);
+    ASSERT_TRUE(sloop1.has_value());
+    EXPECT_EQ(sloop1->bytes, pngSloop);
+    EXPECT_GT(resolver.pakOpenCount(), pakOpensBefore);
+
+    // Explicit invalidatePackage() drops cached reader and forces stream reopen on next resolve.
+    const auto pngIronV3 = makeTaggedPng1x1(250, 240, 230);
+    {
+        std::string err;
+        ASSERT_TRUE(gamedata::IconPakWriter::write(
+            pakPath,
+            {
+                gamedata::IconPakInput{"resources/iron", "iron", {}, pngIronV3, 1, 1},
+                gamedata::IconPakInput{"options/sloops/1", "", {}, pngSloop, 1, 1},
+            },
+            &err)) << err;
+    }
+    const uint64_t epochBeforeInv = resolver.epoch();
+    EXPECT_TRUE(resolver.invalidatePackage(pkgId));
+    EXPECT_GT(resolver.epoch(), epochBeforeInv);
+
+    auto iron3 = resolver.resolve({pkgId, IconKind::Resource, "iron", "Iron"}, streams);
+    ASSERT_TRUE(iron3.has_value());
+    EXPECT_EQ(iron3->bytes, pngIronV3);
+}
+
 TEST(IconFallbackSettingsTest, MergeRemovesDeletedPacksAndPreservesInstalledOrder) {
     GameDataPackage pSat;
     pSat.uuid = "satisfactory";
@@ -2281,6 +2366,55 @@ TEST(RecipeSearchIndexTest, PinContextQuantitySortingAndTieBreaking) {
     req.sort_kind = gamedata::RecipePickerSortKind::Quantity;
     EXPECT_TRUE(state.update(pkg, index, req));
     EXPECT_EQ(state.results(), (std::vector<uint32_t>{0, 1, 2, 3, 4, 5, 6}));
+}
+
+TEST(IconSourceResolverTest, ResolveUiIconFromLoosePngAndPak) {
+    TempDirGuard tmp("ui_icon_resolve");
+    const std::filesystem::path pkgRoot = tmp.path();
+    const std::filesystem::path iconRoot = pkgRoot / "icons";
+
+    const auto loosePng = makeTaggedPng1x1(200, 100, 255);
+    const auto pakPng = makeTaggedPng1x1(50, 220, 180);
+    std::filesystem::create_directories(iconRoot / "ui");
+    {
+        std::ofstream ofs(iconRoot / "ui" / "somersloop.png", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(loosePng.data()),
+                  static_cast<std::streamsize>(loosePng.size()));
+    }
+
+    IconSourceResolver resolver;
+    IconPackageDescriptor desc;
+    desc.package_id = "ui-test-pkg";
+    desc.game_id = "satisfactory";
+    desc.package_root = pkgRoot;
+    desc.icon_root = iconRoot;
+    resolver.registerPackage(desc);
+
+    WorkerPakStreams streams;
+    EXPECT_EQ(makeIconKey(IconKind::Ui, "somersloop"), "ui/somersloop");
+
+    // 1. Loose icons/ui/somersloop.png
+    {
+        auto res = resolver.resolve(IconRef{"ui-test-pkg", IconKind::Ui, "somersloop", ""}, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, loosePng);
+    }
+
+    // 2. icons.pak overrides loose ui/somersloop.png after re-registration
+    {
+        std::vector<gamedata::IconPakInput> entries = {
+            gamedata::IconPakInput{"ui/somersloop", "", {}, pakPng, 1, 1}
+        };
+        std::string err;
+        ASSERT_TRUE(gamedata::IconPakWriter::write(pkgRoot / "icons.pak", entries, &err)) << err;
+        bool changed = false;
+        resolver.registerPackage(desc, &changed);
+        EXPECT_TRUE(changed);
+
+        auto res = resolver.resolve(IconRef{"ui-test-pkg", IconKind::Ui, "somersloop", ""}, streams);
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->bytes, pakPng);
+    }
 }
 
 } // namespace

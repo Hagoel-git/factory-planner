@@ -20,7 +20,8 @@
 enum class IconKind {
     Resource,
     Machine,
-    Option
+    Option,
+    Ui
 };
 
 struct IconRef {
@@ -44,7 +45,7 @@ struct ResolvedIconBytes {
     std::string source_package_id;
 };
 
-// Returns "resources/<id>", "machines/<id>", or "options/<set>/<key>".
+// Returns "resources/<id>", "machines/<id>", "options/<set>/<key>", or "ui/<id>".
 std::string makeIconKey(IconKind kind, std::string_view id);
 
 // Returns a canonical package key suitable for sharing icon cache entries across tabs.
@@ -82,7 +83,17 @@ public:
     IconSourceResolver() = default;
 
     // Registers (or updates) an active package descriptor. Returns its package_id.
-    std::string registerPackage(const IconPackageDescriptor& desc);
+    // If an already-registered package's descriptor or on-disk icon sources (icons.pak
+    // presence/size/mtime or loose icon directory presence) changed, resets its cached
+    // pak readers, bumps epoch(), and sets *outSourcesChanged = true.
+    std::string registerPackage(
+        const IconPackageDescriptor& desc,
+        bool* outSourcesChanged = nullptr);
+
+    // Resets cached pak readers / discovery state for a single package (or all packages)
+    // and bumps epoch() so worker streams reopen updated icons.pak files on next resolve().
+    bool invalidatePackage(std::string_view packageId);
+    void invalidateAllPackageStates();
 
     // Updates fallback settings (enabled flag and game-ID priority list).
     // Returns true if the settings changed.
@@ -112,12 +123,22 @@ private:
         std::unordered_map<std::string, const gamedata::IconPakEntry*> machine_by_name_slug;
     };
 
+    struct PakFileStamp {
+        bool exists = false;
+        uint64_t size = 0;
+        std::filesystem::file_time_type mtime{};
+
+        bool operator==(const PakFileStamp& other) const = default;
+    };
+
     struct PackageSourceState {
         IconPackageDescriptor desc;
         bool initialized = false;
         bool iconless = false;
         bool has_loose_dir = false;
         std::filesystem::path loose_dir;
+        PakFileStamp root_pak_stamp;
+        PakFileStamp icon_pak_stamp;
         std::shared_ptr<PakWithNameMaps> root_pak;
         std::shared_ptr<PakWithNameMaps> icon_pak;
     };

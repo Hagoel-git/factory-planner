@@ -4,6 +4,23 @@ This document holds the user-facing changelog that is also used in release notes
 
 ## Unreleased
 
+### Added
+- **Conditional Totals Sections & Custom Panels (`visible_if`):** GameData v4 `totals_sections[]`, standalone `panels[]`, and `panel.sections[]` now support global-driven `visible_if` expressions (`game.*`, `global.*`), hiding disabled panels from both the workspace and `View` menu and omitting hidden sections automatically.
+- **Parameter Columns in `node_list`:** GameData v4 `node_list` blocks now support `"param.<id>"` columns alongside `"machine_count"` and metrics, rendering formatted parameter values and enum option badges/icons.
+- **Standalone UI Icons (`ui_icons`) & Rich Node Header Badges:** Added top-level `"ui_icons"` (`icons/ui/<id>.png`) and optional `icon` (`"ui:<id>"`, `"resource:<id>"`), `color` (`"#RRGGBB"`), and `tooltip` fields on `node_view.header_badges`, plus independent partial `node_view` inheritance across `extends` (overriding only `header_badges` preserves inherited or built-in fallback body rows).
+- **Enhanced Machine Corner Badges (`icon_badge`):** `icon_badge` now supports multi-corner arrays (up to 4 distinct corners), conditional `visible_if` expressions, `icon_only` mode (suppressing text pill fallback when no option PNG exists), and hover tooltips.
+- **Project Migration ID Aliases (`id_aliases`):** GameData v4 manifests and shards can now declare top-level `"id_aliases"` maps (`old_id` or `rec@`/`mac@`/`res@` prefixed keys → `new_id`) to seamlessly migrate older `.fpp` projects when pack IDs change.
+- **`gamedata_tool` UI Testing, Coverage & Fast Icon Commands:** `check-icons`, `pack-icons`, and `prune-icons` now use fast metadata-only loading (skipping recipe parsing/compilation); `eval --cases` supports `expect.icon` and `expect.node_view` assertions and lists available evaluated slot keys on port mismatches; `stats` reports `ui_icons`, optional dynamic variant coverage, and declarative UI extension usage.
+
+### Changed
+- **Deterministic Game-Pack Discovery:** `scanForGameData()` now sorts discovered packs deterministically by game name, ID, and newest natural version first (improving New Project listing, version fallback, and icon fallback consistency).
+
+### Fixed
+- **Icon Pack Hot-Reload:** Repacking or replacing a game pack's `icons.pak` while the app is open now automatically invalidates cached pak readers and stale textures when opening/reloading projects or clicking **Settings → Appearance → Icons → Rescan**.
+- **Hide Inactive Summary Metrics:** Disabled or unused `sum`-aggregated metrics (0 contributing nodes, such as GTNH Pollution when turned off or unused Computation) are now omitted from Subgraph Cards, Totals `metrics_summary` blocks, and Machine Breakdown hover tooltips until at least one active node contributes.
+- **Node Card Header Badges:** Fixed `node_view.header_badges` so option-icon badges render their icon together with their label, color, and hover tooltip, preserve declaration priority under tight header widths (never dropping badge #0 before later badges), and reserve modest extra header width on Default-density cards when badges are active.
+- **GameData v4 Member Attributes (`V-ATTR-2`):** Allowed built-in function names (such as `count`, `min`, `max`, and `sum`) as member attributes on options, recipes, machines, ports, resources, and `game.attrs` (e.g. `param.somersloops.count`), while continuing to reject built-in entity fields, lexer keywords (`true`/`false`), and reserved `let` names.
+
 ## v0.13-alpha 2026-Dec-13
 
 ### Added

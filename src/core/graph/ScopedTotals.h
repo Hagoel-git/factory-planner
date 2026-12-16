@@ -79,10 +79,15 @@ struct GroupBreakdownTooltipData {
 };
 
 struct NodeListMetricCell {
-    std::string column_id; // "machine_count" or metric ID
+    std::string column_id; // "machine_count", metric ID, or "param.<id>"
     bool has_value = false;
     double value = 0.0;
     bool is_error = false;
+    bool is_param = false;
+    std::string display_text; // Formatted value for param.<id> columns
+    std::string badge_color;  // Optional "#RRGGBB" for enum param badges
+    std::string option_set;   // Optional enum option_set for icon lookup
+    std::string option_key;   // Optional enum option_key for icon lookup
 };
 
 struct NodeListRow {
@@ -99,6 +104,7 @@ struct EvaluatedPanelSection {
     gamedata::PanelBlockKind kind = gamedata::PanelBlockKind::MetricsSummary;
     std::string title;
     bool default_open = true;
+    bool visible = true;
 
     // MetricsSummary
     std::vector<gamedata::MetricTotal> metrics;

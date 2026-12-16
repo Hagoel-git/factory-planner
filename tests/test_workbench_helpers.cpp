@@ -879,3 +879,203 @@ TEST(ScopedTotalsTest, MultiKeyGroupByInheritsBadgeColorFromFirstNonEmptySeconda
     EXPECT_EQ(mbRow->badge_option_set, "tiers");
     EXPECT_EQ(mbRow->badge_option_key, "ev");
 }
+
+TEST(ScopedTotalsTest, InactiveSumMetricsHiddenInMetricsSummaryAndGroupTooltip) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "inactive_metrics_totals_test", "name": "Inactive Metrics Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "globals": {
+        "enable_pollution": { "type": "bool", "default": false }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "EU/t", "aggregate": "sum", "display": ["totals"] },
+        "pollution": { "label": "Pollution", "unit": "gibbl/s", "aggregate": "sum", "display": ["totals"] },
+        "computation": { "label": "Computation", "unit": "", "aggregate": "sum", "display": ["totals"] }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "profiles": {
+        "ebf_prof": {
+          "metrics": {
+            "power": { "per_machine": "120.0" },
+            "pollution": { "enabled": "global.enable_pollution", "per_machine": "300.0" },
+            "computation": { "enabled": false, "per_machine": "4.0" }
+          }
+        }
+      },
+      "machines": [
+        { "id": "ebf", "name": "EBF", "profile": "ebf_prof" }
+      ],
+      "recipes": [
+        { "id": "r_smelt", "name": "Smelt", "time": 1.0, "machines": ["ebf"],
+          "in": [["ore", 1]], "out": [["ingot", 1]] }
+      ],
+      "totals_sections": [
+        {
+          "kind": "metrics_summary",
+          "title": "Summary",
+          "metrics": ["power", "pollution", "computation"]
+        },
+        {
+          "kind": "group_breakdown",
+          "title": "Machines",
+          "group_by": ["machine.id"],
+          "row": { "icon": "machine", "label": "machine.name" },
+          "tooltip": { "metrics": ["power", "pollution", "computation"], "show_nodes": true }
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph graph(pkg);
+    const uint64_t n = graph.addNode("EBF 1", "r_smelt", "ebf");
+    ASSERT_TRUE(graph.setNodeMachineConstraint(n, 2.0, ConstraintMode::TARGET));
+
+    FactorySolver solver;
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    // Pollution & computation are disabled -> both are omitted from metrics_summary and group tooltip
+    {
+        const ScopedTotalsResult res = computeScopedTotals(graph, solver, TotalsScope::Project);
+        ASSERT_EQ(res.sections.size(), 2u);
+        ASSERT_EQ(res.sections[0].metrics.size(), 1u);
+        EXPECT_EQ(res.sections[0].metrics[0].metric_id, "power");
+        EXPECT_NEAR(res.sections[0].metrics[0].value, 240.0, 1e-4);
+
+        ASSERT_EQ(res.sections[1].groups.size(), 1u);
+        const GroupBreakdownTooltipData tip = computeGroupBreakdownTooltip(
+            graph, solver, pkg.totals_sections[1], res.sections[1].groups[0]);
+        ASSERT_EQ(tip.metrics.size(), 1u);
+        EXPECT_EQ(tip.metrics[0].metric_id, "power");
+    }
+
+    // Enabling pollution makes it appear in both metrics_summary and group tooltip, while computation stays hidden
+    ASSERT_TRUE(graph.setGlobalParam("enable_pollution", gamedata::ParamValue::boolean(true)));
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+    {
+        const ScopedTotalsResult res = computeScopedTotals(graph, solver, TotalsScope::Project);
+        ASSERT_EQ(res.sections[0].metrics.size(), 2u);
+        EXPECT_EQ(res.sections[0].metrics[0].metric_id, "power");
+        EXPECT_EQ(res.sections[0].metrics[1].metric_id, "pollution");
+        EXPECT_NEAR(res.sections[0].metrics[1].value, 600.0, 1e-4);
+
+        ASSERT_EQ(res.sections[1].groups.size(), 1u);
+        const GroupBreakdownTooltipData tip = computeGroupBreakdownTooltip(
+            graph, solver, pkg.totals_sections[1], res.sections[1].groups[0]);
+        ASSERT_EQ(tip.metrics.size(), 2u);
+        EXPECT_EQ(tip.metrics[0].metric_id, "power");
+        EXPECT_EQ(tip.metrics[1].metric_id, "pollution");
+    }
+}
+
+TEST(ScopedTotalsTest, PanelSectionVisibleIfAndNodeListParamColumns) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "nodelist_param_test", "name": "NodeList Param Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "globals": {
+        "show_list": { "label": "Show List", "type": "bool", "default": false }
+      },
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "hv", "label": "High Voltage", "badge_label": "HV", "badge_color": "#FFFF1E" }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "hv" },
+        "clock": { "label": "Clock", "type": "number", "default": 150, "min": "1", "max": "250", "unit": "%" },
+        "hidden_p": { "label": "Hidden", "type": "int", "default": 5, "visible_if": "false" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "p": {
+          "params": ["tier", "clock", "hidden_p"],
+          "metrics": { "power": { "per_machine": "100" } }
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "plate", "name": "Plate" }
+      ],
+      "machines": [
+        { "id": "m1", "name": "M1", "profile": "p" }
+      ],
+      "recipes": [
+        { "id": "r1", "name": "R1", "machines": ["m1"], "time": 1, "in": [["ore", 1]], "out": [["plate", 1]] }
+      ],
+      "totals_sections": [
+        { "kind": "metrics_summary", "title": "Always" },
+        {
+          "kind": "node_list",
+          "title": "Configured Nodes",
+          "visible_if": "global.show_list",
+          "columns": ["machine_count", "param.tier", "param.clock", "param.hidden_p", "power"]
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report));
+
+    FactoryGraph graph(pkg);
+    const uint64_t n1 = graph.addNode("Node 1", "r1", "m1");
+    ASSERT_NE(graph.getNode(n1), nullptr);
+    ASSERT_TRUE(graph.setNodeMachineConstraint(n1, 2.0, ConstraintMode::TARGET));
+
+    FactorySolver solver;
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    // Initially global.show_list == false -> section[1] is hidden and skipped
+    {
+        const ScopedTotalsResult res = computeScopedTotals(graph, solver, TotalsScope::Project);
+        ASSERT_EQ(res.sections.size(), 2u);
+        EXPECT_TRUE(res.sections[0].visible);
+        EXPECT_FALSE(res.sections[1].visible);
+        EXPECT_TRUE(res.sections[1].nodes.empty());
+    }
+
+    // Toggle global.show_list == true -> section[1] becomes visible and populates param.<id> cells
+    ASSERT_TRUE(graph.setGlobalParam("show_list", gamedata::ParamValue::boolean(true)));
+    ASSERT_EQ(solver.solve(graph).status, FactorySolver::SolverResultStatus::SUCCESS);
+    {
+        const ScopedTotalsResult res = computeScopedTotals(graph, solver, TotalsScope::Project);
+        ASSERT_EQ(res.sections.size(), 2u);
+        EXPECT_TRUE(res.sections[1].visible);
+        ASSERT_EQ(res.sections[1].nodes.size(), 1u);
+        const auto& cells = res.sections[1].nodes[0].cells;
+        ASSERT_EQ(cells.size(), 5u);
+
+        EXPECT_EQ(cells[0].column_id, "machine_count");
+        EXPECT_NEAR(cells[0].value, 2.0, 1e-6);
+
+        EXPECT_TRUE(cells[1].is_param);
+        EXPECT_TRUE(cells[1].has_value);
+        EXPECT_EQ(cells[1].display_text, "HV");
+        EXPECT_EQ(cells[1].badge_color, "#FFFF1E");
+        EXPECT_EQ(cells[1].option_set, "tiers");
+        EXPECT_EQ(cells[1].option_key, "hv");
+
+        EXPECT_TRUE(cells[2].is_param);
+        EXPECT_TRUE(cells[2].has_value);
+        EXPECT_EQ(cells[2].display_text, "150%");
+
+        EXPECT_TRUE(cells[3].is_param);
+        EXPECT_FALSE(cells[3].has_value); // hidden_p has visible_if: false
+
+        EXPECT_FALSE(cells[4].is_param);
+        EXPECT_TRUE(cells[4].has_value);
+        EXPECT_NEAR(cells[4].value, 200.0, 1e-6);
+    }
+}

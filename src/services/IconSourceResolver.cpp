@@ -19,6 +19,69 @@ bool pathsReferToSameLocation(const std::filesystem::path& a, const std::filesys
     return a.lexically_normal() == b.lexically_normal();
 }
 
+struct ProbedSourceStamps {
+    std::filesystem::path root_pak_path;
+    bool has_root_pak = false;
+    uint64_t root_pak_size = 0;
+    std::filesystem::file_time_type root_pak_mtime{};
+
+    std::filesystem::path icon_pak_path;
+    bool has_icon_pak = false;
+    uint64_t icon_pak_size = 0;
+    std::filesystem::file_time_type icon_pak_mtime{};
+
+    bool has_loose_dir = false;
+    std::filesystem::path loose_dir;
+};
+
+void probePakFile(
+    const std::filesystem::path& pakPath,
+    bool& outExists,
+    uint64_t& outSize,
+    std::filesystem::file_time_type& outMtime) {
+    outExists = false;
+    outSize = 0;
+    outMtime = {};
+    if (pakPath.empty()) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(pakPath, ec) || ec) {
+        return;
+    }
+    outExists = true;
+    ec.clear();
+    const auto sz = std::filesystem::file_size(pakPath, ec);
+    if (!ec) {
+        outSize = static_cast<uint64_t>(sz);
+    }
+    ec.clear();
+    const auto mt = std::filesystem::last_write_time(pakPath, ec);
+    if (!ec) {
+        outMtime = mt;
+    }
+}
+
+ProbedSourceStamps probePackageSources(const IconPackageDescriptor& desc) {
+    ProbedSourceStamps out;
+    if (!desc.package_root.empty()) {
+        out.root_pak_path = desc.package_root / "icons.pak";
+        probePakFile(out.root_pak_path, out.has_root_pak, out.root_pak_size, out.root_pak_mtime);
+    }
+    if (!desc.icon_root.empty()) {
+        out.loose_dir = desc.icon_root;
+        std::error_code ec;
+        out.has_loose_dir = std::filesystem::is_directory(out.loose_dir, ec) && !ec;
+
+        std::filesystem::path candidateIconPak = desc.icon_root / "icons.pak";
+        if (!pathsReferToSameLocation(candidateIconPak, out.root_pak_path)) {
+            out.icon_pak_path = std::move(candidateIconPak);
+            probePakFile(out.icon_pak_path, out.has_icon_pak, out.icon_pak_size, out.icon_pak_mtime);
+        }
+    }
+    return out;
+}
+
 std::optional<std::vector<uint8_t>> readFileBytes(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
@@ -108,6 +171,11 @@ std::string makeIconKey(IconKind kind, std::string_view id) {
             out.append("options/");
             out.append(id);
             break;
+        case IconKind::Ui:
+            out.reserve(3 + id.size());
+            out.append("ui/");
+            out.append(id);
+            break;
     }
     return out;
 }
@@ -179,7 +247,12 @@ void WorkerPakStreams::clear() {
     epoch = 0;
 }
 
-std::string IconSourceResolver::registerPackage(const IconPackageDescriptor& rawDesc) {
+std::string IconSourceResolver::registerPackage(
+    const IconPackageDescriptor& rawDesc,
+    bool* outSourcesChanged) {
+    if (outSourcesChanged != nullptr) {
+        *outSourcesChanged = false;
+    }
     IconPackageDescriptor desc = rawDesc;
     if (desc.package_id.empty()) {
         desc.package_id = canonicalPackageId(desc.package_root, desc.icon_root, desc.game_id);
@@ -188,13 +261,49 @@ std::string IconSourceResolver::registerPackage(const IconPackageDescriptor& raw
         return {};
     }
 
+    // Check if an already-initialized package needs its on-disk pak/dir stamps re-verified
+    // outside m_mutex so repacked icons.pak files reload cleanly without restarting the app.
+    bool needsDiskProbe = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto regIt = m_registeredPackages.find(desc.package_id);
+        const bool sameDesc = (regIt != m_registeredPackages.end()) &&
+                              (regIt->second.game_id == desc.game_id) &&
+                              (regIt->second.package_root == desc.package_root) &&
+                              (regIt->second.icon_root == desc.icon_root);
+        if (sameDesc) {
+            auto stIt = m_packageStates.find(desc.package_id);
+            needsDiskProbe = (stIt != m_packageStates.end() && stIt->second && stIt->second->initialized);
+        }
+    }
+
+    std::optional<ProbedSourceStamps> probed;
+    if (needsDiskProbe) {
+        probed = probePackageSources(desc);
+    }
+
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_registeredPackages.find(desc.package_id);
-    const bool changed = (it == m_registeredPackages.end()) ||
-                         (it->second.game_id != desc.game_id) ||
-                         (it->second.package_root != desc.package_root) ||
-                         (it->second.icon_root != desc.icon_root);
-    if (!changed) {
+    const bool existed = (it != m_registeredPackages.end());
+    const bool descChanged = (!existed) ||
+                             (it->second.game_id != desc.game_id) ||
+                             (it->second.package_root != desc.package_root) ||
+                             (it->second.icon_root != desc.icon_root);
+
+    bool diskChanged = false;
+    if (!descChanged && probed.has_value()) {
+        auto stIt = m_packageStates.find(desc.package_id);
+        if (stIt != m_packageStates.end() && stIt->second && stIt->second->initialized) {
+            const PackageSourceState& st = *stIt->second;
+            const PakFileStamp curRoot{probed->has_root_pak, probed->root_pak_size, probed->root_pak_mtime};
+            const PakFileStamp curIcon{probed->has_icon_pak, probed->icon_pak_size, probed->icon_pak_mtime};
+            diskChanged = (st.root_pak_stamp != curRoot) ||
+                          (st.icon_pak_stamp != curIcon) ||
+                          (st.has_loose_dir != probed->has_loose_dir);
+        }
+    }
+
+    if (!descChanged && !diskChanged) {
         return desc.package_id;
     }
 
@@ -203,7 +312,50 @@ std::string IconSourceResolver::registerPackage(const IconPackageDescriptor& raw
     state->desc = desc;
     m_packageStates[desc.package_id] = std::move(state);
     m_epoch.fetch_add(1, std::memory_order_release);
+    if (outSourcesChanged != nullptr && existed) {
+        *outSourcesChanged = true;
+    }
     return desc.package_id;
+}
+
+bool IconSourceResolver::invalidatePackage(std::string_view packageId) {
+    if (packageId.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string key(packageId);
+    auto stIt = m_packageStates.find(key);
+    auto regIt = m_registeredPackages.find(key);
+    if (stIt == m_packageStates.end() && regIt == m_registeredPackages.end()) {
+        return false;
+    }
+    IconPackageDescriptor desc;
+    if (regIt != m_registeredPackages.end()) {
+        desc = regIt->second;
+    } else if (stIt->second) {
+        desc = stIt->second->desc;
+    }
+    auto state = std::make_shared<PackageSourceState>();
+    state->desc = std::move(desc);
+    m_packageStates[key] = std::move(state);
+    m_epoch.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+void IconSourceResolver::invalidateAllPackageStates() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_packageStates.clear();
+    for (const auto& desc : m_scannedPackages) {
+        auto state = std::make_shared<PackageSourceState>();
+        state->desc = desc;
+        m_packageStates[desc.package_id] = std::move(state);
+    }
+    for (const auto& [pkgId, desc] : m_registeredPackages) {
+        auto state = std::make_shared<PackageSourceState>();
+        state->desc = desc;
+        m_packageStates[pkgId] = std::move(state);
+    }
+    m_epoch.fetch_add(1, std::memory_order_release);
 }
 
 bool IconSourceResolver::setFallbackSettings(const IconFallbackSettings& fallback) {
@@ -296,65 +448,44 @@ IconSourceResolver::PackageSnapshot IconSourceResolver::getOrInitPackageSnapshot
     }
 
     // Perform single-check source discovery & pak index reading outside the mutex.
-    std::error_code ec;
-    std::filesystem::path rootPakPath;
-    bool hasRootPakFile = false;
-    if (!descToInit.package_root.empty()) {
-        rootPakPath = descToInit.package_root / "icons.pak";
-        hasRootPakFile = std::filesystem::is_regular_file(rootPakPath, ec);
-    }
-
-    std::filesystem::path iconPakPath;
-    bool hasIconPakFile = false;
-    bool hasLooseDir = false;
-    std::filesystem::path looseDir;
-    if (!descToInit.icon_root.empty()) {
-        looseDir = descToInit.icon_root;
-        ec.clear();
-        hasLooseDir = std::filesystem::is_directory(looseDir, ec);
-
-        std::filesystem::path candidateIconPak = descToInit.icon_root / "icons.pak";
-        if (!pathsReferToSameLocation(candidateIconPak, rootPakPath)) {
-            iconPakPath = std::move(candidateIconPak);
-            ec.clear();
-            hasIconPakFile = std::filesystem::is_regular_file(iconPakPath, ec);
-        }
-    }
+    const ProbedSourceStamps probed = probePackageSources(descToInit);
 
     std::shared_ptr<PakWithNameMaps> openedRootPak;
-    if (hasRootPakFile) {
+    if (probed.has_root_pak) {
         auto reader = std::make_shared<gamedata::IconPakReader>();
         std::string err;
         m_pakOpenCount.fetch_add(1, std::memory_order_relaxed);
-        if (gamedata::IconPakReader::open(rootPakPath, *reader, &err)) {
+        if (gamedata::IconPakReader::open(probed.root_pak_path, *reader, &err)) {
             openedRootPak = std::make_shared<PakWithNameMaps>();
             openedRootPak->reader = std::move(reader);
         } else {
-            LOG(WARNING) << "Failed to open icons.pak at " << rootPakPath << ": " << err;
+            LOG(WARNING) << "Failed to open icons.pak at " << probed.root_pak_path << ": " << err;
         }
     }
 
     std::shared_ptr<PakWithNameMaps> openedIconPak;
-    if (hasIconPakFile) {
+    if (probed.has_icon_pak) {
         auto reader = std::make_shared<gamedata::IconPakReader>();
         std::string err;
         m_pakOpenCount.fetch_add(1, std::memory_order_relaxed);
-        if (gamedata::IconPakReader::open(iconPakPath, *reader, &err)) {
+        if (gamedata::IconPakReader::open(probed.icon_pak_path, *reader, &err)) {
             openedIconPak = std::make_shared<PakWithNameMaps>();
             openedIconPak->reader = std::move(reader);
         } else {
-            LOG(WARNING) << "Failed to open icons.pak at " << iconPakPath << ": " << err;
+            LOG(WARNING) << "Failed to open icons.pak at " << probed.icon_pak_path << ": " << err;
         }
     }
 
-    const bool iconless = !openedRootPak && !openedIconPak && !hasLooseDir;
+    const bool iconless = !openedRootPak && !openedIconPak && !probed.has_loose_dir;
 
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!state->initialized) {
         state->root_pak = std::move(openedRootPak);
         state->icon_pak = std::move(openedIconPak);
-        state->has_loose_dir = hasLooseDir;
-        state->loose_dir = std::move(looseDir);
+        state->has_loose_dir = probed.has_loose_dir;
+        state->loose_dir = probed.loose_dir;
+        state->root_pak_stamp = PakFileStamp{probed.has_root_pak, probed.root_pak_size, probed.root_pak_mtime};
+        state->icon_pak_stamp = PakFileStamp{probed.has_icon_pak, probed.icon_pak_size, probed.icon_pak_mtime};
         state->iconless = iconless;
         state->initialized = true;
         if (iconless) {
@@ -421,7 +552,7 @@ std::optional<std::vector<uint8_t>> IconSourceResolver::readByNameSlugFromPackag
     std::string_view nameSlug,
     WorkerPakStreams& streams,
     uint64_t streamEpoch) const {
-    if (kind == IconKind::Option || nameSlug.empty()) {
+    if (kind == IconKind::Option || kind == IconKind::Ui || nameSlug.empty()) {
         return std::nullopt;
     }
 
@@ -554,7 +685,9 @@ std::optional<ResolvedIconBytes> IconSourceResolver::resolve(
     }
 
     const std::string nameSlug =
-        (ref.kind != IconKind::Option && !ref.name.empty()) ? slugify(ref.name) : std::string{};
+        (ref.kind != IconKind::Option && ref.kind != IconKind::Ui && !ref.name.empty())
+            ? slugify(ref.name)
+            : std::string{};
 
     for (const auto& candPkgId : candidates) {
         uint64_t candEpoch = 0;
@@ -583,8 +716,8 @@ std::optional<ResolvedIconBytes> IconSourceResolver::resolve(
             }
         }
 
-        // 2c. Display-name slug match (same kind only, pak index only; skipped for options).
-        if (ref.kind != IconKind::Option && !nameSlug.empty()) {
+        // 2c. Display-name slug match (same kind only, pak index only; skipped for options/ui icons).
+        if (ref.kind != IconKind::Option && ref.kind != IconKind::Ui && !nameSlug.empty()) {
             if (auto bytes = readByNameSlugFromPackage(candPkgId, ref.kind, nameSlug, streams, candEpoch)) {
                 ResolvedIconBytes out;
                 out.bytes = std::move(*bytes);

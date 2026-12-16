@@ -123,10 +123,10 @@ std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& 
     for (const auto& oset : pkg.option_sets) {
         optionCount += oset.options.size();
     }
-    refs.reserve(pkg.resources.size() + pkg.machines.size() + optionCount);
+    refs.reserve(pkg.resources.size() + pkg.machines.size() + optionCount + pkg.ui_icons.size());
 
     std::unordered_set<std::string> seenKeys;
-    seenKeys.reserve(pkg.resources.size() + pkg.machines.size() + optionCount);
+    seenKeys.reserve(pkg.resources.size() + pkg.machines.size() + optionCount + pkg.ui_icons.size());
 
     for (size_t i = 0; i < pkg.resources.size(); ++i) {
         const auto& r = pkg.resources[i];
@@ -164,6 +164,18 @@ std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& 
             seenKeys.insert(ref.key);
             refs.push_back(std::move(ref));
         }
+    }
+
+    for (size_t i = 0; i < pkg.ui_icons.size(); ++i) {
+        const auto& ui = pkg.ui_icons[i];
+        ReferencedIcon ref;
+        ref.kind = ReferencedIcon::Kind::Ui;
+        ref.key = "ui/" + ui.id;
+        ref.name_slug.clear();
+        ref.rel_png = ref.key + ".png";
+        ref.json_pointer = "/ui_icons/" + std::to_string(i);
+        seenKeys.insert(ref.key);
+        refs.push_back(std::move(ref));
     }
 
     // Statically enumerate optional icon_param variants after all required base icons
@@ -418,6 +430,14 @@ PackageIconCoverage computePackageIconCoverage(const gamedata::GamePackage& pkg)
     for (const auto& oset : pkg.option_sets) {
         cov.options_total += oset.options.size();
     }
+    cov.ui_icons_total = pkg.ui_icons.size();
+
+    const std::vector<ReferencedIcon> refs = collectReferencedIcons(pkg);
+    for (const auto& ref : refs) {
+        if (ref.optional) {
+            ++cov.optional_variants_total;
+        }
+    }
 
     IconSources sources;
     std::vector<gamedata::LoadDiagnostic> pakErrors;
@@ -431,12 +451,8 @@ PackageIconCoverage computePackageIconCoverage(const gamedata::GamePackage& pkg)
 
     cov.mode = (sources.has_root_pak || sources.has_icon_pak) ? "pak" : "loose";
 
-    const std::vector<ReferencedIcon> refs = collectReferencedIcons(pkg);
     std::error_code ec;
     for (const auto& ref : refs) {
-        if (ref.optional) {
-            continue;
-        }
         bool present = false;
         if (sources.root_pak.has_value() && sources.root_pak->contains(ref.key)) {
             present = true;
@@ -445,6 +461,13 @@ PackageIconCoverage computePackageIconCoverage(const gamedata::GamePackage& pkg)
         } else if (sources.has_loose_dir &&
                    std::filesystem::is_regular_file(sources.loose_dir / ref.rel_png, ec)) {
             present = true;
+        }
+
+        if (ref.optional) {
+            if (present) {
+                ++cov.optional_variants_present;
+            }
+            continue;
         }
 
         if (present) {
@@ -458,6 +481,9 @@ PackageIconCoverage computePackageIconCoverage(const gamedata::GamePackage& pkg)
                 case ReferencedIcon::Kind::Option:
                     ++cov.options_present;
                     break;
+                case ReferencedIcon::Kind::Ui:
+                    ++cov.ui_icons_present;
+                    break;
             }
         } else if (pkg.isWarningWaived("V-W-1", ref.key)) {
             switch (ref.kind) {
@@ -469,6 +495,9 @@ PackageIconCoverage computePackageIconCoverage(const gamedata::GamePackage& pkg)
                     break;
                 case ReferencedIcon::Kind::Option:
                     ++cov.options_waived;
+                    break;
+                case ReferencedIcon::Kind::Ui:
+                    ++cov.ui_icons_waived;
                     break;
             }
         }

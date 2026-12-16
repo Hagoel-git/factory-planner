@@ -1595,3 +1595,76 @@ TEST(SubgraphViewTest, VirtualTerminalsExposedAsStubPinsLocalOnlyAndAutoNaming) 
     ASSERT_NE(loaded.getNode(nExpIngot), nullptr);
     EXPECT_FALSE(loaded.getNode(nExpIngot)->local_only);
 }
+
+TEST(SubgraphViewTest, InactiveSumMetricsOmittedFromCardSummaryUntilEnabled) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_inactive_metric_test", "name": "SG Inactive Metric Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "globals": {
+        "enable_pollution": { "type": "bool", "default": false }
+      },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" }
+      ],
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals"] },
+        "pollution": { "label": "Pollution", "unit": "gibbl/s", "aggregate": "sum", "display": ["totals"] },
+        "computation": { "label": "Computation", "unit": "", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "smelter_prof": {
+          "metrics": {
+            "power": { "per_machine": "10.0" },
+            "pollution": { "enabled": "global.enable_pollution", "per_machine": "25.0" },
+            "computation": { "enabled": false, "per_machine": "1.0" }
+          }
+        }
+      },
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "profile": "smelter_prof" }
+      ],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 1.0]], "out": [["ingot", 1.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    const uint64_t sg = g.addSubgraph("Smelting", kRootSubgraphId);
+    const uint64_t n = g.addNode("Smelter", "smelt", "smelter");
+    ASSERT_TRUE(g.setNodeSubgraph(n, sg));
+    ASSERT_TRUE(g.setNodeMachineConstraint(n, 2.0, ConstraintMode::TARGET));
+
+    FactorySolver solver;
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    // With enable_pollution == false and computation disabled, only active metric (power) appears
+    {
+        const SubgraphCanvasView view = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+        const SubgraphCardView* card = findCard(view, sg);
+        ASSERT_NE(card, nullptr);
+        ASSERT_EQ(card->summary_metrics.size(), 1u);
+        EXPECT_EQ(card->summary_metrics[0].metric_id, "power");
+        EXPECT_NEAR(card->summary_metrics[0].value, 20.0, 1e-4);
+    }
+
+    // Enabling global.enable_pollution immediately surfaces pollution on the subgraph card
+    ASSERT_TRUE(g.setGlobalParam("enable_pollution", gamedata::ParamValue::boolean(true)));
+    ASSERT_EQ(solver.solve(g).status, FactorySolver::SolverResultStatus::SUCCESS);
+    {
+        const SubgraphCanvasView view = buildSubgraphCanvasView(g, &solver, kRootSubgraphId);
+        const SubgraphCardView* card = findCard(view, sg);
+        ASSERT_NE(card, nullptr);
+        ASSERT_EQ(card->summary_metrics.size(), 2u);
+        EXPECT_EQ(card->summary_metrics[0].metric_id, "power");
+        EXPECT_EQ(card->summary_metrics[1].metric_id, "pollution");
+        EXPECT_NEAR(card->summary_metrics[1].value, 50.0, 1e-4);
+    }
+}

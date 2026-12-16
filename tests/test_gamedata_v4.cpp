@@ -3903,5 +3903,494 @@ TEST(GameDataV4UiExtensionsTest, TotalsSectionsAndPanelsVUI5ValidationRejectsErr
     EXPECT_TRUE(hasDiag("V-UI-5", "/panels/2/sections"));
 }
 
+TEST(GameDataV4ValidationTest, MemberAttributesAllowBuiltinFunctionNamesButRejectKeywordsAndBuiltinFields) {
+    // Built-in function names (count, min, max, sum) are unambiguous in postfix member position
+    // (option.count, recipe.min, machine.max, game.sum) and must be accepted by V-ATTR-2.
+    const std::string validManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "attr_func_names_ok", "attrs": { "sum": 10 } },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "machine": { "max": { "type": "number", "default": 4 } },
+        "recipe":  { "min": { "type": "number", "default": 2 } }
+      },
+      "option_sets": {
+        "sloops": {
+          "attrs": { "count": { "type": "number", "default": 0 } },
+          "options": [
+            { "key": "0", "label": "0", "attrs": { "count": 0 } },
+            { "key": "2", "label": "2", "attrs": { "count": 2 } }
+          ]
+        }
+      },
+      "parameters": {
+        "somersloops": { "type": "enum", "option_set": "sloops", "default": "2" }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "profiles": {
+        "p": {
+          "params": ["somersloops"],
+          "let": { "total": "param.somersloops.count + recipe.min + machine.max + game.sum" },
+          "output_amount": "port.amount * total"
+        }
+      },
+      "machines": [
+        { "id": "m", "profile": "p", "attrs": { "max": 5 } }
+      ],
+      "recipes": [
+        { "id": "r", "machines": ["m"], "time": 1, "attrs": { "min": 3 },
+          "in": [["ore", 1]], "out": [["ingot", 1]] }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(validManifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    EXPECT_TRUE(report.errors.empty());
+
+    const NodeEval ev = evaluateNode(pkg, "m", "r", {});
+    ASSERT_EQ(ev.status, EvalStatus::OK);
+    const EvaluatedPort* out0 = ev.findPort("out:0");
+    ASSERT_NE(out0, nullptr);
+    // 2 (option.count) + 3 (recipe.min) + 5 (machine.max) + 10 (game.sum) = 20
+    EXPECT_DOUBLE_EQ(out0->amount_per_craft, 20.0);
+
+    // Lexer keywords (true/false), built-in entity fields (key/speed), and bare let shadowing
+    // a built-in function name (let.count) must still be rejected.
+    const std::string invalidManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "attr_keywords_bad", "attrs": { "true": 1 } },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "recipe": { "false": { "type": "number", "default": 0 } }
+      },
+      "option_sets": {
+        "bad_set": {
+          "attrs": { "key": { "type": "number", "default": 0 } },
+          "options": [{ "key": "a", "label": "A" }]
+        }
+      },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "profiles": {
+        "bad_let": { "let": { "count": "1" } }
+      },
+      "machines": [{ "id": "m", "profile": "default" }],
+      "recipes": [{ "id": "r", "machines": ["m"], "time": 1, "in": [["ore", 1]], "out": [["ore", 1]] }]
+    })JSON";
+
+    GamePackage badPkg;
+    LoadReport badReport;
+    EXPECT_FALSE(loadGamePackageFromMemory(invalidManifest, {}, badPkg, badReport));
+
+    auto hasErr = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : badReport.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(hasErr("V-ATTR-2", "/game/attrs/true"));
+    EXPECT_TRUE(hasErr("V-ATTR-2", "/attributes/recipe/false"));
+    EXPECT_TRUE(hasErr("V-ATTR-2", "/option_sets/bad_set/attrs/key"));
+    EXPECT_TRUE(badReport.hasRule("V-ID-1")); // let.count still forbidden as bare let name
+}
+
+TEST(GameDataV4UiExtensionsTest, PanelVisibleIfAndNodeListParamColumns) {
+    const std::string validManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "panel_vis_test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "globals": {
+        "show_debug": { "label": "Show Debug", "type": "bool", "default": false }
+      },
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "lv", "label": "Low Voltage", "badge_label": "LV", "badge_color": "#AAAAAA" },
+            { "key": "hv", "label": "High Voltage", "badge_label": "HV", "badge_color": "#FFFF00" }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv" },
+        "clock": { "label": "Clock", "type": "number", "default": 100, "min": "1", "max": "250", "unit": "%" }
+      },
+      "attributes": {
+        "port": { "tag_req": { "type": "string", "default": "" } }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "p1": {
+          "params": ["tier", "clock"],
+          "metrics": { "power": { "per_machine": "10" } }
+        }
+      },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "machines": [{ "id": "m1", "name": "M1", "profile": "p1" }],
+      "recipes": [{ "id": "r1", "machines": ["m1"], "time": 1, "in": [["ore", 1]], "out": [["ore", 1]] }],
+      "totals_sections": [
+        { "kind": "metrics_summary", "title": "Always", "visible_if": true },
+        { "kind": "node_list", "title": "Conditional", "visible_if": "global.show_debug",
+          "columns": ["machine_count", "param.tier", "param.clock", "power"] }
+      ],
+      "panels": [
+        {
+          "id": "debug_panel",
+          "title": "Debug Panel",
+          "visible_if": "global.show_debug",
+          "sections": [
+            { "kind": "metrics_summary", "title": "Debug Metrics", "visible_if": "global.show_debug" }
+          ]
+        }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(validManifest, {}, pkg, report))
+        << (report.errors.empty() ? "no errors" : report.errors.front().formatted);
+    ASSERT_EQ(pkg.totals_sections.size(), 2u);
+    ASSERT_EQ(pkg.panels.size(), 1u);
+    EXPECT_EQ(pkg.totals_sections[1].columns,
+              (std::vector<std::string>{"machine_count", "param.tier", "param.clock", "power"}));
+
+    const ResolvedGlobals defGlobals = resolveProjectGlobals(pkg);
+    EXPECT_TRUE(evaluatePanelVisibility(pkg, pkg.totals_sections[0].visible_if, defGlobals));
+    EXPECT_FALSE(evaluatePanelVisibility(pkg, pkg.totals_sections[1].visible_if, defGlobals));
+    EXPECT_FALSE(evaluatePanelVisibility(pkg, pkg.panels[0].visible_if, defGlobals));
+
+    const ResolvedGlobals enabledGlobals =
+        resolveProjectGlobals(pkg, {{"show_debug", ParamValue::boolean(true)}});
+    EXPECT_TRUE(evaluatePanelVisibility(pkg, pkg.totals_sections[1].visible_if, enabledGlobals));
+    EXPECT_TRUE(evaluatePanelVisibility(pkg, pkg.panels[0].visible_if, enabledGlobals));
+    EXPECT_TRUE(evaluatePanelVisibility(pkg, pkg.panels[0].sections[0].visible_if, enabledGlobals));
+
+    // Invalid visible_if (referencing machine.*) and invalid/port-bound node_list param columns -> V-UI-5
+    const std::string badManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "panel_vis_bad" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": { "port": { "t": { "type": "string", "default": "" } } },
+      "parameters": {
+        "port_param": { "label": "P", "type": "resource_choice", "resources": ["ore"], "allow_none": true, "allowed_if": "has_tag(option, port.t)" }
+      },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "machines": [{ "id": "m1", "profile": "default" }],
+      "recipes": [{ "id": "r1", "machines": ["m1"], "time": 1, "in": [["ore", 1]], "out": [["ore", 1]] }],
+      "totals_sections": [
+        { "kind": "node_list", "title": "Bad", "visible_if": "machine.speed > 1",
+          "columns": ["param.missing_one", "param.port_param"] }
+      ],
+      "panels": [
+        { "id": "bad_p", "visible_if": "123", "sections": [{ "kind": "metrics_summary" }] }
+      ]
+    })JSON";
+
+    GamePackage badPkg;
+    LoadReport badReport;
+    EXPECT_FALSE(loadGamePackageFromMemory(badManifest, {}, badPkg, badReport));
+    auto hasErr = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : badReport.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(hasErr("V-UI-5", "/totals_sections/0/visible_if"));
+    EXPECT_TRUE(hasErr("V-UI-5", "/totals_sections/0/columns/0"));
+    EXPECT_TRUE(hasErr("V-UI-5", "/totals_sections/0/columns/1"));
+    EXPECT_TRUE(hasErr("V-UI-5", "/panels/0/visible_if"));
+}
+
+TEST(GameDataV4UiExtensionsTest, UiIconsRichHeaderBadgesPartialNodeViewAndMultiCornerIconBadge) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "rich_ui_test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "ui_icons": [
+        "somersloop",
+        { "id": "power_shard", "notes": "Overclock icon" }
+      ],
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "lv", "label": "Low Voltage", "badge_label": "LV", "badge_color": "#999999", "tooltip": "32 EU/t" },
+            { "key": "hv", "label": "High Voltage", "badge_label": "HV", "badge_color": "#FFFF1E", "tooltip": "512 EU/t" }
+          ]
+        },
+        "modes": {
+          "options": [
+            { "key": "normal", "label": "Normal", "badge_label": "N" },
+            { "key": "turbo", "label": "Turbo", "badge_label": "T", "badge_color": "#FF4444" }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv" },
+        "mode": { "label": "Mode", "type": "enum", "option_set": "modes", "default": "normal", "ui": { "placement": "body" } },
+        "sloops": { "label": "Somersloops", "type": "int", "default": 0, "min": "0", "max": "4" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["body", "totals"] }
+      },
+      "profiles": {
+        "base": {
+          "params": ["tier", "mode", "sloops"],
+          "metrics": { "power": { "per_machine": "10" } },
+          "icon_badge": [
+            { "param": "tier", "position": "top_right" },
+            { "param": "mode", "position": "bottom_left", "icon_only": true, "visible_if": "param.mode == 'turbo'" }
+          ],
+          "node_view": {
+            "header_badges": [
+              { "param": "tier" },
+              { "expr": "param.sloops", "format": "x%.0f", "icon": "ui:somersloop",
+                "color": "#C084FC", "tooltip": "Somersloops slotted", "visible_if": "param.sloops > 0" },
+              { "expr": "'Ore'", "icon": "resource:ore", "color": "#4FC3F7", "visible_if": "param.sloops > 1" }
+            ],
+            "rows": [
+              { "kind": "metric", "id": "power" }
+            ]
+          }
+        },
+        "child_badges_only": {
+          "extends": "base",
+          "node_view": {
+            "header_badges": [
+              { "param": "mode", "icon": "power_shard", "color": "#22AAFF", "tooltip": "Custom Mode Tip" }
+            ]
+          }
+        },
+        "child_rows_only": {
+          "extends": "base",
+          "node_view": {
+            "rows": [
+              { "kind": "param", "id": "tier" }
+            ]
+          }
+        },
+        "header_only_fallback_rows": {
+          "params": ["tier", "mode", "sloops"],
+          "metrics": { "power": { "per_machine": "10" } },
+          "node_view": {
+            "header_badges": [
+              { "param": "tier" }
+            ]
+          }
+        }
+      },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "machines": [
+        { "id": "m_base", "profile": "base" },
+        { "id": "m_cb", "profile": "child_badges_only" },
+        { "id": "m_cr", "profile": "child_rows_only" },
+        { "id": "m_fb", "profile": "header_only_fallback_rows" }
+      ],
+      "recipes": [
+        { "id": "r1", "machines": ["m_base", "m_cb", "m_cr", "m_fb"], "time": 1, "in": [["ore", 1]], "out": [["ore", 1]] }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {}, pkg, report));
+    ASSERT_EQ(pkg.ui_icons.size(), 2u);
+    EXPECT_NE(pkg.findUiIcon("somersloop"), nullptr);
+    EXPECT_NE(pkg.findUiIcon("power_shard"), nullptr);
+
+    // Multi-corner icon_badge with visible_if & icon_only
+    NodeEval evalNormal = evaluateNode(pkg, "m_base", "r1", {{"tier", ParamValue("hv")}, {"mode", ParamValue("normal")}});
+    ResolvedNodeIcon iconNormal = resolveNodeIcon(pkg, "m_base", evalNormal, "r1");
+    ASSERT_EQ(iconNormal.badges.size(), 1u);
+    EXPECT_EQ(iconNormal.badges[0].position, IconBadgePosition::TopRight);
+    EXPECT_EQ(iconNormal.badges[0].label, "HV");
+    EXPECT_FALSE(iconNormal.badges[0].icon_only);
+    EXPECT_EQ(iconNormal.badges[0].tooltip, "512 EU/t");
+
+    NodeEval evalTurbo = evaluateNode(pkg, "m_base", "r1", {
+        {"tier", ParamValue("hv")}, {"mode", ParamValue("turbo")}, {"sloops", ParamValue(int64_t{2})}
+    });
+    ResolvedNodeIcon iconTurbo = resolveNodeIcon(pkg, "m_base", evalTurbo, "r1");
+    ASSERT_EQ(iconTurbo.badges.size(), 2u);
+    EXPECT_EQ(iconTurbo.badges[1].position, IconBadgePosition::BottomLeft);
+    EXPECT_EQ(iconTurbo.badges[1].option_key, "turbo");
+    EXPECT_TRUE(iconTurbo.badges[1].icon_only);
+
+    // Rich header_badges expr (ui: and resource: icons, color, tooltip)
+    EvaluatedNodeView nvBase = evaluateNodeView(pkg, "m_base", "r1", evalTurbo);
+    ASSERT_EQ(nvBase.header_badges.size(), 3u);
+    EXPECT_EQ(nvBase.header_badges[1].kind, NodeViewBadgeKind::Expr);
+    EXPECT_EQ(nvBase.header_badges[1].text, "x2");
+    EXPECT_EQ(nvBase.header_badges[1].icon_kind, BadgeIconRefKind::Ui);
+    EXPECT_EQ(nvBase.header_badges[1].icon_id, "somersloop");
+    EXPECT_EQ(nvBase.header_badges[1].color, "#C084FC");
+    EXPECT_EQ(nvBase.header_badges[1].tooltip, "Somersloops slotted");
+    EXPECT_EQ(nvBase.header_badges[2].icon_kind, BadgeIconRefKind::Resource);
+    EXPECT_EQ(nvBase.header_badges[2].icon_id, "ore");
+
+    // Partial node_view inheritance: child_badges_only keeps parent's rows (metric power)
+    EvaluatedNodeView nvCb = evaluateNodeView(pkg, "m_cb", "r1", evalTurbo);
+    ASSERT_EQ(nvCb.header_badges.size(), 1u);
+    EXPECT_EQ(nvCb.header_badges[0].icon_kind, BadgeIconRefKind::Ui);
+    EXPECT_EQ(nvCb.header_badges[0].icon_id, "power_shard");
+    EXPECT_EQ(nvCb.header_badges[0].color, "#22AAFF");
+    EXPECT_EQ(nvCb.header_badges[0].tooltip, "Custom Mode Tip");
+    ASSERT_EQ(nvCb.rows.size(), 1u);
+    EXPECT_EQ(nvCb.rows[0].kind, NodeViewRowKind::Metric);
+    EXPECT_EQ(nvCb.rows[0].id, "power");
+
+    // Partial node_view inheritance: child_rows_only keeps parent's header_badges
+    EvaluatedNodeView nvCr = evaluateNodeView(pkg, "m_cr", "r1", evalTurbo);
+    ASSERT_EQ(nvCr.header_badges.size(), 3u);
+    ASSERT_EQ(nvCr.rows.size(), 1u);
+    EXPECT_EQ(nvCr.rows[0].kind, NodeViewRowKind::Param);
+    EXPECT_EQ(nvCr.rows[0].id, "tier");
+
+    // Standalone profile specifying only header_badges preserves built-in fallback body rows (mode + power)
+    EvaluatedNodeView nvFb = evaluateNodeView(pkg, "m_fb", "r1", evalTurbo);
+    ASSERT_EQ(nvFb.header_badges.size(), 1u);
+    EXPECT_EQ(nvFb.header_badges[0].param_id, "tier");
+    ASSERT_EQ(nvFb.rows.size(), 2u);
+    EXPECT_EQ(nvFb.rows[0].kind, NodeViewRowKind::Param);
+    EXPECT_EQ(nvFb.rows[0].id, "mode");
+    EXPECT_EQ(nvFb.rows[1].kind, NodeViewRowKind::Metric);
+    EXPECT_EQ(nvFb.rows[1].id, "power");
+
+    // Validation errors: duplicate icon_badge corner, unknown ui_icon, invalid header_badge color
+    const std::string badUi = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "rich_ui_bad" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "ui_icons": ["somersloop", "somersloop"],
+      "option_sets": { "tiers": { "options": [{ "key": "lv", "label": "LV" }] } },
+      "parameters": { "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv" } },
+      "profiles": {
+        "bad": {
+          "params": ["tier"],
+          "icon_badge": [
+            { "param": "tier", "position": "top_right" },
+            { "param": "tier", "position": "top_right" }
+          ],
+          "node_view": {
+            "header_badges": [
+              { "expr": "'x'", "icon": "ui:missing_icon", "color": "not_hex" }
+            ]
+          }
+        }
+      },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "machines": [{ "id": "m1", "profile": "bad" }],
+      "recipes": [{ "id": "r1", "machines": ["m1"], "time": 1, "in": [["ore", 1]], "out": [["ore", 1]] }]
+    })JSON";
+    GamePackage badPkg;
+    LoadReport badReport;
+    EXPECT_FALSE(loadGamePackageFromMemory(badUi, {}, badPkg, badReport));
+    EXPECT_TRUE(badReport.hasRule("V-ID-2"));
+    EXPECT_TRUE(badReport.hasRule("V-UI-1"));
+    EXPECT_TRUE(badReport.hasRule("V-UI-2"));
+    EXPECT_TRUE(badReport.hasRule("V-UI-3"));
+}
+
+TEST(GameDataV4LoadingTest, IdAliasesLoadingAndDeterministicScannerSort) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "alias_game", "name": "Alias Game", "data_version": "2.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "include": ["aliases.json"],
+      "id_aliases": {
+        "old-ore": "iron-ore",
+        "mac@old-smelter": "smelter"
+      },
+      "resources": [{ "id": "iron-ore", "name": "Iron Ore" }],
+      "machines": [{ "id": "smelter", "name": "Smelter", "profile": "default" }],
+      "recipes": [{ "id": "smelt-iron", "machines": ["smelter"], "time": 1, "in": [["iron-ore", 1]], "out": [["iron-ore", 1]] }]
+    })JSON";
+    const std::unordered_map<std::string, std::string> shards = {
+        {"aliases.json", R"JSON({
+          "id_aliases": {
+            "rec@old-smelt": "smelt-iron"
+          }
+        })JSON"}
+    };
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, shards, pkg, report));
+    EXPECT_EQ(pkg.resolveResourceId("old-ore"), "iron-ore");
+    EXPECT_EQ(pkg.resolveMachineId("old-smelter"), "smelter");
+    EXPECT_EQ(pkg.resolveRecipeId("old-smelt"), "smelt-iron");
+
+    // scanForGameData deterministic sort: gameName asc, uuid asc, newest natural dataVersion first
+    const auto tmpRoot = std::filesystem::temp_directory_path() / "fp_scanner_sort_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpRoot, ec);
+    auto writePack = [&](const std::string& relDir, const std::string& id, const std::string& name, const std::string& ver) {
+        const auto dir = tmpRoot / relDir;
+        std::filesystem::create_directories(dir);
+        std::ofstream ofs(dir / "game.json");
+        ofs << "{\"schema_version\":4,\"game\":{\"id\":\"" << id << "\",\"name\":\"" << name
+            << "\",\"data_version\":\"" << ver << "\"},\"units\":{\"recipe_time\":\"s\",\"default_rate\":\"s\"}}";
+    };
+    writePack("zebra/v1", "zebra", "Zebra", "1.0");
+    writePack("alpha/v1_2", "alpha", "Alpha", "1.2");
+    writePack("alpha/v1_10", "alpha", "Alpha", "1.10");
+    writePack("alpha/v2_0", "alpha", "Alpha", "2.0");
+
+    const auto scanned = scanForGameData(tmpRoot);
+    std::filesystem::remove_all(tmpRoot, ec);
+    ASSERT_EQ(scanned.size(), 4u);
+    EXPECT_EQ(scanned[0].uuid, "alpha");
+    EXPECT_EQ(scanned[0].dataVersion, "2.0");
+    EXPECT_EQ(scanned[1].uuid, "alpha");
+    EXPECT_EQ(scanned[1].dataVersion, "1.10");
+    EXPECT_EQ(scanned[2].uuid, "alpha");
+    EXPECT_EQ(scanned[2].dataVersion, "1.2");
+    EXPECT_EQ(scanned[3].uuid, "zebra");
+    EXPECT_EQ(scanned[3].dataVersion, "1.0");
+}
+
+TEST(GameDataV4LoadingTest, MetadataOnlyLoadSkipsRecipesInManifestAndShards) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "meta_skip_test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "include": ["recipes_shard.json"],
+      "ui_icons": ["spark"],
+      "option_sets": { "tiers": { "options": [{ "key": "lv", "label": "LV" }] } },
+      "parameters": { "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv" } },
+      "profiles": { "p1": { "params": ["tier"], "icon_param": "tier" } },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "machines": [{ "id": "m1", "name": "M1", "profile": "p1" }],
+      "waive_warnings": [{ "rule": "V-W-1", "match": "ui/spark", "reason": "test" }],
+      "recipes": [
+        { "id": "bad-recipe-skipped", "machines": ["does_not_exist"], "time": -5, "in": [], "out": [] }
+      ]
+    })JSON";
+    const std::unordered_map<std::string, std::string> shards = {
+        {"recipes_shard.json", R"JSON({
+          "resources": [{ "id": "ingot", "name": "Ingot" }],
+          "recipes": [
+            { "id": "shard-recipe", "machines": ["m1"], "time": 1, "in": [["ore", 1]], "out": [["ingot", 1]] }
+          ]
+        })JSON"}
+    };
+
+    GamePackage pkg;
+    LoadReport report;
+    LoadOptions opts;
+    opts.skip_recipes = true;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, shards, pkg, report, opts));
+    EXPECT_EQ(pkg.resources.size(), 2u);
+    EXPECT_EQ(pkg.machines.size(), 1u);
+    EXPECT_EQ(pkg.ui_icons.size(), 1u);
+    EXPECT_EQ(pkg.warning_waivers.size(), 1u);
+    EXPECT_EQ(pkg.effectiveMachineIconParam(pkg.machines[0]), std::optional<std::string>("tier"));
+    EXPECT_TRUE(pkg.recipes.empty());
+}
+
 } // namespace
 } // namespace gamedata

@@ -741,7 +741,7 @@ SubgraphCanvasView buildSubgraphCanvasView(
                 gamedata::aggregateMetricTotals(gameData, activeMetricResults);
             for (const auto& mt : allTotals) {
                 const gamedata::MetricDef* mdef = gameData.findMetric(mt.metric_id);
-                if (mdef && metricHasTotalsDisplay(*mdef)) {
+                if (mdef && metricHasTotalsDisplay(*mdef) && mt.has_value && mt.contributing_nodes > 0) {
                     card.summary_metrics.push_back(mt);
                 }
             }

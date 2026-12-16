@@ -227,6 +227,11 @@ inline bool isReservedIdentifier(std::string_view name) {
     return isReservedRootIdentifier(name) || isBuiltinFunctionName(name);
 }
 
+// Lexer keywords tokenized as non-Ident tokens (cannot appear after '.' in member access).
+inline bool isLexerKeyword(std::string_view name) {
+    return name == "true" || name == "false";
+}
+
 // V-ID-1: entity ids, option keys, categories, tags match [a-z0-9_-]+
 inline bool isValidSlugId(std::string_view s) {
     if (s.empty()) {

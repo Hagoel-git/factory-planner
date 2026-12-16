@@ -1838,7 +1838,7 @@ std::vector<MetricTotal> aggregateMetricTotals(
         tot.metric_id = mdef.id;
         tot.aggregate = mdef.aggregate;
         tot.split_sign = (mdef.aggregate == MetricAggregate::Sum && mdef.split_sign);
-        tot.has_value = (mdef.aggregate == MetricAggregate::Sum);
+        tot.has_value = false;
 
         for (const NodeMetricsResult& nr : nodeResults) {
             if (nr.node_status != EvalStatus::OK && nr.node_status != EvalStatus::WARNING) {
@@ -2212,7 +2212,9 @@ bool evalBoolGuardFailClosed(
 ResolvedNodeIcon resolveNodeIcon(
     const GamePackage& pkg,
     std::string_view machineId,
-    const NodeEval& nodeEval) {
+    const NodeEval& nodeEval,
+    std::string_view recipeId,
+    const ResolvedGlobals* globals) {
     ResolvedNodeIcon out;
     const Machine* machine = pkg.findMachine(machineId);
     if (machine == nullptr) {
@@ -2234,10 +2236,59 @@ ResolvedNodeIcon resolveNodeIcon(
         }
     }
 
-    if (auto badgeDef = pkg.effectiveMachineIconBadge(*machine)) {
-        if (isParamVisibleInEval(nodeEval, badgeDef->param)) {
-            auto pit = nodeEval.resolved_params.find(badgeDef->param);
-            const ParameterDef* pdef = pkg.findParameter(badgeDef->param);
+    const auto& badgeDefs = pkg.effectiveMachineIconBadges(*machine);
+    if (!badgeDefs.empty()) {
+        const bool evalOkForExprs =
+            (nodeEval.status == EvalStatus::OK || nodeEval.status == EvalStatus::WARNING);
+        const Recipe* recipe = recipeId.empty() ? nullptr : pkg.findRecipe(recipeId);
+        bool envReady = false;
+        expr::EvalEnv env;
+        ResolvedGlobals fallbackGlobals;
+        const ResolvedGlobals* activeGlobals = globals;
+
+        auto ensureEnv = [&]() {
+            if (envReady) {
+                return;
+            }
+            envReady = true;
+            if (globals != nullptr) {
+                activeGlobals = &resolveEffectiveGlobals(pkg, *globals, fallbackGlobals);
+            } else {
+                fallbackGlobals = resolveProjectGlobals(pkg);
+                activeGlobals = &fallbackGlobals;
+            }
+            env.base = &pkg.base_eval_env;
+            populateMachineEnv(*machine, env);
+            if (recipe != nullptr) {
+                populateRecipeEnv(*recipe, env);
+            }
+            env.globals = activeGlobals->eval_values;
+            env.params = nodeEval.resolved_param_eval_values;
+            env.lets = nodeEval.resolved_lets;
+            env.craft_time = nodeEval.craft_time_s;
+        };
+
+        for (const auto& badgeDef : badgeDefs) {
+            if (badgeDef.visible_if.is_present) {
+                if (badgeDef.visible_if.is_literal) {
+                    if (!badgeDef.visible_if.literal_value) {
+                        continue;
+                    }
+                } else {
+                    if (!evalOkForExprs) {
+                        continue;
+                    }
+                    ensureEnv();
+                    if (!evalBoolGuardFailClosed(badgeDef.visible_if, *activeGlobals, env)) {
+                        continue;
+                    }
+                }
+            }
+            if (!isParamVisibleInEval(nodeEval, badgeDef.param)) {
+                continue;
+            }
+            auto pit = nodeEval.resolved_params.find(badgeDef.param);
+            const ParameterDef* pdef = pkg.findParameter(badgeDef.param);
             if (pit != nodeEval.resolved_params.end() &&
                 pit->second.isString() &&
                 !pit->second.asString().empty() &&
@@ -2246,14 +2297,28 @@ ResolvedNodeIcon resolveNodeIcon(
                 const OptionSet* oset = pkg.findOptionSet(pdef->option_set);
                 const OptionDef* opt = (oset != nullptr) ? oset->findOption(pit->second.asString()) : nullptr;
                 if (opt != nullptr) {
-                    out.has_badge = true;
-                    out.badge_position = badgeDef->position;
-                    out.badge_option_set = oset->id;
-                    out.badge_option_key = opt->key;
-                    out.badge_label = opt->effectiveBadgeLabel();
-                    out.badge_color = opt->badge_color;
+                    ResolvedIconBadge rb;
+                    rb.position = badgeDef.position;
+                    rb.param_id = badgeDef.param;
+                    rb.option_set = oset->id;
+                    rb.option_key = opt->key;
+                    rb.label = opt->effectiveBadgeLabel();
+                    rb.color = opt->badge_color;
+                    rb.tooltip = opt->tooltip;
+                    rb.icon_only = badgeDef.icon_only;
+                    out.badges.push_back(std::move(rb));
                 }
             }
+        }
+
+        if (!out.badges.empty()) {
+            const auto& first = out.badges.front();
+            out.has_badge = true;
+            out.badge_position = first.position;
+            out.badge_option_set = first.option_set;
+            out.badge_option_key = first.option_key;
+            out.badge_label = first.label;
+            out.badge_color = first.color;
         }
     }
 
@@ -2277,9 +2342,7 @@ EvaluatedNodeView evaluateNodeView(
         return out;
     }
 
-    // Built-in backward-compatible fallback when profile omits node_view (ADD-3 §3).
-    if (!profile->node_view.is_present) {
-        out.using_fallback = true;
+    auto appendFallbackRows = [&]() {
         for (const std::string& pid : profile->params) {
             const ParameterDef* pdef = pkg.findParameter(pid);
             if (pdef != nullptr &&
@@ -2328,6 +2391,12 @@ EvaluatedNodeView evaluateNodeView(
             row.visible = true;
             out.rows.push_back(std::move(row));
         }
+    };
+
+    // Built-in backward-compatible fallback when profile omits node_view (ADD-3 §3).
+    if (!profile->node_view.has_header_badges && !profile->node_view.has_rows) {
+        out.using_fallback = true;
+        appendFallbackRows();
         return out;
     }
 
@@ -2369,88 +2438,104 @@ EvaluatedNodeView evaluateNodeView(
         return evalBoolGuardFailClosed(vis, *activeGlobals, env);
     };
 
-    for (const auto& bdef : profile->node_view.header_badges) {
-        if (!evalVis(bdef.visible_if)) {
-            continue;
-        }
-        EvaluatedNodeViewBadge badge;
-        badge.kind = bdef.kind;
-        badge.visible = true;
+    if (profile->node_view.has_header_badges) {
+        for (const auto& bdef : profile->node_view.header_badges) {
+            if (!evalVis(bdef.visible_if)) {
+                continue;
+            }
+            EvaluatedNodeViewBadge badge;
+            badge.kind = bdef.kind;
+            badge.icon_kind = bdef.icon_kind;
+            badge.icon_id = bdef.icon_id;
+            badge.tooltip = bdef.tooltip;
+            badge.visible = true;
 
-        if (bdef.kind == NodeViewBadgeKind::Param) {
-            badge.param_id = bdef.param_id;
-            if (!isParamVisibleInEval(nodeEval, bdef.param_id)) {
-                continue;
-            }
-            auto pit = nodeEval.resolved_params.find(bdef.param_id);
-            const ParameterDef* pdef = pkg.findParameter(bdef.param_id);
-            if (pit == nodeEval.resolved_params.end() || pit->second.isNull() || pdef == nullptr) {
-                continue;
-            }
-            if (pdef->type == ParameterType::Enum && pit->second.isString()) {
-                const OptionSet* oset = pkg.findOptionSet(pdef->option_set);
-                const OptionDef* opt = (oset != nullptr) ? oset->findOption(pit->second.asString()) : nullptr;
-                if (opt != nullptr) {
-                    badge.option_set = oset->id;
-                    badge.option_key = opt->key;
-                    badge.text = opt->effectiveBadgeLabel();
-                    badge.color = opt->badge_color;
-                } else {
-                    badge.text = pit->second.asString();
+            if (bdef.kind == NodeViewBadgeKind::Param) {
+                badge.param_id = bdef.param_id;
+                if (!isParamVisibleInEval(nodeEval, bdef.param_id)) {
+                    continue;
                 }
-            } else if (pdef->type == ParameterType::ResourceChoice && pit->second.isString()) {
-                const Resource* res = pkg.findResource(pit->second.asString());
-                badge.text = (res != nullptr) ? res->name : pit->second.asString();
-            } else if (pit->second.isNumber()) {
-                badge.text = formatScalarNumberSafe(
-                    pit->second.asNumber(),
-                    pdef->ui.format.empty()
-                        ? (pdef->type == ParameterType::Int ? std::string_view("%.0f") : std::string_view("%.4g"))
-                        : std::string_view(pdef->ui.format));
-                if (pdef->ui.format.empty() && !pdef->unit.empty()) {
-                    badge.text += pdef->unit;
+                auto pit = nodeEval.resolved_params.find(bdef.param_id);
+                const ParameterDef* pdef = pkg.findParameter(bdef.param_id);
+                if (pit == nodeEval.resolved_params.end() || pit->second.isNull() || pdef == nullptr) {
+                    continue;
                 }
-            } else if (pit->second.isBool()) {
-                badge.text = pit->second.asBool() ? "true" : "false";
-            } else if (pit->second.isSlots()) {
-                size_t filled = 0;
-                for (const auto& s : pit->second.asSlots()) {
-                    if (s.has_value()) ++filled;
+                if (pdef->type == ParameterType::Enum && pit->second.isString()) {
+                    const OptionSet* oset = pkg.findOptionSet(pdef->option_set);
+                    const OptionDef* opt = (oset != nullptr) ? oset->findOption(pit->second.asString()) : nullptr;
+                    if (opt != nullptr) {
+                        badge.option_set = oset->id;
+                        badge.option_key = opt->key;
+                        badge.text = opt->effectiveBadgeLabel();
+                        badge.color = bdef.color.empty() ? opt->badge_color : bdef.color;
+                    } else {
+                        badge.text = pit->second.asString();
+                        badge.color = bdef.color;
+                    }
+                } else if (pdef->type == ParameterType::ResourceChoice && pit->second.isString()) {
+                    const Resource* res = pkg.findResource(pit->second.asString());
+                    badge.text = (res != nullptr) ? res->name : pit->second.asString();
+                    badge.color = bdef.color;
+                } else if (pit->second.isNumber()) {
+                    badge.text = formatScalarNumberSafe(
+                        pit->second.asNumber(),
+                        pdef->ui.format.empty()
+                            ? (pdef->type == ParameterType::Int ? std::string_view("%.0f") : std::string_view("%.4g"))
+                            : std::string_view(pdef->ui.format));
+                    if (pdef->ui.format.empty() && !pdef->unit.empty()) {
+                        badge.text += pdef->unit;
+                    }
+                    badge.color = bdef.color;
+                } else if (pit->second.isBool()) {
+                    badge.text = pit->second.asBool() ? "true" : "false";
+                    badge.color = bdef.color;
+                } else if (pit->second.isSlots()) {
+                    size_t filled = 0;
+                    for (const auto& s : pit->second.asSlots()) {
+                        if (s.has_value()) ++filled;
+                    }
+                    badge.text = std::to_string(filled) + "/" + std::to_string(pit->second.asSlots().size());
+                    badge.color = bdef.color;
                 }
-                badge.text = std::to_string(filled) + "/" + std::to_string(pit->second.asSlots().size());
-            }
-            out.header_badges.push_back(std::move(badge));
-        } else if (bdef.kind == NodeViewBadgeKind::Setup) {
-            if (recipe == nullptr || recipe->setup.empty()) {
-                continue;
-            }
-            out.header_badges.push_back(std::move(badge));
-        } else { // Kind::Expr
-            if (!evalOkForExprs || !bdef.compiled_expr.isValid()) {
-                continue;
-            }
-            ensureEnv();
-            bool globalFailed = false;
-            for (const std::string& gid : bdef.compiled_expr.referenced_globals) {
-                auto stIt = activeGlobals->status_by_global.find(gid);
-                if (stIt != activeGlobals->status_by_global.end() &&
-                    (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
-                    globalFailed = true;
-                    break;
-                }
-            }
-            if (globalFailed) {
-                continue;
-            }
-            expr::EvalResult eres = expr::evaluate(bdef.compiled_expr, env);
-            if (!eres.ok) {
-                continue;
-            }
-            badge.text = formatDisplayEvalValue(eres.value, bdef.format);
-            if (!badge.text.empty()) {
                 out.header_badges.push_back(std::move(badge));
+            } else if (bdef.kind == NodeViewBadgeKind::Setup) {
+                if (recipe == nullptr || recipe->setup.empty()) {
+                    continue;
+                }
+                out.header_badges.push_back(std::move(badge));
+            } else { // Kind::Expr
+                if (!evalOkForExprs || !bdef.compiled_expr.isValid()) {
+                    continue;
+                }
+                ensureEnv();
+                bool globalFailed = false;
+                for (const std::string& gid : bdef.compiled_expr.referenced_globals) {
+                    auto stIt = activeGlobals->status_by_global.find(gid);
+                    if (stIt != activeGlobals->status_by_global.end() &&
+                        (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+                        globalFailed = true;
+                        break;
+                    }
+                }
+                if (globalFailed) {
+                    continue;
+                }
+                expr::EvalResult eres = expr::evaluate(bdef.compiled_expr, env);
+                if (!eres.ok) {
+                    continue;
+                }
+                badge.text = formatDisplayEvalValue(eres.value, bdef.format);
+                badge.color = bdef.color;
+                if (!badge.text.empty() || badge.icon_kind != BadgeIconRefKind::None) {
+                    out.header_badges.push_back(std::move(badge));
+                }
             }
         }
+    }
+
+    if (!profile->node_view.has_rows) {
+        appendFallbackRows();
+        return out;
     }
 
     for (const auto& rdef : profile->node_view.rows) {
@@ -2720,6 +2805,36 @@ bool evaluatePanelNodeFilter(
     env.node.crafts = expr::normalizeZero(solvedCraftsPerSec);
 
     expr::EvalResult res = expr::evaluate(filter.compiled_expr, env);
+    return res.ok && res.value.isBool() && res.value.asBool();
+}
+
+bool evaluatePanelVisibility(
+    const GamePackage& pkg,
+    const BoolOrExpr& visibleIf,
+    const ResolvedGlobals& globals) {
+    if (!visibleIf.is_present) {
+        return true;
+    }
+    if (visibleIf.is_literal) {
+        return visibleIf.literal_value;
+    }
+    if (!visibleIf.compiled_expr.isValid()) {
+        return false;
+    }
+
+    ResolvedGlobals fallbackGlobals;
+    const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
+    for (const std::string& gid : visibleIf.compiled_expr.referenced_globals) {
+        auto stIt = activeGlobals.status_by_global.find(gid);
+        if (stIt != activeGlobals.status_by_global.end() &&
+            (stIt->second == EvalStatus::ERROR || stIt->second == EvalStatus::BLOCKED)) {
+            return false;
+        }
+    }
+
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.globals = activeGlobals.eval_values;
+    expr::EvalResult res = expr::evaluate(visibleIf.compiled_expr, env);
     return res.ok && res.value.isBool() && res.value.asBool();
 }
 

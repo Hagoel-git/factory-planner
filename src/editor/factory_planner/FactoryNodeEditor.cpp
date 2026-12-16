@@ -1583,8 +1583,12 @@ const GroupBreakdownTooltipData& FactoryNodeEditor::getOrComputeGroupTooltip(
 }
 
 bool FactoryNodeEditor::hasAnyGlobalsSectionInTotals() const {
+    if (!m_graph) return false;
+    const auto& gd = m_graph->getGameData();
+    const auto& globals = m_graph->getResolvedGlobals();
     for (const auto& sec : m_resolvedTotalsSectionDefs) {
-        if (sec.kind == gamedata::PanelBlockKind::GlobalsGroup) {
+        if (sec.kind == gamedata::PanelBlockKind::GlobalsGroup &&
+            gamedata::evaluatePanelVisibility(gd, sec.visible_if, globals)) {
             return true;
         }
     }
@@ -1593,14 +1597,26 @@ bool FactoryNodeEditor::hasAnyGlobalsSectionInTotals() const {
 
 bool FactoryNodeEditor::customPanelHasGlobalsSection(size_t panelIndex) const {
     if (!m_graph) return false;
-    const auto& panels = m_graph->getGameData().panels;
-    if (panelIndex >= panels.size()) return false;
-    for (const auto& sec : panels[panelIndex].sections) {
-        if (sec.kind == gamedata::PanelBlockKind::GlobalsGroup) {
+    const auto& gd = m_graph->getGameData();
+    if (panelIndex >= gd.panels.size()) return false;
+    const auto& globals = m_graph->getResolvedGlobals();
+    if (!gamedata::evaluatePanelVisibility(gd, gd.panels[panelIndex].visible_if, globals)) {
+        return false;
+    }
+    for (const auto& sec : gd.panels[panelIndex].sections) {
+        if (sec.kind == gamedata::PanelBlockKind::GlobalsGroup &&
+            gamedata::evaluatePanelVisibility(gd, sec.visible_if, globals)) {
             return true;
         }
     }
     return false;
+}
+
+bool FactoryNodeEditor::isCustomPanelVisible(size_t panelIndex) const {
+    if (!m_graph) return false;
+    const auto& gd = m_graph->getGameData();
+    if (panelIndex >= gd.panels.size()) return false;
+    return gamedata::evaluatePanelVisibility(gd, gd.panels[panelIndex].visible_if, m_graph->getResolvedGlobals());
 }
 
 ProblemCounts FactoryNodeEditor::getProblemCounts() const {
@@ -4928,64 +4944,180 @@ void FactoryNodeEditor::drawNodes() {
                     drawHeaderPill(stLbl, ImVec4(stCol.x, stCol.y, stCol.z, 0.22f), stCol, {});
                 }
 
-                // GameData node_view.header_badges (right-to-left)
+                // GameData node_view.header_badges: evaluate in declaration priority order so
+                // earlier (higher-priority) badges survive header overflow, and render option
+                // icons together with their label, color, and hover tooltip.
                 if (hasNodeView && !nodeView.header_badges.empty()) {
-                    for (auto it = nodeView.header_badges.rbegin(); it != nodeView.header_badges.rend(); ++it) {
-                        const auto& badge = *it;
+                    struct HeaderBadgeChip {
+                        ImTextureID icon = 0;
+                        std::string text;
+                        ImFont* font = nullptr;
+                        ImVec4 bgCol;
+                        ImVec4 borderCol;
+                        ImVec4 fgCol;
+                        std::string tooltip;
+                        float width = 0.0f;
+                        float height = 16.0f;
+                        bool hasBorder = false;
+                        bool iconOnly = false;
+                    };
+
+                    std::vector<HeaderBadgeChip> chips;
+                    chips.reserve(nodeView.header_badges.size());
+                    constexpr float kChipIconSz = 13.0f;
+
+                    for (const auto& badge : nodeView.header_badges) {
                         if (!badge.visible) continue;
 
                         if (badge.kind == gamedata::NodeViewBadgeKind::Setup) {
                             if (recipePtr && !recipePtr->setup.empty()) {
-                                for (auto sit = recipePtr->setup.rbegin(); sit != recipePtr->setup.rend(); ++sit) {
-                                    const std::string amtText = "x" + formatDoubleScalar("%.4g", sit->amount);
-                                    const ImVec2 tSz = calcTextSize(mathFont, kCanvasMicroFontSize, amtText);
-                                    const float iconSz = 13.0f;
-                                    const float chipW = iconSz + 2.0f + tSz.x + 6.0f;
-                                    const float chipH = 16.0f;
-                                    if (rightCursor - chipW < hdrMin.x + 6.0f + minTitleSpace) break;
-                                    const ImVec2 pMin(rightCursor - chipW, hdrMidY - chipH * 0.5f);
-                                    const ImVec2 pMax(rightCursor, hdrMidY + chipH * 0.5f);
-                                    dl->AddRectFilled(pMin, pMax, toU32Alpha(pal.frameBg, nodeBaseAlpha), 3.0f);
-                                    if (const Resource* sRes = gameDataRef.findResource(sit->resource)) {
-                                        const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(nodeBaseAlpha * 255.0f));
-                                        dl->AddImage(
-                                            IconCache::instance().getResourceIcon(m_iconPackageId, *sRes),
-                                            ImVec2(pMin.x + 3.0f, hdrMidY - iconSz * 0.5f),
-                                            ImVec2(pMin.x + 3.0f + iconSz, hdrMidY + iconSz * 0.5f),
-                                            ImVec2(0, 0), ImVec2(1, 1), tint);
+                                for (const auto& sit : recipePtr->setup) {
+                                    HeaderBadgeChip chip;
+                                    chip.font = mathFont;
+                                    chip.text = "x" + formatDoubleScalar("%.4g", sit.amount);
+                                    const ImVec2 tSz = calcTextSize(mathFont, kCanvasMicroFontSize, chip.text);
+                                    if (const Resource* sRes = gameDataRef.findResource(sit.resource)) {
+                                        chip.icon = IconCache::instance().getResourceIcon(m_iconPackageId, *sRes);
                                     }
-                                    dl->AddText(mathFont, kCanvasMicroFontSize,
-                                                ImVec2(pMin.x + 3.0f + iconSz + 2.0f, hdrMidY - tSz.y * 0.5f),
-                                                toU32Alpha(pal.textPrimary, nodeBaseAlpha), amtText.c_str());
-                                    if (canvasHoverAllowed && ImGui::IsMouseHoveringRect(pMin, pMax)) {
-                                        nodeDeferredTip = buildSetupChipTooltip(gameDataRef, *sit);
-                                    }
-                                    rightCursor = pMin.x - 4.0f;
+                                    chip.bgCol = pal.frameBg;
+                                    chip.fgCol = pal.textPrimary;
+                                    chip.tooltip = buildSetupChipTooltip(gameDataRef, sit);
+                                    chip.width = kChipIconSz + 2.0f + tSz.x + 6.0f;
+                                    chip.height = 16.0f;
+                                    chips.push_back(std::move(chip));
                                 }
                             }
                             continue;
                         }
 
-                        if (badge.kind == gamedata::NodeViewBadgeKind::Param &&
-                            !badge.option_set.empty() && !badge.option_key.empty()) {
-                            const ImTextureID optTex = IconCache::instance().getOptionIconIfReady(
-                                m_iconPackageId, badge.option_set, badge.option_key);
-                            if (optTex != 0 && rightCursor - 16.0f >= hdrMin.x + 6.0f + minTitleSpace) {
-                                const ImVec2 iMin(rightCursor - 15.0f, hdrMidY - 7.5f);
-                                const ImVec2 iMax(rightCursor, hdrMidY + 7.5f);
-                                const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(nodeBaseAlpha * 255.0f));
-                                dl->AddImage(optTex, iMin, iMax, ImVec2(0, 0), ImVec2(1, 1), tint);
-                                rightCursor = iMin.x - 4.0f;
-                                continue;
+                        HeaderBadgeChip chip;
+                        chip.font = uiFont;
+                        chip.text = badge.text;
+                        chip.bgCol = pal.frameBg;
+                        chip.fgCol = pal.textPrimary;
+
+                        if (badge.kind == gamedata::NodeViewBadgeKind::Param) {
+                            const gamedata::ParameterDef* pdef = gameDataRef.findParameter(badge.param_id);
+                            const std::string paramLabel =
+                                (pdef && !pdef->label.empty()) ? pdef->label : badge.param_id;
+
+                            if (!badge.option_set.empty() && !badge.option_key.empty()) {
+                                chip.icon = IconCache::instance().getOptionIconIfReady(
+                                    m_iconPackageId, badge.option_set, badge.option_key);
+                                const gamedata::OptionSet* oset = gameDataRef.findOptionSet(badge.option_set);
+                                const gamedata::OptionDef* opt =
+                                    (oset != nullptr) ? oset->findOption(badge.option_key) : nullptr;
+                                const std::string optLabel = (opt && !opt->label.empty())
+                                    ? opt->label
+                                    : badge.option_key;
+                                chip.tooltip = paramLabel + ": " + optLabel;
+                                if (opt && !opt->tooltip.empty()) {
+                                    chip.tooltip += "\n" + opt->tooltip;
+                                }
+                            } else if (!badge.text.empty()) {
+                                chip.tooltip = paramLabel + ": " + badge.text;
                             }
                         }
 
-                        ImVec4 pillBg = pal.frameBg;
-                        ImVec4 pillFg = pal.textPrimary;
-                        if (!badge.color.empty() && ui_icons::parseHexColor(badge.color, pillBg)) {
-                            pillFg = ui_icons::contrastingTextColor(pillBg);
+                        if (badge.icon_kind == gamedata::BadgeIconRefKind::Ui && !badge.icon_id.empty()) {
+                            chip.icon = IconCache::instance().getUiIconIfReady(m_iconPackageId, badge.icon_id);
+                        } else if (badge.icon_kind == gamedata::BadgeIconRefKind::Resource && !badge.icon_id.empty()) {
+                            if (const Resource* bRes = gameDataRef.findResource(badge.icon_id)) {
+                                chip.icon = IconCache::instance().getResourceIconIfReady(m_iconPackageId, *bRes);
+                            }
                         }
-                        drawHeaderPill(badge.text, pillBg, pillFg, {});
+
+                        if (!badge.tooltip.empty()) {
+                            chip.tooltip = badge.tooltip;
+                        }
+
+                        ImVec4 parsedHex;
+                        if (!badge.color.empty() && ui_icons::parseHexColor(badge.color, parsedHex)) {
+                            chip.bgCol = ImVec4(parsedHex.x, parsedHex.y, parsedHex.z, pal.isDark ? 0.24f : 0.16f);
+                            chip.borderCol = ImVec4(parsedHex.x, parsedHex.y, parsedHex.z, 0.72f);
+                            chip.hasBorder = true;
+                            if (pal.isDark) {
+                                chip.fgCol = ImVec4(
+                                    std::min(1.0f, parsedHex.x * 0.75f + 0.25f),
+                                    std::min(1.0f, parsedHex.y * 0.75f + 0.25f),
+                                    std::min(1.0f, parsedHex.z * 0.75f + 0.25f),
+                                    1.0f);
+                            } else {
+                                chip.fgCol = ImVec4(
+                                    parsedHex.x * 0.65f,
+                                    parsedHex.y * 0.65f,
+                                    parsedHex.z * 0.65f,
+                                    1.0f);
+                            }
+                        }
+
+                        if (chip.icon != 0 && !chip.text.empty()) {
+                            const ImVec2 tSz = calcTextSize(chip.font, kCanvasMicroFontSize, chip.text);
+                            chip.width = 3.0f + kChipIconSz + 2.0f + tSz.x + 4.0f;
+                            chip.height = 16.0f;
+                            chips.push_back(std::move(chip));
+                        } else if (chip.icon != 0) {
+                            chip.iconOnly = true;
+                            chip.width = 15.0f;
+                            chip.height = 15.0f;
+                            chips.push_back(std::move(chip));
+                        } else if (!chip.text.empty()) {
+                            const ImVec2 tSz = calcTextSize(chip.font, kCanvasMicroFontSize, chip.text);
+                            chip.width = tSz.x + 8.0f;
+                            chip.height = std::min(16.0f, tSz.y + 3.0f);
+                            chips.push_back(std::move(chip));
+                        }
+                    }
+
+                    // Select highest-priority prefix that fits within header budget
+                    const float badgeBudget = std::max(0.0f, rightCursor - (hdrMin.x + 6.0f + minTitleSpace));
+                    size_t fitCount = 0;
+                    float totalChipsW = 0.0f;
+                    for (const auto& chip : chips) {
+                        const float gap = (fitCount > 0) ? 4.0f : 0.0f;
+                        if (totalChipsW + gap + chip.width > badgeBudget) {
+                            break;
+                        }
+                        totalChipsW += gap + chip.width;
+                        ++fitCount;
+                    }
+
+                    if (fitCount > 0) {
+                        float x = rightCursor - totalChipsW;
+                        const ImU32 iconTint = IM_COL32(255, 255, 255, static_cast<int>(nodeBaseAlpha * 255.0f));
+                        for (size_t ci = 0; ci < fitCount; ++ci) {
+                            const auto& chip = chips[ci];
+                            const ImVec2 pMin(x, hdrMidY - chip.height * 0.5f);
+                            const ImVec2 pMax(x + chip.width, hdrMidY + chip.height * 0.5f);
+                            if (chip.iconOnly) {
+                                dl->AddImage(chip.icon, pMin, pMax, ImVec2(0, 0), ImVec2(1, 1), iconTint);
+                            } else {
+                                dl->AddRectFilled(pMin, pMax, toU32Alpha(chip.bgCol, nodeBaseAlpha), 3.0f);
+                                if (chip.hasBorder) {
+                                    dl->AddRect(pMin, pMax, toU32Alpha(chip.borderCol, nodeBaseAlpha), 3.0f, 0, 1.0f);
+                                }
+                                float tx = pMin.x + (chip.icon != 0 ? 3.0f : 4.0f);
+                                if (chip.icon != 0) {
+                                    dl->AddImage(
+                                        chip.icon,
+                                        ImVec2(tx, hdrMidY - kChipIconSz * 0.5f),
+                                        ImVec2(tx + kChipIconSz, hdrMidY + kChipIconSz * 0.5f),
+                                        ImVec2(0, 0), ImVec2(1, 1), iconTint);
+                                    tx += kChipIconSz + 2.0f;
+                                }
+                                if (!chip.text.empty()) {
+                                    const ImVec2 tSz = calcTextSize(chip.font, kCanvasMicroFontSize, chip.text);
+                                    dl->AddText(chip.font, kCanvasMicroFontSize,
+                                                ImVec2(tx, hdrMidY - tSz.y * 0.5f),
+                                                toU32Alpha(chip.fgCol, nodeBaseAlpha), chip.text.c_str());
+                                }
+                            }
+                            if (canvasHoverAllowed && !chip.tooltip.empty() && ImGui::IsMouseHoveringRect(pMin, pMax)) {
+                                nodeDeferredTip = chip.tooltip;
+                            }
+                            x += chip.width + 4.0f;
+                        }
+                        rightCursor = rightCursor - totalChipsW - 4.0f;
                     }
                 }
 
@@ -5035,7 +5167,9 @@ void FactoryNodeEditor::drawNodes() {
                 if (machPtr) {
                     gamedata::ResolvedNodeIcon resolvedIcon;
                     if (nodeEval != nullptr) {
-                        resolvedIcon = gamedata::resolveNodeIcon(gameDataRef, node->machine_key, *nodeEval);
+                        resolvedIcon = gamedata::resolveNodeIcon(
+                            gameDataRef, node->machine_key, *nodeEval,
+                            node->selected_recipe_key, &m_graph->getResolvedGlobals());
                     }
                     const ImTextureID machTex = resolvedIcon.icon_id.empty()
                         ? IconCache::instance().getMachineIcon(m_iconPackageId, *machPtr)
@@ -5043,49 +5177,67 @@ void FactoryNodeEditor::drawNodes() {
                     const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(std::round(nodeBaseAlpha * 255.0f)));
                     dl->AddImage(machTex, machMin, machMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
 
-                    // Corner icon_badge (ADD-3 §1)
-                    if (resolvedIcon.has_badge) {
-                        const ImTextureID badgeTex = (!resolvedIcon.badge_option_set.empty() && !resolvedIcon.badge_option_key.empty())
+                    // Corner icon_badge(s) (ADD-3 §1)
+                    auto anchorCorner = [&](gamedata::IconBadgePosition pos, float bw, float bh) -> ImVec2 {
+                        switch (pos) {
+                            case gamedata::IconBadgePosition::TopLeft:
+                                return ImVec2(machMin.x - 2.0f, machMin.y - 2.0f);
+                            case gamedata::IconBadgePosition::TopRight:
+                                return ImVec2(machMax.x - bw + 2.0f, machMin.y - 2.0f);
+                            case gamedata::IconBadgePosition::BottomLeft:
+                                return ImVec2(machMin.x - 2.0f, machMax.y - bh + 2.0f);
+                            case gamedata::IconBadgePosition::BottomRight:
+                            default:
+                                return ImVec2(machMax.x - bw + 2.0f, machMax.y - bh + 2.0f);
+                        }
+                    };
+                    for (const auto& b : resolvedIcon.badges) {
+                        const ImTextureID badgeTex = (!b.option_set.empty() && !b.option_key.empty())
                             ? IconCache::instance().getOptionIconIfReady(
-                                  m_iconPackageId, resolvedIcon.badge_option_set, resolvedIcon.badge_option_key)
+                                  m_iconPackageId, b.option_set, b.option_key)
                             : 0;
-                        auto anchorCorner = [&](float bw, float bh) -> ImVec2 {
-                            switch (resolvedIcon.badge_position) {
-                                case gamedata::IconBadgePosition::TopLeft:
-                                    return ImVec2(machMin.x - 2.0f, machMin.y - 2.0f);
-                                case gamedata::IconBadgePosition::TopRight:
-                                    return ImVec2(machMax.x - bw + 2.0f, machMin.y - 2.0f);
-                                case gamedata::IconBadgePosition::BottomLeft:
-                                    return ImVec2(machMin.x - 2.0f, machMax.y - bh + 2.0f);
-                                case gamedata::IconBadgePosition::BottomRight:
-                                default:
-                                    return ImVec2(machMax.x - bw + 2.0f, machMax.y - bh + 2.0f);
-                            }
-                        };
+                        bool drewBadge = false;
+                        ImVec2 bMin{};
+                        ImVec2 bMax{};
                         if (badgeTex != 0) {
                             const float bSz = 13.0f;
-                            const ImVec2 bMin = anchorCorner(bSz, bSz);
-                            const ImVec2 bMax(bMin.x + bSz, bMin.y + bSz);
+                            bMin = anchorCorner(b.position, bSz, bSz);
+                            bMax = ImVec2(bMin.x + bSz, bMin.y + bSz);
                             dl->AddRectFilled(bMin - ImVec2(1, 1), bMax + ImVec2(1, 1), cardFillOpaqueU32, 2.5f);
                             dl->AddImage(badgeTex, bMin, bMax, ImVec2(0, 0), ImVec2(1, 1), tint);
-                        } else if (!resolvedIcon.badge_label.empty()) {
-                            const ImVec2 tSz = calcTextSize(uiFont, kCanvasMicroFontSize, resolvedIcon.badge_label);
+                            drewBadge = true;
+                        } else if (!b.icon_only && !b.label.empty()) {
+                            const ImVec2 tSz = calcTextSize(uiFont, kCanvasMicroFontSize, b.label);
                             const float bw = std::min(36.0f, tSz.x + 6.0f);
                             const float bh = 13.0f;
-                            const ImVec2 bMin = anchorCorner(bw, bh);
-                            const ImVec2 bMax(bMin.x + bw, bMin.y + bh);
+                            bMin = anchorCorner(b.position, bw, bh);
+                            bMax = ImVec2(bMin.x + bw, bMin.y + bh);
                             ImVec4 bgCol = pal.accent;
-                            if (!resolvedIcon.badge_color.empty()) {
-                                ui_icons::parseHexColor(resolvedIcon.badge_color, bgCol);
+                            if (!b.color.empty()) {
+                                ui_icons::parseHexColor(b.color, bgCol);
                             }
                             const ImVec4 fgCol = ui_icons::contrastingTextColor(bgCol);
                             dl->AddRectFilled(bMin, bMax, toU32Alpha(bgCol, nodeBaseAlpha), 2.5f);
                             dl->AddRect(bMin, bMax, cardFillOpaqueU32, 2.5f, 0, 1.0f);
-                            const std::string bLbl = truncateForFont(uiFont, kCanvasMicroFontSize, resolvedIcon.badge_label, bw - 4.0f);
+                            const std::string bLbl = truncateForFont(uiFont, kCanvasMicroFontSize, b.label, bw - 4.0f);
                             const ImVec2 btSz = calcTextSize(uiFont, kCanvasMicroFontSize, bLbl);
                             dl->AddText(uiFont, kCanvasMicroFontSize,
                                         ImVec2(bMin.x + (bw - btSz.x) * 0.5f, bMin.y + (bh - btSz.y) * 0.5f),
                                         toU32Alpha(fgCol, nodeBaseAlpha), bLbl.c_str());
+                            drewBadge = true;
+                        }
+                        if (drewBadge && canvasHoverAllowed && deferredTooltip.empty() && nodeDeferredTip.empty() &&
+                            !isDraggingNode && ImGui::IsMouseHoveringRect(bMin, bMax)) {
+                            const gamedata::ParameterDef* bpdef = gameDataRef.findParameter(b.param_id);
+                            const std::string pLbl = (bpdef && !bpdef->label.empty()) ? bpdef->label : b.param_id;
+                            const gamedata::OptionSet* boset = gameDataRef.findOptionSet(b.option_set);
+                            const gamedata::OptionDef* bopt =
+                                (boset != nullptr) ? boset->findOption(b.option_key) : nullptr;
+                            const std::string oLbl = (bopt && !bopt->label.empty()) ? bopt->label : b.label;
+                            nodeDeferredTip = pLbl.empty() ? oLbl : (pLbl + ": " + oLbl);
+                            if (!b.tooltip.empty()) {
+                                nodeDeferredTip += "\n" + b.tooltip;
+                            }
                         }
                     }
                 } else {
@@ -12768,7 +12920,7 @@ void FactoryNodeEditor::drawMetricsSummaryBlock(
     const auto& gameData = m_graph->getGameData();
 
     if (metrics.empty()) {
-        ImGui::TextDisabled("No totals metrics.");
+        ImGui::TextDisabled("No active metrics.");
         return;
     }
 
@@ -13635,11 +13787,72 @@ void FactoryNodeEditor::drawNodeListBlock(
                     xLeft += iconSize + 6.0f;
                 }
 
-                // Draw configured columns right-to-left in mathFont
+                // Draw configured columns right-to-left
                 float xRight = rowMin.x + availW - padX;
                 for (size_t ci = colCount; ci-- > 0;) {
                     if (ci >= row.cells.size()) continue;
                     const NodeListMetricCell& cell = row.cells[ci];
+                    if (cell.is_param) {
+                        if (!cell.has_value || cell.display_text.empty()) {
+                            const char* dash = "-";
+                            const ImVec2 sz = mathFont
+                                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, dash)
+                                : ImGui::CalcTextSize(dash);
+                            xRight -= sz.x;
+                            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                                        ImGui::GetColorU32(pal.textMuted), dash);
+                            xRight -= 10.0f;
+                        } else {
+                            const ImTextureID optTex = (!cell.option_set.empty() && !cell.option_key.empty())
+                                ? IconCache::instance().getOptionIconIfReady(
+                                      m_iconPackageId, cell.option_set, cell.option_key)
+                                : 0;
+                            ImVec4 pillColor = pal.accent;
+                            const bool hasCustomColor = !cell.badge_color.empty() &&
+                                ui_icons::parseHexColor(cell.badge_color, pillColor);
+                            if (hasCustomColor || optTex != 0) {
+                                const float badgeFontSz = std::max(10.0f, fontSize - 1.5f);
+                                const float optIconSz = (optTex != 0) ? 12.0f : 0.0f;
+                                const ImVec2 tSz = uiFont
+                                    ? uiFont->CalcTextSizeA(badgeFontSz, FLT_MAX, 0.0f, cell.display_text.c_str())
+                                    : ImGui::CalcTextSize(cell.display_text.c_str());
+                                const float padPillX = 4.0f;
+                                const float iconGap = (optTex != 0) ? 3.0f : 0.0f;
+                                const float pillW = padPillX * 2.0f + optIconSz + iconGap + tSz.x;
+                                const float pillH = std::min(rowH - 4.0f, std::max(tSz.y + 3.0f, optIconSz + 2.0f));
+                                xRight -= pillW;
+                                const ImVec2 pMin(xRight, midY - pillH * 0.5f);
+                                const ImVec2 pMax(xRight + pillW, midY + pillH * 0.5f);
+                                const ImVec4 fillCol = hasCustomColor
+                                    ? ImVec4(pillColor.x, pillColor.y, pillColor.z, 0.20f)
+                                    : ImVec4(pal.frameBg.x, pal.frameBg.y, pal.frameBg.z, 0.85f);
+                                const ImVec4 borderCol = hasCustomColor
+                                    ? ImVec4(pillColor.x, pillColor.y, pillColor.z, 0.65f)
+                                    : pal.border;
+                                dl->AddRectFilled(pMin, pMax, ImGui::GetColorU32(fillCol), 3.0f);
+                                dl->AddRect(pMin, pMax, ImGui::GetColorU32(borderCol), 3.0f, 0, 1.0f);
+                                float cx = pMin.x + padPillX;
+                                if (optTex != 0) {
+                                    const float iy = midY - optIconSz * 0.5f;
+                                    dl->AddImage(optTex, ImVec2(cx, iy), ImVec2(cx + optIconSz, iy + optIconSz));
+                                    cx += optIconSz + iconGap;
+                                }
+                                dl->AddText(uiFont, badgeFontSz, ImVec2(cx, midY - tSz.y * 0.5f),
+                                            ImGui::GetColorU32(pal.textPrimary), cell.display_text.c_str());
+                                xRight -= 8.0f;
+                            } else {
+                                const ImVec4 textCol = (ci == colCount - 1) ? pal.textPrimary : pal.textMuted;
+                                const ImVec2 sz = uiFont
+                                    ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cell.display_text.c_str())
+                                    : ImGui::CalcTextSize(cell.display_text.c_str());
+                                xRight -= sz.x;
+                                dl->AddText(uiFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                                            ImGui::GetColorU32(textCol), cell.display_text.c_str());
+                                xRight -= 10.0f;
+                            }
+                        }
+                        continue;
+                    }
                     std::string cellText = "-";
                     ImVec4 textCol = pal.textMuted;
                     if (cell.column_id == "machine_count") {
@@ -13767,9 +13980,14 @@ void FactoryNodeEditor::drawScopedPanelSections(
     }
 
     const size_t count = std::min(sectionDefs.size(), evaluated.sections.size());
+    size_t visibleCount = 0;
     for (size_t i = 0; i < count; ++i) {
         const gamedata::PanelSectionDef& secDef = sectionDefs[i];
         const EvaluatedPanelSection& evalSec = evaluated.sections[i];
+        if (!evalSec.visible) {
+            continue;
+        }
+        ++visibleCount;
 
         char hdrBuf[160];
         std::snprintf(hdrBuf, sizeof(hdrBuf), "%s###panel_%d_sec_%zu",
@@ -13807,6 +14025,9 @@ void FactoryNodeEditor::drawScopedPanelSections(
             ImGui::PopID();
         }
     }
+    if (visibleCount == 0) {
+        ImGui::TextDisabled("No visible sections.");
+    }
 }
 
 void FactoryNodeEditor::drawGraphTotalsSection() {
@@ -13825,9 +14046,12 @@ void FactoryNodeEditor::drawCustomPanel(size_t panelIndex) {
     if (panelIndex >= panels.size()) return;
 
     const gamedata::CustomPanelDef& panel = panels[panelIndex];
+    const auto& gd = m_graph->getGameData();
+    const auto& globals = m_graph->getResolvedGlobals();
     bool hasScopedBlocks = false;
     for (const auto& sec : panel.sections) {
-        if (sec.kind != gamedata::PanelBlockKind::GlobalsGroup) {
+        if (sec.kind != gamedata::PanelBlockKind::GlobalsGroup &&
+            gamedata::evaluatePanelVisibility(gd, sec.visible_if, globals)) {
             hasScopedBlocks = true;
             break;
         }

@@ -611,3 +611,78 @@ TEST(NodeCardsAndTerminalsTest, VirtualTerminals_SerializationUndoPasteTotalsPro
     EXPECT_EQ(graph.getNodes().size(), nodesBefore);
     EXPECT_EQ(graph.getConnections().size(), connsBefore);
 }
+
+TEST(NodeCardsAndTerminalsTest, HeaderBadgesReserveModestWidthWithoutBreakingDensityOrder) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "header_badge_width_test", "name": "Header Badge Width Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "sloops": {
+          "options": [
+            { "key": "0", "label": "0" },
+            { "key": "2", "label": "2", "badge_label": "2", "badge_color": "#A855F7" }
+          ]
+        }
+      },
+      "parameters": {
+        "clock": { "type": "number", "label": "Clock", "default": 100.0, "min": 1.0, "max": 250.0, "unit": "%" },
+        "somersloops": { "type": "enum", "label": "Somersloops", "option_set": "sloops", "default": "0" }
+      },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "water", "name": "Water" },
+        { "id": "ingot", "name": "Iron Ingot" }
+      ],
+      "profiles": {
+        "refinery": {
+          "params": ["clock", "somersloops"],
+          "node_view": {
+            "header_badges": [
+              { "expr": "param.clock", "format": "%.4g%%", "visible_if": "param.clock != 100" },
+              { "param": "somersloops", "visible_if": "param.somersloops != '0'" }
+            ],
+            "rows": []
+          }
+        }
+      },
+      "machines": [
+        { "id": "ref", "name": "Refinery", "profile": "refinery" }
+      ],
+      "recipes": [
+        { "id": "pure_iron", "name": "Alternate: Pure Iron Ingot", "time": 1.0, "machines": ["ref"],
+          "in": [["ore", 1.0], ["water", 1.0]], "out": [["ingot", 2.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph graph(pkg);
+    const uint64_t nid = graph.addNode("Alternate: Pure Iron Ingot", "pure_iron", "ref");
+    ASSERT_NE(nid, static_cast<uint64_t>(-1));
+
+    // Default params (0 visible header badges): compact base width (120 px)
+    const Node* node = graph.getNode(nid);
+    const gamedata::NodeEval* evalNoBadges = graph.getNodeEval(nid);
+    const NodeLayout layNoBadges = computeNodeLayout(*node, pkg, NodeDensity::Default, evalNoBadges);
+    EXPECT_FLOAT_EQ(layNoBadges.size.x, 120.0f);
+
+    // Enable both header badges (224.1% + somersloops 2): Default card widens modestly to prevent badge drops
+    ASSERT_TRUE(graph.setNodeParam(nid, "clock", gamedata::ParamValue::number(224.1)));
+    ASSERT_TRUE(graph.setNodeParam(nid, "somersloops", gamedata::ParamValue::string("2")));
+    const gamedata::NodeEval* evalTwoBadges = graph.getNodeEval(nid);
+    const gamedata::EvaluatedNodeView nv = gamedata::evaluateNodeView(
+        pkg, node->machine_key, node->selected_recipe_key, *evalTwoBadges);
+    ASSERT_EQ(nv.header_badges.size(), 2u);
+
+    const NodeLayout layWithBadges = computeNodeLayout(*node, pkg, NodeDensity::Default, evalTwoBadges, &nv);
+    const NodeLayout layWithBadgesNoPrecomp = computeNodeLayout(*node, pkg, NodeDensity::Default, evalTwoBadges);
+    const NodeLayout layDetailed = computeNodeLayout(*node, pkg, NodeDensity::Detailed, evalTwoBadges, &nv);
+    EXPECT_GT(layWithBadges.size.x, layNoBadges.size.x);
+    EXPECT_LE(layWithBadges.size.x, 176.0f);
+    EXPECT_FLOAT_EQ(layWithBadges.size.x, layWithBadgesNoPrecomp.size.x);
+    EXPECT_LT(layWithBadges.size.x, layDetailed.size.x);
+}

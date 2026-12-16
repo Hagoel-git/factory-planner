@@ -643,6 +643,9 @@ void Application::drawWorkbenchPanels() {
     if (activeEd && activeEd->getGraph()) {
         const auto& gd = activeEd->getGraph()->getGameData();
         for (size_t pi = 0; pi < gd.panels.size(); ++pi) {
+            if (!activeEd->isCustomPanelVisible(pi)) {
+                continue;
+            }
             const auto& panel = gd.panels[pi];
             const std::string key = formatPackPanelKey(gd.game.id, panel.id);
             auto [it, inserted] = m_packPanelOpen.emplace(key, panel.default_open);
@@ -1656,8 +1659,16 @@ void Application::drawMenuBar() {
             if (FactoryNodeEditor* activeEd = getActiveEditor();
                 activeEd && activeEd->getGraph() && !activeEd->getGraph()->getGameData().panels.empty()) {
                 const auto& gd = activeEd->getGraph()->getGameData();
-                ImGui::Separator();
-                for (const auto& panel : gd.panels) {
+                bool drewSeparator = false;
+                for (size_t pi = 0; pi < gd.panels.size(); ++pi) {
+                    if (!activeEd->isCustomPanelVisible(pi)) {
+                        continue;
+                    }
+                    if (!drewSeparator) {
+                        ImGui::Separator();
+                        drewSeparator = true;
+                    }
+                    const auto& panel = gd.panels[pi];
                     bool open = isPackPanelOpen(gd.game.id, panel);
                     const std::string menuLabel = (panel.title.empty() ? panel.id : panel.title) +
                                                   "###view_pack_panel_" + panel.id;

@@ -10,6 +10,11 @@
 
 namespace gamedata {
 
+struct LoadOptions {
+    bool ignore_errors = false;
+    bool skip_recipes = false; // Metadata-only load: skips recipe parsing/compilation and post-machine stages
+};
+
 // Loads and validates a GameData v4 package from disk (§2.1–§2.9, §9.1–§9.2).
 // `manifestOrDir` may be either the package directory (containing `game.json`)
 // or the direct path to `game.json`.
@@ -23,6 +28,12 @@ bool loadGamePackage(
     LoadReport& outReport,
     bool ignoreErrors = false);
 
+bool loadGamePackage(
+    const std::filesystem::path& manifestOrDir,
+    GamePackage& outPackage,
+    LoadReport& outReport,
+    const LoadOptions& options);
+
 // Loads and validates a GameData v4 package from an in-memory manifest JSON string
 // and an optional map of relative shard paths -> JSON strings (for unit testing and
 // embedded packages). If `packageRoot` is non-empty and a shard path is not found in
@@ -33,6 +44,14 @@ bool loadGamePackageFromMemory(
     GamePackage& outPackage,
     LoadReport& outReport,
     bool ignoreErrors = false,
+    const std::filesystem::path& packageRoot = {});
+
+bool loadGamePackageFromMemory(
+    std::string_view manifestJson,
+    const std::unordered_map<std::string, std::string>& virtualShards,
+    GamePackage& outPackage,
+    LoadReport& outReport,
+    const LoadOptions& options,
     const std::filesystem::path& packageRoot = {});
 
 // Checks for missing icon files on disk (`V-W-1`, §2.1, §9.2):

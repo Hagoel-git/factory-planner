@@ -526,6 +526,8 @@ inline std::string iconBadgePositionToString(IconBadgePosition pos) {
 struct IconBadgeDef {
     std::string param;
     IconBadgePosition position = IconBadgePosition::BottomRight;
+    bool icon_only = false; // If true, suppress text pill fallback when option PNG is absent
+    BoolOrExpr visible_if;  // Optional PreSolveLet boolean guard (default: always visible)
     std::string notes;
 };
 
@@ -535,12 +537,22 @@ enum class NodeViewBadgeKind {
     Expr
 };
 
+enum class BadgeIconRefKind {
+    None,
+    Ui,
+    Resource
+};
+
 struct NodeViewHeaderBadge {
     NodeViewBadgeKind kind = NodeViewBadgeKind::Param;
     std::string param_id; // For Kind::Param
     std::string expr_src; // For Kind::Expr
     expr::CompiledExpr compiled_expr;
     std::string format;   // Optional printf-style format for numeric Kind::Expr
+    BadgeIconRefKind icon_kind = BadgeIconRefKind::None;
+    std::string icon_id;  // Validated ui_icons or resource id
+    std::string color;    // Optional static "#RRGGBB" pill tint
+    std::string tooltip;  // Optional static hover tooltip
     BoolOrExpr visible_if;
     std::string notes;
 };
@@ -564,7 +576,9 @@ struct NodeViewRow {
 };
 
 struct NodeViewDef {
-    bool is_present = false; // False => UI falls back to ui.placement==Body, display==Body, setup
+    bool is_present = false;        // True if either header_badges or rows was explicitly configured
+    bool has_header_badges = false; // True if header_badges was explicitly configured
+    bool has_rows = false;          // True if rows was explicitly configured (false => fallback body rows)
     std::vector<NodeViewHeaderBadge> header_badges;
     std::vector<NodeViewRow> rows;
     std::string notes;
@@ -605,7 +619,7 @@ struct Profile {
 
     // UI extensions (ADD-3, inherited/replaced via extends)
     std::optional<std::string> icon_param;
-    std::optional<IconBadgeDef> icon_badge;
+    std::vector<IconBadgeDef> icon_badges;
     NodeViewDef node_view;
 
     std::string notes;
@@ -614,6 +628,11 @@ struct Profile {
 // ============================================================================
 // 4. Entities: Resources, Machines, Recipes (§2.6–§2.8, §4.4)
 // ============================================================================
+
+struct UiIconDef {
+    std::string id;
+    std::string notes;
+};
 
 struct Resource {
     std::string id;
@@ -634,12 +653,12 @@ struct Machine {
     std::unordered_map<std::string, expr::EvalValue> attrs;
     BoolOrExpr visible_if; // Picker visibility (game.*, global.*, machine.*)
 
-    // Optional per-machine overrides of Profile::icon_param / Profile::icon_badge.
-    // When *_overridden is true and the optional is empty, explicitly disables the inherited setting.
+    // Optional per-machine overrides of Profile::icon_param / Profile::icon_badges.
+    // When *_overridden is true and the optional/vector is empty, explicitly disables the inherited setting.
     bool icon_param_overridden = false;
     std::optional<std::string> icon_param;
     bool icon_badge_overridden = false;
-    std::optional<IconBadgeDef> icon_badge;
+    std::vector<IconBadgeDef> icon_badges;
 
     std::string notes;
 };
@@ -924,13 +943,17 @@ struct PanelSectionDef {
     std::vector<std::string> globals;
 
     // node_list
-    std::vector<std::string> columns; // "machine_count" or metric IDs
+    std::vector<std::string> columns; // "machine_count", metric IDs, or "param.<id>"
+
+    // Global-only visibility predicate (game.*, global.*)
+    BoolOrExpr visible_if;
 };
 
 struct CustomPanelDef {
     std::string id;
     std::string title;
     bool default_open = false;
+    BoolOrExpr visible_if; // Global-only visibility predicate (game.*, global.*)
     std::vector<PanelSectionDef> sections;
     std::string notes;
 };
@@ -1186,6 +1209,9 @@ struct GamePackage {
     std::vector<Resource> resources;
     std::unordered_map<std::string, size_t> resource_index;
 
+    std::vector<UiIconDef> ui_icons;
+    std::unordered_map<std::string, size_t> ui_icon_index;
+
     std::vector<OptionSet> option_sets;
     std::unordered_map<std::string, size_t> option_set_index;
 
@@ -1253,6 +1279,11 @@ struct GamePackage {
     const Resource* findResource(std::string_view id) const {
         auto it = resource_index.find(std::string(id));
         return (it != resource_index.end()) ? &resources[it->second] : nullptr;
+    }
+
+    const UiIconDef* findUiIcon(std::string_view id) const {
+        auto it = ui_icon_index.find(std::string(id));
+        return (it != ui_icon_index.end()) ? &ui_icons[it->second] : nullptr;
     }
 
     const OptionSet* findOptionSet(std::string_view id) const {
@@ -1412,12 +1443,21 @@ struct GamePackage {
         return (prof != nullptr) ? prof->icon_param : std::nullopt;
     }
 
-    std::optional<IconBadgeDef> effectiveMachineIconBadge(const Machine& mach) const {
+    const std::vector<IconBadgeDef>& effectiveMachineIconBadges(const Machine& mach) const {
+        static const std::vector<IconBadgeDef> kEmpty;
         if (mach.icon_badge_overridden) {
-            return mach.icon_badge;
+            return mach.icon_badges;
         }
         const Profile* prof = findProfile(mach.profile);
-        return (prof != nullptr) ? prof->icon_badge : std::nullopt;
+        return (prof != nullptr) ? prof->icon_badges : kEmpty;
+    }
+
+    std::optional<IconBadgeDef> effectiveMachineIconBadge(const Machine& mach) const {
+        const auto& badges = effectiveMachineIconBadges(mach);
+        if (!badges.empty()) {
+            return badges.front();
+        }
+        return std::nullopt;
     }
 
     bool hasRecipePickerTabs() const {
