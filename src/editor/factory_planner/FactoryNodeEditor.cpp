@@ -5258,7 +5258,6 @@ void FactoryNodeEditor::drawNodes() {
             // hover lights up background + underline; right-click or double-click opens Machine Constraint Popover)
             const ImVec2 mcMin(nodeOrigin.x + layout.machineCountRect.min.x, nodeOrigin.y + layout.machineCountRect.min.y);
             const ImVec2 mcMax(nodeOrigin.x + layout.machineCountRect.max.x, nodeOrigin.y + layout.machineCountRect.max.y);
-            renderedMachineRects[node->id] = ImRect(mcMin, mcMax);
 
             const bool mcHasError = !node->machine_constraint_error.empty();
             const bool mcHasConstraint = (node->machine_constraint >= 0.0);
@@ -5280,14 +5279,22 @@ void FactoryNodeEditor::drawNodes() {
             const ImVec2 countSz = calcTextSize(mathFont, kCanvasMathFontSize, pureCountStr);
             const float glyphW = (mcGlyph != ConstraintGlyphKind::None) ? (NodeLayoutMetrics::kPinGlyphSize + 3.0f) : 0.0f;
             const float totalW = countSz.x + glyphW;
+            const float centerX = (mcMin.x + mcMax.x) * 0.5f;
             const float startX = mcMin.x + std::max(0.0f, (mcMax.x - mcMin.x - totalW) * 0.5f);
             const float midY = (mcMin.y + mcMax.y) * 0.5f;
+
+            constexpr float kMachineHoverPadX = 6.0f;
+            constexpr float kMachineHoverMinW = 28.0f;
+            const float mcPillW = std::min(mcMax.x - mcMin.x, std::max(kMachineHoverMinW, totalW + kMachineHoverPadX * 2.0f));
+            const ImVec2 mcHitMin(centerX - mcPillW * 0.5f, mcMin.y);
+            const ImVec2 mcHitMax(centerX + mcPillW * 0.5f, mcMax.y);
+            renderedMachineRects[node->id] = ImRect(mcHitMin, mcHitMax);
 
             const ed::NodeId hoveredEdNode = ed::GetHoveredNode();
             const bool mcHovered = canvasHoverAllowed && !isDraggingNode && !isDraggingWire &&
                                    ed::GetHoveredPin() == ed::PinId::Invalid &&
                                    (hoveredEdNode == nodeId || hoveredEdNode == ed::NodeId::Invalid) &&
-                                   ImGui::IsMouseHoveringRect(mcMin, mcMax);
+                                   ImGui::IsMouseHoveringRect(mcHitMin, mcHitMax);
 
             ImVec4 countCol = pal.textPrimary;
             if (mcHasError) countCol = pal.statusError;
@@ -5301,8 +5308,8 @@ void FactoryNodeEditor::drawNodes() {
                     const ImVec4 hoverBorderCol = pal.isDark
                         ? ImVec4(pal.hover.x, pal.hover.y, pal.hover.z, 0.60f)
                         : ImVec4(pal.hover.x, pal.hover.y, pal.hover.z, 0.50f);
-                    dl->AddRectFilled(mcMin, mcMax, toU32Alpha(hoverBgCol, nodeBaseAlpha), 3.5f);
-                    dl->AddRect(mcMin, mcMax, toU32Alpha(hoverBorderCol, nodeBaseAlpha), 3.5f, 0, 1.0f);
+                    dl->AddRectFilled(mcHitMin, mcHitMax, toU32Alpha(hoverBgCol, nodeBaseAlpha), 3.5f);
+                    dl->AddRect(mcHitMin, mcHitMax, toU32Alpha(hoverBorderCol, nodeBaseAlpha), 3.5f, 0, 1.0f);
                 }
 
                 dl->AddText(mathFont, kCanvasMathFontSize,
@@ -5326,7 +5333,7 @@ void FactoryNodeEditor::drawNodes() {
                     const ImVec4 underlineCol = mcHasError
                         ? pal.statusError
                         : (mcBottlenecked ? pal.statusBottleneck : pal.hover);
-                    const float underlineY = std::min(mcMax.y - 2.0f, midY + countSz.y * 0.5f + 1.5f);
+                    const float underlineY = std::min(mcHitMax.y - 2.5f, midY + countSz.y * 0.5f - 0.5f);
                     dl->AddLine(ImVec2(startX, underlineY),
                                 ImVec2(startX + totalW, underlineY),
                                 toU32Alpha(underlineCol, 0.90f * nodeBaseAlpha), 1.25f);
@@ -10149,263 +10156,6 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                     if (switchingToQuantity) {
                         m_recipePicker.sortDescending = true;
                     }
-                    m_recipePicker.focusSearchNextFrame = true;
-                }
-                if (sel) ImGui::SetItemDefaultFocus();
-            };
-            if (hasActiveContext) {
-                sortItem("Quantity", gamedata::RecipePickerSortKind::Quantity, -1);
-            }
-            sortItem("Relevance", gamedata::RecipePickerSortKind::Relevance, -1);
-            sortItem("Name", gamedata::RecipePickerSortKind::Name, -1);
-            sortItem("Craft Time", gamedata::RecipePickerSortKind::CraftTime, -1);
-            sortItem("Inputs", gamedata::RecipePickerSortKind::Inputs, -1);
-            if (!gameData.recipe_picker.sorts.empty()) {
-                ImGui::Separator();
-                for (size_t si = 0; si < gameData.recipe_picker.sorts.size(); ++si) {
-                    const auto& sdef = gameData.recipe_picker.sorts[si];
-                    ImGui::PushID(static_cast<int>(si));
-                    sortItem(sdef.label.c_str(), gamedata::RecipePickerSortKind::Custom, static_cast<int>(si));
-                    ImGui::PopID();
-                }
-            }
-            ImGui::EndCombo();
-        }
-        if (showDirToggle) {
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::Button("##sort_dir", ImVec2(frameH, frameH))) {
-                m_recipePicker.sortDescending = !m_recipePicker.sortDescending;
-                m_recipePicker.focusSearchNextFrame = true;
-            }
-            const ImVec2 dMin = ImGui::GetItemRectMin();
-            const ImVec2 dMax = ImGui::GetItemRectMax();
-            drawVectorSortArrow(
-                ImGui::GetWindowDrawList(),
-                ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f),
-                4.5f, m_recipePicker.sortDescending, colTextPrimary);
-            if (ImGui::IsItemHovered()) {
-                hoveredTooltip = m_recipePicker.sortDescending
-                    ? "Sort order: Descending (click for Ascending)"
-                    : "Sort order: Ascending (click for Descending)";
-            }
-        }
-        ImGui::PopItemFlag();
-    }
-
-    ImGui::Separator();
-
-    // ------------------------------------------------------------------------
-    // Update Headless Search State after any query/filter/sort edits this frame
-    // ------------------------------------------------------------------------
-    if (m_recipePicker.contextDismissed) {
-        hasActiveContext = false;
-    }
-    filterChanged = syncSearchState() || filterChanged;
-
-    // Build visible rail entries (auto-hides 0-match tabs whenever filtering is active)
-    struct RailEntry {
-        int tabIndex = -1; // -1 = All
-        std::string label;
-        std::string iconMachineId;
-        size_t count = 0;
-    };
-    std::vector<RailEntry> railEntries;
-    bool hasAnyPackFilterActive = false;
-    for (const auto& [_, v] : m_recipePicker.enumFilters) {
-        if (!v.empty()) { hasAnyPackFilterActive = true; break; }
-    }
-    if (!hasAnyPackFilterActive) {
-        for (const auto& [_, v] : m_recipePicker.tristateFilters) {
-            if (v != gamedata::RecipePickerTristate::Any) { hasAnyPackFilterActive = true; break; }
-        }
-    }
-    if (!hasAnyPackFilterActive) {
-        for (const auto& [_, v] : m_recipePicker.rangeFilters) {
-            if (v.active()) { hasAnyPackFilterActive = true; break; }
-        }
-    }
-    const bool isFilteringForTabs =
-        !m_recipeSearchState.lastParsedQuery().empty() || hasActiveContext || hasAnyPackFilterActive;
-
-    if (showRail) {
-        const auto& tabCounts = m_recipeSearchState.tabCounts();
-        const auto tabMode = m_recipeSearchState.effectiveTabMode();
-        railEntries.reserve(tabCounts.size() + 1);
-        railEntries.push_back(RailEntry{-1, "All", {}, m_recipeSearchState.preTabMatchCount()});
-
-        for (size_t ti = 0; ti < tabCounts.size(); ++ti) {
-            if (tabMode == gamedata::RecipePickerTabMode::ByMachine &&
-                !visibility.isMachineVisible(ti)) {
-                continue;
-            }
-            const size_t cnt = tabCounts[ti];
-            const int tabIdxInt = static_cast<int>(ti);
-            if (isFilteringForTabs && cnt == 0 && tabIdxInt != m_recipePicker.activeTabIndex) {
-                continue;
-            }
-            RailEntry entry;
-            entry.tabIndex = tabIdxInt;
-            entry.count = cnt;
-            if (tabMode == gamedata::RecipePickerTabMode::ByMachine) {
-                entry.label = gameData.machines[ti].name;
-                entry.iconMachineId = gameData.machines[ti].id;
-            } else if (tabMode == gamedata::RecipePickerTabMode::ByCategory) {
-                entry.label = m_recipeSearchIndex.categories()[ti];
-                entry.iconMachineId = m_recipeSearchIndex.categoryIconMachineId(ti);
-            } else {
-                const auto& ctab = gameData.recipe_picker.tabs.custom_tabs[ti];
-                entry.label = ctab.label;
-                if (ctab.icon_machine.has_value()) {
-                    entry.iconMachineId = *ctab.icon_machine;
-                }
-            }
-            railEntries.push_back(std::move(entry));
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Unified Keyboard Navigation (NoNavInputs keeps ImGui Nav out of the way):
-    //   Up/Down/PageUp/PageDown -> always move recipe highlight & scroll table
-    //   Tab / Shift+Tab         -> cycle visible Machine/Category tab directly
-    //   Enter                   -> confirm highlighted recipe (with selected machine)
-    //   Esc                     -> close popup cleanly
-    // ------------------------------------------------------------------------
-    std::optional<uint32_t> confirmedRecipeIdx;
-    if (!anyInnerPopupOpen) {
-        const ImGuiIO& io = ImGui::GetIO();
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-            ImGui::CloseCurrentPopup();
-        } else if (!rangeInputActive) {
-            if (ImGui::IsKeyPressed(ImGuiKey_Tab, true) && !io.KeyCtrl && !io.KeyAlt &&
-                showRail && railEntries.size() > 1) {
-                size_t curRailPos = 0;
-                for (size_t ri = 0; ri < railEntries.size(); ++ri) {
-                    if (railEntries[ri].tabIndex == m_recipePicker.activeTabIndex) {
-                        curRailPos = ri;
-                        break;
-                    }
-                }
-                const size_t nextRailPos = io.KeyShift
-                    ? ((curRailPos + railEntries.size() - 1) % railEntries.size())
-                    : ((curRailPos + 1) % railEntries.size());
-                m_recipePicker.activeTabIndex = railEntries[nextRailPos].tabIndex;
-                m_recipePicker.scrollToActiveTab = true;
-                if (!searchInputActive) {
-                    m_recipePicker.focusSearchNextFrame = true;
-                }
-                filterChanged = syncSearchState() || filterChanged;
-            }
-
-            const int curCountInt = static_cast<int>(m_recipeSearchState.results().size());
-            if (filterChanged) {
-                m_recipePicker.highlightRow = 0;
-                m_recipePicker.scrollToHighlight = true;
-            }
-            if (curCountInt == 0) {
-                m_recipePicker.highlightRow = 0;
-            } else {
-                m_recipePicker.highlightRow = std::clamp(m_recipePicker.highlightRow, 0, curCountInt - 1);
-            }
-
-            if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true)) {
-                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
-                    m_recipePicker.highlightRow, curCountInt, +1);
-                m_recipePicker.scrollToHighlight = true;
-            } else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true)) {
-                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
-                    m_recipePicker.highlightRow, curCountInt, -1);
-                m_recipePicker.scrollToHighlight = true;
-            } else if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true)) {
-                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
-                    m_recipePicker.highlightRow, curCountInt, +std::max(1, m_recipePicker.lastVisibleRowCount));
-                m_recipePicker.scrollToHighlight = true;
-            } else if (ImGui::IsKeyPressed(ImGuiKey_PageUp, true)) {
-                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
-                    m_recipePicker.highlightRow, curCountInt, -std::max(1, m_recipePicker.lastVisibleRowCount));
-                m_recipePicker.scrollToHighlight = true;
-            } else if (curCountInt > 0 &&
-                       (searchEnterPressed ||
-                        ImGui::IsKeyPressed(ImGuiKey_Enter) ||
-                        ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
-                confirmedRecipeIdx = m_recipeSearchState.results()[static_cast<size_t>(m_recipePicker.highlightRow)];
-            }
-        }
-    }
-
-    const auto& matchingIndices = m_recipeSearchState.results();
-    int matchCountInt = static_cast<int>(matchingIndices.size());
-    if (filterChanged && (anyInnerPopupOpen || rangeInputActive)) {
-        m_recipePicker.highlightRow = 0;
-        m_recipePicker.scrollToHighlight = true;
-    }
-    if (matchCountInt == 0) {
-        m_recipePicker.highlightRow = 0;
-    } else {
-        m_recipePicker.highlightRow = std::clamp(m_recipePicker.highlightRow, 0, matchCountInt - 1);
-    }
-
-    // ------------------------------------------------------------------------
-    // Zone 2: Left Vertical Scrollable Tab Rail (Clipped)
-    // ------------------------------------------------------------------------
-    if (showRail) {
-        bool tabClicked = false;
-        const float railWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.23f, 185.0f, 220.0f);
-        if (ImGui::BeginChild("##RecipeTabRail", ImVec2(railWidth, 0.0f),
-                              ImGuiChildFlags_Borders, ImGuiWindowFlags_NoNavInputs)) {
-            const float tabRowH = std::max(24.0f, fontSize + 8.0f);
-            const float tabIconSize = std::min(18.0f, fontSize + 2.0f);
-
-            if (m_recipePicker.scrollToActiveTab) {
-                for (size_t ri = 0; ri < railEntries.size(); ++ri) {
-                    if (railEntries[ri].tabIndex == m_recipePicker.activeTabIndex) {
-                        const float scrollY = ImGui::GetScrollY();
-                        const float viewH = std::max(tabRowH, ImGui::GetWindowHeight());
-                        const float targetTop = static_cast<float>(ri) * tabRowH;
-                        const float targetBottom = targetTop + tabRowH;
-                        if (targetTop < scrollY) {
-                            ImGui::SetScrollY(targetTop);
-                        } else if (targetBottom > scrollY + viewH) {
-                            ImGui::SetScrollY(std::max(0.0f, targetBottom - viewH));
-                        }
-                        break;
-                    }
-                }
-                m_recipePicker.scrollToActiveTab = false;
-            }
-
-            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-            ImGuiListClipper railClipper;
-            railClipper.Begin(static_cast<int>(railEntries.size()), tabRowH);
-            while (railClipper.Step()) {
-                for (int ri = railClipper.DisplayStart; ri < railClipper.DisplayEnd; ++ri) {
-                    const RailEntry& entry = railEntries[static_cast<size_t>(ri)];
-                    const bool isSelected = (entry.tabIndex == m_recipePicker.activeTabIndex);
-                    ImGui::PushID(entry.tabIndex + 2);
-                    const ImVec2 rowStart = ImGui::GetCursorScreenPos();
-                    const float availW = ImGui::GetContentRegionAvail().x;
-                    if (ImGui::Selectable("##tab_row", isSelected, ImGuiSelectableFlags_None, ImVec2(availW, tabRowH))) {
-                        if (m_recipePicker.activeTabIndex != entry.tabIndex) {
-                            m_recipePicker.activeTabIndex = entry.tabIndex;
-                            tabClicked = true;
-                        }
-                        m_recipePicker.focusSearchNextFrame = true;
-                    }
-                    const bool hovered = ImGui::IsItemHovered();
-                    ImDrawList* dl = ImGui::GetWindowDrawList();
-                    const float midY = rowStart.y + tabRowH * 0.5f;
-                    float x = rowStart.x + 5.0f;
-
-                    if (!entry.iconMachineId.empty()) {
-                        if (const Machine* mach = gameData.findMachine(entry.iconMachineId)) {
-                            ImTextureID tex = IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
-                            dl->AddImage(tex, ImVec2(x, midY - tabIconSize * 0.5f),
-                                         ImVec2(x + tabIconSize, midY + tabIconSize * 0.5f));
-                            x += tabIconSize + 5.0f;
-                        }
-                    }
-
-                    const std::string cntStr = gamedata::formatWaivedCountWithCommas(entry.count);
-                    const float cntW = ImGui::CalcTextSize(cntStr.c_str()).x;
                     m_recipePicker.focusSearchNextFrame = true;
                 }
                 if (sel) ImGui::SetItemDefaultFocus();

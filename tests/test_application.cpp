@@ -5407,6 +5407,7 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_MachineCountOpensConstraintPo
     node->position = {120.0, 120.0};
 
     ImVec2 mcCenterScreen(0.0f, 0.0f);
+    ImVec2 mcOuterEdgeScreen(0.0f, 0.0f);
     ImVec2 iconCenterScreen(0.0f, 0.0f);
     auto renderFrame = [&]() {
         ImGui::NewFrame();
@@ -5419,12 +5420,16 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_MachineCountOpensConstraintPo
         const ImVec2 mcCanvasCenter(
             static_cast<float>(node->position.x) + (layout.machineCountRect.min.x + layout.machineCountRect.max.x) * 0.5f,
             static_cast<float>(node->position.y) + (layout.machineCountRect.min.y + layout.machineCountRect.max.y) * 0.5f);
+        const ImVec2 mcCanvasOuterEdge(
+            static_cast<float>(node->position.x) + layout.machineCountRect.min.x + 2.0f,
+            static_cast<float>(node->position.y) + (layout.machineCountRect.min.y + layout.machineCountRect.max.y) * 0.5f);
         const ImVec2 iconCanvasCenter(
             static_cast<float>(node->position.x) + (layout.machineIconRect.min.x + layout.machineIconRect.max.x) * 0.5f,
             static_cast<float>(node->position.y) + (layout.machineIconRect.min.y + layout.machineIconRect.max.y) * 0.5f);
 
         ax::NodeEditor::SetCurrentEditor(editor.getContext());
         mcCenterScreen = ax::NodeEditor::CanvasToScreen(mcCanvasCenter);
+        mcOuterEdgeScreen = ax::NodeEditor::CanvasToScreen(mcCanvasOuterEdge);
         iconCenterScreen = ax::NodeEditor::CanvasToScreen(iconCanvasCenter);
         ax::NodeEditor::SetCurrentEditor(nullptr);
 
@@ -5519,12 +5524,19 @@ TEST_F(ApplicationLifecycleTest, FactoryNodeEditor_MachineCountOpensConstraintPo
     pressEscape();
     EXPECT_EQ(findOpenPopupWindow(), nullptr);
 
-    // 5. Right-clicking the node outside the machine count (on the machine icon) still opens Node Context Menu.
+    // 5. Right-clicking the node outside the machine count (on the outer margin or machine icon) opens Node Context Menu.
+    clickAt(mcOuterEdgeScreen, ImGuiMouseButton_Right);
+    EXPECT_NE(findOpenPopupWindow(), nullptr);
+    EXPECT_TRUE(isNodeContextMenuOpen(editor));
+    EXPECT_FALSE(isMachineConstraintPopoverOpen(editor));
+    clickAt(ImVec2(10.0f, 10.0f), ImGuiMouseButton_Left);
+    EXPECT_EQ(findOpenPopupWindow(), nullptr);
+
     clickAt(iconCenterScreen, ImGuiMouseButton_Right);
     EXPECT_NE(findOpenPopupWindow(), nullptr);
     EXPECT_TRUE(isNodeContextMenuOpen(editor));
     EXPECT_FALSE(isMachineConstraintPopoverOpen(editor));
-    pressEscape();
+    clickAt(ImVec2(10.0f, 10.0f), ImGuiMouseButton_Left);
 }
 
 TEST_F(ApplicationLifecycleTest, FontRegistry_LoadsBundledJetBrainsMonoAndExcludesFromUiFonts) {
