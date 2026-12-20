@@ -1093,7 +1093,6 @@ void FactoryNodeEditor::drawNodes() {
                             const float bSz = 15.0f;
                             bMin = anchorCorner(b.position, bSz, bSz);
                             bMax = ImVec2(bMin.x + bSz, bMin.y + bSz);
-                            dl->AddRectFilled(bMin - ImVec2(1, 1), bMax + ImVec2(1, 1), cardFillOpaqueU32, 2.5f);
                             dl->AddImage(badgeTex, bMin, bMax, ImVec2(0, 0), ImVec2(1, 1), tint);
                             drewBadge = true;
                         } else if (!b.icon_only && !b.label.empty()) {
