@@ -2483,11 +2483,11 @@ ed::Control ed::EditorContext::BuildControl(bool allowOffscreen)
     }
 
     ImGuiButtonFlags backgroundExtraFlags = ImGuiButtonFlags_None;
-    if (m_Config.DragButtonIndex == 0 || m_Config.SelectButtonIndex == 0 || m_Config.NavigateButtonIndex == 0)
+    if (m_Config.DragButtonIndex == 0 || m_Config.SelectButtonIndex == 0 || m_Config.NavigateButtonIndex == 0 || m_Config.ContextMenuButtonIndex == 0)
         backgroundExtraFlags |= ImGuiButtonFlags_MouseButtonLeft;
-    if (m_Config.DragButtonIndex == 1 || m_Config.SelectButtonIndex == 1 || m_Config.NavigateButtonIndex == 1)
+    if (m_Config.DragButtonIndex == 1 || m_Config.SelectButtonIndex == 1 || m_Config.NavigateButtonIndex == 1 || m_Config.ContextMenuButtonIndex == 1)
         backgroundExtraFlags |= ImGuiButtonFlags_MouseButtonRight;
-    if (m_Config.DragButtonIndex == 2 || m_Config.SelectButtonIndex == 2 || m_Config.NavigateButtonIndex == 2)
+    if (m_Config.DragButtonIndex == 2 || m_Config.SelectButtonIndex == 2 || m_Config.NavigateButtonIndex == 2 || m_Config.ContextMenuButtonIndex == 2)
         backgroundExtraFlags |= ImGuiButtonFlags_MouseButtonMiddle;
 
     auto isMouseDoubleClickOverBackground = [doubleClickedObject, backgroundExtraFlags]() -> int
@@ -4116,14 +4116,23 @@ ed::EditorAction::AcceptResult ed::ContextMenuAction::Accept(const Control& cont
         else if (control.BackgroundHot)
             candidateMenu = Background;
 
+        const bool canvasHoveredUnobstructed =
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+
         if (isPressed)
         {
+            if (!canvasHoveredUnobstructed)
+            {
+                Reject();
+                return False;
+            }
             m_CandidateMenu     = candidateMenu;
             m_ContextId         = contextId;
             m_CandidateWaypoint = candidateWaypoint;
             return Possible;
         }
-        else if (isReleased && m_CandidateMenu == candidateMenu && m_ContextId == contextId &&
+        else if (isReleased && canvasHoveredUnobstructed &&
+                 m_CandidateMenu == candidateMenu && m_ContextId == contextId &&
                  m_CandidateWaypoint == candidateWaypoint)
         {
             m_CurrentMenu       = m_CandidateMenu;

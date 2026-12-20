@@ -1724,8 +1724,8 @@ void FactoryNodeEditor::draw() {
     drawConnections();
     if (m_isFocused) {
         handleUserInteractions();
-        handleContextMenus();
     }
+    handleContextMenus();
     handlePopups();
 
     syncSelectionCache();
@@ -7217,7 +7217,14 @@ void FactoryNodeEditor::handleUserInteractions() {
 
 void FactoryNodeEditor::handleContextMenus() {
     ed::Suspend();
+    auto ensureCanvasFocusedForMenu = [&]() {
+        if (!m_isFocused) {
+            ImGui::SetWindowFocus();
+            m_isFocused = true;
+        }
+    };
     if (ed::ShowNodeContextMenu(&m_contextNodeId)) {
+        ensureCanvasFocusedForMenu();
         const auto nodeKind = IdUtils::classifyNodeId(m_contextNodeId);
         if (nodeKind == IdUtils::NodeIdKind::RealNode) {
             const uint64_t nodeId = IdUtils::fromNodeId(m_contextNodeId);
@@ -7271,6 +7278,7 @@ void FactoryNodeEditor::handleContextMenus() {
     };
     ed::PinId clickedPinId = 0;
     if (ed::ShowPinContextMenu(&clickedPinId)) {
+        ensureCanvasFocusedForMenu();
         const auto pinKind = IdUtils::classifyPinId(clickedPinId);
         if (pinKind == IdUtils::PinIdKind::RealPin) {
             commitActivePinConstraintEdit();
@@ -7281,7 +7289,7 @@ void FactoryNodeEditor::handleContextMenus() {
         } else if (pinKind == IdUtils::PinIdKind::ProxyPin) {
             openProxyPinAction(clickedPinId);
         }
-    } else if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+    } else if (m_isFocused && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         if (ed::PinId dblPin = ed::GetDoubleClickedPin(); dblPin != ed::PinId::Invalid) {
             const auto pinKind = IdUtils::classifyPinId(dblPin);
             if (pinKind == IdUtils::PinIdKind::RealPin) {
@@ -7313,15 +7321,18 @@ void FactoryNodeEditor::handleContextMenus() {
         }
     }
     if (ed::ShowWaypointContextMenu(&m_contextWaypointLinkId, &m_contextWaypointIndex)) {
+        ensureCanvasFocusedForMenu();
         ImGui::OpenPopup("Waypoint Context Menu");
     }
     if (ed::ShowLinkContextMenu(&m_contextLinkId, &m_contextLinkCanvasPos, &m_contextLinkInsertIndex)) {
+        ensureCanvasFocusedForMenu();
         ImGui::OpenPopup("Link Context Menu");
     }
     ed::Resume();
 
     if (ed::ShowBackgroundContextMenu()) {
         ed::Suspend();
+        ensureCanvasFocusedForMenu();
         m_recipePicker.contextDismissed = false;
         ImGui::OpenPopup("Create new node");
         m_storedPopupPosition = ImGui::GetMousePos();

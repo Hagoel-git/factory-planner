@@ -9163,6 +9163,94 @@ TEST(CanvasZoomFontDensityTest, CanvasZoomScalesFontRasterizerDensity) {
 #endif
 }
 
+TEST_F(ApplicationLifecycleTest, RightClickUnfocusedCanvasOpensRecipeMenuAndIgnoresOverlappingWindow) {
+    GameData gd;
+    gd.game.id = "unfocused_rc_test";
+    gd.game.name = "UnfocusedRightClickTest";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "iron_ore", "Iron Ore");
+    gamedata::upsertMachine(gd, "miner", "Miner", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "extract_ore", "Extract Ore", 1.0, {"miner"}, {}, {{"iron_ore", 1.0}});
+
+    // Use default middle-mouse navigation (navigationButtonIndex == 2) so right-click is ContextMenu-only.
+    AppSettings settings = SettingsManager::instance().getSettings();
+    settings.navigationButtonIndex = 2;
+    SettingsManager::instance().setSettings(settings);
+
+    FactoryNodeEditor editor(gd, dirA / "unfocused_rc.fpp", "UnfocusedRC");
+
+    auto renderFrame = [&](bool showFloatingOverlay, bool focusSidePanel) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(900.0f, 720.0f), ImGuiCond_Always);
+        ImGui::Begin("CanvasHost", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBringToFrontOnFocus);
+        editor.draw();
+        ImGui::End();
+
+        ImGui::SetNextWindowPos(ImVec2(920.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(360.0f, 720.0f), ImGuiCond_Always);
+        if (focusSidePanel) {
+            ImGui::SetNextWindowFocus();
+        }
+        ImGui::Begin("InspectorSidePanel", nullptr, ImGuiWindowFlags_NoCollapse);
+        ImGui::TextUnformatted("Side Panel");
+        ImGui::End();
+
+        if (showFloatingOverlay) {
+            ImGui::SetNextWindowPos(ImVec2(100.0f, 100.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(300.0f, 300.0f), ImGuiCond_Always);
+            ImGui::Begin("FloatingOverlay", nullptr, ImGuiWindowFlags_NoCollapse);
+            ImGui::TextUnformatted("Overlay");
+            ImGui::End();
+        }
+        ImGui::EndFrame();
+    };
+
+    ImGuiIO& io = ImGui::GetIO();
+
+    // 1. Focus the side panel so the canvas is explicitly NOT focused.
+    renderFrame(/*showFloatingOverlay=*/false, /*focusSidePanel=*/true);
+    renderFrame(/*showFloatingOverlay=*/false, /*focusSidePanel=*/false);
+    ASSERT_FALSE(editor.isFocused());
+    ASSERT_FALSE(editor.isRecipePickerOpen());
+
+    // 2. Right-click directly on empty canvas while side panel is focused -> Recipe Picker opens!
+    const ImVec2 canvasBgPos(250.0f, 250.0f);
+    io.AddMousePosEvent(canvasBgPos.x, canvasBgPos.y);
+    renderFrame(false, false);
+    io.AddMouseButtonEvent(1, true);
+    renderFrame(false, false);
+    io.AddMouseButtonEvent(1, false);
+    renderFrame(false, false);
+    renderFrame(false, false);
+
+    EXPECT_TRUE(editor.isRecipePickerOpen());
+    EXPECT_NEAR(getStoredPopupPosition(editor).x, canvasBgPos.x, 5.0f);
+    EXPECT_NEAR(getStoredPopupPosition(editor).y, canvasBgPos.y, 5.0f);
+
+    // Dismiss the Recipe Picker with Escape.
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    renderFrame(false, false);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    renderFrame(false, false);
+    ASSERT_FALSE(editor.isRecipePickerOpen());
+
+    // 3. With a floating window directly overlapping the canvas at (100..400, 100..400),
+    //    right-clicking inside the floating window must NOT open the canvas Recipe Picker.
+    renderFrame(/*showFloatingOverlay=*/true, /*focusSidePanel=*/false);
+    io.AddMousePosEvent(250.0f, 250.0f);
+    renderFrame(true, false);
+    io.AddMouseButtonEvent(1, true);
+    renderFrame(true, false);
+    io.AddMouseButtonEvent(1, false);
+    renderFrame(true, false);
+    renderFrame(true, false);
+
+    EXPECT_FALSE(editor.isRecipePickerOpen());
+}
+
 
 
 
