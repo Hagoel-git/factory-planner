@@ -191,7 +191,12 @@ The codebase is organized into modules under `src/`:
 
 ### Changelog Policy
 - `docs/CHANGELOG.md` is the **user-facing** changelog used for release notes, following [Keep a Changelog](https://keepachangelog.com/).
-- Add entries **only for changes a user of the app would notice**: new features, changed behavior, bug fixes, removed functionality. Put them under `## Unreleased` at the top, in `### Added`, `### Changed`, `### Fixed`, or `### Removed`.
+- `## Unreleased` documents the net user-visible delta **relative to the last released version** (the section directly below `## Unreleased`), not a commit-by-commit development log.
+- Add entries **only for changes a user upgrading from the last released version would notice**: new features, changed behavior, bug fixes, removed functionality. Put them under `## Unreleased` at the top, in `### Added`, `### Changed`, `### Fixed`, or `### Removed`.
+- **No inter-version / redundant entries:** Before editing `docs/CHANGELOG.md`, read `## Unreleased` (and check whether the affected feature existed in the last released version):
+  - **Fixing or optimizing an unreleased feature** (a bug or performance issue introduced after the last released version): do **not** add a `### Fixed` entry; describe it in the commit message only.
+  - **Modifying or extending an unreleased feature:** update the existing `## Unreleased` entry in place to describe the final behavior instead of adding a second bullet under `### Changed` or `### Added`.
+  - **Removing an unreleased feature:** delete its existing `## Unreleased` entry instead of adding a `### Removed` bullet.
 - Internal changes (CI, agent rules, docs, refactors without behavior change, tests) do **not** get changelog entries. They are described in the commit message.
 
 ### Commit Messages (suggested by the agent, committed by the human)
