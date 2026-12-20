@@ -10452,4 +10452,6392 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
         const bool showDirToggle = (m_recipePicker.sortKind != gamedata::RecipePickerSortKind::Relevance);
         const float sortComboW = 112.0f;
         const float sortBlockW = ImGui::CalcTextSize("Sort:").x + 6.0f + sortComboW +
-... [truncated for diff preview]
+                                 (showDirToggle ? (frameH + 4.0f) : 0.0f);
+        const float availForSort = ImGui::GetContentRegionAvail().x;
+        if (availForSort > sortBlockW + 10.0f) {
+            ImGui::SameLine(ImGui::GetCursorPosX() + availForSort - sortBlockW);
+        } else {
+            ImGui::SameLine(0.0f, 8.0f);
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Sort:");
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+        ImGui::SetNextItemWidth(sortComboW);
+        if (ImGui::BeginCombo("##recipe_sort", sortLabel.c_str())) {
+            anyInnerPopupOpen = true;
+            auto sortItem = [&](const char* lbl, gamedata::RecipePickerSortKind kind, int customIdx) {
+                const bool sel = (m_recipePicker.sortKind == kind) &&
+                                 (kind != gamedata::RecipePickerSortKind::Custom || m_recipePicker.customSortIndex == customIdx);
+                if (ImGui::Selectable(lbl, sel)) {
+                    const bool switchingToQuantity =
+                        (kind == gamedata::RecipePickerSortKind::Quantity &&
+                         m_recipePicker.sortKind != gamedata::RecipePickerSortKind::Quantity);
+                    m_recipePicker.sortKind = kind;
+                    m_recipePicker.customSortIndex = customIdx;
+                    if (switchingToQuantity) {
+                        m_recipePicker.sortDescending = true;
+                    }
+                    m_recipePicker.focusSearchNextFrame = true;
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            };
+            if (hasActiveContext) {
+                sortItem("Quantity", gamedata::RecipePickerSortKind::Quantity, -1);
+            }
+            sortItem("Relevance", gamedata::RecipePickerSortKind::Relevance, -1);
+            sortItem("Name", gamedata::RecipePickerSortKind::Name, -1);
+            sortItem("Craft Time", gamedata::RecipePickerSortKind::CraftTime, -1);
+            sortItem("Inputs", gamedata::RecipePickerSortKind::Inputs, -1);
+            if (!gameData.recipe_picker.sorts.empty()) {
+                ImGui::Separator();
+                for (size_t si = 0; si < gameData.recipe_picker.sorts.size(); ++si) {
+                    const auto& sdef = gameData.recipe_picker.sorts[si];
+                    ImGui::PushID(static_cast<int>(si));
+                    sortItem(sdef.label.c_str(), gamedata::RecipePickerSortKind::Custom, static_cast<int>(si));
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (showDirToggle) {
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::Button("##sort_dir", ImVec2(frameH, frameH))) {
+                m_recipePicker.sortDescending = !m_recipePicker.sortDescending;
+                m_recipePicker.focusSearchNextFrame = true;
+            }
+            const ImVec2 dMin = ImGui::GetItemRectMin();
+            const ImVec2 dMax = ImGui::GetItemRectMax();
+            drawVectorSortArrow(
+                ImGui::GetWindowDrawList(),
+                ImVec2((dMin.x + dMax.x) * 0.5f, (dMin.y + dMax.y) * 0.5f),
+                4.5f, m_recipePicker.sortDescending, colTextPrimary);
+            if (ImGui::IsItemHovered()) {
+                hoveredTooltip = m_recipePicker.sortDescending
+                    ? "Sort order: Descending (click for Ascending)"
+                    : "Sort order: Ascending (click for Descending)";
+            }
+        }
+        ImGui::PopItemFlag();
+    }
+
+    ImGui::Separator();
+
+    // ------------------------------------------------------------------------
+    // Update Headless Search State after any query/filter/sort edits this frame
+    // ------------------------------------------------------------------------
+    if (m_recipePicker.contextDismissed) {
+        hasActiveContext = false;
+    }
+    filterChanged = syncSearchState() || filterChanged;
+
+    // Build visible rail entries (auto-hides 0-match tabs whenever filtering is active)
+    struct RailEntry {
+        int tabIndex = -1; // -1 = All
+        std::string label;
+        std::string iconMachineId;
+        size_t count = 0;
+    };
+    std::vector<RailEntry> railEntries;
+    bool hasAnyPackFilterActive = false;
+    for (const auto& [_, v] : m_recipePicker.enumFilters) {
+        if (!v.empty()) { hasAnyPackFilterActive = true; break; }
+    }
+    if (!hasAnyPackFilterActive) {
+        for (const auto& [_, v] : m_recipePicker.tristateFilters) {
+            if (v != gamedata::RecipePickerTristate::Any) { hasAnyPackFilterActive = true; break; }
+        }
+    }
+    if (!hasAnyPackFilterActive) {
+        for (const auto& [_, v] : m_recipePicker.rangeFilters) {
+            if (v.active()) { hasAnyPackFilterActive = true; break; }
+        }
+    }
+    const bool isFilteringForTabs =
+        !m_recipeSearchState.lastParsedQuery().empty() || hasActiveContext || hasAnyPackFilterActive;
+
+    if (showRail) {
+        const auto& tabCounts = m_recipeSearchState.tabCounts();
+        const auto tabMode = m_recipeSearchState.effectiveTabMode();
+        railEntries.reserve(tabCounts.size() + 1);
+        railEntries.push_back(RailEntry{-1, "All", {}, m_recipeSearchState.preTabMatchCount()});
+
+        for (size_t ti = 0; ti < tabCounts.size(); ++ti) {
+            if (tabMode == gamedata::RecipePickerTabMode::ByMachine &&
+                !visibility.isMachineVisible(ti)) {
+                continue;
+            }
+            const size_t cnt = tabCounts[ti];
+            const int tabIdxInt = static_cast<int>(ti);
+            if (isFilteringForTabs && cnt == 0 && tabIdxInt != m_recipePicker.activeTabIndex) {
+                continue;
+            }
+            RailEntry entry;
+            entry.tabIndex = tabIdxInt;
+            entry.count = cnt;
+            if (tabMode == gamedata::RecipePickerTabMode::ByMachine) {
+                entry.label = gameData.machines[ti].name;
+                entry.iconMachineId = gameData.machines[ti].id;
+            } else if (tabMode == gamedata::RecipePickerTabMode::ByCategory) {
+                entry.label = m_recipeSearchIndex.categories()[ti];
+                entry.iconMachineId = m_recipeSearchIndex.categoryIconMachineId(ti);
+            } else {
+                const auto& ctab = gameData.recipe_picker.tabs.custom_tabs[ti];
+                entry.label = ctab.label;
+                if (ctab.icon_machine.has_value()) {
+                    entry.iconMachineId = *ctab.icon_machine;
+                }
+            }
+            railEntries.push_back(std::move(entry));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Unified Keyboard Navigation (NoNavInputs keeps ImGui Nav out of the way):
+    //   Up/Down/PageUp/PageDown -> always move recipe highlight & scroll table
+    //   Tab / Shift+Tab         -> cycle visible Machine/Category tab directly
+    //   Enter                   -> confirm highlighted recipe (with selected machine)
+    //   Esc                     -> close popup cleanly
+    // ------------------------------------------------------------------------
+    std::optional<uint32_t> confirmedRecipeIdx;
+    if (!anyInnerPopupOpen) {
+        const ImGuiIO& io = ImGui::GetIO();
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        } else if (!rangeInputActive) {
+            if (ImGui::IsKeyPressed(ImGuiKey_Tab, true) && !io.KeyCtrl && !io.KeyAlt &&
+                showRail && railEntries.size() > 1) {
+                size_t curRailPos = 0;
+                for (size_t ri = 0; ri < railEntries.size(); ++ri) {
+                    if (railEntries[ri].tabIndex == m_recipePicker.activeTabIndex) {
+                        curRailPos = ri;
+                        break;
+                    }
+                }
+                const size_t nextRailPos = io.KeyShift
+                    ? ((curRailPos + railEntries.size() - 1) % railEntries.size())
+                    : ((curRailPos + 1) % railEntries.size());
+                m_recipePicker.activeTabIndex = railEntries[nextRailPos].tabIndex;
+                m_recipePicker.scrollToActiveTab = true;
+                if (!searchInputActive) {
+                    m_recipePicker.focusSearchNextFrame = true;
+                }
+                filterChanged = syncSearchState() || filterChanged;
+            }
+
+            const int curCountInt = static_cast<int>(m_recipeSearchState.results().size());
+            if (filterChanged) {
+                m_recipePicker.highlightRow = 0;
+                m_recipePicker.scrollToHighlight = true;
+            }
+            if (curCountInt == 0) {
+                m_recipePicker.highlightRow = 0;
+            } else {
+                m_recipePicker.highlightRow = std::clamp(m_recipePicker.highlightRow, 0, curCountInt - 1);
+            }
+
+            if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true)) {
+                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
+                    m_recipePicker.highlightRow, curCountInt, +1);
+                m_recipePicker.scrollToHighlight = true;
+            } else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true)) {
+                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
+                    m_recipePicker.highlightRow, curCountInt, -1);
+                m_recipePicker.scrollToHighlight = true;
+            } else if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true)) {
+                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
+                    m_recipePicker.highlightRow, curCountInt, +std::max(1, m_recipePicker.lastVisibleRowCount));
+                m_recipePicker.scrollToHighlight = true;
+            } else if (ImGui::IsKeyPressed(ImGuiKey_PageUp, true)) {
+                m_recipePicker.highlightRow = gamedata::stepRecipePickerHighlight(
+                    m_recipePicker.highlightRow, curCountInt, -std::max(1, m_recipePicker.lastVisibleRowCount));
+                m_recipePicker.scrollToHighlight = true;
+            } else if (curCountInt > 0 &&
+                       (searchEnterPressed ||
+                        ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+                        ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) {
+                confirmedRecipeIdx = m_recipeSearchState.results()[static_cast<size_t>(m_recipePicker.highlightRow)];
+            }
+        }
+    }
+
+    const auto& matchingIndices = m_recipeSearchState.results();
+    int matchCountInt = static_cast<int>(matchingIndices.size());
+    if (filterChanged && (anyInnerPopupOpen || rangeInputActive)) {
+        m_recipePicker.highlightRow = 0;
+        m_recipePicker.scrollToHighlight = true;
+    }
+    if (matchCountInt == 0) {
+        m_recipePicker.highlightRow = 0;
+    } else {
+        m_recipePicker.highlightRow = std::clamp(m_recipePicker.highlightRow, 0, matchCountInt - 1);
+    }
+
+    // ------------------------------------------------------------------------
+    // Zone 2: Left Vertical Scrollable Tab Rail (Clipped)
+    // ------------------------------------------------------------------------
+    if (showRail) {
+        bool tabClicked = false;
+        const float railWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.23f, 185.0f, 220.0f);
+        if (ImGui::BeginChild("##RecipeTabRail", ImVec2(railWidth, 0.0f),
+                              ImGuiChildFlags_Borders, ImGuiWindowFlags_NoNavInputs)) {
+            const float tabRowH = std::max(24.0f, fontSize + 8.0f);
+            const float tabIconSize = std::min(18.0f, fontSize + 2.0f);
+
+            if (m_recipePicker.scrollToActiveTab) {
+                for (size_t ri = 0; ri < railEntries.size(); ++ri) {
+                    if (railEntries[ri].tabIndex == m_recipePicker.activeTabIndex) {
+                        const float scrollY = ImGui::GetScrollY();
+                        const float viewH = std::max(tabRowH, ImGui::GetWindowHeight());
+                        const float targetTop = static_cast<float>(ri) * tabRowH;
+                        const float targetBottom = targetTop + tabRowH;
+                        if (targetTop < scrollY) {
+                            ImGui::SetScrollY(targetTop);
+                        } else if (targetBottom > scrollY + viewH) {
+                            ImGui::SetScrollY(std::max(0.0f, targetBottom - viewH));
+                        }
+                        break;
+                    }
+                }
+                m_recipePicker.scrollToActiveTab = false;
+            }
+
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            ImGuiListClipper railClipper;
+            railClipper.Begin(static_cast<int>(railEntries.size()), tabRowH);
+            while (railClipper.Step()) {
+                for (int ri = railClipper.DisplayStart; ri < railClipper.DisplayEnd; ++ri) {
+                    const RailEntry& entry = railEntries[static_cast<size_t>(ri)];
+                    const bool isSelected = (entry.tabIndex == m_recipePicker.activeTabIndex);
+                    ImGui::PushID(entry.tabIndex + 2);
+                    const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+                    const float availW = ImGui::GetContentRegionAvail().x;
+                    if (ImGui::Selectable("##tab_row", isSelected, ImGuiSelectableFlags_None, ImVec2(availW, tabRowH))) {
+                        if (m_recipePicker.activeTabIndex != entry.tabIndex) {
+                            m_recipePicker.activeTabIndex = entry.tabIndex;
+                            tabClicked = true;
+                        }
+                        m_recipePicker.focusSearchNextFrame = true;
+                    }
+                    const bool hovered = ImGui::IsItemHovered();
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    const float midY = rowStart.y + tabRowH * 0.5f;
+                    float x = rowStart.x + 5.0f;
+
+                    if (!entry.iconMachineId.empty()) {
+                        if (const Machine* mach = gameData.findMachine(entry.iconMachineId)) {
+                            ImTextureID tex = IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
+                            dl->AddImage(tex, ImVec2(x, midY - tabIconSize * 0.5f),
+                                         ImVec2(x + tabIconSize, midY + tabIconSize * 0.5f));
+                            x += tabIconSize + 5.0f;
+                        }
+                    }
+
+                    const std::string cntStr = gamedata::formatWaivedCountWithCommas(entry.count);
+                    const float cntW = ImGui::CalcTextSize(cntStr.c_str()).x;
+                    const float cntX = rowStart.x + availW - cntW - 6.0f;
+                    const float labelBudget = std::max(16.0f, cntX - x - 6.0f);
+                    const std::string dispLabel = truncateTextToWidth(entry.label, labelBudget);
+
+                    const ImU32 lblCol = (entry.count == 0 && entry.tabIndex >= 0) ? colTextMuted : colTextPrimary;
+                    dl->AddText(ImVec2(x, midY - lineH * 0.5f), lblCol, dispLabel.c_str());
+                    dl->AddText(ImVec2(cntX, midY - lineH * 0.5f), colTextMuted, cntStr.c_str());
+
+                    if (hovered && (dispLabel != entry.label)) {
+                        hoveredTooltip = entry.label + " (" + cntStr + ")";
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::PopItemFlag();
+        }
+        ImGui::EndChild();
+        if (tabClicked) {
+            filterChanged = syncSearchState() || filterChanged;
+            m_recipePicker.highlightRow = 0;
+            m_recipePicker.scrollToHighlight = true;
+            matchCountInt = static_cast<int>(matchingIndices.size());
+        }
+        ImGui::SameLine();
+    }
+
+    // ------------------------------------------------------------------------
+    // Zone 3: Main Clipped Recipe Table (Strict Per-Craft, 2-line Fixed Height)
+    // ------------------------------------------------------------------------
+    m_lastRecipePickerDrawnRows = 0;
+    const float rowHeight = std::max(48.0f, lineH * 2.0f + 14.0f);
+    const float chipIconSize = std::min(18.0f, fontSize + 2.0f);
+    const float chipH = std::max(chipIconSize + 4.0f, lineH + 4.0f);
+
+    if (matchingIndices.empty()) {
+        if (ImGui::BeginChild("##RecipeEmptyState", ImVec2(0.0f, 0.0f),
+                              ImGuiChildFlags_Borders, ImGuiWindowFlags_NoNavInputs)) {
+            const char* emptyMsg = "No recipes match the current search and filters.";
+            const ImVec2 avail = ImGui::GetContentRegionAvail();
+            const ImVec2 txtSize = ImGui::CalcTextSize(emptyMsg);
+            ImGui::SetCursorPos(ImVec2(std::max(8.0f, (avail.x - txtSize.x) * 0.5f),
+                                       std::max(16.0f, avail.y * 0.4f)));
+            ImGui::TextDisabled("%s", emptyMsg);
+        }
+        ImGui::EndChild();
+    } else {
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f, 0.0f));
+        const ImGuiTableFlags tableFlags =
+            ImGuiTableFlags_SizingStretchProp |
+            ImGuiTableFlags_ScrollY |
+            ImGuiTableFlags_RowBg |
+            ImGuiTableFlags_BordersInnerV |
+            ImGuiTableFlags_BordersOuter;
+        if (ImGui::BeginTable("RecipeList", 3, tableFlags, ImVec2(0.0f, 0.0f))) {
+            ImGui::GetCurrentWindow()->Flags |= ImGuiWindowFlags_NoNavInputs;
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Inputs (Per Craft)", ImGuiTableColumnFlags_WidthStretch, 0.31f);
+            ImGui::TableSetupColumn("Recipe & Machine", ImGuiTableColumnFlags_WidthStretch, 0.38f);
+            ImGui::TableSetupColumn("Outputs (Per Craft)", ImGuiTableColumnFlags_WidthStretch, 0.31f);
+            ImGui::TableHeadersRow();
+
+            const float tableViewH = std::max(rowHeight, ImGui::GetContentRegionAvail().y);
+            m_recipePicker.lastVisibleRowCount = std::max(1, static_cast<int>(tableViewH / rowHeight));
+
+            if (filterChanged) {
+                ImGui::SetScrollY(0.0f);
+            }
+            if (m_recipePicker.scrollToHighlight) {
+                const float scrollY = ImGui::GetScrollY();
+                const float targetTop = static_cast<float>(m_recipePicker.highlightRow) * rowHeight;
+                const float targetBottom = targetTop + rowHeight;
+                if (targetTop < scrollY) {
+                    ImGui::SetScrollY(targetTop);
+                } else if (targetBottom > scrollY + tableViewH) {
+                    ImGui::SetScrollY(std::max(0.0f, targetBottom - tableViewH));
+                }
+                m_recipePicker.scrollToHighlight = false;
+            }
+
+            const bool tableHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+
+            struct PortChipLayout {
+                ImTextureID icon = 0;
+                bool hasIcon = false;
+                std::string amountText;
+                std::string chanceText;
+                std::string tooltip;
+                bool isSetup = false;
+                float width = 0.0f;
+            };
+
+            auto measurePortChip = [&](const gamedata::RecipePort& p) {
+                PortChipLayout chip;
+                const std::string resId = p.res.value_or("");
+                if (!resId.empty()) {
+                    if (const Resource* res = gameData.findResource(resId)) {
+                        chip.icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                        chip.hasIcon = true;
+                    }
+                }
+                chip.amountText = gamedata::formatRecipePortAmount(gameData, p);
+                if (!chip.hasIcon && p.resource_param.has_value() && !p.resource_param->empty()) {
+                    chip.amountText = "? " + chip.amountText;
+                }
+                if (p.chance < 1.0 - 1e-6) {
+                    chip.chanceText = numfmt::formatNumber(p.chance * 100.0, numfmt::DisplayPrecision::Auto) + "%";
+                }
+                chip.tooltip = buildRecipePortChipTooltip(gameData, p, chip.amountText);
+                const float amtW = ImGui::CalcTextSize(chip.amountText.c_str()).x;
+                const float chW = chip.chanceText.empty() ? 0.0f : (ImGui::CalcTextSize(chip.chanceText.c_str()).x + 3.0f);
+                chip.width = 4.0f + (chip.hasIcon ? (chipIconSize + 3.0f) : 0.0f) + amtW + chW + 5.0f;
+                return chip;
+            };
+
+            auto measureSetupChip = [&](const gamedata::SetupItem& s) {
+                PortChipLayout chip;
+                chip.isSetup = true;
+                if (const Resource* res = gameData.findResource(s.resource)) {
+                    chip.icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                    chip.hasIcon = true;
+                }
+                chip.amountText = "x" + numfmt::formatNumber(s.amount, numfmt::DisplayPrecision::Auto);
+                chip.tooltip = buildSetupChipTooltip(gameData, s);
+                const float amtW = ImGui::CalcTextSize(chip.amountText.c_str()).x;
+                chip.width = 4.0f + (chip.hasIcon ? (chipIconSize + 3.0f) : 0.0f) + amtW + 5.0f;
+                return chip;
+            };
+
+            auto drawChip = [&](const PortChipLayout& chip, float x, float midY) {
+                const ImVec2 cMin(x, midY - chipH * 0.5f);
+                const ImVec2 cMax(x + chip.width, midY + chipH * 0.5f);
+                dl->AddRectFilled(cMin, cMax, chip.isSetup ? colSetupBg : colChipBg, 3.0f);
+                dl->AddRect(cMin, cMax, chip.isSetup ? colSetupBorder : colChipBorder, 3.0f);
+                float cx = x + 4.0f;
+                if (chip.hasIcon) {
+                    dl->AddImage(chip.icon,
+                                 ImVec2(cx, midY - chipIconSize * 0.5f),
+                                 ImVec2(cx + chipIconSize, midY + chipIconSize * 0.5f));
+                    cx += chipIconSize + 3.0f;
+                }
+                dl->AddText(ImVec2(cx, midY - lineH * 0.5f), colTextPrimary, chip.amountText.c_str());
+                if (!chip.chanceText.empty()) {
+                    cx += ImGui::CalcTextSize(chip.amountText.c_str()).x + 3.0f;
+                    dl->AddText(ImVec2(cx, midY - lineH * 0.5f), colChanceText, chip.chanceText.c_str());
+                }
+                if (tableHovered && ImGui::IsMouseHoveringRect(cMin, cMax)) {
+                    hoveredTooltip = chip.tooltip;
+                }
+            };
+
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            ImGuiListClipper clipper;
+            clipper.Begin(matchCountInt, rowHeight);
+            while (clipper.Step()) {
+                for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                    const uint32_t recipeIdx = matchingIndices[static_cast<size_t>(row)];
+                    if (recipeIdx >= gameData.recipes.size()) continue;
+                    const Recipe& recipe = gameData.recipes[recipeIdx];
+                    ++m_lastRecipePickerDrawnRows;
+
+                    const bool isHighlighted = (row == m_recipePicker.highlightRow);
+                    ImGui::PushID(static_cast<int>(recipeIdx));
+                    ImGui::TableNextRow(ImGuiTableRowFlags_None, rowHeight);
+
+                    // Resolve visible compatible machines once per visible row (shared by extra_ports & Column 1).
+                    std::string activeMachId = resolveSelectedPickerMachineId(recipe);
+                    if (activeMachId.empty() && hasActiveContext && !m_recipePicker.contextDismissed &&
+                        !portResourceKey.empty()) {
+                        const gamedata::RecipeSearchContextKind ctxKind = portIsInput
+                            ? gamedata::RecipeSearchContextKind::ProducingResource
+                            : gamedata::RecipeSearchContextKind::ConsumingResource;
+                        activeMachId = m_recipeSearchState.findCompatibleMachineForContext(
+                            gameData, m_recipeSearchIndex, recipeIdx, ctxKind, portResourceKey,
+                            &resolvedGlobals, globalsRevision, &visibility);
+                    }
+                    std::vector<const Machine*> compatMachines;
+                    compatMachines.reserve(recipe.compatible_machine_ids.size());
+                    for (uint32_t mIdx : m_recipeSearchIndex.recipeMachines(recipeIdx)) {
+                        if (mIdx < gameData.machines.size() && visibility.isMachineVisible(mIdx)) {
+                            compatMachines.push_back(&gameData.machines[mIdx]);
+                        }
+                    }
+                    if (!activeMachId.empty()) {
+                        for (size_t mi = 1; mi < compatMachines.size(); ++mi) {
+                            if (compatMachines[mi]->id == activeMachId) {
+                                std::swap(compatMachines[0], compatMachines[mi]);
+                                break;
+                            }
+                        }
+                    }
+                    const std::string primaryMachId = !compatMachines.empty() ? compatMachines[0]->id : std::string{};
+                    const auto& visibleExtraPorts = m_recipeSearchState.evaluateVisibleExtraPorts(
+                        gameData, m_recipeSearchIndex, recipeIdx, primaryMachId,
+                        &resolvedGlobals, globalsRevision);
+
+                    // ---- Column 0: Full-row Selectable + Per-Craft Inputs & Setup ----
+                    ImGui::TableNextColumn();
+                    const ImVec2 col0Screen = ImGui::GetCursorScreenPos();
+                    const float col0W = ImGui::GetContentRegionAvail().x;
+                    if (ImGui::Selectable("##recipe_row", isHighlighted,
+                                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
+                                          ImVec2(0.0f, rowHeight))) {
+                        confirmedRecipeIdx = recipeIdx;
+                    }
+                    if (isHighlighted) {
+                        dl->AddRectFilled(
+                            ImVec2(col0Screen.x - 6.0f, col0Screen.y + 2.0f),
+                            ImVec2(col0Screen.x - 3.0f, col0Screen.y + rowHeight - 2.0f),
+                            colRowAccent);
+                    }
+
+                    const float midY = col0Screen.y + rowHeight * 0.5f;
+                    {
+                        std::vector<PortChipLayout> inChips;
+                        inChips.reserve(recipe.in.size() + visibleExtraPorts.size());
+                        for (const auto& p : recipe.in) {
+                            inChips.push_back(measurePortChip(p));
+                        }
+                        for (const auto& ep : visibleExtraPorts) {
+                            if (ep.dir == "out") continue;
+                            gamedata::RecipePort synth;
+                            synth.res = ep.resource;
+                            synth.amount = ep.amount_per_craft;
+                            synth.chance = 1.0;
+                            inChips.push_back(measurePortChip(synth));
+                        }
+                        std::vector<PortChipLayout> setupChips;
+                        setupChips.reserve(recipe.setup.size());
+                        for (const auto& s : recipe.setup) {
+                            setupChips.push_back(measureSetupChip(s));
+                        }
+
+                        const float gap = 4.0f;
+                        const float maxRight = col0Screen.x + col0W;
+                        const float overflowReserve = 28.0f;
+                        float cx = col0Screen.x;
+                        size_t drawnIn = 0;
+                        std::string overflowTip;
+
+                        for (size_t i = 0; i < inChips.size(); ++i) {
+                            const bool hasMore = (i + 1 < inChips.size()) || !setupChips.empty();
+                            const float limit = hasMore ? (maxRight - overflowReserve) : maxRight;
+                            if (cx > col0Screen.x && cx + inChips[i].width > limit) {
+                                for (size_t k = i; k < inChips.size(); ++k) {
+                                    if (!overflowTip.empty()) overflowTip += "\n";
+                                    overflowTip += inChips[k].tooltip;
+                                }
+                                break;
+                            }
+                            drawChip(inChips[i], cx, midY);
+                            cx += inChips[i].width + gap;
+                            ++drawnIn;
+                        }
+
+                        size_t drawnSetup = 0;
+                        if (!setupChips.empty() && drawnIn == inChips.size()) {
+                            if (drawnIn > 0 && cx + 6.0f < maxRight - overflowReserve) {
+                                dl->AddLine(ImVec2(cx + 1.0f, midY - chipH * 0.42f),
+                                            ImVec2(cx + 1.0f, midY + chipH * 0.42f), colDivider, 1.0f);
+                                cx += 6.0f;
+                            }
+                            for (size_t i = 0; i < setupChips.size(); ++i) {
+                                const bool hasMore = (i + 1 < setupChips.size());
+                                const float limit = hasMore ? (maxRight - overflowReserve) : maxRight;
+                                if (cx > col0Screen.x && cx + setupChips[i].width > limit) {
+                                    for (size_t k = i; k < setupChips.size(); ++k) {
+                                        if (!overflowTip.empty()) overflowTip += "\n";
+                                        overflowTip += setupChips[k].tooltip;
+                                    }
+                                    break;
+                                }
+                                drawChip(setupChips[i], cx, midY);
+                                cx += setupChips[i].width + gap;
+                                ++drawnSetup;
+                            }
+                        } else if (!setupChips.empty()) {
+                            for (const auto& sc : setupChips) {
+                                if (!overflowTip.empty()) overflowTip += "\n";
+                                overflowTip += sc.tooltip;
+                            }
+                        }
+
+                        const size_t hiddenCount = (inChips.size() - drawnIn) + (setupChips.size() - drawnSetup);
+                        if (hiddenCount > 0) {
+                            const std::string plusTxt = "+" + std::to_string(hiddenCount);
+                            const float pw = ImGui::CalcTextSize(plusTxt.c_str()).x + 8.0f;
+                            const ImVec2 pMin(cx, midY - chipH * 0.5f);
+                            const ImVec2 pMax(std::min(maxRight, cx + pw), midY + chipH * 0.5f);
+                            dl->AddRectFilled(pMin, pMax, colChipBg, 3.0f);
+                            dl->AddRect(pMin, pMax, colChipBorder, 3.0f);
+                            dl->AddText(ImVec2(pMin.x + 4.0f, midY - lineH * 0.5f), colTextMuted, plusTxt.c_str());
+                            if (tableHovered && ImGui::IsMouseHoveringRect(pMin, pMax)) {
+                                hoveredTooltip = overflowTip;
+                            }
+                        }
+                    }
+
+                    // ---- Column 1: Recipe Name + Visible-Row row_meta (Line 1), Machine(s) + Craft Time (Line 2) ----
+                    ImGui::TableNextColumn();
+                    const ImVec2 col1Screen = ImGui::GetCursorScreenPos();
+                    const float col1W = ImGui::GetContentRegionAvail().x;
+                    const float line1Y = col1Screen.y + std::max(3.0f, (rowHeight - (lineH * 2.0f + 4.0f)) * 0.5f);
+                    const float line2Y = line1Y + lineH + 4.0f;
+
+                    // Evaluate row_meta strictly for this visible row only!
+                    const auto& rowMeta = m_recipeSearchState.evaluateVisibleRowMeta(
+                        gameData, recipeIdx, &resolvedGlobals, globalsRevision);
+
+                    // Layout Line 1 badges right-aligned so recipe name gets the remaining left space
+                    const float badgesRightX = col1Screen.x + col1W;
+                    struct MetaPillDraw {
+                        std::string text;
+                        std::string tip;
+                        float w = 0.0f;
+                    };
+                    std::vector<MetaPillDraw> pills;
+                    pills.reserve(rowMeta.size());
+                    for (const auto& m : rowMeta) {
+                        if (!m.visible || m.text.empty()) continue;
+                        MetaPillDraw mp;
+                        mp.text = m.text;
+                        mp.tip = m.label.empty() ? m.text : (m.label + ": " + m.text);
+                        mp.w = ImGui::CalcTextSize(mp.text.c_str()).x + 10.0f;
+                        pills.push_back(std::move(mp));
+                    }
+
+                    const float maxPillsBudget = col1W * 0.52f;
+                    float drawPillsX = badgesRightX;
+                    for (auto it = pills.rbegin(); it != pills.rend(); ++it) {
+                        if ((badgesRightX - (drawPillsX - it->w)) > maxPillsBudget && drawPillsX < badgesRightX) {
+                            break;
+                        }
+                        drawPillsX -= it->w;
+                        const ImVec2 bMin(drawPillsX, line1Y - 1.0f);
+                        const ImVec2 bMax(drawPillsX + it->w, line1Y + lineH + 1.0f);
+                        dl->AddRectFilled(bMin, bMax, colMetaBg, 3.0f);
+                        dl->AddRect(bMin, bMax, colMetaBorder, 3.0f);
+                        dl->AddText(ImVec2(drawPillsX + 5.0f, line1Y), colMetaText, it->text.c_str());
+                        if (tableHovered && !it->tip.empty() && ImGui::IsMouseHoveringRect(bMin, bMax)) {
+                            hoveredTooltip = it->tip;
+                        }
+                        drawPillsX -= 4.0f;
+                    }
+
+                    const float nameBudget = std::max(24.0f, drawPillsX - col1Screen.x - 4.0f);
+                    const std::string dispName = truncateTextToWidth(recipe.name, nameBudget);
+                    dl->AddText(ImVec2(col1Screen.x, line1Y), colTextPrimary, dispName.c_str());
+                    if (tableHovered && dispName != recipe.name &&
+                        ImGui::IsMouseHoveringRect(ImVec2(col1Screen.x, line1Y),
+                                                   ImVec2(col1Screen.x + nameBudget, line1Y + lineH))) {
+                        hoveredTooltip = recipe.name;
+                    }
+
+                    // Line 2: Compatible machine icons (selected machine first!) + primary machine name + "+N" + Per-Craft time
+                    {
+                        const std::string timeStr = gamedata::formatRecipeCraftTime(gameData, recipe);
+                        const float timeW = ImGui::CalcTextSize(timeStr.c_str()).x;
+                        const float timeX = col1Screen.x + col1W - timeW;
+                        dl->AddText(ImVec2(timeX, line2Y), colTextMuted, timeStr.c_str());
+
+                        float mx = col1Screen.x;
+                        const float machMaxX = timeX - 8.0f;
+                        const float machIconSize = std::min(15.0f, lineH);
+                        const float machMidY = line2Y + lineH * 0.5f;
+                        const size_t shownIcons = std::min<size_t>(compatMachines.size(), 3);
+                        for (size_t mi = 0; mi < shownIcons; ++mi) {
+                            if (mx + machIconSize > machMaxX) break;
+                            ImTextureID mTex = IconCache::instance().getMachineIcon(m_iconPackageId, *compatMachines[mi]);
+                            dl->AddImage(mTex,
+                                         ImVec2(mx, machMidY - machIconSize * 0.5f),
+                                         ImVec2(mx + machIconSize, machMidY + machIconSize * 0.5f));
+                            mx += machIconSize + 3.0f;
+                        }
+
+                        std::string extraMachPill;
+                        float extraPillW = 0.0f;
+                        if (compatMachines.size() > 3) {
+                            extraMachPill = "+" + std::to_string(compatMachines.size() - 3);
+                            extraPillW = ImGui::CalcTextSize(extraMachPill.c_str()).x + 10.0f;
+                        }
+
+                        if (!compatMachines.empty()) {
+                            const float nameRoom = std::max(0.0f, machMaxX - mx - (extraPillW > 0.0f ? (extraPillW + 4.0f) : 0.0f));
+                            if (nameRoom > 16.0f) {
+                                const std::string mLabel = truncateTextToWidth(compatMachines[0]->name, nameRoom);
+                                dl->AddText(ImVec2(mx, line2Y), colTextMuted, mLabel.c_str());
+                                mx += ImGui::CalcTextSize(mLabel.c_str()).x + 4.0f;
+                            }
+                            if (extraPillW > 0.0f && mx + extraPillW <= machMaxX + 2.0f) {
+                                const ImVec2 eMin(mx, line2Y);
+                                const ImVec2 eMax(mx + extraPillW, line2Y + lineH);
+                                dl->AddRectFilled(eMin, eMax, colChipBg, 3.0f);
+                                dl->AddRect(eMin, eMax, colChipBorder, 3.0f);
+                                dl->AddText(ImVec2(mx + 4.0f, line2Y), colTextMuted, extraMachPill.c_str());
+                            }
+                            if (tableHovered && compatMachines.size() > 1 &&
+                                ImGui::IsMouseHoveringRect(ImVec2(col1Screen.x, line2Y),
+                                                           ImVec2(machMaxX, line2Y + lineH))) {
+                                std::string tip = "Compatible machines:";
+                                const size_t maxList = std::min<size_t>(compatMachines.size(), 12);
+                                for (size_t mi = 0; mi < maxList; ++mi) {
+                                    tip += "\n  - " + compatMachines[mi]->name;
+                                }
+                                if (compatMachines.size() > maxList) {
+                                    tip += "\n  ...and " + std::to_string(compatMachines.size() - maxList) + " more";
+                                }
+                                hoveredTooltip = std::move(tip);
+                            }
+                        } else if (recipe.category.has_value() && !recipe.category->empty()) {
+                            const std::string catLabel = truncateTextToWidth(*recipe.category, std::max(0.0f, machMaxX - mx));
+                            dl->AddText(ImVec2(mx, line2Y), colTextMuted, catLabel.c_str());
+                        }
+                    }
+
+                    // ---- Column 2: Per-Craft Outputs (Right-Aligned) ----
+                    ImGui::TableNextColumn();
+                    const ImVec2 col2Screen = ImGui::GetCursorScreenPos();
+                    const float col2W = ImGui::GetContentRegionAvail().x;
+                    {
+                        std::vector<PortChipLayout> outChips;
+                        outChips.reserve(recipe.out.size() + visibleExtraPorts.size());
+                        for (const auto& p : recipe.out) {
+                            outChips.push_back(measurePortChip(p));
+                        }
+                        for (const auto& ep : visibleExtraPorts) {
+                            if (ep.dir != "out") continue;
+                            gamedata::RecipePort synth;
+                            synth.res = ep.resource;
+                            synth.amount = ep.amount_per_craft;
+                            synth.chance = 1.0;
+                            outChips.push_back(measurePortChip(synth));
+                        }
+
+                        const float gap = 4.0f;
+                        const float overflowReserve = 28.0f;
+                        std::vector<size_t> fitIndices;
+                        fitIndices.reserve(outChips.size());
+                        float usedW = 0.0f;
+                        std::string overflowTip;
+
+                        for (size_t i = 0; i < outChips.size(); ++i) {
+                            const float nextW = usedW + (fitIndices.empty() ? 0.0f : gap) + outChips[i].width;
+                            const bool hasMore = (i + 1 < outChips.size());
+                            const float limit = hasMore ? (col2W - overflowReserve) : col2W;
+                            if (!fitIndices.empty() && nextW > limit) {
+                                for (size_t k = i; k < outChips.size(); ++k) {
+                                    if (!overflowTip.empty()) overflowTip += "\n";
+                                    overflowTip += outChips[k].tooltip;
+                                }
+                                break;
+                            }
+                            fitIndices.push_back(i);
+                            usedW = nextW;
+                        }
+
+                        const size_t hiddenCount = outChips.size() - fitIndices.size();
+                        std::string plusTxt;
+                        float plusW = 0.0f;
+                        if (hiddenCount > 0) {
+                            plusTxt = "+" + std::to_string(hiddenCount);
+                            plusW = ImGui::CalcTextSize(plusTxt.c_str()).x + 8.0f;
+                            usedW += (fitIndices.empty() ? 0.0f : gap) + plusW;
+                        }
+
+                        float ox = col2Screen.x + std::max(0.0f, col2W - usedW);
+                        for (size_t idx : fitIndices) {
+                            drawChip(outChips[idx], ox, midY);
+                            ox += outChips[idx].width + gap;
+                        }
+                        if (hiddenCount > 0) {
+                            const ImVec2 pMin(ox, midY - chipH * 0.5f);
+                            const ImVec2 pMax(std::min(col2Screen.x + col2W, ox + plusW), midY + chipH * 0.5f);
+                            dl->AddRectFilled(pMin, pMax, colChipBg, 3.0f);
+                            dl->AddRect(pMin, pMax, colChipBorder, 3.0f);
+                            dl->AddText(ImVec2(pMin.x + 4.0f, midY - lineH * 0.5f), colTextMuted, plusTxt.c_str());
+                            if (tableHovered && ImGui::IsMouseHoveringRect(pMin, pMax)) {
+                                hoveredTooltip = overflowTip;
+                            }
+                        }
+                    }
+
+                    ImGui::PopID();
+                }
+            }
+            ImGui::PopItemFlag();
+            ImGui::EndTable();
+        }
+        ImGui::PopStyleVar();
+    }
+
+    if (!hoveredTooltip.empty()) {
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(360.0f);
+        ImGui::TextUnformatted(hoveredTooltip.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+
+    if (confirmedRecipeIdx.has_value() && *confirmedRecipeIdx < gameData.recipes.size()) {
+        confirmRecipeSelection(
+            gameData.recipes[*confirmedRecipeIdx],
+            hasActiveContext,
+            portResourceKey,
+            portIsInput);
+    }
+
+    ImGui::EndPopup();
+}
+
+bool FactoryNodeEditor::hasPendingParamEdit() const {
+    if (!m_activeParamEdit.active || !m_activeParamEdit.dirty) {
+        return false;
+    }
+    if (m_activeParamEdit.isFormulaMode) {
+        return m_activeParamEdit.originalFormula != m_activeParamEdit.currentFormula;
+    }
+    return !m_activeParamEdit.originalStoredValue.has_value() ||
+           *m_activeParamEdit.originalStoredValue != m_activeParamEdit.currentValue;
+}
+
+bool FactoryNodeEditor::hasPendingPinConstraintEdit() const {
+    if (!m_isContextMenuInitialized || !m_contextPinEdited || !m_contextPinCurrentValid) {
+        return false;
+    }
+    if (m_contextPinCurrentExpr == m_contextPinInitialEditExpr) {
+        return false;
+    }
+    const gamedata::RateUnit activeUnit = m_graph->getRateUnit();
+    return (m_contextPinCurrentExpr != m_contextPinOriginalExpr) ||
+           (!m_contextPinCurrentExpr.empty() && activeUnit != m_contextPinOriginalUnit);
+}
+
+bool FactoryNodeEditor::hasPendingMachineConstraintEdit() const {
+    if (!m_isMachineConstraintPopoverInitialized || !m_machineConstraintEdited || !m_machineConstraintCurrentValid) {
+        return false;
+    }
+    return m_machineConstraintCurrentExpr != m_machineConstraintOriginalExpr;
+}
+
+void FactoryNodeEditor::revertActiveParamEdit() {
+    if (!m_activeParamEdit.active) {
+        return;
+    }
+    ActiveParamEdit pending = std::move(m_activeParamEdit);
+    m_activeParamEdit = ActiveParamEdit{};
+    if (!pending.dirty) {
+        return;
+    }
+    if (pending.isFormulaMode) {
+        if (pending.isGlobal) {
+            applyLiveGlobalFormula(pending.paramId, pending.originalFormula);
+        } else {
+            applyLiveParamFormula(pending.nodeId, pending.paramId, pending.originalFormula);
+        }
+    } else if (pending.originalStoredValue.has_value()) {
+        if (pending.isGlobal) {
+            applyLiveGlobalValue(pending.paramId, *pending.originalStoredValue);
+        } else {
+            applyLiveParamValue(pending.nodeId, pending.paramId, *pending.originalStoredValue);
+        }
+    }
+}
+
+void FactoryNodeEditor::commitActiveParamEdit() {
+    if (!m_activeParamEdit.active) {
+        return;
+    }
+    ActiveParamEdit pending = std::move(m_activeParamEdit);
+    m_activeParamEdit = ActiveParamEdit{};
+    m_paramMathSession.edited = false;
+
+    if (!pending.dirty) {
+        return;
+    }
+
+    if (pending.isFormulaMode) {
+        const bool changedFromOriginal = (pending.originalFormula != pending.currentFormula);
+        if (pending.isGlobal) {
+            if (!m_graph->getGameData().findGlobal(pending.paramId)) {
+                return;
+            }
+            if (changedFromOriginal) {
+                executeCommand(SetGlobalParamCommand::forFormula(
+                    pending.paramId, pending.originalFormula, pending.currentFormula));
+            } else if (m_graph->getNodes().size() >= 1000) {
+                runSolve(/*updateDebugTiming=*/false);
+            }
+            return;
+        }
+        if (!m_graph->getNode(pending.nodeId)) {
+            return;
+        }
+        if (changedFromOriginal) {
+            executeCommand(ChangeNodeParamCommand::forFormula(
+                pending.nodeId, pending.paramId, pending.originalFormula, pending.currentFormula));
+        } else if (m_graph->getNodes().size() >= 1000) {
+            runSolve(/*updateDebugTiming=*/false);
+        }
+        return;
+    }
+
+    const bool changedFromOriginal =
+        !pending.originalStoredValue.has_value() ||
+        (*pending.originalStoredValue != pending.currentValue);
+
+    if (pending.isGlobal) {
+        if (!m_graph->getGameData().findGlobal(pending.paramId)) {
+            return;
+        }
+        if (changedFromOriginal) {
+            executeCommand(std::make_unique<SetGlobalParamCommand>(
+                pending.paramId,
+                pending.originalStoredValue,
+                pending.currentValue));
+        } else if (m_graph->getNodes().size() >= 1000) {
+            runSolve(/*updateDebugTiming=*/false);
+        }
+        return;
+    }
+
+    Node* node = m_graph->getNode(pending.nodeId);
+    if (!node) {
+        return;
+    }
+
+    if (changedFromOriginal) {
+        executeCommand(std::make_unique<ChangeNodeParamCommand>(
+            pending.nodeId,
+            pending.paramId,
+            pending.originalStoredValue,
+            pending.currentValue));
+    } else if (m_graph->getNodes().size() >= 1000) {
+        runSolve(/*updateDebugTiming=*/false);
+    }
+}
+
+void FactoryNodeEditor::commitActivePinConstraintEdit() {
+    if (!hasPendingPinConstraintEdit()) {
+        return;
+    }
+    const std::string originalExpr = m_contextPinOriginalExpr;
+    const gamedata::RateUnit originalUnit = m_contextPinOriginalUnit;
+    const std::string currentExpr = m_contextPinCurrentExpr;
+    const gamedata::RateUnit currentUnit = m_graph->getRateUnit();
+    m_contextPinOriginalExpr = currentExpr;
+    m_contextPinOriginalUnit = currentUnit;
+    m_contextPinInitialEditExpr = currentExpr;
+    m_contextPinEdited = false;
+    m_pinMathSession.edited = false;
+    if (auto port = m_graph->getPort(IdUtils::fromPinId(m_contextPinId))) {
+        executeCommand(std::make_unique<SetPortConstraintCommand>(
+            port->id, originalExpr, originalUnit, currentExpr, currentUnit));
+    }
+}
+
+void FactoryNodeEditor::commitActiveMachineConstraintEdit() {
+    if (!m_isMachineConstraintPopoverInitialized || !m_machineConstraintEdited || !m_machineConstraintCurrentValid ||
+        m_machineConstraintCurrentExpr == m_machineConstraintOriginalExpr) {
+        return;
+    }
+    const std::string originalExpr = m_machineConstraintOriginalExpr;
+    const std::string currentExpr = m_machineConstraintCurrentExpr;
+    m_machineConstraintOriginalExpr = currentExpr;
+    m_machineConstraintEdited = false;
+    m_machineMathSession.edited = false;
+    if (auto node = m_graph->getNode(m_machineConstraintNodeId)) {
+        executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+            node->id, originalExpr, currentExpr));
+    }
+}
+
+void FactoryNodeEditor::commitPendingEdits() {
+    commitActiveParamEdit();
+    commitActivePinConstraintEdit();
+    commitActiveMachineConstraintEdit();
+}
+
+void FactoryNodeEditor::commitActiveGlobalParamEdit() {
+    if (m_activeParamEdit.active && m_activeParamEdit.isGlobal) {
+        commitActiveParamEdit();
+    }
+}
+
+void FactoryNodeEditor::applyLiveParamValue(
+    uint64_t nodeId,
+    const std::string& paramId,
+    const gamedata::ParamValue& value) {
+    if (!m_graph->setNodeParam(nodeId, paramId, value)) {
+        return;
+    }
+    if (m_graph->getNodes().size() < 1000) {
+        runSolve(/*updateDebugTiming=*/false);
+    }
+}
+
+void FactoryNodeEditor::applyLiveGlobalValue(
+    const std::string& paramId,
+    const gamedata::ParamValue& value) {
+    if (!m_graph->setGlobalParam(paramId, value)) {
+        return;
+    }
+    if (m_graph->getNodes().size() < 1000) {
+        runSolve(/*updateDebugTiming=*/false);
+    }
+}
+
+void FactoryNodeEditor::applyLiveParamFormula(
+    uint64_t nodeId,
+    const std::string& paramId,
+    const std::optional<std::string>& formula) {
+    if (!m_graph->setNodeParamExpr(nodeId, paramId, formula)) {
+        return;
+    }
+    if (m_graph->getNodes().size() < 1000) {
+        runSolve(/*updateDebugTiming=*/false);
+    }
+}
+
+void FactoryNodeEditor::applyLiveGlobalFormula(
+    const std::string& paramId,
+    const std::optional<std::string>& formula) {
+    if (!m_graph->setGlobalParamExpr(paramId, formula)) {
+        return;
+    }
+    if (m_graph->getNodes().size() < 1000) {
+        runSolve(/*updateDebugTiming=*/false);
+    }
+}
+
+void FactoryNodeEditor::executeParamChangeCommand(
+    uint64_t nodeId,
+    const std::string& paramId,
+    const gamedata::ParamValue& newValue) {
+    commitActiveParamEdit();
+    Node* node = m_graph->getNode(nodeId);
+    if (!node) {
+        return;
+    }
+    std::optional<gamedata::ParamValue> oldRaw;
+    if (auto it = node->params.find(paramId); it != node->params.end()) {
+        oldRaw = it->second;
+    }
+    if (!oldRaw.has_value() || *oldRaw != newValue) {
+        executeCommand(std::make_unique<ChangeNodeParamCommand>(
+            nodeId, paramId, oldRaw, newValue));
+    }
+}
+
+void FactoryNodeEditor::executeGlobalChangeCommand(
+    const std::string& paramId,
+    const gamedata::ParamValue& newValue) {
+    commitActiveParamEdit();
+    if (!m_graph->getGameData().findGlobal(paramId)) {
+        return;
+    }
+    std::optional<gamedata::ParamValue> oldRaw;
+    const auto& globals = m_graph->getGlobals();
+    if (auto it = globals.find(paramId); it != globals.end()) {
+        oldRaw = it->second;
+    }
+    if (!oldRaw.has_value() || *oldRaw != newValue) {
+        executeCommand(std::make_unique<SetGlobalParamCommand>(
+            paramId, oldRaw, newValue));
+    }
+}
+
+void FactoryNodeEditor::executeParamFormulaCommand(
+    uint64_t nodeId,
+    const std::string& paramId,
+    const std::optional<std::string>& newFormula) {
+    commitActiveParamEdit();
+    if (!m_graph->getNode(nodeId)) {
+        return;
+    }
+    const std::optional<std::string> oldFormula = m_graph->getNodeParamExpr(nodeId, paramId);
+    if (oldFormula != newFormula) {
+        executeCommand(ChangeNodeParamCommand::forFormula(nodeId, paramId, oldFormula, newFormula));
+    }
+}
+
+void FactoryNodeEditor::executeGlobalFormulaCommand(
+    const std::string& paramId,
+    const std::optional<std::string>& newFormula) {
+    commitActiveParamEdit();
+    if (!m_graph->getGameData().findGlobal(paramId)) {
+        return;
+    }
+    const std::optional<std::string> oldFormula = m_graph->getGlobalParamExpr(paramId);
+    if (oldFormula != newFormula) {
+        executeCommand(SetGlobalParamCommand::forFormula(paramId, oldFormula, newFormula));
+    }
+}
+
+void FactoryNodeEditor::resetProjectGlobals() {
+    commitActiveParamEdit();
+    const auto& gameData = m_graph->getGameData();
+    const auto& storedGlobals = m_graph->getGlobals();
+    const auto& storedExprs = m_graph->getGlobalExprs();
+    auto cmd = std::make_unique<CompositeCommand>(
+        "Reset Project Globals", CommandFlags{true, false});
+    for (const auto& gdef : gameData.globals) {
+        auto valIt = storedGlobals.find(gdef.id);
+        auto exprIt = storedExprs.find(gdef.id);
+        if (valIt != storedGlobals.end() || exprIt != storedExprs.end()) {
+            std::optional<gamedata::ParamValue> oldVal =
+                (valIt != storedGlobals.end()) ? std::optional<gamedata::ParamValue>(valIt->second) : std::nullopt;
+            std::optional<std::string> oldExpr =
+                (exprIt != storedExprs.end()) ? std::optional<std::string>(exprIt->second) : std::nullopt;
+            cmd->addCommand(SetGlobalParamCommand::createClear(
+                gdef.id, std::move(oldVal), std::move(oldExpr)));
+        }
+    }
+    executeCommand(std::move(cmd));
+}
+
+namespace {
+
+void handleHoverTooltipText(
+    const std::string& tooltip,
+    std::string* hoveredTooltipOut,
+    bool inNodeBody) {
+    if (!ImGui::IsItemHovered() || tooltip.empty()) {
+        return;
+    }
+    if (inNodeBody) {
+        if (hoveredTooltipOut) {
+            *hoveredTooltipOut = tooltip;
+        }
+    } else {
+        ImGui::SetTooltip("%s", tooltip.c_str());
+    }
+}
+
+void handleHoverParamTooltip(
+    const gamedata::ParameterDef& pdef,
+    std::string* hoveredTooltipOut,
+    bool inNodeBody) {
+    handleHoverTooltipText(pdef.tooltip, hoveredTooltipOut, inNodeBody);
+}
+
+template <typename OnSelectFn>
+void renderChoiceListItems(
+    const GameData& gameData,
+    std::string_view iconPackageId,
+    const gamedata::ParameterDef& pdef,
+    const gamedata::EvaluatedParamUi& ui,
+    const gamedata::ParamValue& currentVal,
+    bool closePopupOnSelect,
+    OnSelectFn&& onSelect) {
+    std::optional<std::string> curKey = currentVal.isString()
+        ? std::optional<std::string>(currentVal.asString())
+        : std::nullopt;
+
+    if (pdef.allow_none) {
+        bool isNoneSelected = !curKey.has_value();
+        if (ImGui::Selectable("(None)", isNoneSelected)) {
+            if (!isNoneSelected) {
+                onSelect(gamedata::ParamValue::null());
+            }
+            if (closePopupOnSelect) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        if (isNoneSelected) {
+            ImGui::SetItemDefaultFocus();
+        }
+    }
+
+    if (pdef.type == gamedata::ParameterType::Enum) {
+        const gamedata::OptionSet* os = gameData.findOptionSet(pdef.option_set);
+        if (ui.allowed_options.empty() && !pdef.allow_none) {
+            ImGui::TextDisabled("(No allowed options)");
+        }
+        const float iconSz = ImGui::GetFontSize();
+        int selectedIdx = -1;
+        if (curKey.has_value()) {
+            for (size_t i = 0; i < ui.allowed_options.size(); ++i) {
+                if (ui.allowed_options[i] == *curKey) {
+                    selectedIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(ui.allowed_options.size()));
+        if (selectedIdx >= 0) {
+            clipper.IncludeItemByIndex(selectedIdx);
+        }
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const std::string& key = ui.allowed_options[static_cast<size_t>(i)];
+                bool selected = curKey.has_value() && (*curKey == key);
+                std::string disp = getOptionDisplayLabel(os, key);
+                ImGui::PushID(key.c_str());
+                bool rowHovered = false;
+                if (ImTextureID optTex = IconCache::instance().getOptionIconIfReady(
+                        iconPackageId, pdef.option_set, key);
+                    optTex != 0) {
+                    ImGui::Image(optTex, ImVec2(iconSz, iconSz));
+                    rowHovered |= ImGui::IsItemHovered();
+                    ImGui::SameLine();
+                }
+                if (ImGui::Selectable(disp.c_str(), selected)) {
+                    if (!selected) {
+                        onSelect(gamedata::ParamValue::string(key));
+                    }
+                    if (closePopupOnSelect) {
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                rowHovered |= ImGui::IsItemHovered();
+                if (rowHovered && os) {
+                    if (const auto* optDef = os->findOption(key); optDef && !optDef->tooltip.empty()) {
+                        ImGui::SetTooltip("%s", optDef->tooltip.c_str());
+                    }
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+                ImGui::PopID();
+            }
+        }
+    } else if (pdef.type == gamedata::ParameterType::ResourceChoice) {
+        if (ui.allowed_resources.empty() && !pdef.allow_none) {
+            ImGui::TextDisabled("(No allowed resources)");
+        }
+        const float iconSz = ImGui::GetFontSize();
+        int selectedIdx = -1;
+        if (curKey.has_value()) {
+            for (size_t i = 0; i < ui.allowed_resources.size(); ++i) {
+                if (ui.allowed_resources[i] == *curKey) {
+                    selectedIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(ui.allowed_resources.size()));
+        if (selectedIdx >= 0) {
+            clipper.IncludeItemByIndex(selectedIdx);
+        }
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const std::string& resId = ui.allowed_resources[static_cast<size_t>(i)];
+                bool selected = curKey.has_value() && (*curKey == resId);
+                const Resource* res = gameData.findResource(resId);
+                std::string disp = getResourceDisplayName(gameData, resId);
+                ImGui::PushID(resId.c_str());
+                if (res) {
+                    ImTextureID resTex = IconCache::instance().getResourceIcon(iconPackageId, *res);
+                    if (resTex != 0) {
+                        ImGui::Image(resTex, ImVec2(iconSz, iconSz));
+                        ImGui::SameLine();
+                    }
+                }
+                if (ImGui::Selectable(disp.c_str(), selected)) {
+                    if (!selected) {
+                        onSelect(gamedata::ParamValue::string(resId));
+                    }
+                    if (closePopupOnSelect) {
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+                ImGui::PopID();
+            }
+        }
+    }
+}
+
+template <typename OnSelectFn>
+void renderSlotListItems(
+    const GameData& gameData,
+    std::string_view iconPackageId,
+    const gamedata::ParameterDef& pdef,
+    const gamedata::EvaluatedParamUi& ui,
+    const gamedata::ParamValue::SlotsArray& curSlots,
+    size_t slotIdx,
+    OnSelectFn&& onSelect) {
+    if (slotIdx >= curSlots.size()) {
+        return;
+    }
+    const gamedata::OptionSet* os = gameData.findOptionSet(pdef.option_set);
+    const std::optional<std::string>& curKey = curSlots[slotIdx];
+
+    if (pdef.allow_empty) {
+        bool isEmptySelected = !curKey.has_value() || curKey->empty();
+        if (ImGui::Selectable("(Empty)", isEmptySelected)) {
+            if (!isEmptySelected) {
+                gamedata::ParamValue::SlotsArray next = curSlots;
+                next[slotIdx] = std::nullopt;
+                onSelect(gamedata::ParamValue::slots(std::move(next)));
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        if (isEmptySelected) {
+            ImGui::SetItemDefaultFocus();
+        }
+    }
+
+    if (ui.allowed_options.empty() && !pdef.allow_empty) {
+        ImGui::TextDisabled("(No allowed options)");
+    }
+    const float iconSz = ImGui::GetFontSize();
+    int selectedIdx = -1;
+    if (curKey.has_value()) {
+        for (size_t i = 0; i < ui.allowed_options.size(); ++i) {
+            if (ui.allowed_options[i] == *curKey) {
+                selectedIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(ui.allowed_options.size()));
+    if (selectedIdx >= 0) {
+        clipper.IncludeItemByIndex(selectedIdx);
+    }
+    while (clipper.Step()) {
+        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+            const std::string& key = ui.allowed_options[static_cast<size_t>(i)];
+            bool selected = curKey.has_value() && (*curKey == key);
+            std::string disp = getOptionDisplayLabel(os, key);
+            ImGui::PushID(key.c_str());
+            bool rowHovered = false;
+            if (ImTextureID optTex = IconCache::instance().getOptionIconIfReady(
+                    iconPackageId, pdef.option_set, key);
+                optTex != 0) {
+                ImGui::Image(optTex, ImVec2(iconSz, iconSz));
+                rowHovered |= ImGui::IsItemHovered();
+                ImGui::SameLine();
+            }
+            if (ImGui::Selectable(disp.c_str(), selected)) {
+                if (!selected) {
+                    gamedata::ParamValue::SlotsArray next = curSlots;
+                    next[slotIdx] = key;
+                    onSelect(gamedata::ParamValue::slots(std::move(next)));
+                }
+                ImGui::CloseCurrentPopup();
+            }
+            rowHovered |= ImGui::IsItemHovered();
+            if (rowHovered && os) {
+                if (const auto* optDef = os->findOption(key); optDef && !optDef->tooltip.empty()) {
+                    ImGui::SetTooltip("%s", optDef->tooltip.c_str());
+                }
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+            ImGui::PopID();
+        }
+    }
+}
+
+} // namespace
+
+void FactoryNodeEditor::drawNodeParameters(
+    uint64_t nodeId,
+    bool onlyBodyPlacement,
+    bool inNodeBody,
+    float itemWidth,
+    std::string* hoveredTooltipOut) {
+    Node* node = m_graph->getNode(nodeId);
+    if (!node || node->is_unresolved) {
+        return;
+    }
+
+    const auto& gameData = m_graph->getGameData();
+    const gamedata::NodeEval* eval = m_graph->getNodeEval(nodeId);
+    std::vector<const gamedata::ParameterDef*> allDefs = collectProfileParamDefs(gameData, *node);
+
+    struct VisibleParamEntry {
+        const gamedata::ParameterDef* def;
+        gamedata::EvaluatedParamUi ui;
+    };
+
+    std::vector<VisibleParamEntry> visibleParams;
+    for (const auto* pdef : allDefs) {
+        if (onlyBodyPlacement && pdef->ui.placement != gamedata::UiPlacement::Body) {
+            continue;
+        }
+        gamedata::EvaluatedParamUi ui = resolveEffectiveParamUi(gameData, eval, *pdef);
+        if (!ui.visible) {
+            continue;
+        }
+        visibleParams.push_back(VisibleParamEntry{pdef, std::move(ui)});
+    }
+
+    if (visibleParams.empty()) {
+        if (!inNodeBody && !onlyBodyPlacement) {
+            ImGui::TextDisabled("No visible parameters.");
+        }
+        return;
+    }
+
+    if (onlyBodyPlacement) {
+        for (const auto& vp : visibleParams) {
+            Node* curNode = m_graph->getNode(nodeId);
+            if (!curNode) break;
+            drawSingleParameterWidget(*curNode, *vp.def, vp.ui, inNodeBody, itemWidth, hoveredTooltipOut);
+        }
+        return;
+    }
+
+    // Group parameters by ui.group in first-appearance order
+    std::vector<std::string> groupOrder;
+    std::unordered_map<std::string, std::vector<size_t>> groupedIndices;
+    for (size_t i = 0; i < visibleParams.size(); ++i) {
+        const std::string& grp = visibleParams[i].def->ui.group;
+        if (!groupedIndices.contains(grp)) {
+            groupOrder.push_back(grp);
+        }
+        groupedIndices[grp].push_back(i);
+    }
+
+    for (size_t gi = 0; gi < groupOrder.size(); ++gi) {
+        const std::string& grp = groupOrder[gi];
+        if (!grp.empty()) {
+            if (gi > 0) {
+                ImGui::Spacing();
+            }
+            ImGui::TextDisabled("%s", grp.c_str());
+            ImGui::Separator();
+        }
+        for (size_t idx : groupedIndices[grp]) {
+            Node* curNode = m_graph->getNode(nodeId);
+            if (!curNode) return;
+            drawSingleParameterWidget(*curNode, *visibleParams[idx].def, visibleParams[idx].ui,
+                                      inNodeBody, itemWidth, hoveredTooltipOut);
+        }
+    }
+}
+
+void FactoryNodeEditor::drawSingleParameterWidget(
+    const Node& node,
+    const gamedata::ParameterDef& pdef,
+    const gamedata::EvaluatedParamUi& rawUi,
+    bool inNodeBody,
+    float itemWidth,
+    std::string* hoveredTooltipOut) {
+    drawParameterWidget(false, node.id, pdef, rawUi, inNodeBody, itemWidth, hoveredTooltipOut);
+}
+
+void FactoryNodeEditor::drawParameterWidget(
+    bool isGlobal,
+    uint64_t nodeId,
+    const gamedata::ParameterDef& pdef,
+    const gamedata::EvaluatedParamUi& rawUi,
+    bool inNodeBody,
+    float itemWidth,
+    std::string* hoveredTooltipOut) {
+    const Node* node = nullptr;
+    const gamedata::NodeEval* eval = nullptr;
+    if (!isGlobal) {
+        node = m_graph->getNode(nodeId);
+        if (!node) {
+            return;
+        }
+        eval = m_graph->getNodeEval(nodeId);
+    }
+
+    ImGui::PushID(pdef.id.c_str());
+    gamedata::EvaluatedParamUi ui = rawUi;
+    if (ui.has_min && ui.has_max && ui.min_val > ui.max_val) {
+        ui.has_min = false;
+        ui.has_max = false;
+        ui.min_val = 0.0;
+        ui.max_val = 0.0;
+    }
+    const auto& gameData = m_graph->getGameData();
+    gamedata::ParamValue currentVal = isGlobal
+        ? resolveEffectiveGlobalValue(*m_graph, pdef)
+        : resolveEffectiveParamValue(*node, eval, pdef);
+
+    const bool hasBounded = ui.has_min && ui.has_max && (ui.min_val < ui.max_val);
+    const gamedata::UiWidget widget = normalizeWidgetForType(pdef.type, pdef.ui.widget, hasBounded);
+    const std::string baseLabel = pdef.label.empty() ? pdef.id : pdef.label;
+    const std::string fullLabel = pdef.unit.empty() ? baseLabel : (baseLabel + " (" + pdef.unit + ")");
+
+    auto lookupStoredOriginal = [&]() -> std::optional<gamedata::ParamValue> {
+        if (isGlobal) {
+            const auto& globals = m_graph->getGlobals();
+            if (auto it = globals.find(pdef.id); it != globals.end()) {
+                return it->second;
+            }
+            return std::nullopt;
+        }
+        if (const Node* n = m_graph->getNode(nodeId)) {
+            if (auto it = n->params.find(pdef.id); it != n->params.end()) {
+                return it->second;
+            }
+        }
+        return std::nullopt;
+    };
+
+    auto isSameActiveEdit = [&]() -> bool {
+        return m_activeParamEdit.active &&
+               m_activeParamEdit.isGlobal == isGlobal &&
+               (isGlobal || m_activeParamEdit.nodeId == nodeId) &&
+               m_activeParamEdit.paramId == pdef.id;
+    };
+
+    auto applyLive = [&](const gamedata::ParamValue& v) {
+        if (isGlobal) {
+            applyLiveGlobalValue(pdef.id, v);
+        } else {
+            applyLiveParamValue(nodeId, pdef.id, v);
+        }
+    };
+
+    auto commitDiscrete = [&](const gamedata::ParamValue& v) {
+        if (isGlobal) {
+            executeGlobalChangeCommand(pdef.id, v);
+        } else {
+            executeParamChangeCommand(nodeId, pdef.id, v);
+        }
+    };
+
+    auto lookupStoredFormula = [&]() -> std::optional<std::string> {
+        if (isGlobal) {
+            return m_graph->getGlobalParamExpr(pdef.id);
+        }
+        return m_graph->getNodeParamExpr(nodeId, pdef.id);
+    };
+
+    auto applyLiveFormula = [&](const std::optional<std::string>& formula) {
+        if (isGlobal) {
+            applyLiveGlobalFormula(pdef.id, formula);
+        } else {
+            applyLiveParamFormula(nodeId, pdef.id, formula);
+        }
+    };
+
+    auto commitDiscreteFormula = [&](const std::string& formula) {
+        if (isGlobal) {
+            executeGlobalFormulaCommand(pdef.id, formula);
+        } else {
+            executeParamFormulaCommand(nodeId, pdef.id, formula);
+        }
+    };
+
+    auto handleMathScalarResult = [&](const MathScalarWidgetResult& wres) {
+        if (inNodeBody && hoveredTooltipOut && !wres.hovered_tooltip.empty()) {
+            *hoveredTooltipOut = wres.hovered_tooltip;
+        }
+        if (wres.discrete_commit) {
+            commitDiscreteFormula(wres.formula);
+            return;
+        }
+        if (wres.activated) {
+            if (m_activeParamEdit.active && !isSameActiveEdit()) {
+                commitActiveParamEdit();
+            }
+            if (!m_activeParamEdit.active) {
+                m_activeParamEdit.active = true;
+                m_activeParamEdit.isGlobal = isGlobal;
+                m_activeParamEdit.isFormulaMode = true;
+                m_activeParamEdit.nodeId = isGlobal ? 0 : nodeId;
+                m_activeParamEdit.paramId = pdef.id;
+                m_activeParamEdit.originalStoredValue = lookupStoredOriginal();
+                m_activeParamEdit.originalFormula = lookupStoredFormula();
+                m_activeParamEdit.currentFormula = m_activeParamEdit.originalFormula;
+                m_activeParamEdit.currentValue = currentVal;
+                m_activeParamEdit.dirty = false;
+            }
+        }
+        if (wres.live_changed) {
+            if (!isSameActiveEdit()) {
+                if (m_activeParamEdit.active) {
+                    commitActiveParamEdit();
+                }
+                m_activeParamEdit.active = true;
+                m_activeParamEdit.isGlobal = isGlobal;
+                m_activeParamEdit.isFormulaMode = true;
+                m_activeParamEdit.nodeId = isGlobal ? 0 : nodeId;
+                m_activeParamEdit.paramId = pdef.id;
+                m_activeParamEdit.originalStoredValue = lookupStoredOriginal();
+                m_activeParamEdit.originalFormula = lookupStoredFormula();
+            }
+            m_activeParamEdit.currentFormula = wres.formula;
+            m_activeParamEdit.currentValue = gamedata::ParamValue::number(wres.value);
+            m_activeParamEdit.dirty = true;
+            applyLiveFormula(wres.formula);
+        }
+        if (wres.cancelled) {
+            if (isSameActiveEdit()) {
+                revertActiveParamEdit();
+            }
+        } else if (wres.committed) {
+            if (!isSameActiveEdit()) {
+                commitDiscreteFormula(wres.formula);
+            } else {
+                m_activeParamEdit.currentFormula = wres.formula;
+                m_activeParamEdit.currentValue = gamedata::ParamValue::number(wres.value);
+                m_activeParamEdit.dirty = true;
+                commitActiveParamEdit();
+            }
+        } else if (wres.deactivated && isSameActiveEdit() && !m_activeParamEdit.dirty) {
+            m_activeParamEdit = ActiveParamEdit{};
+        }
+    };
+
+    auto drawInlineRowLabel = [&](float totalW, float labelFraction) -> float {
+        const float lblW = std::max(32.0f, std::floor(totalW * labelFraction));
+        const float gap = 4.0f;
+        const std::string trunc = truncateTextToWidth(baseLabel, lblW);
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", trunc.c_str());
+        handleHoverParamTooltip(pdef, hoveredTooltipOut, true);
+        ImGui::SetCursorScreenPos(ImVec2(pos.x + lblW + gap, pos.y));
+        return std::max(36.0f, totalW - lblW - gap);
+    };
+
+    switch (pdef.type) {
+        case gamedata::ParameterType::Number: {
+            float controlWidth = itemWidth;
+            if (inNodeBody) {
+                controlWidth = drawInlineRowLabel(itemWidth > 0.0f ? itemWidth : 148.0f, 0.42f);
+            } else {
+                ImGui::TextUnformatted(fullLabel.c_str());
+                handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
+            }
+
+            const double fallbackVal = (currentVal.isNumber() && std::isfinite(currentVal.asNumber()))
+                ? expr::normalizeZero(currentVal.asNumber())
+                : 0.0;
+            double val = fallbackVal;
+            if (ui.has_min && val < ui.min_val) val = ui.min_val;
+            if (ui.has_max && val > ui.max_val) val = ui.max_val;
+
+            std::string fmt = sanitizeScalarFormat(pdef.ui.format.empty() ? "%.4g" : pdef.ui.format, false, false);
+            double stepVal = (pdef.has_step && pdef.step > 0.0) ? pdef.step : 1.0;
+            float dragSpeed = 0.25f;
+            if (hasBounded) {
+                dragSpeed = std::clamp(static_cast<float>((ui.max_val - ui.min_val) * 0.004), 0.001f, 1.0f);
+                if (pdef.has_step && pdef.step >= dragSpeed && pdef.step <= (ui.max_val - ui.min_val) * 0.25) {
+                    dragSpeed = static_cast<float>(pdef.step);
+                }
+            } else if (pdef.has_step && pdef.step > 0.0) {
+                dragSpeed = static_cast<float>(pdef.step);
+            }
+
+            const std::optional<std::string> storedFormula = lookupStoredFormula();
+            const std::string storedError = isGlobal
+                ? m_graph->getGlobalParamExprError(pdef.id)
+                : m_graph->getNodeParamExprError(nodeId, pdef.id);
+
+            MathScalarWidgetConfig scfg;
+            scfg.label = "##val";
+            scfg.widget = widget;
+            scfg.is_int = false;
+            scfg.width = controlWidth;
+            scfg.current_value = val;
+            scfg.has_stored_formula = storedFormula.has_value();
+            scfg.stored_formula = storedFormula.value_or("");
+            scfg.stored_error = storedError;
+            scfg.has_min = ui.has_min;
+            scfg.has_max = ui.has_max;
+            scfg.min_val = ui.min_val;
+            scfg.max_val = ui.max_val;
+            scfg.step = stepVal;
+            scfg.drag_speed = dragSpeed;
+            scfg.display_format = fmt;
+            scfg.unit_suffix = pdef.unit;
+            scfg.display_precision = m_graph->getDisplayPrecision();
+            scfg.base_tooltip = pdef.tooltip;
+            scfg.in_node_body = inNodeBody;
+
+            handleMathScalarResult(drawMathScalarWidget(m_paramMathSession, scfg));
+            break;
+        }
+
+        case gamedata::ParameterType::Int: {
+            float controlWidth = itemWidth;
+            if (inNodeBody) {
+                controlWidth = drawInlineRowLabel(itemWidth > 0.0f ? itemWidth : 148.0f, 0.42f);
+            } else {
+                ImGui::TextUnformatted(fullLabel.c_str());
+                handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
+            }
+
+            int64_t val64 = currentVal.isNumber() ? std::llround(currentVal.asNumber()) : 0;
+            const int64_t min64 = ui.has_min ? std::llround(ui.min_val) : std::numeric_limits<int64_t>::min();
+            const int64_t max64 = ui.has_max ? std::llround(ui.max_val) : std::numeric_limits<int64_t>::max();
+            val64 = std::clamp(val64, min64, max64);
+            const int64_t step64 = (pdef.has_step && pdef.step >= 1.0)
+                ? std::max<int64_t>(1, std::llround(pdef.step))
+                : 1;
+
+            constexpr int64_t kI32Min = std::numeric_limits<int32_t>::min();
+            constexpr int64_t kI32Max = std::numeric_limits<int32_t>::max();
+            const bool useS32 = (val64 >= kI32Min && val64 <= kI32Max) &&
+                                (!ui.has_min || min64 >= kI32Min) &&
+                                (!ui.has_max || max64 <= kI32Max);
+            std::string fmt = sanitizeScalarFormat(pdef.ui.format, true, !useS32);
+
+            const std::optional<std::string> storedFormula = lookupStoredFormula();
+            const std::string storedError = isGlobal
+                ? m_graph->getGlobalParamExprError(pdef.id)
+                : m_graph->getNodeParamExprError(nodeId, pdef.id);
+
+            MathScalarWidgetConfig scfg;
+            scfg.label = "##val";
+            scfg.widget = widget;
+            scfg.is_int = true;
+            scfg.width = controlWidth;
+            scfg.current_value = static_cast<double>(val64);
+            scfg.has_stored_formula = storedFormula.has_value();
+            scfg.stored_formula = storedFormula.value_or("");
+            scfg.stored_error = storedError;
+            scfg.has_min = ui.has_min;
+            scfg.has_max = ui.has_max;
+            scfg.min_val = static_cast<double>(min64);
+            scfg.max_val = static_cast<double>(max64);
+            scfg.step = static_cast<double>(step64);
+            scfg.drag_speed = 0.25f;
+            scfg.display_format = fmt;
+            scfg.unit_suffix = pdef.unit;
+            scfg.display_precision = m_graph->getDisplayPrecision();
+            scfg.base_tooltip = pdef.tooltip;
+            scfg.in_node_body = inNodeBody;
+
+            handleMathScalarResult(drawMathScalarWidget(m_paramMathSession, scfg));
+            break;
+        }
+
+        case gamedata::ParameterType::Bool: {
+            bool bVal = currentVal.isBool() ? currentVal.asBool() : false;
+            const std::string cbLabel = inNodeBody
+                ? truncateTextToWidth(baseLabel, std::max(32.0f, (itemWidth > 0.0f ? itemWidth : 148.0f) - 22.0f))
+                : fullLabel;
+            if (ImGui::Checkbox(cbLabel.c_str(), &bVal)) {
+                commitDiscrete(gamedata::ParamValue::boolean(bVal));
+            }
+            handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
+            break;
+        }
+
+        case gamedata::ParameterType::Enum:
+        case gamedata::ParameterType::ResourceChoice: {
+            float controlWidth = itemWidth;
+            if (inNodeBody && !isGlobal) {
+                controlWidth = drawInlineRowLabel(itemWidth > 0.0f ? itemWidth : 114.0f, 0.58f);
+            } else {
+                ImGui::TextUnformatted(inNodeBody ? baseLabel.c_str() : fullLabel.c_str());
+                handleHoverParamTooltip(pdef, hoveredTooltipOut, inNodeBody);
+            }
+
+            std::optional<std::string> curKey = currentVal.isString()
+                ? std::optional<std::string>(currentVal.asString())
+                : std::nullopt;
+            std::string preview;
+            if (!curKey.has_value()) {
+                preview = "(None)";
+            } else if (pdef.type == gamedata::ParameterType::Enum) {
+                preview = getOptionDisplayLabel(gameData.findOptionSet(pdef.option_set), *curKey);
+            } else {
+                preview = getResourceDisplayName(gameData, *curKey);
+            }
+            if (preview.empty()) {
+                preview = "(None available)";
+            }
+
+            ImTextureID selectedTex = 0;
+            if (pdef.type == gamedata::ParameterType::Enum && curKey.has_value()) {
+                selectedTex = IconCache::instance().getOptionIconIfReady(
+                    m_iconPackageId, pdef.option_set, *curKey);
+            }
+            const float frameH = ImGui::GetFrameHeight();
+            const float spacing = ImGui::GetStyle().ItemSpacing.x;
+
+            const gamedata::OptionSet* enumOptionSet = (pdef.type == gamedata::ParameterType::Enum)
+                ? gameData.findOptionSet(pdef.option_set)
+                : nullptr;
+            auto handleEnumComboHover = [&]() {
+                if (ImGui::IsItemHovered()) {
+                    handleHoverTooltipText(
+                        buildEnumComboTooltipText(pdef, enumOptionSet, curKey),
+                        hoveredTooltipOut, inNodeBody);
+                }
+            };
+
+            if (inNodeBody && !isGlobal) {
+                float btnWidth = (controlWidth > 0.0f ? controlWidth : 86.0f);
+                if (selectedTex != 0) {
+                    const float iconH = std::min(frameH, 16.0f);
+                    ImGui::Image(selectedTex, ImVec2(iconH, iconH));
+                    handleEnumComboHover();
+                    ImGui::SameLine(0.0f, 3.0f);
+                    btnWidth = std::max(32.0f, btnWidth - (iconH + 3.0f));
+                }
+                const std::string truncPrev = truncateTextToWidth(preview, std::max(16.0f, btnWidth - 8.0f));
+                std::string btnText = truncPrev + "##choice";
+                if (ImGui::Button(btnText.c_str(), ImVec2(btnWidth, 0.0f))) {
+                    ImVec2 bl(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
+                    m_pendingBodyParamPopup = PendingParamPopup{
+                        true, nodeId, pdef.id, -1, ed::CanvasToScreen(bl)};
+                }
+                handleEnumComboHover();
+            } else {
+                float comboWidth = itemWidth;
+                if (selectedTex != 0) {
+                    ImGui::Image(selectedTex, ImVec2(frameH, frameH));
+                    handleEnumComboHover();
+                    ImGui::SameLine();
+                    if (comboWidth > 0.0f) {
+                        comboWidth = std::max(40.0f, comboWidth - (frameH + spacing));
+                    }
+                }
+                ImGui::SetNextItemWidth(comboWidth);
+                if (ImGui::BeginCombo("##val", preview.c_str())) {
+                    renderChoiceListItems(
+                        gameData, m_iconPackageId, pdef, ui, currentVal, false,
+                        [&](const gamedata::ParamValue& chosen) {
+                            commitDiscrete(chosen);
+                        });
+                    ImGui::EndCombo();
+                }
+                handleEnumComboHover();
+            }
+            break;
+        }
+
+        case gamedata::ParameterType::Slots: {
+            const size_t slotCount = ui.slot_count;
+            if (!inNodeBody) {
+                ImGui::TextUnformatted(fullLabel.c_str());
+                handleHoverParamTooltip(pdef, hoveredTooltipOut, false);
+            }
+            if (slotCount == 0) {
+                ImGui::TextDisabled("(0 slots)");
+                break;
+            }
+
+            gamedata::ParamValue::SlotsArray curSlots;
+            if (currentVal.isSlots()) {
+                curSlots = currentVal.asSlots();
+            }
+            curSlots.resize(slotCount, std::nullopt);
+
+            const gamedata::OptionSet* os = gameData.findOptionSet(pdef.option_set);
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float availW = (itemWidth > 0.0f) ? itemWidth : ImGui::GetContentRegionAvail().x;
+            const float frameH = ImGui::GetFrameHeight();
+
+            if (inNodeBody && !isGlobal) {
+                // Single-row compact slot chips strictly fitting within kBodyRowHeight (D-UI-14)
+                const float chipH = std::min(18.0f, frameH);
+                const float gap = 2.0f;
+                const float maxChipsW = availW;
+                const float chipW = std::clamp((maxChipsW - gap * static_cast<float>(slotCount - 1)) /
+                                               static_cast<float>(slotCount), 18.0f, 36.0f);
+                float usedW = 0.0f;
+                for (size_t i = 0; i < slotCount; ++i) {
+                    if (i > 0) {
+                        if (usedW + gap + chipW > maxChipsW + 0.5f) break;
+                        ImGui::SameLine(0.0f, gap);
+                        usedW += gap;
+                    }
+                    ImGui::PushID(static_cast<int>(i));
+                    const bool hasSlotKey = curSlots[i].has_value() && !curSlots[i]->empty();
+                    const std::string slotLabel = hasSlotKey ? getOptionDisplayLabel(os, *curSlots[i]) : "-";
+                    const ImTextureID slotTex = hasSlotKey
+                        ? IconCache::instance().getOptionIconIfReady(m_iconPackageId, pdef.option_set, *curSlots[i])
+                        : 0;
+                    const ImVec2 cPos = ImGui::GetCursorScreenPos();
+                    if (ImGui::Button("##slot_compact", ImVec2(chipW, chipH))) {
+                        ImVec2 bl(cPos.x, cPos.y + chipH);
+                        m_pendingBodyParamPopup = PendingParamPopup{
+                            true, nodeId, pdef.id, static_cast<int>(i), ed::CanvasToScreen(bl)};
+                    }
+                    if (ImDrawList* dl = ImGui::GetWindowDrawList()) {
+                        if (slotTex != 0) {
+                            const float iSz = std::min(chipW - 4.0f, chipH - 2.0f);
+                            dl->AddImage(slotTex,
+                                         ImVec2(cPos.x + (chipW - iSz) * 0.5f, cPos.y + (chipH - iSz) * 0.5f),
+                                         ImVec2(cPos.x + (chipW + iSz) * 0.5f, cPos.y + (chipH + iSz) * 0.5f));
+                        } else {
+                            const std::string shortLbl = truncateTextToWidth(slotLabel, chipW - 4.0f);
+                            const ImVec2 tSz = ImGui::CalcTextSize(shortLbl.c_str());
+                            dl->AddText(ImVec2(cPos.x + (chipW - tSz.x) * 0.5f, cPos.y + (chipH - tSz.y) * 0.5f),
+                                        ImGui::GetColorU32(hasSlotKey ? ImGuiCol_Text : ImGuiCol_TextDisabled),
+                                        shortLbl.c_str());
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        handleHoverTooltipText(
+                            buildSlotChipTooltipText(pdef, os, curSlots[i]),
+                            hoveredTooltipOut, true);
+                    }
+                    ImGui::PopID();
+                    usedW += chipW;
+                }
+                break;
+            }
+
+            float lineUsedW = 0.0f;
+
+            for (size_t i = 0; i < slotCount; ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                const bool hasSlotKey = curSlots[i].has_value() && !curSlots[i]->empty();
+                std::string slotLabel = hasSlotKey
+                    ? getOptionDisplayLabel(os, *curSlots[i])
+                    : "Empty";
+                ImTextureID slotTex = hasSlotKey
+                    ? IconCache::instance().getOptionIconIfReady(
+                          m_iconPackageId, pdef.option_set, *curSlots[i])
+                    : 0;
+                std::string btnDisp = "[" + slotLabel + "]";
+                float btnW = ImGui::CalcTextSize(btnDisp.c_str()).x + style.FramePadding.x * 2.0f;
+                float itemW = btnW + (slotTex != 0 ? (frameH + style.ItemSpacing.x) : 0.0f);
+
+                if (i > 0 && lineUsedW + style.ItemSpacing.x + itemW <= availW) {
+                    ImGui::SameLine();
+                    lineUsedW += style.ItemSpacing.x + itemW;
+                } else {
+                    lineUsedW = itemW;
+                }
+
+                auto handleSlotChipHover = [&]() {
+                    if (ImGui::IsItemHovered()) {
+                        handleHoverTooltipText(
+                            buildSlotChipTooltipText(pdef, os, curSlots[i]),
+                            hoveredTooltipOut, inNodeBody);
+                    }
+                };
+
+                if (slotTex != 0) {
+                    ImGui::Image(slotTex, ImVec2(frameH, frameH));
+                    handleSlotChipHover();
+                    ImGui::SameLine();
+                }
+
+                std::string btnId = btnDisp + "##slot";
+                if (ImGui::Button(btnId.c_str())) {
+                    ImGui::OpenPopup("##slot_picker");
+                }
+                handleSlotChipHover();
+
+                if (ImGui::IsPopupOpen("##slot_picker")) {
+                    ImGui::SetNextWindowSizeConstraints(ImVec2(180.0f, 0.0f), ImVec2(420.0f, 360.0f));
+                }
+                if (ImGui::BeginPopup("##slot_picker")) {
+                    renderSlotListItems(
+                        gameData, m_iconPackageId, pdef, ui, curSlots, i,
+                        [&](const gamedata::ParamValue& chosenSlots) {
+                            commitDiscrete(chosenSlots);
+                        });
+                    ImGui::EndPopup();
+                }
+                ImGui::PopID();
+            }
+            break;
+        }
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawDeferredBodyParamPopup() {
+    ed::Suspend();
+    if (ImGui::IsPopupOpen("##body_param_popup")) {
+        ImGui::SetNextWindowSizeConstraints(ImVec2(180.0f, 0.0f), ImVec2(420.0f, 360.0f));
+    }
+    if (ImGui::BeginPopup("##body_param_popup")) {
+        const auto& gameData = m_graph->getGameData();
+        const Node* node = m_graph->getNode(m_activeBodyParamPopup.nodeId);
+        const gamedata::ParameterDef* pdef = gameData.findParameter(m_activeBodyParamPopup.paramId);
+        if (!node || !pdef) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            ed::Resume();
+            return;
+        }
+        const gamedata::NodeEval* eval = m_graph->getNodeEval(node->id);
+        gamedata::EvaluatedParamUi ui = resolveEffectiveParamUi(gameData, eval, *pdef);
+        if (!ui.visible) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            ed::Resume();
+            return;
+        }
+
+        gamedata::ParamValue currentVal = resolveEffectiveParamValue(*node, eval, *pdef);
+        if (pdef->type == gamedata::ParameterType::Slots && m_activeBodyParamPopup.slotIndex >= 0) {
+            size_t slotIdx = static_cast<size_t>(m_activeBodyParamPopup.slotIndex);
+            gamedata::ParamValue::SlotsArray curSlots;
+            if (currentVal.isSlots()) {
+                curSlots = currentVal.asSlots();
+            }
+            curSlots.resize(ui.slot_count, std::nullopt);
+            if (slotIdx < ui.slot_count) {
+                renderSlotListItems(
+                    gameData, m_iconPackageId, *pdef, ui, curSlots, slotIdx,
+                    [&](const gamedata::ParamValue& chosenSlots) {
+                        executeParamChangeCommand(node->id, pdef->id, chosenSlots);
+                    });
+            } else {
+                ImGui::CloseCurrentPopup();
+            }
+        } else if (pdef->type == gamedata::ParameterType::Enum ||
+                   pdef->type == gamedata::ParameterType::ResourceChoice) {
+            renderChoiceListItems(
+                gameData, m_iconPackageId, *pdef, ui, currentVal, true,
+                [&](const gamedata::ParamValue& chosen) {
+                    executeParamChangeCommand(node->id, pdef->id, chosen);
+                });
+        }
+        ImGui::EndPopup();
+    }
+    ed::Resume();
+}
+
+std::string FactoryNodeEditor::formatMetricValue(
+    const gamedata::MetricDef& mdef,
+    double canonicalVal,
+    const FactoryGraph& graph) {
+    const double dispVal = mdef.is_rate ? graph.toDisplayRate(canonicalVal) : canonicalVal;
+    const numfmt::DisplayPrecision precision = graph.getDisplayPrecision();
+    const std::string rateSuffix = mdef.is_rate ? gamedata::rateUnitSuffix(graph.getRateUnit()) : std::string{};
+
+    if (const auto siSpec = numfmt::parseSiUnit(mdef.unit); siSpec.has_value()) {
+        const auto scaled = numfmt::formatSiScaled(dispVal, *siSpec, precision);
+        return scaled.number + " " + scaled.unit + rateSuffix;
+    }
+
+    std::string out;
+    if (!mdef.format.empty() && numfmt::isIntegerFormatSpec(mdef.format)) {
+        const double safeVal = (std::abs(dispVal) < numfmt::kDisplayZeroEpsilon) ? 0.0 : dispVal;
+        out = formatDoubleScalar(mdef.format, safeVal);
+        numfmt::detail::normalizeNegativeZero(out);
+    } else if (numfmt::isPlainNumericFormatSpec(mdef.format)) {
+        out = numfmt::formatNumber(dispVal, precision);
+    } else {
+        out = formatDoubleScalar(mdef.format, dispVal);
+    }
+
+    const std::string unitStr = mdef.unit + rateSuffix;
+    if (!unitStr.empty()) {
+        if (unitStr != "%" && unitStr.front() != '/') {
+            out += ' ';
+        }
+        out += unitStr;
+    }
+    return out;
+}
+
+std::string FactoryNodeEditor::formatNodeMachineCountText(const Node& node) const {
+    std::string countStr = numfmt::formatNumber(node.machine_count, m_graph->getDisplayPrecision());
+    if (!node.machine_constraint_error.empty()) {
+        return countStr + " [!]";
+    }
+    if (node.machine_constraint >= 0.0) {
+        const ConstraintMode resolved = m_solver->getResolvedNodeConstraintMode(node.id);
+        const char tag = (resolved == ConstraintMode::LIMIT) ? 'L'
+                       : (resolved == ConstraintMode::PUSH)  ? 'P' : 'T';
+        if (m_solver->isNodeGoalBottlenecked(node.id)) {
+            return countStr + " [!" + tag + "]";
+        }
+        return countStr + " [" + tag + "]";
+    }
+    return countStr;
+}
+
+std::string FactoryNodeEditor::formatPinRateText(const Port& port) const {
+    const double displayRate = m_graph->toResourceDisplayRate(port.resource_key, port.rate);
+    const numfmt::DisplayPrecision precision = m_graph->getDisplayPrecision();
+    std::string rateStr;
+    if (const auto siSpec = resourceSiUnitSpec(m_graph->getGameData(), port.resource_key); siSpec.has_value()) {
+        rateStr = numfmt::formatSiScaled(displayRate, *siSpec, precision).combined();
+    } else {
+        rateStr = numfmt::formatNumber(displayRate, precision);
+    }
+
+    if (!port.constraint_expr_error.empty()) {
+        return rateStr + " [!]";
+    }
+    const bool hasNumericConstraint = port.user_constraint >= 0.0;
+    const bool hasUnratedPush = (port.user_constraint < 0.0 && port.constraint_mode == ConstraintMode::PUSH);
+    if (hasNumericConstraint) {
+        const ConstraintMode resolved = m_solver->getResolvedConstraintMode(port.id);
+        const char tag = (resolved == ConstraintMode::LIMIT) ? 'L'
+                       : (resolved == ConstraintMode::PUSH)  ? 'P' : 'T';
+        if (m_solver->isGoalBottlenecked(port.id)) {
+            return rateStr + " [!" + tag + "]";
+        }
+        return rateStr + " [" + tag + "]";
+    }
+    if (hasUnratedPush) {
+        return rateStr + " [P]";
+    }
+    return rateStr;
+}
+
+std::string FactoryNodeEditor::formatLinkRateText(const Connection& connection) const {
+    return "Current Rate: " + formatResourceValueWithUnit(*m_graph, connection.resource_key, connection.rate);
+}
+
+std::string FactoryNodeEditor::formatLinkPillText(const Connection& connection) const {
+    if (connection.state == WireState::INVALID) {
+        return "Mismatch";
+    }
+    return formatResourceValueWithUnit(*m_graph, connection.resource_key, connection.rate);
+}
+
+std::string FactoryNodeEditor::buildLinkTooltipText(
+    const Connection& connection, bool hoveringWaypoint, bool hoveringLinkLabel) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(connection.resource_key);
+    std::string tip = res ? res->name : connection.resource_key;
+    if (tip.empty()) {
+        tip = "Connection";
+    }
+    tip += "\nFlow: " + formatResourceValueWithUnit(*m_graph, connection.resource_key, connection.rate);
+    if (connection.state == WireState::INVALID) {
+        tip += "\nStatus: Invalid (resource mismatch)";
+    } else if (connection.state == WireState::INACTIVE) {
+        tip += "\nStatus: Inactive (endpoint muted or blocked)";
+    }
+    if (hoveringWaypoint) {
+        tip += "\nWaypoint: Drag to move · Double-click or Delete to remove";
+    } else if (hoveringLinkLabel) {
+        tip += "\nDrag label to route wire";
+    }
+    return tip;
+}
+
+std::string FactoryNodeEditor::formatVisualLinkPillText(const VisualLinkView& vl) const {
+    if (vl.aggregate_state == WireState::INVALID) {
+        return "Mismatch";
+    }
+    std::string text = formatResourceValueWithUnit(*m_graph, vl.resource_key, vl.total_rate);
+    if (vl.is_bundled()) {
+        text += " (" + std::to_string(vl.connection_ids.size()) + ")";
+    }
+    return text;
+}
+
+std::string FactoryNodeEditor::buildVisualLinkTooltipText(
+    const VisualLinkView& vl, bool hoveringWaypoint, bool hoveringLinkLabel) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(vl.resource_key);
+    std::string tip = res ? res->name : vl.resource_key;
+    if (tip.empty()) {
+        tip = "Crossing Connection";
+    }
+    if (vl.is_bundled()) {
+        tip += " (Bundled: " + std::to_string(vl.connection_ids.size()) + " wires)";
+    }
+    tip += "\nFlow: " + formatResourceValueWithUnit(*m_graph, vl.resource_key, vl.total_rate);
+    if (vl.aggregate_state == WireState::INVALID) {
+        tip += "\nStatus: Invalid (resource mismatch)";
+    } else if (vl.aggregate_state == WireState::INACTIVE) {
+        tip += "\nStatus: Inactive (endpoint muted or blocked)";
+    }
+    if (vl.is_bundled()) {
+        constexpr size_t kMaxListedWires = 8;
+        tip += "\nUnderlying wires:";
+        size_t shown = 0;
+        for (uint64_t connId : vl.connection_ids) {
+            if (shown >= kMaxListedWires) {
+                tip += "\n  ... and " + std::to_string(vl.connection_ids.size() - shown) + " more";
+                break;
+            }
+            const Connection* c = m_graph->getConnection(connId);
+            if (!c) continue;
+            const Port* fp = m_graph->getPort(c->from_port);
+            const Port* tp = m_graph->getPort(c->to_port);
+            const Node* fn = fp ? m_graph->getNode(fp->node_id) : nullptr;
+            const Node* tn = tp ? m_graph->getNode(tp->node_id) : nullptr;
+            const std::string fromName = fn ? fn->name : ("Port " + std::to_string(c->from_port));
+            const std::string toName = tn ? tn->name : ("Port " + std::to_string(c->to_port));
+            tip += "\n  " + fromName + " -> " + toName + ": " +
+                   formatResourceValueWithUnit(*m_graph, c->resource_key, c->rate);
+            if (c->state == WireState::INVALID) {
+                tip += " [Mismatch]";
+            } else if (c->state == WireState::INACTIVE) {
+                tip += " [Inactive]";
+            }
+            ++shown;
+        }
+    }
+    if (hoveringWaypoint) {
+        tip += "\nWaypoint: Drag to move · Double-click or Delete to remove";
+    } else if (hoveringLinkLabel) {
+        tip += "\nDrag label to route wire";
+    }
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildSubgraphCardTooltipText(
+    const Subgraph& sg, const SubgraphCardView& card) const {
+    const auto& gameData = m_graph->getGameData();
+    std::string tip = sg.name.empty() ? ("Subgraph " + std::to_string(sg.id)) : sg.name;
+    if (sg.parent_id != kRootSubgraphId) {
+        tip += "\nPath: " + formatFullSubgraphBreadcrumbPath(*m_graph, sg.id);
+    }
+
+    const size_t totalNodes = card.total_recipe_nodes + card.total_virtual_terminals;
+    tip += "\nNodes: " + std::to_string(totalNodes);
+    if (card.total_nested_subgraphs > 0) {
+        tip += " · Subgraphs: " + std::to_string(card.total_nested_subgraphs);
+    }
+
+    if (card.is_effectively_muted) {
+        if (!sg.muted) {
+            if (const auto ancId = m_graph->getEffectiveMutingAncestor(sg.id); ancId.has_value()) {
+                if (const Subgraph* anc = m_graph->getSubgraph(*ancId)) {
+                    tip += "\nStatus: Muted by parent '" + anc->name + "'";
+                } else {
+                    tip += "\nStatus: Muted";
+                }
+            } else {
+                tip += "\nStatus: Muted";
+            }
+        } else {
+            tip += "\nStatus: Muted";
+        }
+    } else if (card.health != SubgraphHealth::Ok) {
+        tip += std::string("\nStatus: ") + subgraphHealthLabel(card.health);
+    }
+
+    for (const auto& mt : card.summary_metrics) {
+        if (!mt.has_value) continue;
+        if (const auto* mdef = gameData.findMetric(mt.metric_id)) {
+            const std::string lbl = !mdef->label.empty() ? mdef->label : mdef->id;
+            tip += "\n" + lbl + ": " + formatMetricValueString(*mdef, mt.value, *m_graph);
+        }
+    }
+    tip += "\nDouble-click or press E to step in";
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildProxyPinTooltipText(
+    const Subgraph& sg, const ProxyPinView& pin) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(pin.resource_key);
+    std::string tip = (res ? res->name : pin.resource_key) +
+                      (pin.is_output ? " (Subgraph Output)" : " (Subgraph Input)");
+    if (!sg.name.empty()) {
+        tip += "\nSubgraph: " + sg.name;
+    }
+    if (pin.has_crossing_wires) {
+        tip += "\nCrossing flow: " + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.wired_rate) +
+               " (" + std::to_string(pin.crossing_connection_ids.size()) +
+               (pin.crossing_connection_ids.size() == 1 ? " wire)" : " wires)");
+    }
+    if (pin.has_unwired_ports) {
+        tip += "\nUnwired inner flow: " + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.unwired_rate) +
+               " (" + std::to_string(pin.unwired_port_ids.size()) +
+               (pin.unwired_port_ids.size() == 1 ? " port)" : " ports)");
+    }
+    if (pin.has_stub_terminals) {
+        tip += "\nInternal " + std::string(pin.is_output ? "Export" : "Import") + " stub: " +
+               formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.stub_rate) +
+               " (" + std::to_string(pin.stub_terminal_ids.size()) +
+               (pin.stub_terminal_ids.size() == 1 ? " terminal)" : " terminals)") +
+               "\nDrop a wire here to replace with an external " +
+               std::string(pin.is_output ? "consumer" : "supply");
+    }
+    if (pin.is_output && pin.excess_rate > 1e-4) {
+        tip += "\nExcess: " + formatResourceValueWithUnit(*m_graph, pin.resource_key, pin.excess_rate);
+    }
+    tip += "\nInner ports: " + std::to_string(pin.underlying_port_ids.size());
+    if (pin.has_formula_error) {
+        tip += "\nStatus: Invalid constraint formula";
+    } else if (pin.is_bottlenecked) {
+        char satBuf[64];
+        if (pin.min_goal_saturation >= 0.0) {
+            snprintf(satBuf, sizeof(satBuf), "\nStatus: Bottlenecked (%.1f%%)", pin.min_goal_saturation * 100.0);
+            tip += satBuf;
+        } else {
+            tip += "\nStatus: Bottlenecked";
+        }
+    }
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildPortalTooltipText(const BoundaryPortalView& portal) const {
+    const auto& gameData = m_graph->getGameData();
+    const Resource* res = gameData.findResource(portal.resource_key);
+    const Node* peerNode = m_graph->getNode(portal.peer_node_id);
+    const std::string peerName = peerNode ? peerNode->name : portal.peer_label;
+
+    std::string tip = formatFullSubgraphBreadcrumbPath(*m_graph, portal.peer_subgraph_id, peerName);
+    tip += "\nResource: " + (res ? res->name : portal.resource_key);
+    tip += "\nFlow: " + formatResourceValueWithUnit(*m_graph, portal.resource_key, portal.total_rate);
+    tip += "\nWires: " + std::to_string(portal.connection_ids.size());
+    if (portal.aggregate_state == WireState::INVALID) {
+        tip += "\nStatus: Invalid (resource mismatch)";
+    } else if (portal.peer_muted || portal.aggregate_state == WireState::INACTIVE) {
+        tip += "\nStatus: Inactive / Muted";
+    }
+    tip += "\nDouble-click or press E to jump to peer";
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildPinTooltipText(
+    const Port& port, const Resource& res, bool hasExcess) const {
+    const std::string& resKey = !port.resource_key.empty() ? port.resource_key : res.id;
+    std::string tip = res.name;
+    tip += "\nFlow: " + formatResourceValueWithUnit(*m_graph, resKey, port.rate);
+    if (hasExcess) {
+        tip += "\nExcess: " + formatResourceValueWithUnit(*m_graph, resKey, port.excess_rate);
+    }
+    if (!port.constraint_expr_error.empty()) {
+        tip += "\nINVALID FORMULA: " + port.constraint_expr_error;
+        if (!port.constraint_expr.empty()) {
+            tip += " (" + port.constraint_expr + ")";
+        }
+    }
+    const bool hasNumericConstraint = port.user_constraint >= 0.0;
+    const bool hasUnratedPush = (port.user_constraint < 0.0 && port.constraint_mode == ConstraintMode::PUSH);
+    if (hasNumericConstraint || hasUnratedPush || port.constraint_mode != ConstraintMode::AUTO) {
+        const ConstraintMode resolved = m_solver->getResolvedConstraintMode(port.id);
+        const char* modeLabel = constraintModeToString(resolved);
+        if (hasNumericConstraint) {
+            const std::string valStr = formatResourceValueWithUnit(*m_graph, resKey, port.user_constraint);
+            const double sat = m_solver->getGoalSaturation(port.id);
+            if (sat >= 0.0) {
+                const bool bottlenecked = m_solver->isGoalBottlenecked(port.id);
+                char satBuf[64];
+                snprintf(satBuf, sizeof(satBuf), " (%.1f%%%s)",
+                         sat * 100.0, bottlenecked ? " - Bottlenecked" : "");
+                tip += "\n" + std::string(modeLabel) + ": " + valStr + satBuf;
+            } else {
+                tip += "\n" + std::string(modeLabel) + ": " + valStr;
+            }
+        } else if (hasUnratedPush) {
+            tip += "\nMode: PUSH (Unrated - No Overflow)";
+        } else {
+            tip += "\nMode: " + std::string(modeLabel);
+        }
+    }
+    if (m_solver->isGoalBottlenecked(port.id)) {
+        const std::string causeStr = formatBottleneckCausesSummary(
+            *m_graph, m_solver->getPortBottleneckCauses(port.id));
+        if (!causeStr.empty()) {
+            tip += "\n" + causeStr;
+        }
+    }
+    if (m_solver->isPortBindingCap(port.id)) {
+        tip += "\nActive bottleneck cap (limiting a goal)";
+    }
+    if (port.constraint_expr_error.empty() && expr::isMathFormula(port.constraint_expr)) {
+        tip += "\nFormula: = " + port.constraint_expr;
+    }
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildNodeTooltipText(
+    const Node& node,
+    const gamedata::NodeEval* nodeEval,
+    const gamedata::NodeMetricsResult* nodeMetrics) const {
+    const auto& gameData = m_graph->getGameData();
+
+    if (node.isVirtualTerminal()) {
+        const bool isSource = (node.kind == NodeKind::ResourceSource);
+        std::string tip = node.name;
+        tip += isSource ? "\nType: Resource Import (Virtual Source)"
+                        : "\nType: Resource Export (Virtual Sink)";
+        const Resource* res = gameData.findResource(node.virtual_resource_key);
+        tip += "\nResource: " + (res ? res->name : node.virtual_resource_key);
+        if (node.muted) {
+            tip += "\nStatus: MUTED";
+        }
+        if (node.is_unresolved) {
+            tip += "\nStatus: UNRESOLVED (missing resource '" + node.virtual_resource_key + "')";
+        }
+        const auto& portIds = isSource ? node.output_ports : node.input_ports;
+        if (!portIds.empty()) {
+            if (const Port* p = m_graph->getPort(portIds.front())) {
+                if (res) {
+                    const std::string pinSub = buildPinTooltipText(*p, *res, p->excess_rate > 1e-4);
+                    // Append everything after the resource name first line
+                    const size_t nl = pinSub.find('\n');
+                    if (nl != std::string::npos) {
+                        tip += pinSub.substr(nl);
+                    }
+                } else {
+                    tip += "\nFlow: " + numfmt::formatNumber(p->rate, m_graph->getDisplayPrecision());
+                }
+            }
+        }
+        return tip;
+    }
+
+    const Machine* mach = gameData.findMachine(node.machine_key);
+    const Recipe* rec = gameData.findRecipe(node.selected_recipe_key);
+
+    std::string tip = node.name;
+    if (mach) {
+        tip += "\nMachine: " + mach->name;
+    } else if (!node.machine_key.empty()) {
+        tip += "\nMachine: " + node.machine_key;
+    }
+    tip += "\nMachines: " + numfmt::formatNumber(node.machine_count, m_graph->getDisplayPrecision());
+    if (node.muted) {
+        tip += "\nStatus: MUTED";
+    }
+    if (!node.machine_constraint_error.empty()) {
+        tip += "\nINVALID FORMULA (Machines): " + node.machine_constraint_error;
+        if (!node.machine_constraint_expr.empty()) {
+            tip += " (" + node.machine_constraint_expr + ")";
+        }
+    } else if (node.machine_constraint >= 0.0) {
+        const ConstraintMode resolved = m_solver->getResolvedNodeConstraintMode(node.id);
+        const char* modeLabel = constraintModeToString(resolved);
+        const std::string valStr = numfmt::formatNumber(node.machine_constraint, m_graph->getDisplayPrecision());
+        const double sat = m_solver->getNodeGoalSaturation(node.id);
+        if (sat >= 0.0) {
+            const bool bottlenecked = m_solver->isNodeGoalBottlenecked(node.id);
+            char satBuf[64];
+            snprintf(satBuf, sizeof(satBuf), " (%.1f%%%s)",
+                     sat * 100.0, bottlenecked ? " - Bottlenecked" : "");
+            tip += "\nMachine " + std::string(modeLabel) + ": " + valStr + satBuf;
+        } else {
+            tip += "\nMachine " + std::string(modeLabel) + ": " + valStr;
+        }
+        if (m_solver->isNodeGoalBottlenecked(node.id)) {
+            const std::string causeStr = formatBottleneckCausesSummary(
+                *m_graph, m_solver->getNodeBottleneckCauses(node.id));
+            if (!causeStr.empty()) {
+                tip += "\n" + causeStr;
+            }
+        }
+        if (m_solver->isNodeMachineBindingCap(node.id)) {
+            tip += "\nActive bottleneck cap (limiting a goal)";
+        }
+        if (expr::isMathFormula(node.machine_constraint_expr)) {
+            tip += "\nMachine Formula: = " + node.machine_constraint_expr;
+        }
+    }
+
+    gamedata::EvalStatus evalStatus = nodeEval ? nodeEval->status : gamedata::EvalStatus::OK;
+    if (node.is_unresolved) {
+        evalStatus = gamedata::EvalStatus::ERROR;
+    }
+    if (evalStatus != gamedata::EvalStatus::OK) {
+        tip += "\nStatus: ";
+        tip += node.is_unresolved ? "UNRESOLVED" : evalStatusLabel(evalStatus);
+    }
+    if (node.is_unresolved) {
+        if (!node.selected_recipe_key.empty()) {
+            tip += "\nMissing/unresolved recipe: " + node.selected_recipe_key;
+        }
+        if (!node.machine_key.empty() && !mach) {
+            tip += "\nMissing/unresolved machine: " + node.machine_key;
+        }
+    }
+
+    if (nodeEval) {
+        for (const auto& msg : nodeEval->messages) {
+            tip += "\n[";
+            tip += evalStatusLabel(msg.severity);
+            tip += "] ";
+            tip += msg.text;
+        }
+    }
+    if (nodeMetrics) {
+        for (const auto& msg : nodeMetrics->messages) {
+            tip += "\n[";
+            tip += evalStatusLabel(msg.severity);
+            tip += "] ";
+            tip += msg.text;
+        }
+    }
+
+    if (rec && !rec->setup.empty()) {
+        tip += "\nSetup:";
+        for (const auto& item : rec->setup) {
+            tip += "\n  " + getResourceDisplayName(gameData, item.resource) +
+                   " x" + formatDoubleScalar("%.4g", item.amount);
+        }
+    }
+
+    if (nodeMetrics && evalStatus != gamedata::EvalStatus::BLOCKED && evalStatus != gamedata::EvalStatus::ERROR) {
+        bool headerAdded = false;
+        for (const auto& mdef : gameData.metrics) {
+            if (!metricHasDisplayLocation(mdef, gamedata::MetricDisplayLocation::Tooltip)) continue;
+            const auto* nm = nodeMetrics->findMetric(mdef.id);
+            if (!nm || !nm->enabled) continue;
+            if (!headerAdded) {
+                tip += "\nMetrics:";
+                headerAdded = true;
+            }
+            std::string mLabel = mdef.label.empty() ? mdef.id : mdef.label;
+            tip += "\n  " + mLabel + ": ";
+            if (nm->status == gamedata::EvalStatus::ERROR) {
+                tip += "Error";
+                if (!nm->error_message.empty()) {
+                    tip += " (" + nm->error_message + ")";
+                }
+            } else {
+                tip += formatMetricValueString(mdef, nm->value, *m_graph);
+            }
+        }
+    }
+
+    return tip;
+}
+
+std::string FactoryNodeEditor::formatSplitSignRowLabel(
+    std::string_view customLabel,
+    std::string_view defaultLabel,
+    std::string_view signTag) {
+    const std::string_view base = customLabel.empty() ? defaultLabel : customLabel;
+    std::string out;
+    out.reserve(base.size() + signTag.size() + 3);
+    out.append(base);
+    out.append(" (");
+    out.append(signTag);
+    out.push_back(')');
+    return out;
+}
+
+std::string FactoryNodeEditor::buildEnumComboTooltipText(
+    const gamedata::ParameterDef& pdef,
+    const gamedata::OptionSet* optionSet,
+    const std::optional<std::string>& selectedKey) {
+    std::string tip = pdef.tooltip;
+    if (optionSet && selectedKey.has_value() && !selectedKey->empty()) {
+        if (const auto* optDef = optionSet->findOption(*selectedKey); optDef && !optDef->tooltip.empty()) {
+            const std::string disp = optDef->label.empty() ? optDef->key : optDef->label;
+            if (!tip.empty()) {
+                tip += "\n\n";
+            }
+            tip += disp;
+            tip += '\n';
+            tip += optDef->tooltip;
+        }
+    }
+    return tip;
+}
+
+std::string FactoryNodeEditor::buildSlotChipTooltipText(
+    const gamedata::ParameterDef& pdef,
+    const gamedata::OptionSet* optionSet,
+    const std::optional<std::string>& slotKey) {
+    if (optionSet && slotKey.has_value() && !slotKey->empty()) {
+        if (const auto* optDef = optionSet->findOption(*slotKey); optDef && !optDef->tooltip.empty()) {
+            const std::string disp = optDef->label.empty() ? optDef->key : optDef->label;
+            return disp + "\n" + optDef->tooltip;
+        }
+    }
+    return pdef.tooltip;
+}
+
+void FactoryNodeEditor::drawMachineSelectorRow(const Node& node, float comboWidth, const char* starButtonId) {
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const float fontSize = ImGui::GetFontSize();
+
+    std::vector<std::string> allowedMachines;
+    if (const Recipe* nodeRec = gameData.findRecipe(node.selected_recipe_key)) {
+        allowedMachines.reserve(nodeRec->compatible_machine_ids.size());
+        for (const auto& mKey : nodeRec->compatible_machine_ids) {
+            if (m_graph->isMachineVisibleForRecipe(mKey, node.selected_recipe_key)) {
+                allowedMachines.push_back(mKey);
+            }
+        }
+    }
+
+    const bool isCurrentMachineValid =
+        std::find(allowedMachines.begin(), allowedMachines.end(), node.machine_key) != allowedMachines.end();
+
+    if (allowedMachines.size() > 1 || (!allowedMachines.empty() && !isCurrentMachineValid)) {
+        std::string currentMachineName = node.machine_key;
+        if (const Machine* currentMach = gameData.findMachine(node.machine_key)) {
+            currentMachineName = currentMach->name;
+        } else if (node.machine_key.empty()) {
+            currentMachineName = "None";
+        }
+
+        const float starBtnSize = ImGui::GetFrameHeight();
+        const float itemSpacing = ImGui::GetStyle().ItemSpacing.x;
+        const float effectiveWidth = (comboWidth > 0.0f)
+            ? comboWidth
+            : std::max(80.0f, ImGui::GetContentRegionAvail().x - starBtnSize - itemSpacing);
+
+        ImGui::SetNextItemWidth(effectiveWidth);
+        if (ImGui::BeginCombo("##machine_selector", currentMachineName.c_str())) {
+            std::vector<const Machine*> validMachines;
+            validMachines.reserve(allowedMachines.size());
+            int selectedIdx = -1;
+            for (const auto& mKey : allowedMachines) {
+                const Machine* machPtr = gameData.findMachine(mKey);
+                if (!machPtr) continue;
+                if (node.machine_key == mKey) {
+                    selectedIdx = static_cast<int>(validMachines.size());
+                }
+                validMachines.push_back(machPtr);
+            }
+
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(validMachines.size()));
+            if (selectedIdx >= 0) {
+                clipper.IncludeItemByIndex(selectedIdx);
+            }
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const Machine& machine = *validMachines[static_cast<size_t>(i)];
+                    const bool isSelected = (node.machine_key == machine.id);
+
+                    ImGui::PushID(machine.id.c_str());
+                    ImGui::Image(
+                        IconCache::instance().getMachineIcon(m_iconPackageId, machine),
+                        ImVec2(fontSize, fontSize));
+                    ImGui::SameLine();
+
+                    if (ImGui::Selectable(machine.name.c_str(), isSelected)) {
+                        if (node.machine_key != machine.id) {
+                            executeCommand(std::make_unique<ChangeMachineCommand>(
+                                node.id, node.machine_key, machine.id));
+                        }
+                    }
+
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Speed: %.2fx", machine.speed);
+                    }
+                    if (isSelected) ImGui::SetItemDefaultFocus();
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        ImGui::SameLine();
+        const bool isPref = m_graph->isMachinePreferred(node.machine_key);
+        if (ui_icons::starToggleButton(
+                starButtonId,
+                isPref,
+                starBtnSize,
+                ImGui::GetColorU32(pal.starPreferred),
+                ImGui::GetColorU32(pal.textMuted))) {
+            m_graph->setMachinePreferred(node.machine_key, !isPref);
+            m_isDirty = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(isPref ? "Unmark as Preferred Default" : "Set as Preferred Default for new nodes");
+        }
+    } else {
+        const Machine* machPtr = gameData.findMachine(node.machine_key);
+        if (machPtr) {
+            const std::string variantId = resolveNodeMachineVariantIconId(*m_graph, node);
+            ImTextureID icon = variantId.empty()
+                ? IconCache::instance().getMachineIcon(m_iconPackageId, *machPtr)
+                : IconCache::instance().getMachineIcon(m_iconPackageId, *machPtr, variantId);
+            ImGui::Image(icon, ImVec2(fontSize, fontSize));
+            ImGui::SameLine();
+            ImGui::TextUnformatted(machPtr->name.c_str());
+        } else if (!node.machine_key.empty()) {
+            ImGui::TextDisabled("%s", node.machine_key.c_str());
+        } else {
+            ImGui::TextDisabled("None");
+        }
+    }
+}
+
+namespace {
+
+bool parseHexColorRgb(std::string_view hex, ImVec4& out) {
+    if (hex.size() != 7 || hex[0] != '#') {
+        return false;
+    }
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    int vals[6];
+    for (size_t i = 0; i < 6; ++i) {
+        vals[i] = nibble(hex[i + 1]);
+        if (vals[i] < 0) return false;
+    }
+    out = ImVec4(
+        static_cast<float>((vals[0] << 4) | vals[1]) / 255.0f,
+        static_cast<float>((vals[2] << 4) | vals[3]) / 255.0f,
+        static_cast<float>((vals[4] << 4) | vals[5]) / 255.0f,
+        1.0f);
+    return true;
+}
+
+std::string formatResourceDisplayRateWithUnit(
+    const FactoryGraph& graph,
+    std::string_view resourceKey,
+    double ratePerSec) {
+    const double disp = graph.toResourceDisplayRate(resourceKey, ratePerSec);
+    const numfmt::DisplayPrecision prec = graph.getDisplayPrecision();
+    if (const auto siSpec = graph.resourceSiUnitSpec(resourceKey); siSpec.has_value()) {
+        return numfmt::formatSiScaled(disp, *siSpec, prec).combined();
+    }
+    return numfmt::formatNumber(disp, prec) + graph.formatResourceRateSpacedSuffix(resourceKey);
+}
+
+} // namespace
+
+void FactoryNodeEditor::drawMetricsSummaryBlock(
+    const std::vector<gamedata::MetricTotal>& metrics,
+    const char* tableId) {
+    const auto& gameData = m_graph->getGameData();
+
+    if (metrics.empty()) {
+        ImGui::TextDisabled("No active metrics.");
+        return;
+    }
+
+    bool anyShown = false;
+    if (ImGui::BeginTable(tableId, 2,
+                          ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Metric", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed);
+
+        auto drawRightAlignedMath = [](const std::string& text, bool muted) {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            const float availW = ImGui::GetContentRegionAvail().x;
+            const float textW = ImGui::CalcTextSize(text.c_str()).x;
+            if (textW < availW) {
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (availW - textW));
+            }
+            if (muted) {
+                ImGui::TextDisabled("%s", text.c_str());
+            } else {
+                ImGui::TextUnformatted(text.c_str());
+            }
+        };
+
+        auto emitTooltip = [](const gamedata::MetricTotal& tot) {
+            if (ImGui::IsItemHovered()) {
+                const char* aggStr = "Sum";
+                if (tot.aggregate == gamedata::MetricAggregate::Max) aggStr = "Max";
+                else if (tot.aggregate == gamedata::MetricAggregate::Min) aggStr = "Min";
+                ImGui::SetTooltip("Aggregate: %s (%zu active nodes)", aggStr, tot.contributing_nodes);
+            }
+        };
+
+        for (const auto& tot : metrics) {
+            const gamedata::MetricDef* mdef = gameData.findMetric(tot.metric_id);
+            if (!mdef) {
+                continue;
+            }
+            anyShown = true;
+            std::string mLabel = mdef->label.empty() ? mdef->id : mdef->label;
+            ImGui::PushID(mdef->id.c_str());
+
+            if (!tot.has_value) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(mLabel.c_str());
+                emitTooltip(tot);
+                ImGui::TableNextColumn();
+                drawRightAlignedMath("-", true);
+            } else if (tot.split_sign) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(mLabel.c_str());
+                emitTooltip(tot);
+                ImGui::TableNextColumn();
+                drawRightAlignedMath(formatMetricValueString(*mdef, tot.net_sum, *m_graph), false);
+
+                const std::string posLabel = formatSplitSignRowLabel(mdef->positive_label, "Consumed", "+");
+                const std::string negLabel = formatSplitSignRowLabel(mdef->negative_label, "Generated", "-");
+
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::Indent(12.0f);
+                ImGui::TextDisabled("%s", posLabel.c_str());
+                ImGui::Unindent(12.0f);
+                ImGui::TableNextColumn();
+                drawRightAlignedMath(formatMetricValueString(*mdef, tot.positive_sum, *m_graph), true);
+
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::Indent(12.0f);
+                ImGui::TextDisabled("%s", negLabel.c_str());
+                ImGui::Unindent(12.0f);
+                ImGui::TableNextColumn();
+                drawRightAlignedMath(formatMetricValueString(*mdef, tot.negative_sum, *m_graph), true);
+            } else {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(mLabel.c_str());
+                emitTooltip(tot);
+                ImGui::TableNextColumn();
+                drawRightAlignedMath(formatMetricValueString(*mdef, tot.value, *m_graph), false);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    if (!anyShown) {
+        ImGui::TextDisabled("No totals metrics.");
+    }
+}
+
+void FactoryNodeEditor::drawResourceBalanceBlock(
+    const gamedata::PanelSectionDef& secDef,
+    const ResourceBalanceResult& balance,
+    int panelSlot,
+    size_t sectionIdx) {
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const float fontSize = ImGui::GetFontSize();
+    const float rowH = std::max(22.0f, fontSize + 6.0f);
+    const float iconSize = std::max(14.0f, fontSize * 0.95f);
+
+    const bool hasAny =
+        (secDef.show_inputs && !balance.inputs.empty()) ||
+        (secDef.show_outputs && !balance.outputs.empty()) ||
+        (secDef.show_excess && !balance.excess.empty());
+    if (!hasAny) {
+        ImGui::TextDisabled("No boundary resource flows in current scope.");
+        return;
+    }
+
+    ImFont* mathFont = FontRegistry::resolveMathFont();
+    ImFont* uiFont = ImGui::GetFont();
+
+    auto drawSubgroup = [&](const char* groupTag,
+                            const char* heading,
+                            const ImVec4& accentColor,
+                            bool tintValueAmber,
+                            const std::vector<ResourceBalanceRow>& rows) {
+        if (rows.empty()) {
+            return;
+        }
+        ImGui::PushID(groupTag);
+        ImGui::PushStyleColor(ImGuiCol_Text, accentColor);
+        ImGui::Text("%s (%zu)", heading, rows.size());
+        ImGui::PopStyleColor();
+
+        for (size_t ri = 0; ri < rows.size(); ++ri) {
+            const ResourceBalanceRow& row = rows[ri];
+            ImGui::PushID(static_cast<int>(ri));
+
+            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+            const float availW = std::max(60.0f, ImGui::GetContentRegionAvail().x);
+
+            const bool clicked = ImGui::Selectable(
+                "##rb_row", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, rowH));
+            const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            if (clicked && !row.contributing_node_ids.empty()) {
+                std::vector<uint64_t> inActiveScope;
+                inActiveScope.reserve(row.contributing_node_ids.size());
+                for (uint64_t nid : row.contributing_node_ids) {
+                    if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
+                        inActiveScope.push_back(nid);
+                    }
+                }
+                if (doubleClicked) {
+                    if (inActiveScope.empty()) {
+                        focusNode(row.contributing_node_ids.front(), /*zoomToFit=*/true);
+                    } else if (inActiveScope.size() == 1) {
+                        focusNode(inActiveScope.front(), /*zoomToFit=*/true);
+                    } else {
+                        selectNodes(inActiveScope, /*append=*/false);
+                        fitSelection();
+                    }
+                } else if (!inActiveScope.empty()) {
+                    selectNodes(inActiveScope, ImGui::GetIO().KeyShift);
+                }
+            }
+
+            const std::string rateText = formatResourceDisplayRateWithUnit(
+                *m_graph, row.resource_key, row.rate_per_s);
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(row.display_name.c_str());
+                {
+                    ScopedFont mf(mathFont);
+                    ImGui::TextColored(tintValueAmber ? pal.statusWarning : pal.textPrimary,
+                                       "%s", rateText.c_str());
+                }
+                if (!row.contributing_node_ids.empty()) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled("Contributing nodes (%zu):", row.contributing_node_ids.size());
+                    const size_t limit = std::min<size_t>(row.contributing_node_ids.size(), 10);
+                    for (size_t ni = 0; ni < limit; ++ni) {
+                        if (const Node* n = m_graph->getNode(row.contributing_node_ids[ni])) {
+                            const char* nName = !n->name.empty() ? n->name.c_str() : n->selected_recipe_key.c_str();
+                            ImGui::BulletText("%s", nName);
+                        }
+                    }
+                    if (row.contributing_node_ids.size() > limit) {
+                        ImGui::TextDisabled("...and %zu more", row.contributing_node_ids.size() - limit);
+                    }
+                }
+                ImGui::Separator();
+                ImGui::TextDisabled("Click to select · Shift+Click to add · Double-click to fit");
+                ImGui::EndTooltip();
+            }
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float padX = 4.0f;
+            float xLeft = rowMin.x + padX;
+            const float midY = rowMin.y + rowH * 0.5f;
+
+            if (const Resource* res = gameData.findResource(row.resource_key)) {
+                ImTextureID icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + iconSize, iconY + iconSize));
+                xLeft += iconSize + 6.0f;
+            }
+
+            const ImVec2 rateSize = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, rateText.c_str())
+                : ImGui::CalcTextSize(rateText.c_str());
+            const float rateX = std::max(xLeft + 24.0f, rowMin.x + availW - padX - rateSize.x);
+            const ImU32 rateCol = ImGui::GetColorU32(tintValueAmber ? pal.statusWarning : pal.textPrimary);
+            dl->AddText(mathFont, fontSize, ImVec2(rateX, midY - rateSize.y * 0.5f), rateCol, rateText.c_str());
+
+            const float nameClipMaxX = std::max(xLeft, rateX - 6.0f);
+            const ImVec4 clipRect(xLeft, rowMin.y, nameClipMaxX, rowMin.y + rowH);
+            const ImVec2 nameSize = uiFont
+                ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, row.display_name.c_str())
+                : ImGui::CalcTextSize(row.display_name.c_str());
+            dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - nameSize.y * 0.5f),
+                        ImGui::GetColorU32(pal.textPrimary),
+                        row.display_name.c_str(), nullptr, 0.0f, &clipRect);
+
+            ImGui::PopID();
+        }
+        ImGui::Spacing();
+        ImGui::PopID();
+    };
+
+    ImGui::PushID(panelSlot * 1024 + static_cast<int>(sectionIdx));
+    if (secDef.show_inputs) {
+        drawSubgroup("in", "Inputs (Imports)", pal.statusInfo, false, balance.inputs);
+    }
+    if (secDef.show_outputs) {
+        drawSubgroup("out", "Outputs (Exports)", pal.statusOk, false, balance.outputs);
+    }
+    if (secDef.show_excess) {
+        drawSubgroup("exc", "Excess (Byproducts)", pal.statusWarning, true, balance.excess);
+    }
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawGroupBreakdownBlock(
+    const gamedata::PanelSectionDef& secDef,
+    const std::vector<GroupBreakdownRow>& groups,
+    int panelSlot,
+    size_t sectionIdx) {
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+
+    if (groups.empty()) {
+        ImGui::TextDisabled("No matching machines in current scope.");
+        return;
+    }
+
+    const float fontSize = ImGui::GetFontSize();
+    const float badgeFontSize = std::max(10.0f, fontSize * 0.80f);
+    const float rowH = std::max(24.0f, fontSize + 8.0f);
+    const float iconSize = std::max(16.0f, fontSize * 1.05f);
+    ImFont* mathFont = FontRegistry::resolveMathFont();
+    ImFont* uiFont = ImGui::GetFont();
+
+    const gamedata::MetricDef* inlineMetricDef =
+        (secDef.row.inline_metric.has_value() && !secDef.row.inline_metric->empty())
+            ? gameData.findMetric(*secDef.row.inline_metric)
+            : nullptr;
+
+    auto handleNodeListClick = [&](const std::vector<uint64_t>& nodeIds, bool doubleClicked) {
+        if (nodeIds.empty()) return;
+        std::vector<uint64_t> inActiveScope;
+        inActiveScope.reserve(nodeIds.size());
+        for (uint64_t nid : nodeIds) {
+            if (const Node* n = m_graph->getNode(nid); n && n->subgraph_id == m_activeSubgraphId) {
+                inActiveScope.push_back(nid);
+            }
+        }
+        if (doubleClicked) {
+            if (inActiveScope.empty()) {
+                focusNode(nodeIds.front(), /*zoomToFit=*/true);
+            } else if (inActiveScope.size() == 1) {
+                focusNode(inActiveScope.front(), /*zoomToFit=*/true);
+            } else {
+                selectNodes(inActiveScope, /*append=*/false);
+                fitSelection();
+            }
+        } else if (!inActiveScope.empty()) {
+            selectNodes(inActiveScope, ImGui::GetIO().KeyShift);
+        }
+    };
+
+    auto drawRightColumns = [&](ImDrawList* dl, float midY, float xRightStart,
+                                double roundedVal, double exactVal,
+                                bool hasMetric, const gamedata::MetricTotal& metricVal) -> float {
+        float xRight = xRightStart;
+        if (secDef.row.show_rounded) {
+            const std::string roundText = numfmt::formatNumber(
+                roundedVal, numfmt::DisplayPrecision::Fixed0);
+            const ImVec2 sz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, roundText.c_str())
+                : ImGui::CalcTextSize(roundText.c_str());
+            xRight -= sz.x;
+            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textPrimary), roundText.c_str());
+            xRight -= 8.0f;
+        }
+
+        if (secDef.row.show_exact) {
+            const std::string exactText = numfmt::formatNumber(
+                exactVal, m_graph->getDisplayPrecision());
+            const ImVec2 sz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, exactText.c_str())
+                : ImGui::CalcTextSize(exactText.c_str());
+            xRight -= sz.x;
+            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textMuted), exactText.c_str());
+            xRight -= 8.0f;
+        }
+
+        if (inlineMetricDef != nullptr && hasMetric) {
+            const std::string mText = metricVal.has_value
+                ? formatMetricValueString(
+                      *inlineMetricDef,
+                      metricVal.split_sign ? metricVal.net_sum : metricVal.value,
+                      *m_graph)
+                : std::string("-");
+            const ImVec2 sz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize * 0.92f, FLT_MAX, 0.0f, mText.c_str())
+                : ImGui::CalcTextSize(mText.c_str());
+            xRight -= sz.x;
+            dl->AddText(mathFont, fontSize * 0.92f, ImVec2(xRight, midY - sz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textMuted), mText.c_str());
+            xRight -= 8.0f;
+        }
+        return xRight;
+    };
+
+    auto drawBadgePill = [&](ImDrawList* dl, float bx, float midY,
+                             const std::string& badgeText,
+                             const std::string& badgeColorHex,
+                             const std::string& optSet,
+                             const std::string& optKey,
+                             ImVec2 badgeTextSize,
+                             float badgeTotalW,
+                             ImTextureID badgeOptIcon,
+                             float badgeMiniIcon) {
+        (void)optSet;
+        (void)optKey;
+        const float pillH = badgeTextSize.y + 3.0f;
+        const float by = midY - pillH * 0.5f;
+        ImVec4 accent = pal.textMuted;
+        ImVec4 bgCol = pal.frameBg;
+        ImVec4 borderCol = pal.borderStrong;
+        ImVec4 parsed;
+        if (parseHexColorRgb(badgeColorHex, parsed)) {
+            bgCol = ImVec4(parsed.x, parsed.y, parsed.z, pal.isDark ? 0.24f : 0.16f);
+            borderCol = ImVec4(parsed.x, parsed.y, parsed.z, 0.72f);
+            if (pal.isDark) {
+                accent = ImVec4(
+                    std::min(1.0f, parsed.x * 0.75f + 0.25f),
+                    std::min(1.0f, parsed.y * 0.75f + 0.25f),
+                    std::min(1.0f, parsed.z * 0.75f + 0.25f),
+                    1.0f);
+            } else {
+                accent = ImVec4(parsed.x * 0.65f, parsed.y * 0.65f, parsed.z * 0.65f, 1.0f);
+            }
+        }
+        dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + badgeTotalW, by + pillH),
+                          ImGui::GetColorU32(bgCol), 3.0f);
+        dl->AddRect(ImVec2(bx, by), ImVec2(bx + badgeTotalW, by + pillH),
+                    ImGui::GetColorU32(borderCol), 3.0f, 0, 1.0f);
+        float tx = bx + 5.0f;
+        if (badgeOptIcon != 0) {
+            const float iy = midY - badgeMiniIcon * 0.5f;
+            dl->AddImage(badgeOptIcon, ImVec2(tx, iy), ImVec2(tx + badgeMiniIcon, iy + badgeMiniIcon));
+            tx += badgeMiniIcon + 3.0f;
+        }
+        dl->AddText(uiFont, badgeFontSize, ImVec2(tx, midY - badgeTextSize.y * 0.5f),
+                    ImGui::GetColorU32(accent), badgeText.c_str());
+    };
+
+    auto drawLeafRow = [&](const GroupBreakdownRow& row, int rowId,
+                           bool isTreeChild, bool isLastChild, float treeGuideX) {
+        ImGui::PushID(rowId);
+
+        const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+        const float availW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+        const float curRowH = isTreeChild ? std::max(21.0f, fontSize + 5.0f) : rowH;
+
+        const bool clicked = ImGui::Selectable(
+            "##gb_row", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, curRowH));
+        const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+        if (clicked) {
+            handleNodeListClick(row.node_ids, doubleClicked);
+        }
+
+        // Rich cached hover tooltip aggregating all group metrics via aggregateMetricTotals()
+        if (ImGui::IsItemHovered()) {
+            const GroupBreakdownTooltipData& tip =
+                getOrComputeGroupTooltip(panelSlot, sectionIdx, secDef, row);
+            ImGui::BeginTooltip();
+            if (!row.badge_text.empty()) {
+                ImGui::Text("%s [%s] (%zu %s)",
+                            row.label.c_str(), row.badge_text.c_str(),
+                            tip.total_node_count, tip.total_node_count == 1 ? "node" : "nodes");
+            } else {
+                ImGui::Text("%s (%zu %s)",
+                            row.label.c_str(),
+                            tip.total_node_count, tip.total_node_count == 1 ? "node" : "nodes");
+            }
+            {
+                ScopedFont mf(mathFont);
+                const std::string exactStr = numfmt::formatNumber(
+                    row.exact_machines, m_graph->getDisplayPrecision());
+                const std::string roundStr = numfmt::formatNumber(
+                    row.rounded_machines, numfmt::DisplayPrecision::Fixed0);
+                const char* roundLabel = (secDef.count_rounding == gamedata::CountRoundingMode::CeilSum)
+                    ? "ceil_sum" : "sum_ceil";
+                ImGui::TextDisabled("Machines: %s exact  /  %s rounded (%s)",
+                                    exactStr.c_str(), roundStr.c_str(), roundLabel);
+            }
+
+            if (!tip.metrics.empty()) {
+                ImGui::Separator();
+                for (const auto& mt : tip.metrics) {
+                    const gamedata::MetricDef* mdef = gameData.findMetric(mt.metric_id);
+                    if (!mdef) continue;
+                    const std::string& mLabel = mdef->label.empty() ? mdef->id : mdef->label;
+                    if (mt.split_sign) {
+                        const std::string netStr = formatMetricValueString(*mdef, mt.net_sum, *m_graph);
+                        const std::string posStr = formatMetricValueString(*mdef, mt.positive_sum, *m_graph);
+                        const std::string negStr = formatMetricValueString(*mdef, mt.negative_sum, *m_graph);
+                        ImGui::TextUnformatted(mLabel.c_str());
+                        ImGui::SameLine();
+                        ScopedFont mf(mathFont);
+                        ImGui::Text("%s (+%s / -%s)", netStr.c_str(), posStr.c_str(), negStr.c_str());
+                    } else {
+                        const std::string valStr = formatMetricValueString(*mdef, mt.value, *m_graph);
+                        ImGui::TextUnformatted(mLabel.c_str());
+                        ImGui::SameLine();
+                        ScopedFont mf(mathFont);
+                        ImGui::TextUnformatted(valStr.c_str());
+                    }
+                }
+            }
+
+            if (!tip.params.empty()) {
+                ImGui::Separator();
+                for (const auto& ps : tip.params) {
+                    ImGui::TextDisabled("%s:", ps.label.c_str());
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(ps.value.c_str());
+                }
+            }
+
+            if (secDef.tooltip.show_nodes && !tip.top_nodes.empty()) {
+                ImGui::Separator();
+                ImGui::TextDisabled("Contributing Nodes:");
+                for (const auto& ne : tip.top_nodes) {
+                    ImGui::BulletText("%s", ne.display_name.c_str());
+                    ImGui::SameLine();
+                    ScopedFont mf(mathFont);
+                    const std::string mcStr = numfmt::formatNumber(
+                        ne.machine_count, m_graph->getDisplayPrecision());
+                    ImGui::TextDisabled("(%s)", mcStr.c_str());
+                }
+                if (tip.overflow_node_count > 0) {
+                    ImGui::TextDisabled("...and %zu more", tip.overflow_node_count);
+                }
+            }
+
+            ImGui::Separator();
+            ImGui::TextDisabled("Click to select · Shift+Click to add · Double-click to fit");
+            ImGui::EndTooltip();
+        }
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float padX = 4.0f;
+        float xLeft = rowMin.x + padX;
+        const float midY = rowMin.y + curRowH * 0.5f;
+
+        if (isTreeChild) {
+            // Subtle vertical & horizontal tree connector lines (├── / └──)
+            const ImU32 guideCol = ImGui::GetColorU32(pal.borderStrong);
+            const float gx = treeGuideX;
+            const float vEndY = isLastChild ? midY : (rowMin.y + curRowH);
+            dl->AddLine(ImVec2(gx, rowMin.y), ImVec2(gx, vEndY), guideCol, 1.0f);
+            dl->AddLine(ImVec2(gx, midY), ImVec2(gx + 10.0f, midY), guideCol, 1.0f);
+            xLeft = gx + 14.0f;
+        }
+
+        // 1. Icon (on flat rows, or on tree children when a distinct variant/param icon exists)
+        const float curIconSize = isTreeChild ? std::max(14.0f, fontSize * 0.92f) : iconSize;
+        if (!isTreeChild) {
+            if (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon ||
+                row.icon_mode == gamedata::GroupRowIconMode::Machine) {
+                if (const Machine* mach = gameData.findMachine(row.machine_key)) {
+                    ImTextureID icon = (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon &&
+                                        !row.variant_icon_id.empty())
+                        ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach, row.variant_icon_id)
+                        : IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
+                    const float iconY = rowMin.y + (curRowH - curIconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + curIconSize, iconY + curIconSize));
+                    xLeft += curIconSize + 6.0f;
+                }
+            } else if (row.icon_mode == gamedata::GroupRowIconMode::Param) {
+                ImTextureID icon = 0;
+                if (!row.icon_option_set.empty() && !row.icon_option_key.empty()) {
+                    icon = IconCache::instance().getOptionIconIfReady(
+                        m_iconPackageId, row.icon_option_set, row.icon_option_key);
+                } else if (!row.icon_resource_key.empty()) {
+                    if (const Resource* res = gameData.findResource(row.icon_resource_key)) {
+                        icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                    }
+                }
+                if (icon != 0) {
+                    const float iconY = rowMin.y + (curRowH - curIconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + curIconSize, iconY + curIconSize));
+                    xLeft += curIconSize + 6.0f;
+                }
+            }
+        } else if (row.icon_mode == gamedata::GroupRowIconMode::NodeIcon && !row.variant_icon_id.empty()) {
+            if (const Machine* mach = gameData.findMachine(row.machine_key)) {
+                ImTextureID icon = IconCache::instance().getMachineIcon(m_iconPackageId, *mach, row.variant_icon_id);
+                const float iconY = rowMin.y + (curRowH - curIconSize) * 0.5f;
+                dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + curIconSize, iconY + curIconSize));
+                xLeft += curIconSize + 5.0f;
+            }
+        }
+
+        // 2. Right-aligned numeric columns
+        const float xRight = drawRightColumns(
+            dl, midY, rowMin.x + availW - padX,
+            row.rounded_machines, row.exact_machines,
+            row.has_inline_metric, row.inline_metric);
+
+        // 3. Label / Badge Pill
+        float badgeTotalW = 0.0f;
+        ImVec2 badgeTextSize(0.0f, 0.0f);
+        ImTextureID badgeOptIcon = 0;
+        const float badgeMiniIcon = std::max(11.0f, badgeFontSize);
+        if (!row.badge_text.empty()) {
+            badgeTextSize = uiFont
+                ? uiFont->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, row.badge_text.c_str())
+                : ImGui::CalcTextSize(row.badge_text.c_str());
+            if (!row.badge_option_set.empty() && !row.badge_option_key.empty()) {
+                badgeOptIcon = IconCache::instance().getOptionIconIfReady(
+                    m_iconPackageId, row.badge_option_set, row.badge_option_key);
+            }
+            const float extraIconW = (badgeOptIcon != 0) ? (badgeMiniIcon + 3.0f) : 0.0f;
+            badgeTotalW = badgeTextSize.x + extraIconW + 10.0f;
+        }
+
+        if (isTreeChild) {
+            if (badgeTotalW > 0.0f) {
+                drawBadgePill(dl, xLeft, midY, row.badge_text, row.badge_color,
+                              row.badge_option_set, row.badge_option_key,
+                              badgeTextSize, badgeTotalW, badgeOptIcon, badgeMiniIcon);
+            } else {
+                const char* fallbackLbl = "(Default)";
+                const ImVec2 sz = uiFont
+                    ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, fallbackLbl)
+                    : ImGui::CalcTextSize(fallbackLbl);
+                const ImVec4 clip(xLeft, rowMin.y, std::max(xLeft, xRight - 4.0f), rowMin.y + curRowH);
+                dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - sz.y * 0.5f),
+                            ImGui::GetColorU32(pal.textMuted), fallbackLbl, nullptr, 0.0f, &clip);
+            }
+        } else {
+            const ImVec2 labelSize = uiFont
+                ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, row.label.c_str())
+                : ImGui::CalcTextSize(row.label.c_str());
+            const bool drawBadge = (badgeTotalW > 0.0f) && (xLeft + 28.0f + badgeTotalW + 6.0f < xRight);
+            const float labelMaxX = drawBadge
+                ? std::min(xLeft + labelSize.x, xRight - badgeTotalW - 6.0f)
+                : std::max(xLeft, xRight - 4.0f);
+
+            const ImVec4 labelClip(xLeft, rowMin.y, std::max(xLeft, labelMaxX), rowMin.y + curRowH);
+            dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - labelSize.y * 0.5f),
+                        ImGui::GetColorU32(pal.textPrimary),
+                        row.label.c_str(), nullptr, 0.0f, &labelClip);
+
+            if (drawBadge) {
+                drawBadgePill(dl, labelMaxX + 5.0f, midY, row.badge_text, row.badge_color,
+                              row.badge_option_set, row.badge_option_key,
+                              badgeTextSize, badgeTotalW, badgeOptIcon, badgeMiniIcon);
+            }
+        }
+
+        ImGui::PopID();
+    };
+
+    ImGui::PushID(panelSlot * 1024 + static_cast<int>(sectionIdx));
+
+    // When multi-key group_by is active (e.g. [machine.id, param.voltage_tier]), group rows
+    // sharing a primary bucket key into a collapsible tree whenever a parent has 2+ sub-buckets.
+    if (secDef.group_by.size() > 1) {
+        struct ParentGroup {
+            std::string primary_key;
+            std::string label;
+            std::string machine_key;
+            gamedata::GroupRowIconMode icon_mode = gamedata::GroupRowIconMode::NodeIcon;
+            std::vector<size_t> child_indices;
+            double total_exact = 0.0;
+            double total_rounded = 0.0;
+            bool has_inline_metric = false;
+            gamedata::MetricTotal inline_metric;
+            std::vector<uint64_t> all_node_ids;
+        };
+
+        std::unordered_map<std::string, size_t> parentIndex;
+        std::vector<ParentGroup> parents;
+        parents.reserve(groups.size());
+
+        for (size_t ri = 0; ri < groups.size(); ++ri) {
+            const GroupBreakdownRow& row = groups[ri];
+            const size_t sep = row.bucket_key.find('\0');
+            const std::string primaryKey = (sep == std::string::npos)
+                ? row.bucket_key
+                : row.bucket_key.substr(0, sep);
+
+            auto [it, inserted] = parentIndex.emplace(primaryKey, parents.size());
+            if (inserted) {
+                ParentGroup pg;
+                pg.primary_key = primaryKey;
+                pg.label = row.label;
+                pg.machine_key = row.machine_key;
+                pg.icon_mode = row.icon_mode;
+                parents.push_back(std::move(pg));
+            }
+            ParentGroup& pg = parents[it->second];
+            pg.child_indices.push_back(ri);
+            pg.total_exact += row.exact_machines;
+            pg.total_rounded += row.rounded_machines;
+            pg.all_node_ids.insert(pg.all_node_ids.end(), row.node_ids.begin(), row.node_ids.end());
+            if (row.has_inline_metric) {
+                if (!pg.has_inline_metric) {
+                    pg.has_inline_metric = true;
+                    pg.inline_metric = row.inline_metric;
+                } else if (row.inline_metric.has_value) {
+                    pg.inline_metric.has_value = true;
+                    pg.inline_metric.value += row.inline_metric.value;
+                    pg.inline_metric.net_sum += row.inline_metric.net_sum;
+                    pg.inline_metric.positive_sum += row.inline_metric.positive_sum;
+                    pg.inline_metric.negative_sum += row.inline_metric.negative_sum;
+                }
+            }
+        }
+
+        // Re-sort parent groups according to the section's configured sort order
+        std::sort(parents.begin(), parents.end(), [&](const ParentGroup& a, const ParentGroup& b) {
+            constexpr double kEps = 1e-9;
+            auto tieBreak = [&]() {
+                if (a.label != b.label) return a.label < b.label;
+                return a.primary_key < b.primary_key;
+            };
+            switch (secDef.sort) {
+                case gamedata::GroupBreakdownSort::RoundedDesc:
+                    if (std::abs(a.total_rounded - b.total_rounded) > kEps) return a.total_rounded > b.total_rounded;
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact > b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::RoundedAsc:
+                    if (std::abs(a.total_rounded - b.total_rounded) > kEps) return a.total_rounded < b.total_rounded;
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact < b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::ExactDesc:
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact > b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::ExactAsc:
+                    if (std::abs(a.total_exact - b.total_exact) > kEps) return a.total_exact < b.total_exact;
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::LabelAsc:
+                    return tieBreak();
+                case gamedata::GroupBreakdownSort::LabelDesc:
+                    if (a.label != b.label) return a.label > b.label;
+                    return a.primary_key > b.primary_key;
+                case gamedata::GroupBreakdownSort::MetricDesc: {
+                    const double va = a.inline_metric.split_sign ? a.inline_metric.net_sum : a.inline_metric.value;
+                    const double vb = b.inline_metric.split_sign ? b.inline_metric.net_sum : b.inline_metric.value;
+                    if (std::abs(va - vb) > kEps) return va > vb;
+                    return tieBreak();
+                }
+                case gamedata::GroupBreakdownSort::MetricAsc: {
+                    const double va = a.inline_metric.split_sign ? a.inline_metric.net_sum : a.inline_metric.value;
+                    const double vb = b.inline_metric.split_sign ? b.inline_metric.net_sum : b.inline_metric.value;
+                    if (std::abs(va - vb) > kEps) return va < vb;
+                    return tieBreak();
+                }
+            }
+            return tieBreak();
+        });
+
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        for (size_t pi = 0; pi < parents.size(); ++pi) {
+            const ParentGroup& pg = parents[pi];
+            if (pg.child_indices.size() == 1) {
+                const size_t ci = pg.child_indices[0];
+                drawLeafRow(groups[ci], static_cast<int>(ci), false, false, 0.0f);
+                continue;
+            }
+
+            // Collapsible parent row for machines spanning 2+ tiers / sub-buckets
+            ImGui::PushID(pg.primary_key.c_str());
+            const ImGuiID openKey = ImGui::GetID("##gb_tree_open");
+            bool isOpen = storage->GetBool(openKey, true);
+
+            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+            const float availW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+            const float chevronZoneW = 18.0f;
+
+            const bool clicked = ImGui::Selectable(
+                "##gb_parent", false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, rowH));
+            const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            if (clicked) {
+                const float relX = ImGui::GetMousePos().x - rowMin.x;
+                if (relX <= chevronZoneW + 4.0f) {
+                    isOpen = !isOpen;
+                    storage->SetBool(openKey, isOpen);
+                } else {
+                    handleNodeListClick(pg.all_node_ids, doubleClicked);
+                }
+            }
+
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s (%zu %s · %zu tiers)",
+                            pg.label.c_str(),
+                            pg.all_node_ids.size(),
+                            pg.all_node_ids.size() == 1 ? "node" : "nodes",
+                            pg.child_indices.size());
+                {
+                    ScopedFont mf(mathFont);
+                    const std::string exactStr = numfmt::formatNumber(
+                        pg.total_exact, m_graph->getDisplayPrecision());
+                    const std::string roundStr = numfmt::formatNumber(
+                        pg.total_rounded, numfmt::DisplayPrecision::Fixed0);
+                    ImGui::TextDisabled("Total: %s exact  /  %s rounded",
+                                        exactStr.c_str(), roundStr.c_str());
+                }
+                ImGui::Separator();
+                for (size_t ci : pg.child_indices) {
+                    const GroupBreakdownRow& child = groups[ci];
+                    const std::string subLbl = child.badge_text.empty() ? "(Default)" : child.badge_text;
+                    const std::string rStr = numfmt::formatNumber(
+                        child.rounded_machines, numfmt::DisplayPrecision::Fixed0);
+                    const std::string eStr = numfmt::formatNumber(
+                        child.exact_machines, m_graph->getDisplayPrecision());
+                    ImGui::BulletText("%s: %s (%s)", subLbl.c_str(), rStr.c_str(), eStr.c_str());
+                }
+                ImGui::Separator();
+                ImGui::TextDisabled("Click arrow to expand/collapse · Click row to select all");
+                ImGui::EndTooltip();
+            }
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float padX = 4.0f;
+            const float midY = rowMin.y + rowH * 0.5f;
+            const float chevronCenterX = rowMin.x + padX + 6.0f;
+            ui_icons::drawChevron(
+                dl, ImVec2(chevronCenterX, midY), 8.0f,
+                ImGui::GetColorU32(pal.textMuted),
+                isOpen ? ui_icons::ChevronDir::Down : ui_icons::ChevronDir::Right,
+                1.4f);
+
+            float xLeft = rowMin.x + chevronZoneW;
+            if (pg.icon_mode == gamedata::GroupRowIconMode::NodeIcon ||
+                pg.icon_mode == gamedata::GroupRowIconMode::Machine) {
+                if (const Machine* mach = gameData.findMachine(pg.machine_key)) {
+                    ImTextureID icon = IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
+                    const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + iconSize, iconY + iconSize));
+                    xLeft += iconSize + 6.0f;
+                }
+            }
+
+            const float xRight = drawRightColumns(
+                dl, midY, rowMin.x + availW - padX,
+                pg.total_rounded, pg.total_exact,
+                pg.has_inline_metric, pg.inline_metric);
+
+            const ImVec2 labelSize = uiFont
+                ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, pg.label.c_str())
+                : ImGui::CalcTextSize(pg.label.c_str());
+            const ImVec4 labelClip(xLeft, rowMin.y, std::max(xLeft, xRight - 4.0f), rowMin.y + rowH);
+            dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - labelSize.y * 0.5f),
+                        ImGui::GetColorU32(pal.textPrimary),
+                        pg.label.c_str(), nullptr, 0.0f, &labelClip);
+
+            if (isOpen) {
+                for (size_t k = 0; k < pg.child_indices.size(); ++k) {
+                    const size_t ci = pg.child_indices[k];
+                    const bool isLast = (k + 1 == pg.child_indices.size());
+                    drawLeafRow(groups[ci], static_cast<int>(ci), true, isLast, chevronCenterX);
+                }
+            }
+
+            ImGui::PopID();
+        }
+    } else {
+        for (size_t ri = 0; ri < groups.size(); ++ri) {
+            drawLeafRow(groups[ri], static_cast<int>(ri), false, false, 0.0f);
+        }
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawNodeListBlock(
+    const gamedata::PanelSectionDef& secDef,
+    const std::vector<NodeListRow>& rows,
+    int panelSlot,
+    size_t sectionIdx) {
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+
+    if (rows.empty()) {
+        ImGui::TextDisabled("No matching nodes in current scope.");
+        return;
+    }
+
+    const float fontSize = ImGui::GetFontSize();
+    const float rowH = std::max(22.0f, fontSize + 6.0f);
+    const float iconSize = std::max(14.0f, fontSize * 0.95f);
+    ImFont* mathFont = FontRegistry::resolveMathFont();
+    ImFont* uiFont = ImGui::GetFont();
+
+    const size_t colCount = secDef.columns.size();
+    const float childH = std::min(260.0f, static_cast<float>(rows.size()) * rowH + 8.0f);
+
+    std::unordered_set<uint64_t> selectedSet(m_selectedNodeIds.begin(), m_selectedNodeIds.end());
+
+    ImGui::PushID(panelSlot * 1024 + static_cast<int>(sectionIdx));
+    if (ImGui::BeginChild("##node_list_rows", ImVec2(0.0f, childH), ImGuiChildFlags_None)) {
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(rows.size()), rowH);
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const NodeListRow& row = rows[static_cast<size_t>(i)];
+                const bool isSel = selectedSet.contains(row.node_id);
+
+                ImGui::PushID(static_cast<int>(row.node_id));
+                const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+                const float availW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+
+                const bool clicked = ImGui::Selectable(
+                    "##nl_row", isSel, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(availW, rowH));
+                const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                if (clicked) {
+                    if (ImGui::GetIO().KeyShift) {
+                        selectNodes({row.node_id}, /*append=*/true);
+                    } else {
+                        focusNode(row.node_id, /*zoomToFit=*/doubleClicked);
+                    }
+                }
+
+                if (ImGui::IsItemHovered() && !row.machine_name.empty()) {
+                    ImGui::SetTooltip("%s (%s)", row.display_name.c_str(), row.machine_name.c_str());
+                }
+
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const float padX = 4.0f;
+                float xLeft = rowMin.x + padX;
+                const float midY = rowMin.y + rowH * 0.5f;
+
+                if (const Machine* mach = gameData.findMachine(row.machine_key)) {
+                    ImTextureID icon = row.variant_icon_id.empty()
+                        ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach)
+                        : IconCache::instance().getMachineIcon(m_iconPackageId, *mach, row.variant_icon_id);
+                    const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xLeft, iconY), ImVec2(xLeft + iconSize, iconY + iconSize));
+                    xLeft += iconSize + 6.0f;
+                }
+
+                // Draw configured columns right-to-left
+                float xRight = rowMin.x + availW - padX;
+                for (size_t ci = colCount; ci-- > 0;) {
+                    if (ci >= row.cells.size()) continue;
+                    const NodeListMetricCell& cell = row.cells[ci];
+                    if (cell.is_param) {
+                        if (!cell.has_value || cell.display_text.empty()) {
+                            const char* dash = "-";
+                            const ImVec2 sz = mathFont
+                                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, dash)
+                                : ImGui::CalcTextSize(dash);
+                            xRight -= sz.x;
+                            dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                                        ImGui::GetColorU32(pal.textMuted), dash);
+                            xRight -= 10.0f;
+                        } else {
+                            const ImTextureID optTex = (!cell.option_set.empty() && !cell.option_key.empty())
+                                ? IconCache::instance().getOptionIconIfReady(
+                                      m_iconPackageId, cell.option_set, cell.option_key)
+                                : 0;
+                            ImVec4 pillColor = pal.accent;
+                            const bool hasCustomColor = !cell.badge_color.empty() &&
+                                ui_icons::parseHexColor(cell.badge_color, pillColor);
+                            if (hasCustomColor || optTex != 0) {
+                                const float badgeFontSz = std::max(10.0f, fontSize - 1.5f);
+                                const float optIconSz = (optTex != 0) ? 12.0f : 0.0f;
+                                const ImVec2 tSz = uiFont
+                                    ? uiFont->CalcTextSizeA(badgeFontSz, FLT_MAX, 0.0f, cell.display_text.c_str())
+                                    : ImGui::CalcTextSize(cell.display_text.c_str());
+                                const float padPillX = 4.0f;
+                                const float iconGap = (optTex != 0) ? 3.0f : 0.0f;
+                                const float pillW = padPillX * 2.0f + optIconSz + iconGap + tSz.x;
+                                const float pillH = std::min(rowH - 4.0f, std::max(tSz.y + 3.0f, optIconSz + 2.0f));
+                                xRight -= pillW;
+                                const ImVec2 pMin(xRight, midY - pillH * 0.5f);
+                                const ImVec2 pMax(xRight + pillW, midY + pillH * 0.5f);
+                                const ImVec4 fillCol = hasCustomColor
+                                    ? ImVec4(pillColor.x, pillColor.y, pillColor.z, 0.20f)
+                                    : ImVec4(pal.frameBg.x, pal.frameBg.y, pal.frameBg.z, 0.85f);
+                                const ImVec4 borderCol = hasCustomColor
+                                    ? ImVec4(pillColor.x, pillColor.y, pillColor.z, 0.65f)
+                                    : pal.border;
+                                dl->AddRectFilled(pMin, pMax, ImGui::GetColorU32(fillCol), 3.0f);
+                                dl->AddRect(pMin, pMax, ImGui::GetColorU32(borderCol), 3.0f, 0, 1.0f);
+                                float cx = pMin.x + padPillX;
+                                if (optTex != 0) {
+                                    const float iy = midY - optIconSz * 0.5f;
+                                    dl->AddImage(optTex, ImVec2(cx, iy), ImVec2(cx + optIconSz, iy + optIconSz));
+                                    cx += optIconSz + iconGap;
+                                }
+                                dl->AddText(uiFont, badgeFontSz, ImVec2(cx, midY - tSz.y * 0.5f),
+                                            ImGui::GetColorU32(pal.textPrimary), cell.display_text.c_str());
+                                xRight -= 8.0f;
+                            } else {
+                                const ImVec4 textCol = (ci == colCount - 1) ? pal.textPrimary : pal.textMuted;
+                                const ImVec2 sz = uiFont
+                                    ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cell.display_text.c_str())
+                                    : ImGui::CalcTextSize(cell.display_text.c_str());
+                                xRight -= sz.x;
+                                dl->AddText(uiFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                                            ImGui::GetColorU32(textCol), cell.display_text.c_str());
+                                xRight -= 10.0f;
+                            }
+                        }
+                        continue;
+                    }
+                    std::string cellText = "-";
+                    ImVec4 textCol = pal.textMuted;
+                    if (cell.column_id == "machine_count") {
+                        cellText = numfmt::formatNumber(cell.value, m_graph->getDisplayPrecision());
+                        textCol = pal.textPrimary;
+                    } else if (cell.is_error) {
+                        cellText = "ERR";
+                        textCol = pal.statusError;
+                    } else if (cell.has_value) {
+                        if (const gamedata::MetricDef* mdef = gameData.findMetric(cell.column_id)) {
+                            cellText = formatMetricValueString(*mdef, cell.value, *m_graph);
+                            textCol = (ci == colCount - 1) ? pal.textPrimary : pal.textMuted;
+                        }
+                    }
+                    const ImVec2 sz = mathFont
+                        ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cellText.c_str())
+                        : ImGui::CalcTextSize(cellText.c_str());
+                    xRight -= sz.x;
+                    dl->AddText(mathFont, fontSize, ImVec2(xRight, midY - sz.y * 0.5f),
+                                ImGui::GetColorU32(textCol), cellText.c_str());
+                    xRight -= 10.0f;
+                }
+
+                const ImVec2 nameSize = uiFont
+                    ? uiFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, row.display_name.c_str())
+                    : ImGui::CalcTextSize(row.display_name.c_str());
+                const ImVec4 clipRect(xLeft, rowMin.y, std::max(xLeft, xRight), rowMin.y + rowH);
+                dl->AddText(uiFont, fontSize, ImVec2(xLeft, midY - nameSize.y * 0.5f),
+                            ImGui::GetColorU32(pal.textPrimary),
+                            row.display_name.c_str(), nullptr, 0.0f, &clipRect);
+
+                ImGui::PopID();
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawTotalsScopeBar(const char* idPrefix) {
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const std::vector<uint64_t> expandedSel =
+        collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/false);
+    const size_t selCount = expandedSel.size();
+    const bool inSubgraph = (m_activeSubgraphId != kRootSubgraphId) &&
+                            (m_graph->getSubgraph(m_activeSubgraphId) != nullptr);
+
+    ImGui::PushID(idPrefix);
+    auto scopeBtn = [&](const char* label, TotalsScope target, bool disabled, bool highlightHint,
+                        const char* disabledTip, const char* enabledTip) {
+        const bool active = (!disabled && m_totalsScope == target) ||
+                            (target == TotalsScope::Project && !inSubgraph && m_totalsScope == TotalsScope::Subgraph);
+        if (disabled) {
+            ImGui::BeginDisabled();
+        }
+        int styleColors = 0;
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentHover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, pal.accentActive);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            styleColors = 4;
+        } else if (highlightHint) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.22f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.35f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.45f));
+            styleColors = 3;
+        }
+        if (ImGui::SmallButton(label) && !disabled) {
+            setTotalsScope(target);
+        }
+        if (styleColors > 0) {
+            ImGui::PopStyleColor(styleColors);
+        }
+        if (disabled) {
+            ImGui::EndDisabled();
+            if (disabledTip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", disabledTip);
+            }
+        } else if (enabledTip && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", enabledTip);
+        }
+    };
+
+    scopeBtn("Project##sc_proj", TotalsScope::Project, /*disabled=*/false, /*highlightHint=*/false,
+             nullptr, "Totals across the entire project");
+    ImGui::SameLine(0.0f, 4.0f);
+    std::string sgEnabledTip;
+    if (inSubgraph) {
+        const Subgraph* sg = m_graph->getSubgraph(m_activeSubgraphId);
+        sgEnabledTip = "Totals for subgraph '" +
+                       ((sg && !sg->name.empty()) ? sg->name : ("Subgraph " + std::to_string(m_activeSubgraphId))) + "'";
+    }
+    scopeBtn("Subgraph##sc_sub", TotalsScope::Subgraph, /*disabled=*/!inSubgraph,
+             /*highlightHint=*/(inSubgraph && m_totalsScope == TotalsScope::Project),
+             "Step into a subgraph to view subgraph totals",
+             inSubgraph ? sgEnabledTip.c_str() : nullptr);
+    ImGui::SameLine(0.0f, 4.0f);
+    char selLabel[64];
+    std::snprintf(selLabel, sizeof(selLabel), "Selection (%zu)##sc_sel", selCount);
+    scopeBtn(selLabel, TotalsScope::Selection, /*disabled=*/false,
+             /*highlightHint=*/(m_totalsScope == TotalsScope::Project && selCount > 0),
+             nullptr, "Totals across selected nodes and subgraphs");
+
+    if (m_totalsScope == TotalsScope::Selection && selCount == 0) {
+        ImGui::TextDisabled(m_selectedSubgraphIds.empty()
+            ? "No nodes selected."
+            : "Selected subgraph is empty.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Show Project##sc_back_proj")) {
+            setTotalsScope(TotalsScope::Project);
+        }
+    }
+    ImGui::Separator();
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawScopedPanelSections(
+    int panelSlot,
+    const std::vector<gamedata::PanelSectionDef>& sectionDefs,
+    const ScopedTotalsResult& evaluated) {
+    if (sectionDefs.empty()) {
+        ImGui::TextDisabled("No sections configured.");
+        return;
+    }
+
+    const size_t count = std::min(sectionDefs.size(), evaluated.sections.size());
+    size_t visibleCount = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const gamedata::PanelSectionDef& secDef = sectionDefs[i];
+        const EvaluatedPanelSection& evalSec = evaluated.sections[i];
+        if (!evalSec.visible) {
+            continue;
+        }
+        ++visibleCount;
+
+        char hdrBuf[160];
+        std::snprintf(hdrBuf, sizeof(hdrBuf), "%s###panel_%d_sec_%zu",
+                      secDef.title.empty() ? "Section" : secDef.title.c_str(),
+                      panelSlot, i);
+        const ImGuiTreeNodeFlags flags = secDef.default_open
+            ? ImGuiTreeNodeFlags_DefaultOpen
+            : ImGuiTreeNodeFlags_None;
+
+        if (ImGui::CollapsingHeader(hdrBuf, flags)) {
+            ImGui::PushID(static_cast<int>(i));
+            switch (secDef.kind) {
+                case gamedata::PanelBlockKind::MetricsSummary: {
+                    char tblId[64];
+                    std::snprintf(tblId, sizeof(tblId), "##metrics_%d_%zu", panelSlot, i);
+                    drawMetricsSummaryBlock(evalSec.metrics, tblId);
+                    break;
+                }
+                case gamedata::PanelBlockKind::ResourceBalance:
+                    drawResourceBalanceBlock(secDef, evalSec.balance, panelSlot, i);
+                    break;
+                case gamedata::PanelBlockKind::GroupBreakdown:
+                    drawGroupBreakdownBlock(secDef, evalSec.groups, panelSlot, i);
+                    break;
+                case gamedata::PanelBlockKind::GlobalsGroup:
+                    drawProjectGlobalsSection(
+                        secDef.has_explicit_globals ? &secDef.globals : nullptr,
+                        /*showResetButton=*/false);
+                    break;
+                case gamedata::PanelBlockKind::NodeList:
+                    drawNodeListBlock(secDef, evalSec.nodes, panelSlot, i);
+                    break;
+            }
+            ImGui::Spacing();
+            ImGui::PopID();
+        }
+    }
+    if (visibleCount == 0) {
+        ImGui::TextDisabled("No visible sections.");
+    }
+}
+
+void FactoryNodeEditor::drawGraphTotalsSection() {
+    ensureTotalsCacheFresh();
+    drawScopedPanelSections(-1, m_resolvedTotalsSectionDefs, m_totalsCache.data);
+}
+
+void FactoryNodeEditor::drawTotalsPanel() {
+    drawTotalsScopeBar("##totals_scope");
+    drawGraphTotalsSection();
+}
+
+void FactoryNodeEditor::drawCustomPanel(size_t panelIndex) {
+    if (!m_graph) return;
+    const auto& panels = m_graph->getGameData().panels;
+    if (panelIndex >= panels.size()) return;
+
+    const gamedata::CustomPanelDef& panel = panels[panelIndex];
+    const auto& gd = m_graph->getGameData();
+    const auto& globals = m_graph->getResolvedGlobals();
+    bool hasScopedBlocks = false;
+    for (const auto& sec : panel.sections) {
+        if (sec.kind != gamedata::PanelBlockKind::GlobalsGroup &&
+            gamedata::evaluatePanelVisibility(gd, sec.visible_if, globals)) {
+            hasScopedBlocks = true;
+            break;
+        }
+    }
+    if (hasScopedBlocks) {
+        char scopeId[64];
+        std::snprintf(scopeId, sizeof(scopeId), "##pack_panel_scope_%zu", panelIndex);
+        drawTotalsScopeBar(scopeId);
+    }
+    ensureCustomPanelCacheFresh(panelIndex);
+    drawScopedPanelSections(static_cast<int>(panelIndex), panel.sections,
+                            m_customPanelCaches[panelIndex].data);
+}
+
+void FactoryNodeEditor::drawNodePropertiesSection(uint64_t nodeId) {
+    const Node* node = m_graph->getNode(nodeId);
+    if (!node) {
+        ImGui::TextDisabled("Node not found.");
+        return;
+    }
+
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const Machine* mach = gameData.findMachine(node->machine_key);
+    const Recipe* rec = gameData.findRecipe(node->selected_recipe_key);
+    const gamedata::NodeEval* nodeEval = m_graph->getNodeEval(nodeId);
+    const gamedata::NodeMetricsResult* nodeMetrics = m_solver->getNodeMetrics(nodeId);
+
+    ImGui::PushID("##props_node");
+
+    // Virtual Resource Source (Import) / Sink (Export) Inspector branch (ADD-10)
+    if (node->isVirtualTerminal()) {
+        const bool isSource = (node->kind == NodeKind::ResourceSource);
+        const Resource* res = gameData.findResource(node->virtual_resource_key);
+        const float headerIconSize = std::max(24.0f, ImGui::GetFontSize() * 1.45f);
+        if (res) {
+            ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                         ImVec2(headerIconSize, headerIconSize));
+            ImGui::SameLine();
+        }
+
+        const float muteBtnSize = std::max(20.0f, ImGui::GetFrameHeight());
+        const float headerTextWidth = std::max(60.0f, ImGui::GetContentRegionAvail().x - muteBtnSize - ImGui::GetStyle().ItemSpacing.x);
+        ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + headerTextWidth);
+        ImGui::TextUnformatted(node->name.c_str());
+        ImGui::PopTextWrapPos();
+        drawStatusPill(isSource ? "IMPORT" : "EXPORT",
+                       isSource ? pal.terminalSourceAccent : pal.terminalSinkAccent);
+        ImGui::SameLine(0.0f, 4.0f);
+        const std::optional<uint64_t> termMutingAnc =
+            (node->subgraph_id != kRootSubgraphId)
+                ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+                : std::nullopt;
+        if (node->muted) {
+            drawStatusPill("MUTED", pal.statusMuted);
+        } else if (termMutingAnc.has_value()) {
+            drawStatusPill("MUTED (PARENT)", pal.statusMuted);
+        } else if (node->is_unresolved) {
+            drawStatusPill("UNRESOLVED", pal.statusError);
+        } else {
+            drawStatusPill("OK", pal.statusOk);
+        }
+        ImGui::EndGroup();
+
+        ImGui::SameLine();
+        const float rightX = ImGui::GetWindowContentRegionMax().x - muteBtnSize;
+        if (rightX > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(rightX);
+        }
+        if (ui_icons::muteToggleButton(
+                "##term_header_mute_btn", node->muted, muteBtnSize,
+                ImGui::GetColorU32(pal.statusWarning), ImGui::GetColorU32(pal.textMuted))) {
+            executeCommand(std::make_unique<ToggleNodeMutedCommand>(node->id, node->muted, !node->muted));
+            node = m_graph->getNode(nodeId);
+            if (!node) {
+                ImGui::PopID();
+                return;
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(node->muted ? "Unmute Terminal (M)" : "Mute Terminal (M)");
+        }
+
+        ImGui::Separator();
+
+        ImGui::TextDisabled("Type:");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(isSource ? "Resource Import (Virtual Source)" : "Resource Export (Virtual Sink)");
+
+        ImGui::TextDisabled("Resource:");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(res ? res->name.c_str() : node->virtual_resource_key.c_str());
+
+        bool mutedVal = node->muted;
+        if (ImGui::Checkbox("Muted (M)##term_muted", &mutedVal) && mutedVal != node->muted) {
+            executeCommand(std::make_unique<ToggleNodeMutedCommand>(node->id, node->muted, mutedVal));
+            node = m_graph->getNode(nodeId);
+            if (!node) {
+                ImGui::PopID();
+                return;
+            }
+        }
+        if (const auto mutingAnc = (node->subgraph_id != kRootSubgraphId)
+                ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+                : std::nullopt;
+            mutingAnc.has_value()) {
+            const Subgraph* ancSg = m_graph->getSubgraph(*mutingAnc);
+            const std::string ancName = (ancSg && !ancSg->name.empty())
+                ? ancSg->name
+                : ("Subgraph " + std::to_string(*mutingAnc));
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(pal.statusMuted, "Effectively muted by parent subgraph '%s'", ancName.c_str());
+            ImGui::PopTextWrapPos();
+            std::string goLbl = "Go to '" + ancName + "'##term_go_muting_anc";
+            if (ImGui::SmallButton(goLbl.c_str())) {
+                focusSubgraph(*mutingAnc, /*zoomToFit=*/false);
+            }
+        }
+
+        if (node->subgraph_id != kRootSubgraphId) {
+            bool localOnlyVal = node->local_only;
+            if (ImGui::Checkbox("Local only (hide from subgraph card)##term_local_only", &localOnlyVal) &&
+                localOnlyVal != node->local_only) {
+                executeCommand(std::make_unique<SetNodeLocalOnlyCommand>(node->id, node->local_only, localOnlyVal));
+                node = m_graph->getNode(nodeId);
+                if (!node) {
+                    ImGui::PopID();
+                    return;
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "When unchecked, connected virtual terminals appear as replaceable input/output stub pins\n"
+                    "on parent Subgraph Cards. Check to keep strictly internal (e.g. local water or byproduct void).");
+            }
+            if (const Subgraph* curSg = m_graph->getSubgraph(node->subgraph_id)) {
+                if (ImGui::SmallButton("Move to Parent (External Portal)##term_move_parent")) {
+                    const uint64_t parentTarget = curSg->parent_id;
+                    moveItemsToSubgraph(parentTarget, {node->id}, {});
+                    ImGui::PopID();
+                    return;
+                }
+            }
+        }
+
+        if (node->is_unresolved) {
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(pal.statusError,
+                               "Unresolved resource key '%s' (not found in loaded game data).",
+                               node->virtual_resource_key.c_str());
+            ImGui::PopTextWrapPos();
+        }
+
+        const auto& portIds = isSource ? node->output_ports : node->input_ports;
+        const uint64_t termPortId = portIds.empty() ? static_cast<uint64_t>(-1) : portIds.front();
+        Port* port = (termPortId == static_cast<uint64_t>(-1)) ? nullptr : m_graph->getPort(termPortId);
+        if (port) {
+            ImGui::Spacing();
+            const std::string rateSuffix = m_graph->formatResourceRateSuffix(port->resource_key);
+            if (rateSuffix.empty()) {
+                ImGui::TextDisabled("Rate Constraint:");
+            } else {
+                ImGui::TextDisabled("Rate Constraint (%s):", rateSuffix.c_str());
+            }
+
+            const std::string editExpr = m_graph->getPortConstraintEditExpr(port->id);
+            const auto siSpec = resourceSiUnitSpec(gameData, port->resource_key);
+            MathInputConfig mcfg;
+            mcfg.label = "##inspector_term_rate";
+            mcfg.width = -FLT_MIN;
+            mcfg.stored_formula = port->constraint_expr;
+            mcfg.edit_formula = editExpr;
+            mcfg.display_value_text = (port->user_constraint >= 0.0)
+                ? formatResourceValueWithUnit(*m_graph, port->resource_key, port->user_constraint)
+                : std::string{};
+            mcfg.stored_error = port->constraint_expr_error;
+            mcfg.placeholder = isSource ? "Unlimited Supply" : "Passive Sink";
+            mcfg.preview_unit_suffix = rateSuffix;
+            mcfg.eval_options.si_unit = siSpec;
+            mcfg.eval_options.allow_negative = false;
+            mcfg.display_precision = m_graph->getDisplayPrecision();
+            mcfg.allow_empty = true;
+            mcfg.show_inline_preview = true;
+
+            MathInputResult mres = drawMathInput(m_inspectorMachineMathSession, mcfg);
+            if (mres.hovered && !mres.tooltip_addition.empty()) {
+                ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
+            }
+            if (mres.committed && mres.valid && mres.current_text != editExpr) {
+                executeCommand(std::make_unique<SetPortConstraintCommand>(
+                    port->id, port->constraint_expr, port->constraint_expr_unit,
+                    mres.current_text, m_graph->getRateUnit()));
+                node = m_graph->getNode(nodeId);
+                port = m_graph->getPort(termPortId);
+                if (!node || !port) {
+                    ImGui::PopID();
+                    return;
+                }
+            }
+
+            const ConstraintMode resolvedMode = m_solver->getResolvedConstraintMode(port->id);
+            const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
+                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                : "Auto";
+            const std::string modePreview = (port->constraint_mode == ConstraintMode::AUTO)
+                ? autoLbl
+                : constraintModeToString(port->constraint_mode);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::BeginCombo("##inspector_term_mode", modePreview.c_str())) {
+                bool termModeChanged = false;
+                auto modeItem = [&](const char* lbl, ConstraintMode mode) {
+                    if (!port) return;
+                    const bool sel = (port->constraint_mode == mode);
+                    if (ImGui::Selectable(lbl, sel) && !sel) {
+                        executeCommand(std::make_unique<SetPortConstraintModeCommand>(
+                            port->id, port->constraint_mode, mode));
+                        termModeChanged = true;
+                        port = m_graph->getPort(termPortId);
+                    }
+                    if (sel) ImGui::SetItemDefaultFocus();
+                };
+                modeItem(autoLbl.c_str(), ConstraintMode::AUTO);
+                modeItem("Limit (Cap)", ConstraintMode::LIMIT);
+                modeItem("Target (Pull)", ConstraintMode::TARGET);
+                modeItem("Push (Force Downstream)", ConstraintMode::PUSH);
+                ImGui::EndCombo();
+                if (termModeChanged) {
+                    node = m_graph->getNode(nodeId);
+                    port = m_graph->getPort(termPortId);
+                    if (!node || !port) {
+                        ImGui::PopID();
+                        return;
+                    }
+                }
+            }
+
+            const bool hasAnyConstraint = !port->constraint_expr.empty() || port->constraint_mode != ConstraintMode::AUTO;
+            ImGui::BeginDisabled(!hasAnyConstraint);
+            if (ImGui::SmallButton("Clear Constraint##term_clear_btn")) {
+                executeCommand(std::make_unique<SetPortConstraintCommand>(
+                    port->id, port->constraint_expr, port->constraint_expr_unit,
+                    "", m_graph->getRateUnit(), port->constraint_mode, ConstraintMode::AUTO));
+                node = m_graph->getNode(nodeId);
+                port = m_graph->getPort(termPortId);
+                if (!node || !port) {
+                    ImGui::PopID();
+                    return;
+                }
+            }
+            ImGui::EndDisabled();
+
+            ImGui::Separator();
+            const std::string actualStr = formatResourceValueWithUnit(*m_graph, port->resource_key, port->rate);
+            ImGui::TextDisabled("Actual Flow:");
+            ImGui::SameLine();
+            {
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                ImGui::TextUnformatted(actualStr.c_str());
+            }
+
+            const double sat = m_solver->getGoalSaturation(port->id);
+            if (sat >= 0.0) {
+                {
+                    ScopedFont mf(FontRegistry::resolveMathFont());
+                    if (m_solver->isGoalBottlenecked(port->id)) {
+                        ImGui::TextColored(pal.statusBottleneck,
+                                           "Saturation: %.1f%% (Bottlenecked)", sat * 100.0);
+                    } else {
+                        ImGui::TextColored(pal.statusOk, "Saturation: %.1f%%", sat * 100.0);
+                    }
+                }
+                if (m_solver->isGoalBottlenecked(port->id)) {
+                    const auto& causes = m_solver->getPortBottleneckCauses(port->id);
+                    const std::string causeSummary = formatBottleneckCausesSummary(*m_graph, causes);
+                    if (!causeSummary.empty()) {
+                        ImGui::PushTextWrapPos(0.0f);
+                        ImGui::TextColored(pal.glyphLimitActive, "%s", causeSummary.c_str());
+                        ImGui::PopTextWrapPos();
+                    }
+                    uint64_t primaryCauseNode = static_cast<uint64_t>(-1);
+                    for (const auto& c : causes) {
+                        if (c.node_id != static_cast<uint64_t>(-1)) {
+                            primaryCauseNode = c.node_id;
+                            break;
+                        }
+                    }
+                    if (primaryCauseNode != static_cast<uint64_t>(-1) &&
+                        ImGui::SmallButton("Go to Cause##term_insp_cause")) {
+                        focusNode(primaryCauseNode, /*zoomToFit=*/false);
+                    }
+                }
+            }
+        }
+
+        ImGui::PopID();
+        return;
+    }
+
+    // 1. Header: Dynamic machine icon + node name + status pill + quick Mute toggle
+    const float headerIconSize = std::max(24.0f, ImGui::GetFontSize() * 1.45f);
+    if (mach) {
+        const std::string variantId = resolveNodeMachineVariantIconId(*m_graph, *node);
+        ImTextureID icon = variantId.empty()
+            ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach)
+            : IconCache::instance().getMachineIcon(m_iconPackageId, *mach, variantId);
+        ImGui::Image(icon, ImVec2(headerIconSize, headerIconSize));
+        ImGui::SameLine();
+    }
+
+    const float muteBtnSize = std::max(20.0f, ImGui::GetFrameHeight());
+    const float headerTextWidth = std::max(60.0f, ImGui::GetContentRegionAvail().x - muteBtnSize - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + headerTextWidth);
+    ImGui::TextUnformatted(node->name.c_str());
+    ImGui::PopTextWrapPos();
+
+    gamedata::EvalStatus evalStatus = nodeEval ? nodeEval->status : gamedata::EvalStatus::OK;
+    if (node->is_unresolved) evalStatus = gamedata::EvalStatus::ERROR;
+    const std::optional<uint64_t> nodeMutingAnc =
+        (node->subgraph_id != kRootSubgraphId)
+            ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+            : std::nullopt;
+    if (node->muted) {
+        drawStatusPill("MUTED", pal.statusMuted);
+    } else if (nodeMutingAnc.has_value()) {
+        drawStatusPill("MUTED (PARENT)", pal.statusMuted);
+    } else if (node->is_unresolved) {
+        drawStatusPill("UNRESOLVED", pal.statusError);
+    } else if (evalStatus != gamedata::EvalStatus::OK) {
+        drawStatusPill(evalStatusLabel(evalStatus), evalStatusColor(evalStatus));
+    } else {
+        drawStatusPill("OK", pal.statusOk);
+    }
+    ImGui::EndGroup();
+
+    ImGui::SameLine();
+    const float rightX = ImGui::GetWindowContentRegionMax().x - muteBtnSize;
+    if (rightX > ImGui::GetCursorPosX()) {
+        ImGui::SetCursorPosX(rightX);
+    }
+    if (ui_icons::muteToggleButton(
+            "##header_mute_btn",
+            node->muted,
+            muteBtnSize,
+            ImGui::GetColorU32(pal.statusWarning),
+            ImGui::GetColorU32(pal.textMuted))) {
+        executeCommand(std::make_unique<ToggleNodeMutedCommand>(node->id, node->muted, !node->muted));
+        node = m_graph->getNode(nodeId);
+        if (!node) {
+            ImGui::PopID();
+            return;
+        }
+        nodeEval = m_graph->getNodeEval(nodeId);
+        nodeMetrics = m_solver->getNodeMetrics(nodeId);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(node->muted ? "Unmute Node (M)" : "Mute Node (M)");
+    }
+
+    ImGui::Separator();
+
+    // 2. Recipe Row (plus Replace Recipe action, Decision M6)
+    if (node->is_unresolved) {
+        ImGui::PushStyleColor(ImGuiCol_Text, pal.statusError);
+        if (!node->selected_recipe_key.empty()) {
+            ImGui::TextWrapped("Missing recipe: %s", node->selected_recipe_key.c_str());
+        }
+        if (!node->machine_key.empty() && !gameData.findMachine(node->machine_key)) {
+            ImGui::TextWrapped("Missing machine: %s", node->machine_key.c_str());
+        }
+        ImGui::PopStyleColor();
+        if (ImGui::Button("Replace Recipe...##insp_replace_unresolved", ImVec2(-FLT_MIN, 0.0f))) {
+            openReplaceRecipePicker(node->id);
+        }
+        ImGui::Spacing();
+    } else if (rec) {
+        ImGui::TextDisabled("Recipe:");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(rec->name.empty() ? rec->id.c_str() : rec->name.c_str());
+        const double craftTime = (nodeEval && nodeEval->craft_time_s > 0.0)
+            ? nodeEval->craft_time_s
+            : rec->time_seconds;
+        if (craftTime > 0.0) {
+            ImGui::SameLine();
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            const std::string timeStr = "(" + numfmt::formatNumber(craftTime, m_graph->getDisplayPrecision()) + "s)";
+            ImGui::TextDisabled("%s", timeStr.c_str());
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Replace...##insp_replace_recipe")) {
+            openReplaceRecipePicker(node->id);
+        }
+    }
+
+    // 3. Machine Row (clipped selector + vector star preferred toggle)
+    ImGui::TextDisabled("Machine:");
+    drawMachineSelectorRow(*node, 0.0f, "##pref_machine_insp");
+    node = m_graph->getNode(nodeId);
+    if (!node) {
+        ImGui::PopID();
+        return;
+    }
+    nodeEval = m_graph->getNodeEval(nodeId);
+    nodeMetrics = m_solver->getNodeMetrics(nodeId);
+
+    ImGui::Spacing();
+
+    // 4. Machine Count & Constraint Row
+    const std::string countStr = numfmt::formatNumber(node->machine_count, m_graph->getDisplayPrecision());
+    ImGui::TextDisabled("Count:");
+    ImGui::SameLine();
+    {
+        ScopedFont mf(FontRegistry::resolveMathFont());
+        ImGui::TextUnformatted(countStr.c_str());
+    }
+
+    bool mutedVal = node->muted;
+    if (ImGui::Checkbox("Muted (M)##node_muted", &mutedVal) && mutedVal != node->muted) {
+        executeCommand(std::make_unique<ToggleNodeMutedCommand>(node->id, node->muted, mutedVal));
+        node = m_graph->getNode(nodeId);
+        if (!node) {
+            ImGui::PopID();
+            return;
+        }
+        nodeEval = m_graph->getNodeEval(nodeId);
+        nodeMetrics = m_solver->getNodeMetrics(nodeId);
+    }
+    if (const auto mutingAnc = (node->subgraph_id != kRootSubgraphId)
+            ? m_graph->getEffectiveMutingAncestor(node->subgraph_id)
+            : std::nullopt;
+        mutingAnc.has_value()) {
+        const Subgraph* ancSg = m_graph->getSubgraph(*mutingAnc);
+        const std::string ancName = (ancSg && !ancSg->name.empty())
+            ? ancSg->name
+            : ("Subgraph " + std::to_string(*mutingAnc));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(pal.statusMuted, "Effectively muted by parent subgraph '%s'", ancName.c_str());
+        ImGui::PopTextWrapPos();
+        std::string goLbl = "Go to '" + ancName + "'##node_go_muting_anc";
+        if (ImGui::SmallButton(goLbl.c_str())) {
+            focusSubgraph(*mutingAnc, /*zoomToFit=*/false);
+        }
+    }
+
+    ImGui::TextDisabled("Machine Constraint:");
+    {
+        MathInputConfig mcfg;
+        mcfg.label = "##inspector_machine_constraint";
+        mcfg.width = -FLT_MIN;
+        mcfg.stored_formula = node->machine_constraint_expr;
+        mcfg.edit_formula = node->machine_constraint_expr;
+        mcfg.display_value_text = (node->machine_constraint >= 0.0)
+            ? numfmt::formatNumber(node->machine_constraint, m_graph->getDisplayPrecision())
+            : std::string{};
+        mcfg.stored_error = node->machine_constraint_error;
+        mcfg.placeholder = "Unlimited";
+        mcfg.eval_options.allow_negative = false;
+        mcfg.display_precision = m_graph->getDisplayPrecision();
+        mcfg.allow_empty = true;
+        mcfg.show_inline_preview = true;
+
+        MathInputResult mres = drawMathInput(m_inspectorMachineMathSession, mcfg);
+        if (mres.hovered && !mres.tooltip_addition.empty()) {
+            ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
+        }
+        if (mres.committed && mres.valid && mres.current_text != node->machine_constraint_expr) {
+            executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                node->id, node->machine_constraint_expr, mres.current_text));
+            node = m_graph->getNode(nodeId);
+            if (!node) {
+                ImGui::PopID();
+                return;
+            }
+            nodeEval = m_graph->getNodeEval(nodeId);
+            nodeMetrics = m_solver->getNodeMetrics(nodeId);
+        }
+
+        const ConstraintMode resolvedMode = m_solver->getResolvedNodeConstraintMode(node->id);
+        std::string modePreview;
+        if (node->machine_constraint_mode == ConstraintMode::AUTO) {
+            modePreview = (resolvedMode != ConstraintMode::AUTO)
+                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                : "Auto";
+        } else {
+            modePreview = constraintModeToString(node->machine_constraint_mode);
+        }
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##inspector_machine_mode", modePreview.c_str())) {
+            const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
+                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                : "Auto";
+            bool modeChanged = false;
+            auto modeItem = [&](const char* lbl, ConstraintMode mode, bool disabled) {
+                if (!node) return;
+                const bool sel = (node->machine_constraint_mode == mode);
+                ImGui::BeginDisabled(disabled);
+                if (ImGui::Selectable(lbl, sel) && !sel) {
+                    executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+                        node->id, node->machine_constraint_expr, node->machine_constraint_expr,
+                        node->machine_constraint_mode, mode));
+                    modeChanged = true;
+                    node = m_graph->getNode(nodeId);
+                }
+                ImGui::EndDisabled();
+                if (disabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Push requires a numeric machine count (>= 0)");
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            };
+            modeItem(autoLbl.c_str(), ConstraintMode::AUTO, false);
+            modeItem("Limit (Cap)", ConstraintMode::LIMIT, false);
+            modeItem("Target (Pull)", ConstraintMode::TARGET, false);
+            modeItem("Push (Force Downstream)", ConstraintMode::PUSH, !node || node->machine_constraint < 0.0);
+            ImGui::EndCombo();
+            if (modeChanged) {
+                node = m_graph->getNode(nodeId);
+                if (!node) {
+                    ImGui::PopID();
+                    return;
+                }
+                nodeEval = m_graph->getNodeEval(nodeId);
+                nodeMetrics = m_solver->getNodeMetrics(nodeId);
+            }
+        }
+        const double sat = m_solver->getNodeGoalSaturation(node->id);
+        if (sat >= 0.0) {
+            {
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                if (m_solver->isNodeGoalBottlenecked(node->id)) {
+                    ImGui::TextColored(pal.statusBottleneck,
+                                       "Saturation: %.1f%% (Bottlenecked)", sat * 100.0);
+                } else {
+                    ImGui::TextColored(pal.statusOk,
+                                       "Saturation: %.1f%%", sat * 100.0);
+                }
+            }
+            if (m_solver->isNodeGoalBottlenecked(node->id)) {
+                const auto& causes = m_solver->getNodeBottleneckCauses(node->id);
+                const std::string causeSummary = formatBottleneckCausesSummary(*m_graph, causes);
+                if (!causeSummary.empty()) {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(pal.glyphLimitActive, "%s", causeSummary.c_str());
+                    ImGui::PopTextWrapPos();
+                }
+                uint64_t primaryCauseNode = static_cast<uint64_t>(-1);
+                for (const auto& c : causes) {
+                    if (c.node_id != static_cast<uint64_t>(-1)) {
+                        primaryCauseNode = c.node_id;
+                        break;
+                    }
+                }
+                if (primaryCauseNode != static_cast<uint64_t>(-1) &&
+                    ImGui::SmallButton("Go to Cause##node_insp_cause")) {
+                    focusNode(primaryCauseNode, /*zoomToFit=*/false);
+                }
+            }
+        }
+    }
+
+    // 5. Diagnostics & Setup
+    if (nodeEval && !nodeEval->messages.empty()) {
+        ImGui::Spacing();
+        for (const auto& msg : nodeEval->messages) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(evalStatusColor(msg.severity), "%s: %s",
+                               evalStatusLabel(msg.severity), msg.text.c_str());
+            ImGui::PopTextWrapPos();
+        }
+    }
+    if (nodeMetrics && !nodeMetrics->messages.empty()) {
+        for (const auto& msg : nodeMetrics->messages) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(evalStatusColor(msg.severity), "%s: %s",
+                               evalStatusLabel(msg.severity), msg.text.c_str());
+            ImGui::PopTextWrapPos();
+        }
+    }
+
+    if (rec && !rec->setup.empty()) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("Setup");
+        ImGui::Separator();
+        const float setupIconSize = ImGui::GetFontSize();
+        for (const auto& item : rec->setup) {
+            if (const Resource* res = gameData.findResource(item.resource)) {
+                ImTextureID resIcon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                ImGui::Image(resIcon, ImVec2(setupIconSize, setupIconSize));
+                ImGui::SameLine();
+            }
+            ImGui::TextUnformatted(getResourceDisplayName(gameData, item.resource).c_str());
+            ImGui::SameLine();
+            {
+                ScopedFont mf(FontRegistry::resolveMathFont());
+                const std::string qtyStr = "x" + formatDoubleScalar("%.4g", item.amount);
+                ImGui::TextDisabled("%s", qtyStr.c_str());
+            }
+        }
+    }
+
+    // 6. Parameters
+    ImGui::Spacing();
+    drawNodeParameters(nodeId, /*onlyBodyPlacement=*/false, /*inNodeBody=*/false, -FLT_MIN, nullptr);
+
+    // Parameter edits inside drawNodeParameters can re-evaluate and re-solve, invalidating cached pointers.
+    node = m_graph->getNode(nodeId);
+    nodeEval = m_graph->getNodeEval(nodeId);
+    nodeMetrics = m_solver->getNodeMetrics(nodeId);
+    evalStatus = nodeEval ? nodeEval->status : gamedata::EvalStatus::OK;
+    if (node && node->is_unresolved) evalStatus = gamedata::EvalStatus::ERROR;
+
+    // 7. Node Metrics (tabular right-aligned)
+    if (node && nodeMetrics && !node->muted &&
+        evalStatus != gamedata::EvalStatus::BLOCKED && evalStatus != gamedata::EvalStatus::ERROR) {
+        std::vector<std::pair<const gamedata::MetricDef*, const gamedata::EvaluatedNodeMetric*>> activeMetrics;
+        for (const auto& mdef : gameData.metrics) {
+            const auto* nm = nodeMetrics->findMetric(mdef.id);
+            if (nm && nm->enabled) {
+                activeMetrics.emplace_back(&mdef, nm);
+            }
+        }
+        if (!activeMetrics.empty()) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Node Metrics");
+            ImGui::Separator();
+            if (ImGui::BeginTable("##node_metrics_table", 2,
+                                  ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn("Metric", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed);
+                for (const auto& [mdef, nm] : activeMetrics) {
+                    const std::string mLabel = mdef->label.empty() ? mdef->id : mdef->label;
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(mLabel.c_str());
+                    ImGui::TableNextColumn();
+                    if (nm->status == gamedata::EvalStatus::ERROR) {
+                        ImGui::TextColored(pal.statusError, "Error");
+                        if (!nm->error_message.empty() && ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s", nm->error_message.c_str());
+                        }
+                    } else {
+                        const std::string valStr = formatMetricValueString(*mdef, nm->value, *m_graph);
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        const float availW = ImGui::GetContentRegionAvail().x;
+                        const float textW = ImGui::CalcTextSize(valStr.c_str()).x;
+                        if (textW < availW) {
+                            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (availW - textW));
+                        }
+                        ImGui::TextUnformatted(valStr.c_str());
+                    }
+                }
+                ImGui::EndTable();
+            }
+        }
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawBulkEditControls(
+    const SharedInspectorData& shared,
+    const char* idPrefix,
+    bool showInnerMuteToggle) {
+    const auto& gameData = m_graph->getGameData();
+    const float fontSize = ImGui::GetFontSize();
+
+    ImGui::PushID(idPrefix);
+
+    if (shared.valid_node_ids.empty()) {
+        ImGui::TextDisabled("No recipe nodes to bulk-edit.");
+        ImGui::PopID();
+        return;
+    }
+
+    // Snapshot IDs because executing a command can invalidate cached SharedInspectorData references.
+    const std::vector<uint64_t> targetIds = shared.valid_node_ids;
+
+    if (showInnerMuteToggle) {
+        bool anyInnerUnmuted = false;
+        for (uint64_t nid : targetIds) {
+            if (const Node* n = m_graph->getNode(nid); n && !n->muted) {
+                anyInnerUnmuted = true;
+                break;
+            }
+        }
+        const char* muteBtnLabel = anyInnerUnmuted
+            ? "Mute All Inner Nodes##inner_bulk_mute"
+            : "Unmute All Inner Nodes##inner_bulk_mute";
+        if (ImGui::SmallButton(muteBtnLabel)) {
+            const bool targetMuted = anyInnerUnmuted;
+            auto cmd = std::make_unique<CompositeCommand>(
+                targetMuted ? "Mute Inner Nodes" : "Unmute Inner Nodes",
+                CommandFlags{true, false});
+            for (uint64_t nid : targetIds) {
+                if (const Node* n = m_graph->getNode(nid); n && n->muted != targetMuted) {
+                    cmd->addCommand(std::make_unique<ToggleNodeMutedCommand>(nid, n->muted, targetMuted));
+                }
+            }
+            if (!cmd->isEmpty()) {
+                executeCommand(std::move(cmd));
+            }
+            ImGui::PopID();
+            return;
+        }
+        ImGui::Spacing();
+    }
+
+    // 1. Common Machine Selector (when all target nodes share >= 1 compatible visible machine)
+    if (shared.common_machines.size() > 1 ||
+        (!shared.common_machines.empty() && !shared.machine_is_uniform)) {
+        ImGui::TextDisabled("Machine (Shared):");
+        std::string preview = "<Mixed>";
+        if (shared.machine_is_uniform) {
+            if (const Machine* mach = gameData.findMachine(shared.uniform_machine_key)) {
+                preview = mach->name;
+            } else {
+                preview = shared.uniform_machine_key;
+            }
+        }
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##bulk_machine_selector", preview.c_str())) {
+            std::vector<const Machine*> machines;
+            machines.reserve(shared.common_machines.size());
+            int selectedIdx = -1;
+            for (const std::string& mKey : shared.common_machines) {
+                const Machine* mach = gameData.findMachine(mKey);
+                if (!mach) continue;
+                if (shared.machine_is_uniform && shared.uniform_machine_key == mKey) {
+                    selectedIdx = static_cast<int>(machines.size());
+                }
+                machines.push_back(mach);
+            }
+
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(machines.size()));
+            if (selectedIdx >= 0) {
+                clipper.IncludeItemByIndex(selectedIdx);
+            }
+            bool machineChanged = false;
+            while (clipper.Step() && !machineChanged) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const Machine& mach = *machines[static_cast<size_t>(i)];
+                    const bool isSel = shared.machine_is_uniform && (shared.uniform_machine_key == mach.id);
+                    ImGui::PushID(mach.id.c_str());
+                    ImGui::Image(
+                        IconCache::instance().getMachineIcon(m_iconPackageId, mach),
+                        ImVec2(fontSize, fontSize));
+                    ImGui::SameLine();
+                    if (ImGui::Selectable(mach.name.c_str(), isSel)) {
+                        if (auto cmd = buildBulkChangeMachineCommand(*m_graph, targetIds, mach.id)) {
+                            executeCommand(std::move(cmd));
+                            machineChanged = true;
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Speed: %.2fx", mach.speed);
+                    }
+                    if (isSel) ImGui::SetItemDefaultFocus();
+                    ImGui::PopID();
+                    if (machineChanged) break;
+                }
+            }
+            ImGui::EndCombo();
+            if (machineChanged) {
+                ImGui::PopID();
+                return;
+            }
+        }
+        ImGui::Spacing();
+    }
+
+    // 2. Shared Parameters (grouped by ui.group)
+    if (shared.shared_params.empty()) {
+        ImGui::TextDisabled("No shared editable parameters across nodes.");
+    } else {
+        ImGui::PushID("##bulk_params");
+        std::vector<std::string> groupOrder;
+        std::unordered_map<std::string, std::vector<size_t>> grouped;
+        for (size_t i = 0; i < shared.shared_params.size(); ++i) {
+            const std::string& grp = shared.shared_params[i].def->ui.group;
+            if (!grouped.contains(grp)) {
+                groupOrder.push_back(grp);
+            }
+            grouped[grp].push_back(i);
+        }
+
+        bool executedBulkEdit = false;
+
+        for (size_t gi = 0; gi < groupOrder.size() && !executedBulkEdit; ++gi) {
+            const std::string& grp = groupOrder[gi];
+            if (!grp.empty()) {
+                if (gi > 0) ImGui::Spacing();
+                ImGui::TextDisabled("%s", grp.c_str());
+                ImGui::Separator();
+            }
+            for (size_t idx : grouped[grp]) {
+                if (executedBulkEdit) break;
+                const SharedParamInfo& sp = shared.shared_params[idx];
+                const gamedata::ParameterDef& pdef = *sp.def;
+                const std::string baseLabel = pdef.label.empty() ? pdef.id : pdef.label;
+                const std::string fullLabel = pdef.unit.empty() ? baseLabel : (baseLabel + " (" + pdef.unit + ")");
+
+                ImGui::PushID(pdef.id.c_str());
+                switch (pdef.type) {
+                    case gamedata::ParameterType::Number:
+                    case gamedata::ParameterType::Int: {
+                        const bool isInt = (pdef.type == gamedata::ParameterType::Int);
+                        ImGui::TextUnformatted(fullLabel.c_str());
+                        MathInputConfig mcfg;
+                        mcfg.label = "##bulk_val";
+                        mcfg.width = -FLT_MIN;
+                        if (sp.is_uniform && sp.uniform_value.isNumber()) {
+                            const double v = sp.uniform_value.asNumber();
+                            mcfg.stored_formula = sp.has_uniform_formula
+                                ? sp.uniform_formula
+                                : expr::formatNumberAsFormula(v, isInt);
+                            mcfg.edit_formula = mcfg.stored_formula;
+                            mcfg.display_value_text = isInt
+                                ? std::to_string(std::llround(v))
+                                : numfmt::formatNumber(v, m_graph->getDisplayPrecision());
+                        } else {
+                            mcfg.placeholder = "<Mixed>";
+                        }
+                        mcfg.eval_options.integer_mode = isInt;
+                        mcfg.eval_options.allow_negative = !sp.has_min || (sp.min_val < 0.0);
+                        mcfg.eval_options.min_value = sp.has_min ? std::optional<double>(sp.min_val) : std::nullopt;
+                        mcfg.eval_options.max_value = sp.has_max ? std::optional<double>(sp.max_val) : std::nullopt;
+                        mcfg.display_precision = m_graph->getDisplayPrecision();
+                        mcfg.preview_unit_suffix = pdef.unit;
+                        mcfg.allow_empty = false;
+                        mcfg.show_inline_preview = true;
+
+                        MathInputResult mres = drawMathInput(m_bulkParamMathSession, mcfg);
+                        if (mres.hovered && !mres.tooltip_addition.empty()) {
+                            ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
+                        }
+                        if (mres.committed && mres.valid && !mres.is_empty) {
+                            if (auto cmd = buildBulkChangeParamFormulaCommand(
+                                    *m_graph, targetIds, pdef.id, mres.current_text)) {
+                                executeCommand(std::move(cmd));
+                                executedBulkEdit = true;
+                            }
+                        }
+                        break;
+                    }
+                    case gamedata::ParameterType::Bool: {
+                        bool val = sp.is_uniform && sp.uniform_value.isBool() && sp.uniform_value.asBool();
+                        if (!sp.is_uniform) {
+                            ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
+                        }
+                        const bool toggled = ImGui::Checkbox(fullLabel.c_str(), &val);
+                        if (!sp.is_uniform) {
+                            ImGui::PopItemFlag();
+                        }
+                        if (toggled) {
+                            const bool targetBool = sp.is_uniform ? val : true;
+                            if (auto cmd = buildBulkChangeParamCommand(
+                                    *m_graph, targetIds, pdef.id, gamedata::ParamValue::boolean(targetBool))) {
+                                executeCommand(std::move(cmd));
+                                executedBulkEdit = true;
+                            }
+                        }
+                        break;
+                    }
+                    case gamedata::ParameterType::Enum: {
+                        const gamedata::OptionSet* os = gameData.findOptionSet(pdef.option_set);
+                        std::string preview = "<Mixed>";
+                        if (sp.is_uniform && sp.uniform_value.isString()) {
+                            preview = getOptionDisplayLabel(os, sp.uniform_value.asString());
+                        }
+                        ImGui::TextUnformatted(fullLabel.c_str());
+                        ImGui::SetNextItemWidth(-FLT_MIN);
+                        if (ImGui::BeginCombo("##bulk_val", preview.c_str())) {
+                            ImGuiListClipper clipper;
+                            clipper.Begin(static_cast<int>(sp.allowed_options.size()));
+                            while (clipper.Step()) {
+                                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                                    const std::string& optKey = sp.allowed_options[static_cast<size_t>(i)];
+                                    const std::string optLbl = getOptionDisplayLabel(os, optKey);
+                                    const bool sel = sp.is_uniform && sp.uniform_value.isString() &&
+                                                     sp.uniform_value.asString() == optKey;
+                                    ImGui::PushID(optKey.c_str());
+                                    if (ImTextureID optIcon = IconCache::instance().getOptionIconIfReady(
+                                            m_iconPackageId, pdef.option_set, optKey);
+                                        optIcon != 0) {
+                                        ImGui::Image(optIcon, ImVec2(fontSize, fontSize));
+                                        ImGui::SameLine();
+                                    } else {
+                                        (void)IconCache::instance().getOptionIcon(
+                                            m_iconPackageId, pdef.option_set, optKey);
+                                    }
+                                    if (ImGui::Selectable(optLbl.c_str(), sel)) {
+                                        if (auto cmd = buildBulkChangeParamCommand(
+                                                *m_graph, targetIds, pdef.id,
+                                                gamedata::ParamValue::string(optKey))) {
+                                            executeCommand(std::move(cmd));
+                                            executedBulkEdit = true;
+                                        }
+                                    }
+                                    if (sel) ImGui::SetItemDefaultFocus();
+                                    ImGui::PopID();
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        break;
+                    }
+                    case gamedata::ParameterType::ResourceChoice: {
+                        std::string preview = "<Mixed>";
+                        if (sp.is_uniform && sp.uniform_value.isString()) {
+                            preview = getResourceDisplayName(gameData, sp.uniform_value.asString());
+                        }
+                        ImGui::TextUnformatted(fullLabel.c_str());
+                        ImGui::SetNextItemWidth(-FLT_MIN);
+                        if (ImGui::BeginCombo("##bulk_val", preview.c_str())) {
+                            ImGuiListClipper clipper;
+                            clipper.Begin(static_cast<int>(sp.allowed_resources.size()));
+                            while (clipper.Step()) {
+                                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                                    const std::string& resId = sp.allowed_resources[static_cast<size_t>(i)];
+                                    const std::string resLbl = getResourceDisplayName(gameData, resId);
+                                    const bool sel = sp.is_uniform && sp.uniform_value.isString() &&
+                                                     sp.uniform_value.asString() == resId;
+                                    ImGui::PushID(resId.c_str());
+                                    if (const Resource* res = gameData.findResource(resId)) {
+                                        ImGui::Image(
+                                            IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                            ImVec2(fontSize, fontSize));
+                                        ImGui::SameLine();
+                                    }
+                                    if (ImGui::Selectable(resLbl.c_str(), sel)) {
+                                        if (auto cmd = buildBulkChangeParamCommand(
+                                                *m_graph, targetIds, pdef.id,
+                                                gamedata::ParamValue::string(resId))) {
+                                            executeCommand(std::move(cmd));
+                                            executedBulkEdit = true;
+                                        }
+                                    }
+                                    if (sel) ImGui::SetItemDefaultFocus();
+                                    ImGui::PopID();
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        break;
+                    }
+                    case gamedata::ParameterType::Slots: {
+                        if (sp.common_slot_count > 0) {
+                            const gamedata::OptionSet* os = gameData.findOptionSet(pdef.option_set);
+                            ImGui::TextUnformatted(fullLabel.c_str());
+                            for (int s = 0; s < sp.common_slot_count && !executedBulkEdit; ++s) {
+                                ImGui::PushID(s);
+                                if (s > 0) ImGui::SameLine();
+                                std::string btnLbl = "<Mixed>";
+                                if (sp.slot_is_uniform[static_cast<size_t>(s)]) {
+                                    const auto& valOpt = sp.slot_uniform_values[static_cast<size_t>(s)];
+                                    btnLbl = valOpt.has_value()
+                                        ? getOptionDisplayLabel(os, *valOpt)
+                                        : "[Empty]";
+                                }
+                                btnLbl += "##bulk_slot";
+                                if (ImGui::SmallButton(btnLbl.c_str())) {
+                                    ImGui::OpenPopup("##bulk_slot_picker");
+                                }
+                                if (ImGui::BeginPopup("##bulk_slot_picker")) {
+                                    if (pdef.allow_empty && ImGui::Selectable("[Empty]")) {
+                                        if (auto cmd = buildBulkChangeSlotCommand(
+                                                *m_graph, targetIds, pdef.id, static_cast<size_t>(s), std::nullopt)) {
+                                            executeCommand(std::move(cmd));
+                                            executedBulkEdit = true;
+                                        }
+                                    }
+                                    for (const std::string& optKey : sp.allowed_options) {
+                                        const std::string optLbl = getOptionDisplayLabel(os, optKey);
+                                        if (ImGui::Selectable(optLbl.c_str())) {
+                                            if (auto cmd = buildBulkChangeSlotCommand(
+                                                    *m_graph, targetIds, pdef.id, static_cast<size_t>(s), optKey)) {
+                                                executeCommand(std::move(cmd));
+                                                executedBulkEdit = true;
+                                            }
+                                        }
+                                    }
+                                    ImGui::EndPopup();
+                                }
+                                ImGui::PopID();
+                            }
+                        }
+                        break;
+                    }
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
+    const Subgraph* sg = m_graph->getSubgraph(subgraphId);
+    if (!sg) {
+        ImGui::TextDisabled("Subgraph not found.");
+        return;
+    }
+
+    ensureCanvasViewFresh();
+    const SubgraphCardView* card = findCachedSubgraphCardView(subgraphId);
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const float fontSize = ImGui::GetFontSize();
+
+    ImGui::PushID("##props_subgraph");
+
+    // 1. Header: Resolved Icon + Editable Name + Status Pill + Quick Mute Toggle
+    const float headerIconSize = std::max(24.0f, fontSize * 1.45f);
+    const ImVec4 accentCol = theme::resolveSubgraphAccentColor(pal, sg->accent_color);
+    bool drewTextureIcon = false;
+    if (card && card->resolved_icon_kind == SubgraphIconKind::Resource && !card->resolved_icon_id.empty()) {
+        if (const Resource* res = gameData.findResource(card->resolved_icon_id)) {
+            ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                         ImVec2(headerIconSize, headerIconSize));
+            drewTextureIcon = true;
+        }
+    } else if (card && card->resolved_icon_kind == SubgraphIconKind::Machine && !card->resolved_icon_id.empty()) {
+        if (const Machine* mach = gameData.findMachine(card->resolved_icon_id)) {
+            ImGui::Image(IconCache::instance().getMachineIcon(m_iconPackageId, *mach),
+                         ImVec2(headerIconSize, headerIconSize));
+            drewTextureIcon = true;
+        }
+    }
+    if (!drewTextureIcon) {
+        const ImVec2 iconPos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(headerIconSize, headerIconSize));
+        ui_icons::drawSubgraphGlyph(
+            ImGui::GetWindowDrawList(),
+            ImVec2(iconPos.x + headerIconSize * 0.5f, iconPos.y + headerIconSize * 0.5f),
+            headerIconSize * 0.78f,
+            ImGui::GetColorU32(accentCol));
+    }
+    ImGui::SameLine();
+
+    const float muteBtnSize = std::max(20.0f, ImGui::GetFrameHeight());
+    const float nameInputW = std::max(80.0f, ImGui::GetContentRegionAvail().x - muteBtnSize - ImGui::GetStyle().ItemSpacing.x);
+
+    if (m_inspectedSubgraphNameId != sg->id) {
+        m_inspectedSubgraphNameId = sg->id;
+        std::snprintf(m_inspectedSubgraphNameBuf, sizeof(m_inspectedSubgraphNameBuf), "%s", sg->name.c_str());
+    }
+
+    ImGui::BeginGroup();
+    if (m_focusSubgraphNameInputNextFrame) {
+        ImGui::SetKeyboardFocusHere();
+        m_focusSubgraphNameInputNextFrame = false;
+    }
+    ImGui::SetNextItemWidth(nameInputW);
+    const bool nameEnter = ImGui::InputText(
+        "##sg_insp_name",
+        m_inspectedSubgraphNameBuf,
+        sizeof(m_inspectedSubgraphNameBuf),
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    const bool nameActive = ImGui::IsItemActive();
+    const bool nameDeactivated = ImGui::IsItemDeactivatedAfterEdit();
+    if (!nameActive && !nameEnter && !nameDeactivated && sg->name != m_inspectedSubgraphNameBuf) {
+        std::snprintf(m_inspectedSubgraphNameBuf, sizeof(m_inspectedSubgraphNameBuf), "%s", sg->name.c_str());
+    }
+    if (nameEnter || nameDeactivated) {
+        std::string trimmed(m_inspectedSubgraphNameBuf);
+        const size_t first = trimmed.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            trimmed.clear();
+        } else {
+            const size_t last = trimmed.find_last_not_of(" \t\r\n");
+            trimmed = trimmed.substr(first, last - first + 1);
+        }
+        if (!trimmed.empty() && trimmed != sg->name) {
+            executeCommand(std::make_unique<RenameSubgraphCommand>(sg->id, sg->name, std::move(trimmed)));
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                ImGui::EndGroup();
+                ImGui::PopID();
+                return;
+            }
+            ensureCanvasViewFresh();
+            card = findCachedSubgraphCardView(subgraphId);
+        } else {
+            std::snprintf(m_inspectedSubgraphNameBuf, sizeof(m_inspectedSubgraphNameBuf), "%s", sg->name.c_str());
+        }
+    }
+
+    // Status pill
+    const SubgraphHealth health = card ? card->health : SubgraphHealth::Ok;
+    if (sg->muted) {
+        drawStatusPill("MUTED", pal.statusMuted);
+    } else if (m_graph->isSubgraphEffectivelyMuted(sg->id)) {
+        drawStatusPill("MUTED (PARENT)", pal.statusMuted);
+    } else if (health == SubgraphHealth::Error) {
+        drawStatusPill("ERROR", pal.statusError);
+    } else if (health == SubgraphHealth::Bottleneck) {
+        drawStatusPill("BOTTLENECK", pal.statusBottleneck);
+    } else if (health == SubgraphHealth::Warning) {
+        drawStatusPill("WARNING", pal.statusWarning);
+    } else if (health == SubgraphHealth::Muted) {
+        drawStatusPill("ALL MUTED", pal.statusMuted);
+    } else {
+        drawStatusPill("OK", pal.statusOk);
+    }
+    ImGui::EndGroup();
+
+    ImGui::SameLine();
+    const float rightX = ImGui::GetWindowContentRegionMax().x - muteBtnSize;
+    if (rightX > ImGui::GetCursorPosX()) {
+        ImGui::SetCursorPosX(rightX);
+    }
+    if (ui_icons::muteToggleButton(
+            "##sg_header_mute_btn",
+            sg->muted,
+            muteBtnSize,
+            ImGui::GetColorU32(pal.statusWarning),
+            ImGui::GetColorU32(pal.textMuted))) {
+        executeCommand(std::make_unique<ToggleSubgraphMutedCommand>(sg->id, sg->muted, !sg->muted));
+        ImGui::PopID();
+        return;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(sg->muted ? "Unmute Subgraph (M)" : "Mute Subgraph (M)");
+    }
+
+    if (const auto parentMutingAnc = (sg->parent_id != kRootSubgraphId)
+            ? m_graph->getEffectiveMutingAncestor(sg->parent_id)
+            : std::nullopt;
+        parentMutingAnc.has_value()) {
+        const Subgraph* ancSg = m_graph->getSubgraph(*parentMutingAnc);
+        const std::string ancName = (ancSg && !ancSg->name.empty())
+            ? ancSg->name
+            : ("Subgraph " + std::to_string(*parentMutingAnc));
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(pal.statusMuted, "Effectively muted by parent subgraph '%s'", ancName.c_str());
+        ImGui::PopTextWrapPos();
+        std::string goLbl = "Go to '" + ancName + "'##sg_go_muting_anc";
+        if (ImGui::SmallButton(goLbl.c_str())) {
+            focusSubgraph(*parentMutingAnc, /*zoomToFit=*/false);
+            ImGui::PopID();
+            return;
+        }
+    }
+
+    // Quick actions row
+    if (ImGui::SmallButton("Step Into (E)##sg_step_in")) {
+        enterSubgraph(sg->id, /*recordHistory=*/true);
+        ImGui::PopID();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Ungroup (Ctrl+Shift+G)##sg_ungroup")) {
+        selectCanvasItems({}, {sg->id}, /*append=*/false);
+        ungroupSelectedSubgraphs();
+        ImGui::PopID();
+        return;
+    }
+
+    ImGui::Separator();
+
+    // 2. Appearance & Boundary Options (collapsible, default closed)
+    if (ImGui::CollapsingHeader("Appearance & Boundary###sg_appearance", ImGuiTreeNodeFlags_None)) {
+        // Accent Color swatches (8 theme-safe presets + Reset)
+        ImGui::TextDisabled("Accent Color:");
+        const auto& presets = theme::getSubgraphAccentPresets();
+        const float swatchSz = std::max(18.0f, fontSize * 1.15f);
+        for (size_t i = 0; i < presets.size(); ++i) {
+            const auto& preset = presets[i];
+            if (i > 0) ImGui::SameLine(0.0f, 4.0f);
+            ImGui::PushID(static_cast<int>(i));
+            const ImVec4 col = pal.isDark ? preset.darkColor : preset.lightColor;
+            const bool isActive = (sg->accent_color == preset.key);
+            if (isActive) {
+                ImGui::PushStyleColor(ImGuiCol_Border, pal.textPrimary);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f);
+            }
+            if (ImGui::ColorButton("##sg_swatch", col,
+                                   ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip,
+                                   ImVec2(swatchSz, swatchSz))) {
+                if (sg->accent_color != preset.key) {
+                    executeCommand(SetSubgraphStyleCommand::accentColor(sg->id, sg->accent_color, preset.key));
+                    sg = m_graph->getSubgraph(subgraphId);
+                    if (!sg) {
+                        if (isActive) {
+                            ImGui::PopStyleVar();
+                            ImGui::PopStyleColor();
+                        }
+                        ImGui::PopID();
+                        ImGui::PopID();
+                        return;
+                    }
+                }
+            }
+            if (isActive) {
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", preset.label);
+            }
+            ImGui::PopID();
+        }
+        if (!sg->accent_color.empty()) {
+            ImGui::SameLine(0.0f, 6.0f);
+            if (ImGui::SmallButton("Reset##sg_accent_reset")) {
+                executeCommand(SetSubgraphStyleCommand::accentColor(sg->id, sg->accent_color, ""));
+                sg = m_graph->getSubgraph(subgraphId);
+                if (!sg) {
+                    ImGui::PopID();
+                    return;
+                }
+            }
+        }
+
+        ImGui::Spacing();
+
+        // Icon Override (Auto + clipped Resource/Machine picker)
+        ImGui::TextDisabled("Card Icon:");
+        const bool isAuto = (sg->icon.kind == SubgraphIconKind::Auto);
+        if (isAuto) {
+            ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        }
+        if (ImGui::SmallButton("Auto##sg_icon_auto") && !isAuto) {
+            executeCommand(SetSubgraphStyleCommand::icon(
+                sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Auto, ""}));
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                if (isAuto) ImGui::PopStyleColor(2);
+                ImGui::PopID();
+                return;
+            }
+        }
+        if (isAuto) {
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::SameLine();
+        std::string iconBtnLabel = "Choose Icon...##sg_pick_icon";
+        if (sg->icon.kind == SubgraphIconKind::Resource) {
+            iconBtnLabel = "Resource: " + getResourceDisplayName(gameData, sg->icon.id) + "##sg_pick_icon";
+        } else if (sg->icon.kind == SubgraphIconKind::Machine) {
+            const Machine* m = gameData.findMachine(sg->icon.id);
+            iconBtnLabel = "Machine: " + (m && !m->name.empty() ? m->name : sg->icon.id) + "##sg_pick_icon";
+        }
+        if (ImGui::SmallButton(iconBtnLabel.c_str())) {
+            m_subgraphIconSearchBuf[0] = '\0';
+            m_subgraphIconPickerTab = (sg->icon.kind == SubgraphIconKind::Machine) ? 1 : 0;
+            ImGui::OpenPopup("##sg_icon_picker_popup");
+        }
+        if (ImGui::BeginPopup("##sg_icon_picker_popup")) {
+            auto tabBtn = [&](const char* lbl, int idx) {
+                const bool active = (m_subgraphIconPickerTab == idx);
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                }
+                if (ImGui::SmallButton(lbl)) {
+                    m_subgraphIconPickerTab = idx;
+                }
+                if (active) ImGui::PopStyleColor(2);
+            };
+            tabBtn("Resources##sg_ip_res", 0);
+            ImGui::SameLine();
+            tabBtn("Machines##sg_ip_mach", 1);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Auto##sg_ip_auto")) {
+                executeCommand(SetSubgraphStyleCommand::icon(
+                    sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Auto, ""}));
+                ImGui::CloseCurrentPopup();
+            }
+
+            ImGui::SetNextItemWidth(240.0f);
+            ImGui::InputTextWithHint("##sg_icon_search", "Filter...",
+                                     m_subgraphIconSearchBuf, sizeof(m_subgraphIconSearchBuf));
+            const std::string qLower = toLowerAsciiLocal(m_subgraphIconSearchBuf);
+            ImGui::Separator();
+
+            if (ImGui::BeginChild("##sg_icon_list", ImVec2(260.0f, 240.0f), false)) {
+                if (m_subgraphIconPickerTab == 0) {
+                    std::vector<const Resource*> matched;
+                    matched.reserve(gameData.resources.size());
+                    for (const Resource& res : gameData.resources) {
+                        if (!qLower.empty()) {
+                            const std::string hay = toLowerAsciiLocal(res.name + " " + res.id);
+                            if (hay.find(qLower) == std::string::npos) continue;
+                        }
+                        matched.push_back(&res);
+                    }
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(matched.size()));
+                    while (clipper.Step()) {
+                        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                            const Resource& res = *matched[static_cast<size_t>(i)];
+                            const bool sel = (sg->icon.kind == SubgraphIconKind::Resource && sg->icon.id == res.id);
+                            ImGui::PushID(res.id.c_str());
+                            ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, res),
+                                         ImVec2(fontSize, fontSize));
+                            ImGui::SameLine();
+                            const std::string& rName = res.name.empty() ? res.id : res.name;
+                            if (ImGui::Selectable(rName.c_str(), sel)) {
+                                executeCommand(SetSubgraphStyleCommand::icon(
+                                    sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Resource, res.id}));
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                } else {
+                    std::vector<const Machine*> matched;
+                    matched.reserve(gameData.machines.size());
+                    for (const Machine& mach : gameData.machines) {
+                        if (!qLower.empty()) {
+                            const std::string hay = toLowerAsciiLocal(mach.name + " " + mach.id);
+                            if (hay.find(qLower) == std::string::npos) continue;
+                        }
+                        matched.push_back(&mach);
+                    }
+                    ImGuiListClipper clipper;
+                    clipper.Begin(static_cast<int>(matched.size()));
+                    while (clipper.Step()) {
+                        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                            const Machine& mach = *matched[static_cast<size_t>(i)];
+                            const bool sel = (sg->icon.kind == SubgraphIconKind::Machine && sg->icon.id == mach.id);
+                            ImGui::PushID(mach.id.c_str());
+                            ImGui::Image(IconCache::instance().getMachineIcon(m_iconPackageId, mach),
+                                         ImVec2(fontSize, fontSize));
+                            ImGui::SameLine();
+                            const std::string& mName = mach.name.empty() ? mach.id : mach.name;
+                            if (ImGui::Selectable(mName.c_str(), sel)) {
+                                executeCommand(SetSubgraphStyleCommand::icon(
+                                    sg->id, sg->icon, SubgraphIconSpec{SubgraphIconKind::Machine, mach.id}));
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndPopup();
+
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                ImGui::PopID();
+                return;
+            }
+        }
+
+        ImGui::Spacing();
+        bool hideUnwired = sg->hide_unwired_pins;
+        if (ImGui::Checkbox("Hide unwired pins##sg_hide_unwired", &hideUnwired) &&
+            hideUnwired != sg->hide_unwired_pins) {
+            executeCommand(SetSubgraphStyleCommand::hideUnwiredPins(sg->id, sg->hide_unwired_pins, hideUnwired));
+            sg = m_graph->getSubgraph(subgraphId);
+            if (!sg) {
+                ImGui::PopID();
+                return;
+            }
+            ensureCanvasViewFresh();
+            card = findCachedSubgraphCardView(subgraphId);
+        }
+        if (card) {
+            std::unordered_set<uint64_t> stubSet;
+            for (const ProxyPinView& p : card->input_pins) {
+                for (uint64_t tid : p.stub_terminal_ids) stubSet.insert(tid);
+            }
+            for (const ProxyPinView& p : card->output_pins) {
+                for (uint64_t tid : p.stub_terminal_ids) stubSet.insert(tid);
+            }
+            if (!stubSet.empty()) {
+                ImGui::Spacing();
+                char promBtn[64];
+                std::snprintf(promBtn, sizeof(promBtn), "Promote Terminals (%zu)##sg_insp_prom", stubSet.size());
+                if (ImGui::SmallButton(promBtn)) {
+                    promoteSubgraphStubTerminalsToParent(sg->id);
+                    ImGui::PopID();
+                    return;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Move internal Import/Export terminals to the parent canvas, keeping wires and constraints");
+                }
+                ImGui::SameLine();
+                char unplugBtn[64];
+                std::snprintf(unplugBtn, sizeof(unplugBtn), "Unplug (%zu)##sg_insp_unplug", stubSet.size());
+                if (ImGui::SmallButton(unplugBtn)) {
+                    unplugSubgraphStubTerminals(sg->id);
+                    ImGui::PopID();
+                    return;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Remove internal Import/Export terminals to expose unwired recipe ports directly");
+                }
+            }
+        }
+        ImGui::Spacing();
+    }
+
+    // 3. Summary: recursive counts + totals metrics
+    if (card) {
+        const size_t totalNodes = card->total_recipe_nodes + card->total_virtual_terminals;
+        {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            if (card->total_nested_subgraphs > 0) {
+                ImGui::Text("%zu %s · %zu %s",
+                            totalNodes, totalNodes == 1 ? "node" : "nodes",
+                            card->total_nested_subgraphs, card->total_nested_subgraphs == 1 ? "subgraph" : "subgraphs");
+            } else {
+                ImGui::Text("%zu %s",
+                            totalNodes, totalNodes == 1 ? "node" : "nodes");
+            }
+        }
+        if (!card->summary_metrics.empty()) {
+            drawMetricsSummaryBlock(card->summary_metrics, "##sg_insp_metrics");
+        }
+    }
+
+    ImGui::Spacing();
+
+    // 4. Boundary Ports (collapsible, default open)
+    if (card && ImGui::CollapsingHeader("Boundary Ports###sg_boundary_ports", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (card->input_pins.empty() && card->output_pins.empty()) {
+            ImGui::TextDisabled("No boundary ports.");
+        } else {
+            bool mutated = false;
+            auto drawPinGroup = [&](const char* groupLabel, const ImVec4& hdrCol,
+                                    const std::vector<ProxyPinView>& pins) {
+                if (pins.empty() || mutated) return;
+                ImGui::PushStyleColor(ImGuiCol_Text, hdrCol);
+                ImGui::Text("%s (%zu)", groupLabel, pins.size());
+                ImGui::PopStyleColor();
+
+                for (size_t pi = 0; pi < pins.size() && !mutated; ++pi) {
+                    const ProxyPinView& pin = pins[pi];
+                    ImGui::PushID(static_cast<int>(pi));
+                    ImGui::PushID(pin.is_output ? "out" : "in");
+
+                    const Resource* res = gameData.findResource(pin.resource_key);
+                    const std::string resName = (res && !res->name.empty()) ? res->name : pin.resource_key;
+                    if (res) {
+                        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                     ImVec2(fontSize, fontSize));
+                        ImGui::SameLine();
+                    }
+                    ImGui::TextUnformatted(resName.c_str());
+                    ImGui::SameLine();
+                    {
+                        ScopedFont mf(FontRegistry::resolveMathFont());
+                        const std::string rateStr = formatResourceDisplayRateWithUnit(
+                            *m_graph, pin.resource_key, pin.wired_rate + pin.unwired_rate + pin.stub_rate);
+                        ImGui::TextDisabled("%s", rateStr.c_str());
+                        if (pin.excess_rate > 1e-4) {
+                            ImGui::SameLine();
+                            const std::string excStr = "+" + formatResourceValueWithUnit(
+                                *m_graph, pin.resource_key, pin.excess_rate);
+                            ImGui::TextColored(pal.statusWarning, "%s", excStr.c_str());
+                        }
+                    }
+
+                    ImGui::Indent(12.0f);
+                    for (uint64_t portId : pin.underlying_port_ids) {
+                        if (mutated) break;
+                        const Port* port = m_graph->getPort(portId);
+                        const Node* owner = port ? m_graph->getNode(port->node_id) : nullptr;
+                        if (!port || !owner) continue;
+
+                        ImGui::PushID(static_cast<int>(portId));
+                        std::string ownerLabel = owner->name.empty()
+                            ? ("Node #" + std::to_string(owner->id))
+                            : owner->name;
+                        if (owner->subgraph_id != subgraphId && owner->subgraph_id != kRootSubgraphId) {
+                            const std::string subPath = m_graph->formatSubgraphPath(owner->subgraph_id);
+                            if (!subPath.empty()) {
+                                ownerLabel = subPath + " / " + ownerLabel;
+                            }
+                        }
+                        ImGui::TextDisabled("%s", ownerLabel.c_str());
+                        ImGui::SameLine();
+                        {
+                            ScopedFont mf(FontRegistry::resolveMathFont());
+                            const std::string pRate = formatResourceValueWithUnit(
+                                *m_graph, port->resource_key, port->rate);
+                            ImGui::TextUnformatted(pRate.c_str());
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Go##bp_go")) {
+                            const uint64_t targetNid = owner->id;
+                            ImGui::PopID();
+                            ImGui::Unindent(12.0f);
+                            ImGui::PopID();
+                            ImGui::PopID();
+                            focusNode(targetNid, /*zoomToFit=*/false);
+                            mutated = true;
+                            break;
+                        }
+
+                        // Inline MathInput constraint + Mode selector
+                        const std::string editExpr = m_graph->getPortConstraintEditExpr(port->id);
+                        const std::string rateSuffix = m_graph->formatResourceRateSuffix(port->resource_key);
+                        const float modeW = 86.0f;
+                        const float inputW = std::max(70.0f, ImGui::GetContentRegionAvail().x - modeW - 4.0f);
+
+                        MathInputConfig mcfg;
+                        mcfg.label = "##bp_constraint";
+                        mcfg.width = inputW;
+                        mcfg.stored_formula = port->constraint_expr;
+                        mcfg.edit_formula = editExpr;
+                        mcfg.display_value_text = (port->user_constraint >= 0.0)
+                            ? formatResourceValueWithUnit(*m_graph, port->resource_key, port->user_constraint)
+                            : std::string{};
+                        mcfg.stored_error = port->constraint_expr_error;
+                        mcfg.placeholder = "Unconstrained";
+                        mcfg.preview_unit_suffix = rateSuffix;
+                        mcfg.eval_options.si_unit = resourceSiUnitSpec(gameData, port->resource_key);
+                        mcfg.eval_options.allow_negative = false;
+                        mcfg.display_precision = m_graph->getDisplayPrecision();
+                        mcfg.allow_empty = true;
+                        mcfg.show_inline_preview = true;
+
+                        MathInputResult mres = drawMathInput(m_subgraphBoundaryPortMathSessions[port->id], mcfg);
+                        if (mres.hovered && !mres.tooltip_addition.empty()) {
+                            ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
+                        }
+                        if (mres.committed && mres.valid && mres.current_text != editExpr) {
+                            executeCommand(std::make_unique<SetPortConstraintCommand>(
+                                port->id, port->constraint_expr, port->constraint_expr_unit,
+                                mres.current_text, m_graph->getRateUnit()));
+                            mutated = true;
+                        }
+
+                        if (!mutated) {
+                            ImGui::SameLine(0.0f, 4.0f);
+                            const ConstraintMode resolvedMode = m_solver->getResolvedConstraintMode(port->id);
+                            const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
+                                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                                : "Auto";
+                            const std::string modePreview = (port->constraint_mode == ConstraintMode::AUTO)
+                                ? "Auto"
+                                : constraintModeToString(port->constraint_mode);
+                            ImGui::SetNextItemWidth(modeW);
+                            if (ImGui::BeginCombo("##bp_mode", modePreview.c_str())) {
+                                auto modeOpt = [&](const char* lbl, ConstraintMode m) {
+                                    const bool sel = (port->constraint_mode == m);
+                                    if (ImGui::Selectable(lbl, sel) && !sel) {
+                                        executeCommand(std::make_unique<SetPortConstraintModeCommand>(
+                                            port->id, port->constraint_mode, m));
+                                        mutated = true;
+                                    }
+                                    if (sel) ImGui::SetItemDefaultFocus();
+                                };
+                                modeOpt(autoLbl.c_str(), ConstraintMode::AUTO);
+                                modeOpt("Limit", ConstraintMode::LIMIT);
+                                modeOpt("Target", ConstraintMode::TARGET);
+                                modeOpt("Push", ConstraintMode::PUSH);
+                                ImGui::EndCombo();
+                            }
+                        }
+
+                        ImGui::PopID();
+                    }
+                    ImGui::Unindent(12.0f);
+                    ImGui::PopID();
+                    ImGui::PopID();
+                }
+            };
+
+            drawPinGroup("Inputs", pal.statusInfo, card->input_pins);
+            if (!mutated && !card->input_pins.empty() && !card->output_pins.empty()) {
+                ImGui::Spacing();
+            }
+            drawPinGroup("Outputs", pal.statusOk, card->output_pins);
+            if (mutated) {
+                ImGui::PopID();
+                return;
+            }
+        }
+        ImGui::Spacing();
+    }
+
+    // 5. Inner Nodes Bulk Edit (N) (collapsible, default closed, §8.1 / S15)
+    {
+        const size_t innerRecipeCount = card ? card->total_recipe_nodes : 0;
+        char bulkHdr[96];
+        std::snprintf(bulkHdr, sizeof(bulkHdr), "Inner Nodes Bulk Edit (%zu)###sg_inner_bulk_hdr",
+                      innerRecipeCount);
+        if (ImGui::CollapsingHeader(bulkHdr, ImGuiTreeNodeFlags_None)) {
+            ensureSubgraphInnerBulkCacheFresh(subgraphId);
+            drawBulkEditControls(m_cachedSubgraphInnerBulk, "##sg_inner_bulk", /*showInnerMuteToggle=*/true);
+        }
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawPortalInspectorSection(uint64_t peerPortId) {
+    ensureCanvasViewFresh();
+    const BoundaryPortalView* portal = findCachedPortalView(peerPortId);
+    if (!portal) {
+        ImGui::TextDisabled("Boundary portal not found.");
+        return;
+    }
+
+    const auto& gameData = m_graph->getGameData();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const float fontSize = ImGui::GetFontSize();
+    const Node* peerNode = m_graph->getNode(portal->peer_node_id);
+    const Resource* res = gameData.findResource(portal->resource_key);
+
+    ImGui::PushID("##props_portal");
+
+    // Header: Portal direction glyph + Resource icon + Peer Name + Direction pill
+    const float headerIconSize = std::max(22.0f, fontSize * 1.35f);
+    {
+        const ImVec2 gPos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(headerIconSize, headerIconSize));
+        ui_icons::drawPortalDirectionGlyph(
+            ImGui::GetWindowDrawList(),
+            ImVec2(gPos.x + headerIconSize * 0.5f, gPos.y + headerIconSize * 0.5f),
+            headerIconSize * 0.72f,
+            portal->is_incoming,
+            ImGui::GetColorU32(portal->is_incoming ? pal.portalIncomingAccent : pal.portalOutgoingAccent));
+    }
+    ImGui::SameLine();
+    if (res) {
+        ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                     ImVec2(headerIconSize, headerIconSize));
+        ImGui::SameLine();
+    }
+
+    ImGui::BeginGroup();
+    const std::string peerName = (peerNode && !peerNode->name.empty())
+        ? peerNode->name
+        : portal->peer_label;
+    ImGui::TextUnformatted(peerName.c_str());
+    drawStatusPill(portal->is_incoming ? "INCOMING PORTAL" : "OUTGOING PORTAL",
+                   portal->is_incoming ? pal.portalIncomingAccent : pal.portalOutgoingAccent);
+    if (portal->peer_muted) {
+        ImGui::SameLine(0.0f, 4.0f);
+        drawStatusPill("PEER MUTED", pal.statusMuted);
+    }
+    ImGui::EndGroup();
+
+    ImGui::Separator();
+
+    // Full peer subgraph path
+    const std::string peerPath = (portal->peer_subgraph_id == kRootSubgraphId)
+        ? "Root"
+        : ("Root / " + m_graph->formatSubgraphPath(portal->peer_subgraph_id, " / "));
+    ImGui::TextDisabled("Peer Location:");
+    ImGui::SameLine();
+    ImGui::TextWrapped("%s", peerPath.c_str());
+
+    ImGui::TextDisabled("Resource:");
+    ImGui::SameLine();
+    ImGui::TextUnformatted((res && !res->name.empty()) ? res->name.c_str() : portal->resource_key.c_str());
+
+    ImGui::TextDisabled("Total Flow:");
+    ImGui::SameLine();
+    {
+        ScopedFont mf(FontRegistry::resolveMathFont());
+        const std::string rateStr = formatResourceDisplayRateWithUnit(
+            *m_graph, portal->resource_key, portal->total_rate);
+        ImGui::TextUnformatted(rateStr.c_str());
+    }
+
+    ImGui::Spacing();
+    if (ImGui::Button("Go to Peer Node (E)##portal_go_peer", ImVec2(-FLT_MIN, 0.0f))) {
+        const uint64_t targetNodeId = portal->peer_node_id;
+        ImGui::PopID();
+        focusNode(targetNodeId, /*zoomToFit=*/false);
+        return;
+    }
+    const char* detachLbl = portal->is_incoming
+        ? "Detach to Local Import##portal_detach_term"
+        : "Detach to Local Export##portal_detach_term";
+    if (ImGui::Button(detachLbl, ImVec2(-FLT_MIN, 0.0f))) {
+        ImGui::PopID();
+        detachPortalToVirtualTerminal(peerPortId);
+        return;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Replace this external boundary portal with a local Import/Export terminal at the same position");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::TextDisabled("Crossing Wires (%zu):", portal->connection_ids.size());
+
+    const std::vector<uint64_t> connIds = portal->connection_ids;
+    for (uint64_t cid : connIds) {
+        const Connection* conn = m_graph->getConnection(cid);
+        if (!conn) continue;
+        const uint64_t innerPortId = portal->is_incoming ? conn->to_port : conn->from_port;
+        const Port* innerPort = m_graph->getPort(innerPortId);
+        const Node* innerNode = innerPort ? m_graph->getNode(innerPort->node_id) : nullptr;
+        if (!innerNode) continue;
+
+        ImGui::PushID(static_cast<int>(cid));
+        std::string innerLabel = innerNode->name.empty()
+            ? ("Node #" + std::to_string(innerNode->id))
+            : innerNode->name;
+        if (innerNode->subgraph_id != m_activeSubgraphId && innerNode->subgraph_id != kRootSubgraphId) {
+            const std::string pth = m_graph->formatSubgraphPath(innerNode->subgraph_id);
+            if (!pth.empty()) {
+                innerLabel = pth + " / " + innerLabel;
+            }
+        }
+        ImGui::BulletText("%s", innerLabel.c_str());
+        ImGui::SameLine();
+        {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            const std::string cRate = formatResourceValueWithUnit(*m_graph, portal->resource_key, conn->rate);
+            ImGui::TextDisabled("(%s)", cRate.c_str());
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Go##portal_wire_go")) {
+            const uint64_t targetNid = innerNode->id;
+            ImGui::PopID();
+            ImGui::PopID();
+            focusNode(targetNid, /*zoomToFit=*/false);
+            return;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Disconnect##portal_wire_del")) {
+            const uint64_t fromP = conn->from_port;
+            const uint64_t toP = conn->to_port;
+            executeCommand(std::make_unique<RemoveConnectionCommand>(fromP, toP));
+            ImGui::PopID();
+            ImGui::PopID();
+            return;
+        }
+        ImGui::PopID();
+    }
+
+    if (!connIds.empty()) {
+        ImGui::Spacing();
+        if (ImGui::SmallButton("Disconnect Portal (Del)##portal_disc_all")) {
+            if (auto cmd = buildDisconnectPortalCommand(peerPortId)) {
+                executeCommand(std::move(cmd));
+            }
+            ImGui::PopID();
+            return;
+        }
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawMultiNodeInspectorSection() {
+    ensureSharedInspectorCacheFresh();
+    const SharedInspectorData& shared = m_cachedSharedInspector;
+
+    ImGui::PushID("##bulk_inspector");
+
+    // 1. Header: summary + quick Mute All / Unmute All + Group (Ctrl+G)
+    const size_t sgCount = m_selectedSubgraphIds.size();
+    const size_t directNodeCount = m_selectedNodeIds.size();
+    if (sgCount > 0) {
+        const std::vector<uint64_t> allExpanded =
+            collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/false);
+        if (directNodeCount > 0) {
+            ImGui::Text("%zu %s, %zu %s selected (%zu total %s)",
+                        sgCount, sgCount == 1 ? "subgraph" : "subgraphs",
+                        directNodeCount, directNodeCount == 1 ? "node" : "nodes",
+                        allExpanded.size(), allExpanded.size() == 1 ? "node" : "nodes");
+        } else {
+            ImGui::Text("%zu %s selected (%zu total %s)",
+                        sgCount, sgCount == 1 ? "subgraph" : "subgraphs",
+                        allExpanded.size(), allExpanded.size() == 1 ? "node" : "nodes");
+        }
+    } else {
+        {
+            ScopedFont mf(FontRegistry::resolveMathFont());
+            ImGui::Text("%zu", shared.valid_node_ids.size());
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted("nodes selected");
+    }
+
+    bool anyDirectUnmuted = false;
+    for (uint64_t nid : m_selectedNodeIds) {
+        if (const Node* n = m_graph->getNode(nid); n && !n->muted) {
+            anyDirectUnmuted = true;
+            break;
+        }
+    }
+    if (!anyDirectUnmuted) {
+        for (uint64_t sgId : m_selectedSubgraphIds) {
+            if (const Subgraph* sg = m_graph->getSubgraph(sgId); sg && !sg->muted) {
+                anyDirectUnmuted = true;
+                break;
+            }
+        }
+    }
+
+    const char* muteLabel = anyDirectUnmuted ? "Mute All (M)##bulk_mute" : "Unmute All (M)##bulk_mute";
+    if (ImGui::SmallButton(muteLabel)) {
+        toggleMuteSelectedNodes();
+        ImGui::PopID();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Group (Ctrl+G)##bulk_group")) {
+        groupSelectedIntoSubgraph();
+        ImGui::PopID();
+        return;
+    }
+
+    ImGui::Separator();
+
+    drawBulkEditControls(shared, "##bulk_controls", /*showInnerMuteToggle=*/false);
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawInspectorPanel() {
+    if (m_lastInspectedSelectionGen != m_selectionGen) {
+        commitActiveParamEdit();
+        m_paramMathSession.clear();
+        m_inspectorMachineMathSession.clear();
+        m_bulkParamMathSession.clear();
+        m_subgraphBoundaryPortMathSessions.clear();
+        m_lastInspectedSelectionGen = m_selectionGen;
+    }
+
+    pruneDeletedSelectionIds();
+
+    const size_t nodeCount = m_selectedNodeIds.size();
+    const size_t sgCount = m_selectedSubgraphIds.size();
+    const size_t portalCount = m_selectedPortalIds.size();
+
+    if (nodeCount == 0 && sgCount == 0 && portalCount == 0) {
+        const auto& gameData = m_graph->getGameData();
+        const theme::ThemePalette& pal = theme::getActiveThemePalette();
+        ImGui::TextWrapped("Select one or more nodes or subgraphs to inspect or bulk-edit.");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::TextDisabled("Active Project");
+        if (ImGui::BeginTable("##inspector_summary", 2, ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Val", ImGuiTableColumnFlags_WidthFixed);
+            auto rowText = [](const char* k, const std::string& v, bool math) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", k);
+                ImGui::TableNextColumn();
+                if (math) {
+                    ScopedFont mf(FontRegistry::resolveMathFont());
+                    ImGui::TextUnformatted(v.c_str());
+                } else {
+                    ImGui::TextUnformatted(v.c_str());
+                }
+            };
+            std::string packDisp = gameData.game.name.empty() ? gameData.game.id : gameData.game.name;
+            if (!gameData.game.data_version.empty()) {
+                packDisp += " " + gameData.game.data_version;
+            }
+            rowText("Game Pack", packDisp, false);
+            rowText("Nodes", std::to_string(m_graph->getNodes().size()), true);
+            if (!m_graph->getSubgraphs().empty()) {
+                rowText("Subgraphs", std::to_string(m_graph->getSubgraphs().size()), true);
+            }
+            rowText("Connections", std::to_string(m_graph->getConnections().size()), true);
+            char msBuf[32];
+            std::snprintf(msBuf, sizeof(msBuf), "%.2f ms", m_debugInfo.lastTotalSolveDurationMs);
+            rowText("Last Solve", msBuf, true);
+            ImGui::EndTable();
+        }
+        const ProblemCounts counts = getProblemCounts();
+        if (counts.total() > 0) {
+            ImGui::Spacing();
+            ImGui::TextColored(counts.errors > 0 ? pal.statusError : pal.statusWarning,
+                               "%zu problem(s) in project", counts.total());
+        }
+    } else if (sgCount == 1 && nodeCount == 0 && portalCount == 0) {
+        drawSubgraphInspectorSection(m_selectedSubgraphIds[0]);
+    } else if (portalCount == 1 && nodeCount == 0 && sgCount == 0) {
+        drawPortalInspectorSection(m_selectedPortalIds[0]);
+    } else if (nodeCount == 1 && sgCount == 0 && portalCount == 0) {
+        drawNodePropertiesSection(m_selectedNodeIds[0]);
+    } else if (nodeCount > 0 || sgCount > 0) {
+        drawMultiNodeInspectorSection();
+    } else {
+        // Multiple boundary portals selected
+        ImGui::Text("%zu boundary portals selected", portalCount);
+        if (ImGui::SmallButton("Disconnect Selected Portals (Del)##multi_portal_disc")) {
+            auto cmd = std::make_unique<CompositeCommand>("Disconnect Selected Portals");
+            const std::vector<uint64_t> pIds = m_selectedPortalIds;
+            for (uint64_t ppId : pIds) {
+                if (auto sub = buildDisconnectPortalCommand(ppId)) {
+                    cmd->addCommand(std::move(sub));
+                }
+            }
+            if (!cmd->isEmpty()) {
+                executeCommand(std::move(cmd));
+            }
+        }
+    }
+}
+
+void FactoryNodeEditor::drawProjectGlobalsSection(
+    const std::vector<std::string>* filterGlobalIds,
+    bool showResetButton) {
+    const auto& gameData = m_graph->getGameData();
+    if (gameData.globals.empty()) {
+        ImGui::TextDisabled("No project globals defined in this game pack.");
+        return;
+    }
+
+    ImGui::PushID(filterGlobalIds != nullptr ? "##project_globals_group" : "##project_globals");
+
+    struct GlobalEntry {
+        const gamedata::ParameterDef* def;
+        gamedata::EvaluatedParamUi ui;
+    };
+
+    std::vector<GlobalEntry> entries;
+    {
+        const auto& resolved = m_graph->getResolvedGlobals();
+        auto considerGlobal = [&](const gamedata::ParameterDef& gdef) {
+            gamedata::EvaluatedParamUi ui = resolveEffectiveGlobalUi(gameData, resolved, gdef);
+            const auto stIt = resolved.status_by_global.find(gdef.id);
+            const gamedata::EvalStatus status = (stIt != resolved.status_by_global.end())
+                ? stIt->second
+                : gamedata::EvalStatus::OK;
+            const auto msgIt = resolved.messages_by_global.find(gdef.id);
+            const bool hasMessages = (msgIt != resolved.messages_by_global.end() && !msgIt->second.empty());
+            if (!ui.visible && status == gamedata::EvalStatus::OK && !hasMessages) {
+                return;
+            }
+            entries.push_back(GlobalEntry{&gdef, std::move(ui)});
+        };
+
+        if (filterGlobalIds != nullptr) {
+            for (const std::string& gid : *filterGlobalIds) {
+                if (const gamedata::ParameterDef* gdef = gameData.findGlobal(gid)) {
+                    considerGlobal(*gdef);
+                }
+            }
+        } else {
+            for (const auto& gdef : gameData.globals) {
+                considerGlobal(gdef);
+            }
+        }
+    }
+
+    if (entries.empty()) {
+        ImGui::TextDisabled("No visible project globals.");
+    } else if (filterGlobalIds != nullptr) {
+        // Explicit globals_group preserves pack-declared order directly without re-grouping
+        for (const auto& entry : entries) {
+            const gamedata::ParameterDef* gdef = entry.def;
+            const auto& curResolved = m_graph->getResolvedGlobals();
+            gamedata::EvaluatedParamUi curUi = resolveEffectiveGlobalUi(gameData, curResolved, *gdef);
+            if (curUi.visible) {
+                drawParameterWidget(/*isGlobal=*/true, 0, *gdef, curUi,
+                                    /*inNodeBody=*/false, -FLT_MIN, nullptr);
+            } else {
+                const auto stIt = curResolved.status_by_global.find(gdef->id);
+                const gamedata::EvalStatus st = (stIt != curResolved.status_by_global.end())
+                    ? stIt->second
+                    : gamedata::EvalStatus::OK;
+                if (st != gamedata::EvalStatus::OK) {
+                    const std::string& lbl = gdef->label.empty() ? gdef->id : gdef->label;
+                    ImGui::TextColored(evalStatusColor(st), "%s [%s]",
+                                       lbl.c_str(), evalStatusLabel(st));
+                }
+            }
+            const auto& postResolved = m_graph->getResolvedGlobals();
+            if (auto msgIt = postResolved.messages_by_global.find(gdef->id);
+                msgIt != postResolved.messages_by_global.end()) {
+                for (const auto& msg : msgIt->second) {
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextColored(evalStatusColor(msg.severity), "%s: %s",
+                                       evalStatusLabel(msg.severity), msg.text.c_str());
+                    ImGui::PopTextWrapPos();
+                }
+            }
+        }
+    } else {
+        // Group globals by ui.group in first-appearance order (matching drawNodeParameters)
+        std::vector<std::string> groupOrder;
+        std::unordered_map<std::string, std::vector<size_t>> groupedIndices;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const std::string& grp = entries[i].def->ui.group;
+            if (!groupedIndices.contains(grp)) {
+                groupOrder.push_back(grp);
+            }
+            groupedIndices[grp].push_back(i);
+        }
+
+        for (size_t gi = 0; gi < groupOrder.size(); ++gi) {
+            const std::string& grp = groupOrder[gi];
+            if (!grp.empty()) {
+                if (gi > 0) {
+                    ImGui::Spacing();
+                }
+                ImGui::TextDisabled("%s", grp.c_str());
+                ImGui::Separator();
+            }
+            for (size_t idx : groupedIndices[grp]) {
+                const gamedata::ParameterDef* gdef = entries[idx].def;
+                const auto& curResolved = m_graph->getResolvedGlobals();
+                gamedata::EvaluatedParamUi curUi = resolveEffectiveGlobalUi(gameData, curResolved, *gdef);
+
+                if (curUi.visible) {
+                    drawParameterWidget(/*isGlobal=*/true, 0, *gdef, curUi,
+                                        /*inNodeBody=*/false, -FLT_MIN, nullptr);
+                } else {
+                    const auto stIt = curResolved.status_by_global.find(gdef->id);
+                    const gamedata::EvalStatus st = (stIt != curResolved.status_by_global.end())
+                        ? stIt->second
+                        : gamedata::EvalStatus::OK;
+                    if (st != gamedata::EvalStatus::OK) {
+                        const std::string& lbl = gdef->label.empty() ? gdef->id : gdef->label;
+                        ImGui::TextColored(evalStatusColor(st), "%s [%s]",
+                                           lbl.c_str(), evalStatusLabel(st));
+                    }
+                }
+
+                const auto& postResolved = m_graph->getResolvedGlobals();
+                if (auto msgIt = postResolved.messages_by_global.find(gdef->id);
+                    msgIt != postResolved.messages_by_global.end()) {
+                    for (const auto& msg : msgIt->second) {
+                        ImGui::PushTextWrapPos(0.0f);
+                        ImGui::TextColored(evalStatusColor(msg.severity), "%s: %s",
+                                           evalStatusLabel(msg.severity), msg.text.c_str());
+                        ImGui::PopTextWrapPos();
+                    }
+                }
+            }
+        }
+    }
+
+    if (showResetButton) {
+        ImGui::Spacing();
+        ImGui::BeginDisabled(m_graph->getGlobals().empty() && m_graph->getGlobalExprs().empty());
+        if (ImGui::SmallButton("Reset to Defaults##reset_globals")) {
+            resetProjectGlobals();
+        }
+        ImGui::EndDisabled();
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawGlobalsPanel() {
+    drawProjectGlobalsSection(nullptr, /*showResetButton=*/true);
+}
+
+void FactoryNodeEditor::drawProblemsPanel(bool* requestFocusGlobalsOut) {
+    ensureProblemsCacheFresh();
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const ProblemCounts& counts = m_cachedProblemCounts;
+
+    // Filter pills bar
+    auto filterPill = [&](const char* label, size_t count, ProblemFilter filter, const ImVec4& accent) {
+        const bool active = (m_problemFilter == filter);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%s (%zu)##pf_%s", label, count, label);
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(accent.x, accent.y, accent.z, 0.28f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(accent.x, accent.y, accent.z, 0.40f));
+        }
+        if (ImGui::SmallButton(buf)) {
+            m_problemFilter = filter;
+        }
+        if (active) {
+            ImGui::PopStyleColor(2);
+        }
+    };
+
+    filterPill("All", counts.total(), ProblemFilter::All, pal.accent);
+    ImGui::SameLine();
+    filterPill("Errors", counts.errors, ProblemFilter::Errors, pal.statusError);
+    ImGui::SameLine();
+    filterPill("Warnings", counts.warnings, ProblemFilter::Warnings, pal.statusWarning);
+    ImGui::SameLine();
+    filterPill("Bottlenecks", counts.bottlenecks, ProblemFilter::Bottlenecks, pal.statusBottleneck);
+
+    // Inline text filter
+    ImGui::SameLine();
+    const float clearBtnSize = ImGui::GetFrameHeight();
+    const float searchW = std::max(100.0f, ImGui::GetContentRegionAvail().x -
+                                           (m_problemSearchBuf[0] != '\0' ? clearBtnSize + 4.0f : 0.0f));
+    ImGui::SetNextItemWidth(searchW);
+    ImGui::InputTextWithHint("##problems_filter", "Filter problems...",
+                             m_problemSearchBuf, sizeof(m_problemSearchBuf));
+    if (m_problemSearchBuf[0] != '\0') {
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ui_icons::closeIconButton("##clear_problems_filter", clearBtnSize,
+                                      ImGui::GetColorU32(pal.textMuted))) {
+            m_problemSearchBuf[0] = '\0';
+        }
+    }
+
+    ImGui::Separator();
+
+    const std::string queryLower = toLowerAsciiLocal(m_problemSearchBuf);
+    std::vector<size_t> visibleIndices;
+    visibleIndices.reserve(m_cachedProblems.size());
+    for (size_t i = 0; i < m_cachedProblems.size(); ++i) {
+        const GraphProblem& p = m_cachedProblems[i];
+        if (m_problemFilter == ProblemFilter::Errors && p.severity != ProblemSeverity::Error) continue;
+        if (m_problemFilter == ProblemFilter::Warnings && p.severity != ProblemSeverity::Warning) continue;
+        if (m_problemFilter == ProblemFilter::Bottlenecks && p.severity != ProblemSeverity::Bottleneck) continue;
+        if (!queryLower.empty()) {
+            const std::string hay = toLowerAsciiLocal(p.tag + " " + p.subgraph_path + " " + p.subject + " " + p.message);
+            if (hay.find(queryLower) == std::string::npos) continue;
+        }
+        visibleIndices.push_back(i);
+    }
+
+    if (visibleIndices.empty()) {
+        if (m_cachedProblems.empty()) {
+            ImGui::TextDisabled("No problems detected in active project.");
+        } else {
+            ImGui::TextDisabled("No problems match the current filter.");
+        }
+        return;
+    }
+
+    const ImGuiTableFlags tableFlags = ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg |
+                                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+    if (ImGui::BeginTable("##problems_table", 3, tableFlags)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Severity", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+        ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthStretch, 0.30f);
+        ImGui::TableSetupColumn("Description", ImGuiTableColumnFlags_WidthStretch, 0.70f);
+        ImGui::TableHeadersRow();
+
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(visibleIndices.size()));
+        while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const GraphProblem& p = m_cachedProblems[visibleIndices[static_cast<size_t>(row)]];
+                ImGui::PushID(row);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+
+                const ImVec4 sevCol = (p.severity == ProblemSeverity::Error)
+                    ? pal.statusError
+                    : (p.severity == ProblemSeverity::Bottleneck ? pal.statusBottleneck : pal.statusWarning);
+                const float iconSize = std::max(12.0f, ImGui::GetFontSize() * 0.85f);
+                const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+                const float rowH = ImGui::GetTextLineHeightWithSpacing();
+
+                const bool clicked = ImGui::Selectable("##prob_row", false,
+                                                       ImGuiSelectableFlags_SpanAllColumns |
+                                                       ImGuiSelectableFlags_AllowDoubleClick |
+                                                       ImGuiSelectableFlags_AllowOverlap,
+                                                       ImVec2(0.0f, rowH));
+                const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                if (clicked) {
+                    if (p.target_kind == ProblemTargetKind::ProjectGlobal) {
+                        if (requestFocusGlobalsOut) {
+                            *requestFocusGlobalsOut = true;
+                        }
+                    } else if (p.target_kind == ProblemTargetKind::Connection &&
+                               p.connection_id != static_cast<uint64_t>(-1)) {
+                        focusConnection(p.connection_id);
+                    } else if (p.node_id != static_cast<uint64_t>(-1)) {
+                        focusNode(p.node_id, /*zoomToFit=*/doubleClicked);
+                    }
+                }
+
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const ImVec2 iconCenter(rowStart.x + iconSize * 0.5f + 2.0f,
+                                        rowStart.y + rowH * 0.5f);
+                if (p.severity == ProblemSeverity::Error) {
+                    ui_icons::drawErrorCircle(dl, iconCenter, iconSize, ImGui::GetColorU32(sevCol));
+                } else if (p.severity == ProblemSeverity::Bottleneck) {
+                    ui_icons::drawBottleneckGlyph(dl, iconCenter, iconSize, ImGui::GetColorU32(sevCol));
+                } else {
+                    ui_icons::drawWarningTriangle(dl, iconCenter, iconSize, ImGui::GetColorU32(sevCol));
+                }
+
+                ImGui::SetCursorScreenPos(ImVec2(rowStart.x + iconSize + 8.0f,
+                                                 rowStart.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f));
+                ImGui::TextColored(sevCol, "%s", p.tag.c_str());
+
+                ImGui::TableNextColumn();
+                if (!p.subgraph_path.empty()) {
+                    ImGui::TextDisabled("%s / ", p.subgraph_path.c_str());
+                    ImGui::SameLine(0.0f, 0.0f);
+                }
+                ImGui::TextUnformatted(p.subject.c_str());
+
+                ImGui::TableNextColumn();
+                uint64_t primaryCauseNodeId = static_cast<uint64_t>(-1);
+                if (p.severity == ProblemSeverity::Bottleneck) {
+                    for (const auto& cause : p.causes) {
+                        if (cause.node_id != static_cast<uint64_t>(-1)) {
+                            primaryCauseNodeId = cause.node_id;
+                            break;
+                        }
+                    }
+                }
+                if (primaryCauseNodeId != static_cast<uint64_t>(-1)) {
+                    const float btnW = ImGui::CalcTextSize("Go to Cause").x + ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f;
+                    const float availW = ImGui::GetContentRegionAvail().x;
+                    const float textW = std::max(40.0f, availW - btnW - 6.0f);
+                    const std::string truncMsg = truncateTextToWidth(p.message, textW);
+                    ImGui::TextUnformatted(truncMsg.c_str());
+                    if (ImGui::IsItemHovered() && truncMsg != p.message) {
+                        ImGui::SetTooltip("%s", p.message.c_str());
+                    }
+                    ImGui::SameLine(0.0f, 6.0f);
+                    const float rightX = ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - btnW);
+                    ImGui::SetCursorPosX(rightX);
+                    if (ImGui::SmallButton("Go to Cause##prob_cause")) {
+                        focusNode(primaryCauseNodeId, /*zoomToFit=*/false);
+                    }
+                } else {
+                    ImGui::TextUnformatted(p.message.c_str());
+                }
+
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndTable();
+    }
+}
+
+void FactoryNodeEditor::drawExplorerSubgraphBranch(
+    const ExplorerSubgraphNode& branch,
+    const std::unordered_set<uint64_t>& selectedNodes,
+    const std::unordered_set<uint64_t>& selectedSubgraphs,
+    int depth) {
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const auto& gameData = m_graph->getGameData();
+    const float fontSize = ImGui::GetFontSize();
+    const float rowH = std::max(22.0f, fontSize + 6.0f);
+    const float iconSize = std::max(14.0f, fontSize * 0.95f);
+    ImFont* mathFont = FontRegistry::resolveMathFont();
+
+    ImGui::PushID(static_cast<int>(branch.subgraph_id));
+
+    const bool isRoot = (branch.subgraph_id == kRootSubgraphId);
+    const bool isActiveScope = (branch.subgraph_id == m_activeSubgraphId);
+    const bool isSelectedCard = (!isRoot && selectedSubgraphs.contains(branch.subgraph_id));
+
+    if (m_cachedExplorerTree.query_active &&
+        (isRoot || branch.has_matching_descendant || branch.direct_matches_query)) {
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    }
+
+    ImGuiTreeNodeFlags flags =
+        ImGuiTreeNodeFlags_OpenOnArrow |
+        ImGuiTreeNodeFlags_OpenOnDoubleClick |
+        ImGuiTreeNodeFlags_SpanAvailWidth |
+        ImGuiTreeNodeFlags_FramePadding;
+    if (isRoot) {
+        flags |= ImGuiTreeNodeFlags_DefaultOpen;
+    }
+    if (isSelectedCard || isActiveScope) {
+        flags |= ImGuiTreeNodeFlags_Selected;
+    }
+    if (branch.child_subgraphs.empty() && branch.direct_nodes.empty()) {
+        flags |= ImGuiTreeNodeFlags_Leaf;
+    }
+
+    if (isActiveScope && !isSelectedCard) {
+        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.18f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, 0.28f));
+    }
+
+    const ImVec2 headerMin = ImGui::GetCursorScreenPos();
+    const float headerAvailW = ImGui::GetContentRegionAvail().x;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 2.0f));
+    char treeId[48];
+    std::snprintf(treeId, sizeof(treeId), "###exp_sg_%" PRIu64, branch.subgraph_id);
+    const bool opened = ImGui::TreeNodeEx(treeId, flags);
+    const ImVec2 headerMax = ImGui::GetItemRectMax();
+    ImGui::PopStyleVar();
+
+    if (isActiveScope && !isSelectedCard) {
+        ImGui::PopStyleColor(2);
+    }
+
+    // Handle single-click (focus card / navigate to parent) and double-click (enter subgraph)
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen()) {
+        const bool dbl = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+        if (isRoot) {
+            if (m_activeSubgraphId != kRootSubgraphId) {
+                enterSubgraph(kRootSubgraphId, /*recordHistory=*/true);
+            }
+        } else if (dbl) {
+            enterSubgraph(branch.subgraph_id, /*recordHistory=*/true);
+        } else {
+            focusSubgraph(branch.subgraph_id, /*zoomToFit=*/false);
+        }
+    }
+
+    if (ImGui::IsItemHovered()) {
+        if (isRoot) {
+            ImGui::SetTooltip("Root canvas (%zu %s)",
+                              branch.total_node_count,
+                              branch.total_node_count == 1 ? "node" : "nodes");
+        } else {
+            ImGui::SetTooltip("%s (%zu %s)\nClick to focus card · Double-click to step in",
+                              branch.name.c_str(),
+                              branch.total_node_count,
+                              branch.total_node_count == 1 ? "node" : "nodes");
+        }
+    }
+
+    // Custom draw subgraph row contents inside TreeNodeEx bounds
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float hdrH = std::max(rowH, headerMax.y - headerMin.y);
+        const float midY = headerMin.y + hdrH * 0.5f;
+        float xCursor = headerMin.x + ImGui::GetFontSize() + ImGui::GetStyle().FramePadding.x * 2.0f + 2.0f;
+
+        if (!isRoot) {
+            const ImVec4 accentCol = theme::resolveSubgraphAccentColor(pal, branch.accent_color);
+            // Accent dot
+            const float accR = 3.0f;
+            dl->AddCircleFilled(ImVec2(xCursor + accR, midY), accR, ImGui::GetColorU32(accentCol));
+            xCursor += accR * 2.0f + 5.0f;
+
+            // Subgraph icon (explicit Resource/Machine icon or vector subgraph glyph)
+            bool drewIcon = false;
+            if (branch.icon.kind == SubgraphIconKind::Resource && !branch.icon.id.empty()) {
+                if (const Resource* res = gameData.findResource(branch.icon.id)) {
+                    const float iy = midY - iconSize * 0.5f;
+                    dl->AddImage(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
+                                 ImVec2(xCursor, iy), ImVec2(xCursor + iconSize, iy + iconSize));
+                    drewIcon = true;
+                }
+            } else if (branch.icon.kind == SubgraphIconKind::Machine && !branch.icon.id.empty()) {
+                if (const Machine* mach = gameData.findMachine(branch.icon.id)) {
+                    const float iy = midY - iconSize * 0.5f;
+                    dl->AddImage(IconCache::instance().getMachineIcon(m_iconPackageId, *mach),
+                                 ImVec2(xCursor, iy), ImVec2(xCursor + iconSize, iy + iconSize));
+                    drewIcon = true;
+                }
+            }
+            if (!drewIcon) {
+                ui_icons::drawSubgraphGlyph(
+                    dl, ImVec2(xCursor + iconSize * 0.5f, midY), iconSize * 0.85f,
+                    ImGui::GetColorU32(branch.effectively_muted ? pal.statusMuted : accentCol));
+            }
+            xCursor += iconSize + 6.0f;
+        }
+
+        // Right-aligned health dot + recursive node count
+        const float dotRadius = 3.5f;
+        const float dotCenterX = headerMin.x + headerAvailW - dotRadius - 6.0f;
+        if (!isRoot) {
+            ImVec4 dotCol = pal.statusOk;
+            switch (branch.health) {
+                case ExplorerNodeHealth::Ok:         dotCol = pal.statusOk; break;
+                case ExplorerNodeHealth::Warning:    dotCol = pal.statusWarning; break;
+                case ExplorerNodeHealth::Bottleneck: dotCol = pal.statusBottleneck; break;
+                case ExplorerNodeHealth::Error:      dotCol = pal.statusError; break;
+                case ExplorerNodeHealth::Muted:      dotCol = pal.statusMuted; break;
+            }
+            ui_icons::drawStatusDot(dl, ImVec2(dotCenterX, midY), dotRadius, ImGui::GetColorU32(dotCol));
+        }
+
+        char countBuf[48];
+        if (m_cachedExplorerTree.query_active) {
+            std::snprintf(countBuf, sizeof(countBuf), "(%zu/%zu)",
+                          branch.matched_node_count, branch.total_node_count);
+        } else {
+            std::snprintf(countBuf, sizeof(countBuf), "(%zu)", branch.total_node_count);
+        }
+        const ImVec2 countSz = mathFont
+            ? mathFont->CalcTextSizeA(fontSize * 0.92f, FLT_MAX, 0.0f, countBuf)
+            : ImGui::CalcTextSize(countBuf);
+        const float countX = (isRoot ? (headerMin.x + headerAvailW - 6.0f) : (dotCenterX - dotRadius - 8.0f)) - countSz.x;
+        if (countX > xCursor + 20.0f) {
+            dl->AddText(mathFont, fontSize * 0.92f,
+                        ImVec2(countX, midY - countSz.y * 0.5f),
+                        ImGui::GetColorU32(pal.textMuted), countBuf);
+        }
+
+        const float maxNameW = std::max(16.0f, countX - xCursor - 6.0f);
+        const std::string dispName = truncateTextToWidth(branch.name, maxNameW);
+        const ImVec4 nameCol = branch.effectively_muted ? pal.textMuted : pal.textPrimary;
+        dl->AddText(ImVec2(xCursor, midY - ImGui::GetTextLineHeight() * 0.5f),
+                    ImGui::GetColorU32(nameCol), dispName.c_str());
+    }
+
+    if (opened) {
+        // Render child subgraphs recursively
+        for (const ExplorerSubgraphNode& child : branch.child_subgraphs) {
+            drawExplorerSubgraphBranch(child, selectedNodes, selectedSubgraphs, depth + 1);
+        }
+
+        // Render direct nodes
+        for (const ExplorerNodeEntry& entry : branch.direct_nodes) {
+            const bool isSel = selectedNodes.contains(entry.node_id);
+
+            ImGui::PushID(static_cast<int>(entry.node_id));
+            const ImVec2 rowMin = ImGui::GetCursorScreenPos();
+            const float availW = ImGui::GetContentRegionAvail().x;
+
+            const bool clicked = ImGui::Selectable("##exp_row", isSel,
+                                                   ImGuiSelectableFlags_AllowDoubleClick,
+                                                   ImVec2(availW, rowH));
+            const bool doubleClicked = clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            if (clicked) {
+                if (ImGui::GetIO().KeyShift && entry.subgraph_id == m_activeSubgraphId) {
+                    selectNodes({entry.node_id}, /*append=*/true);
+                } else {
+                    focusNode(entry.node_id, /*zoomToFit=*/doubleClicked);
+                }
+            }
+
+            if (ImGui::IsItemHovered()) {
+                if (entry.kind != NodeKind::Recipe) {
+                    ImGui::SetTooltip("%s (%s)", entry.display_name.c_str(),
+                                      entry.kind == NodeKind::ResourceSource ? "Resource Import" : "Resource Export");
+                } else if (!entry.machine_name.empty()) {
+                    ImGui::SetTooltip("%s (%s)", entry.display_name.c_str(), entry.machine_name.c_str());
+                }
+            }
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            float xCursor = rowMin.x + 4.0f;
+
+            // Dynamic machine icon (or resource icon for virtual terminals)
+            if (entry.kind != NodeKind::Recipe) {
+                if (const Resource* res = gameData.findResource(entry.virtual_resource_key)) {
+                    const ImTextureID icon = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
+                    const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                    dl->AddImage(icon, ImVec2(xCursor, iconY), ImVec2(xCursor + iconSize, iconY + iconSize));
+                    xCursor += iconSize + 6.0f;
+                }
+            } else if (const Machine* mach = gameData.findMachine(entry.machine_key)) {
+                ImTextureID icon = entry.variant_icon_id.empty()
+                    ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach)
+                    : IconCache::instance().getMachineIcon(m_iconPackageId, *mach, entry.variant_icon_id);
+                const float iconY = rowMin.y + (rowH - iconSize) * 0.5f;
+                dl->AddImage(icon, ImVec2(xCursor, iconY), ImVec2(xCursor + iconSize, iconY + iconSize));
+                xCursor += iconSize + 6.0f;
+            }
+
+            // Right-aligned status dot + tabular machine count
+            const float dotRadius = 3.5f;
+            const float dotCenterX = rowMin.x + availW - dotRadius - 6.0f;
+            const float midY = rowMin.y + rowH * 0.5f;
+            ImVec4 dotCol = pal.statusOk;
+            switch (entry.health) {
+                case ExplorerNodeHealth::Ok:         dotCol = pal.statusOk; break;
+                case ExplorerNodeHealth::Warning:    dotCol = pal.statusWarning; break;
+                case ExplorerNodeHealth::Bottleneck: dotCol = pal.statusBottleneck; break;
+                case ExplorerNodeHealth::Error:      dotCol = pal.statusError; break;
+                case ExplorerNodeHealth::Muted:      dotCol = pal.statusMuted; break;
+            }
+            ui_icons::drawStatusDot(dl, ImVec2(dotCenterX, midY), dotRadius, ImGui::GetColorU32(dotCol));
+
+            const std::string countText = entry.muted
+                ? "muted"
+                : (entry.kind == NodeKind::ResourceSource
+                       ? "Import"
+                       : (entry.kind == NodeKind::ResourceSink
+                              ? "Export"
+                              : numfmt::formatNumber(entry.machine_count, m_graph->getDisplayPrecision())));
+            const ImVec4 countCol = entry.muted
+                ? pal.textMuted
+                : (entry.kind == NodeKind::ResourceSource
+                       ? pal.terminalSourceAccent
+                       : (entry.kind == NodeKind::ResourceSink ? pal.terminalSinkAccent : pal.textPrimary));
+            const ImVec2 countSz = mathFont
+                ? mathFont->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, countText.c_str())
+                : ImGui::CalcTextSize(countText.c_str());
+            const float countX = dotCenterX - dotRadius - 8.0f - countSz.x;
+            if (countX > xCursor + 24.0f) {
+                dl->AddText(mathFont, fontSize,
+                            ImVec2(countX, rowMin.y + (rowH - countSz.y) * 0.5f),
+                            ImGui::GetColorU32(countCol),
+                            countText.c_str());
+            }
+
+            // Truncated node display name
+            const float maxNameW = std::max(16.0f, countX - xCursor - 8.0f);
+            const std::string dispName = truncateTextToWidth(entry.display_name, maxNameW);
+            dl->AddText(ImVec2(xCursor, rowMin.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f),
+                        ImGui::GetColorU32(entry.muted ? pal.textMuted : pal.textPrimary),
+                        dispName.c_str());
+
+            ImGui::PopID();
+        }
+
+        if (isRoot && branch.child_subgraphs.empty() && branch.direct_nodes.empty()) {
+            ImGui::TextDisabled(
+                (m_graph->getNodes().empty() && m_graph->getSubgraphs().empty())
+                    ? "Graph is empty."
+                    : "No nodes or subgraphs match search.");
+        }
+
+        ImGui::TreePop();
+    }
+
+    ImGui::PopID();
+}
+
+void FactoryNodeEditor::drawGraphExplorerPanel(bool focusSearch) {
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+
+    // Search input row with vector magnifier + clear button
+    const float frameH = ImGui::GetFrameHeight();
+    const float iconPad = frameH;
+    const ImVec2 searchStartPos = ImGui::GetCursorScreenPos();
+    const float clearBtnW = (m_explorerSearchBuf[0] != '\0') ? (frameH + 4.0f) : 0.0f;
+    const float inputW = std::max(80.0f, ImGui::GetContentRegionAvail().x - iconPad - clearBtnW);
+
+    ImGui::Dummy(ImVec2(iconPad, frameH));
+    ui_icons::drawSearchMagnifier(
+        ImGui::GetWindowDrawList(),
+        ImVec2(searchStartPos.x + iconPad * 0.5f, searchStartPos.y + frameH * 0.5f),
+        std::max(12.0f, ImGui::GetFontSize() * 0.85f),
+        ImGui::GetColorU32(pal.textMuted));
+
+    ImGui::SameLine(0.0f, 0.0f);
+    if (focusSearch) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::SetNextItemWidth(inputW);
+    const bool enterPressed = ImGui::InputTextWithHint(
+        "##explorer_search",
+        "Search subgraphs, nodes, resources...",
+        m_explorerSearchBuf,
+        sizeof(m_explorerSearchBuf),
+        ImGuiInputTextFlags_EnterReturnsTrue);
+
+    if (m_explorerSearchBuf[0] != '\0') {
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ui_icons::closeIconButton("##clear_explorer_search", frameH,
+                                      ImGui::GetColorU32(pal.textMuted))) {
+            m_explorerSearchBuf[0] = '\0';
+        }
+    }
+
+    ensureExplorerCacheFresh();
+
+    if (enterPressed) {
+        if (m_cachedExplorerTree.first_match_kind == ExplorerFirstMatchKind::Subgraph) {
+            focusSubgraph(m_cachedExplorerTree.first_match_id, /*zoomToFit=*/false);
+        } else if (m_cachedExplorerTree.first_match_kind == ExplorerFirstMatchKind::Node) {
+            focusNode(m_cachedExplorerTree.first_match_id, /*zoomToFit=*/false);
+        }
+    }
+
+    ImGui::Separator();
+
+    // Hierarchical collapsible Graph Explorer tree (§8.3)
+    if (ImGui::BeginChild("##explorer_tree_scroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
+        const std::unordered_set<uint64_t> selectedNodes(
+            m_selectedNodeIds.begin(), m_selectedNodeIds.end());
+        const std::unordered_set<uint64_t> selectedSubgraphs(
+            m_selectedSubgraphIds.begin(), m_selectedSubgraphIds.end());
+        drawExplorerSubgraphBranch(m_cachedExplorerTree.root, selectedNodes, selectedSubgraphs, 0);
+    }
+    ImGui::EndChild();
+}
+
+
+
