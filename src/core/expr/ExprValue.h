@@ -134,7 +134,8 @@ using EvalValueVariant = std::variant<
     OptionValue,
     ResourceValue,
     SlotsValue,
-    NumberListValue>;
+    NumberListValue,
+    std::monostate>;
 
 struct EvalValue {
     EvalValueVariant data = 0.0;
@@ -161,6 +162,9 @@ struct EvalValue {
     static EvalValue numberList(std::vector<double> vals) {
         return EvalValue{NumberListValue{std::move(vals)}};
     }
+    static EvalValue unset() {
+        return EvalValue{std::monostate{}};
+    }
 
     bool isNumber() const { return std::holds_alternative<double>(data); }
     bool isBool() const { return std::holds_alternative<bool>(data); }
@@ -169,6 +173,7 @@ struct EvalValue {
     bool isResource() const { return std::holds_alternative<ResourceValue>(data); }
     bool isSlots() const { return std::holds_alternative<SlotsValue>(data); }
     bool isNumberList() const { return std::holds_alternative<NumberListValue>(data); }
+    bool isUnset() const { return std::holds_alternative<std::monostate>(data); }
 
     double asNumber() const { return std::get<double>(data); }
     bool asBool() const { return std::get<bool>(data); }
@@ -220,6 +225,11 @@ inline bool isBuiltinFunctionName(std::string_view name) {
 
 inline bool isReservedIdentifier(std::string_view name) {
     return isReservedRootIdentifier(name) || isBuiltinFunctionName(name);
+}
+
+// Lexer keywords tokenized as non-Ident tokens (cannot appear after '.' in member access).
+inline bool isLexerKeyword(std::string_view name) {
+    return name == "true" || name == "false";
 }
 
 // V-ID-1: entity ids, option keys, categories, tags match [a-z0-9_-]+

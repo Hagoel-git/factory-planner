@@ -1,4 +1,6 @@
 #include "SettingsEditor.h"
+#include "services/FontRegistry.h"
+#include "services/GameDataCache.h"
 #include "services/IconCache.h"
 #include "services/SettingsManager.h"
 #include "imgui.h"
@@ -223,6 +225,45 @@ void SettingsEditor::drawRightPanel() {
         }
 
         ImGui::Spacing();
+        ImGui::SeparatorText("Grid Snapping");
+
+        if (ImGui::Checkbox("Snap to Grid", &m_editSettings.snapToGrid)) {
+            m_isDirty = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Snap dragged nodes and link waypoints to the grid (off by default).");
+        }
+
+        ImGui::PushItemWidth(120);
+        if (ImGui::InputFloat("Grid Snap Size (px)", &m_editSettings.gridSnapSize, 4.0f, 16.0f, "%.0f")) {
+            m_editSettings.gridSnapSize = grid_snap::clampGridSnapSize(m_editSettings.gridSnapSize);
+            m_isDirty = true;
+        }
+        ImGui::PopItemWidth();
+        ImGui::SameLine();
+        ImGui::TextDisabled("(4 - 128 px)");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Grid spacing in canvas units used when snapping nodes and waypoints.");
+        }
+
+        const char* snapModes[] = { "Tap to Toggle", "Hold to Invert" };
+        int snapModeIdx = (m_editSettings.snapModifierMode == SnapModifierMode::HoldInvert) ? 1 : 0;
+        ImGui::PushItemWidth(180);
+        if (ImGui::Combo("Alt Snap Modifier", &snapModeIdx, snapModes, IM_ARRAYSIZE(snapModes))) {
+            m_editSettings.snapModifierMode = (snapModeIdx == 1)
+                ? SnapModifierMode::HoldInvert
+                : SnapModifierMode::TapToggle;
+            m_isDirty = true;
+        }
+        ImGui::PopItemWidth();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Tap to Toggle (default): Tap Alt cleanly on the canvas to toggle Snap to Grid on/off\n"
+                "(Alt+Click link delete and Alt+Drag marquee never toggle snap).\n"
+                "Hold to Invert: Hold Alt while dragging to temporarily invert Snap to Grid.");
+        }
+
+        ImGui::Spacing();
 
         if (ImGui::Checkbox("Show Debug Info", &m_editSettings.showDebugInfo)) {
             m_isDirty = true;
@@ -253,19 +294,32 @@ void SettingsEditor::drawRightPanel() {
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle background grid visibility in the node editor.");
 
-        if (ImGui::Checkbox("Show Resource Names in Node Editor", &m_editSettings.showResourceNames)) {
+        const char* densities[] = { "Minimal", "Default", "Detailed" };
+        int densityIdx = static_cast<int>(m_editSettings.nodeDensity);
+        if (densityIdx < 0 || densityIdx >= IM_ARRAYSIZE(densities)) densityIdx = 1;
+        if (ImGui::Combo("Node Density", &densityIdx, densities, IM_ARRAYSIZE(densities))) {
+            m_editSettings.nodeDensity = static_cast<NodeDensity>(densityIdx);
             m_isDirty = true;
         }
-        ImGui::SameLine();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle display of resource names next to their icons in the node editor.");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Controls how much detail is displayed on node cards.");
+
+        const char* linkStyles[] = { "Bezier", "Straight", "Right-Angle" };
+        int linkStyleIdx = static_cast<int>(m_editSettings.linkStyle);
+        if (linkStyleIdx < 0 || linkStyleIdx >= IM_ARRAYSIZE(linkStyles)) linkStyleIdx = 0;
+        if (ImGui::Combo("Link Style", &linkStyleIdx, linkStyles, IM_ARRAYSIZE(linkStyles))) {
+            m_editSettings.linkStyle = static_cast<LinkStyle>(linkStyleIdx);
+            m_isDirty = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Routing style for wires between pins (Bezier, Straight, or Orthogonal Right-Angle).");
 
         ImGui::Spacing();
         ImGuiIO& io = ImGui::GetIO();
 
         if (ImGui::BeginCombo("Fonts###Selector", m_editSettings.fontName.c_str()))
         {
-            for (ImFont* font : io.Fonts->Fonts)
-            {
+            const auto& registeredUiFonts = FontRegistry::instance().uiFonts();
+            auto drawFontOption = [&](ImFont* font) {
+                if (!font) return;
                 ImGui::PushID(font);
                 if (ImGui::Selectable(font->GetDebugName(), font->GetDebugName() == m_editSettings.fontName)) {
                     m_editSettings.fontName = font->GetDebugName();
@@ -274,6 +328,15 @@ void SettingsEditor::drawRightPanel() {
                 if (font->GetDebugName() == m_editSettings.fontName)
                     ImGui::SetItemDefaultFocus();
                 ImGui::PopID();
+            };
+            if (!registeredUiFonts.empty()) {
+                for (ImFont* font : registeredUiFonts) {
+                    drawFontOption(font);
+                }
+            } else {
+                for (ImFont* font : io.Fonts->Fonts) {
+                    drawFontOption(font);
+                }
             }
             ImGui::EndCombo();
         }
@@ -305,6 +368,7 @@ void SettingsEditor::drawRightPanel() {
         if (ImGui::SmallButton("Rescan")) {
             rescanGameDataForFallback();
             IconCache::instance().refreshScannedPackages(m_scannedPackages);
+            GameDataCache::instance().invalidateAll();
             if (m_displayFallbackOrder != m_savedSettings.iconFallback.order) {
                 m_editSettings.iconFallback.order = m_displayFallbackOrder;
                 m_isDirty = true;
@@ -472,16 +536,7 @@ void SettingsEditor::applyChanges() {
         IconCache::instance().updateSettings(m_editSettings.iconFallback, m_scannedPackages);
     }
 
-    ImFont* font = nullptr;
-
-    for (ImFont* f : ImGui::GetIO().Fonts->Fonts) {
-        if (f->GetDebugName() == m_editSettings.fontName) {
-            font = f;
-            break;
-        }
-    }
-
-    if (font) ImGui::GetIO().FontDefault = font;
+    FontRegistry::instance().setUiFontByName(m_editSettings.fontName);
     ImGui::GetStyle()._NextFrameFontSizeBase = m_editSettings.fontSize;
     // update saved copy + dirty flag
     m_savedSettings = m_editSettings;

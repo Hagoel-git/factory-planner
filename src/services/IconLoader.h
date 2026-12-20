@@ -40,6 +40,7 @@ struct IconLoaderConfig {
     bool auto_start_workers = true;  // false => deterministic manual stepWorkerOnce() mode
 
     std::function<DecodedIcon(const IconRef&, uint64_t generation, size_t workerIndex)> decode_fn;
+    std::function<void(size_t workerIndex)> on_worker_idle_fn;
     std::function<TextureHandle(const uint8_t* rgba, int width, int height)> upload_fn;
     std::function<void(TextureHandle)> free_fn;
     std::function<std::chrono::steady_clock::time_point()> now_fn;

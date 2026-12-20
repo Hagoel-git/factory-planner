@@ -30,15 +30,25 @@ public:
 
     ImTextureID getResourceIcon(std::string_view packageId, const Resource& res);
     ImTextureID getMachineIcon(std::string_view packageId, const Machine& mach);
+    ImTextureID getMachineIcon(
+        std::string_view packageId,
+        const Machine& mach,
+        std::string_view variantIconId);
     ImTextureID getOptionIcon(
         std::string_view packageId,
         std::string_view optionSetId,
         std::string_view optionKey);
-    // Returns the option icon texture ID only once uploaded (0 while loading or missing).
+    // Returns the option/ui/resource icon texture ID only once uploaded (0 while loading or missing).
     ImTextureID getOptionIconIfReady(
         std::string_view packageId,
         std::string_view optionSetId,
         std::string_view optionKey);
+    ImTextureID getUiIconIfReady(
+        std::string_view packageId,
+        std::string_view uiIconId);
+    ImTextureID getResourceIconIfReady(
+        std::string_view packageId,
+        const Resource& res);
 
     bool busy() const;
 

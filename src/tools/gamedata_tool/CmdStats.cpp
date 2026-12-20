@@ -150,6 +150,21 @@ int runStats(const Args& args, std::ostream& out, std::ostream& err) {
 
     const PackageIconCoverage icons = computePackageIconCoverage(pkg);
 
+    size_t profilesWithNodeView = 0;
+    size_t profilesWithIconParam = 0;
+    size_t profilesWithIconBadge = 0;
+    for (const auto& prof : pkg.profiles) {
+        if (prof.node_view.is_present) ++profilesWithNodeView;
+        if (prof.icon_param.has_value()) ++profilesWithIconParam;
+        if (!prof.icon_badges.empty()) ++profilesWithIconBadge;
+    }
+    size_t machinesWithIconParam = 0;
+    size_t machinesWithIconBadge = 0;
+    for (const auto& mach : pkg.machines) {
+        if (pkg.effectiveMachineIconParam(mach).has_value()) ++machinesWithIconParam;
+        if (!pkg.effectiveMachineIconBadges(mach).empty()) ++machinesWithIconBadge;
+    }
+
     if (args.json_output) {
         json doc;
         doc["package"] = args.target;
@@ -162,6 +177,7 @@ int runStats(const Args& args, std::ostream& out, std::ostream& err) {
             {"files", files.size()},
             {"resource_kinds", pkg.resource_kinds.size()},
             {"resources", pkg.resources.size()},
+            {"ui_icons", pkg.ui_icons.size()},
             {"option_sets", pkg.option_sets.size()},
             {"tables", pkg.tables.size()},
             {"globals", pkg.globals.size()},
@@ -204,7 +220,29 @@ int runStats(const Args& args, std::ostream& out, std::ostream& err) {
             {"mode", icons.mode},
             {"resources", {{"present", icons.resources_present}, {"waived", icons.resources_waived}, {"total", icons.resources_total}}},
             {"machines", {{"present", icons.machines_present}, {"waived", icons.machines_waived}, {"total", icons.machines_total}}},
-            {"options", {{"present", icons.options_present}, {"waived", icons.options_waived}, {"total", icons.options_total}}}
+            {"options", {{"present", icons.options_present}, {"waived", icons.options_waived}, {"total", icons.options_total}}},
+            {"ui", {{"present", icons.ui_icons_present}, {"waived", icons.ui_icons_waived}, {"total", icons.ui_icons_total}}},
+            {"optional_variants", {{"present", icons.optional_variants_present}, {"total", icons.optional_variants_total}}}
+        };
+
+        doc["ui"] = {
+            {"profiles_with_node_view", profilesWithNodeView},
+            {"profiles_with_icon_param", profilesWithIconParam},
+            {"profiles_with_icon_badge", profilesWithIconBadge},
+            {"machines_with_icon_param", machinesWithIconParam},
+            {"machines_with_icon_badge", machinesWithIconBadge},
+            {"recipe_picker", {
+                {"present", pkg.recipe_picker.is_present},
+                {"custom_tabs", pkg.recipe_picker.tabs.custom_tabs.size()},
+                {"filters", pkg.recipe_picker.filters.size()},
+                {"row_meta", pkg.recipe_picker.row_meta.size()},
+                {"sorts", pkg.recipe_picker.sorts.size()}
+            }},
+            {"totals_sections", {
+                {"explicit", pkg.has_totals_sections},
+                {"count", pkg.totals_sections.size()}
+            }},
+            {"panels", pkg.panels.size()}
         };
 
         doc["timing_ms"] = {
@@ -238,6 +276,9 @@ int runStats(const Args& args, std::ostream& out, std::ostream& err) {
     out << "\nEntities:\n";
     out << "  resource_kinds: " << formatWithCommas(pkg.resource_kinds.size()) << "\n";
     out << "  resources:      " << formatWithCommas(pkg.resources.size()) << "\n";
+    if (!pkg.ui_icons.empty()) {
+        out << "  ui_icons:       " << formatWithCommas(pkg.ui_icons.size()) << "\n";
+    }
     out << "  option_sets:    " << formatWithCommas(pkg.option_sets.size()) << "\n";
     out << "  tables:         " << formatWithCommas(pkg.tables.size()) << "\n";
     out << "  globals:        " << formatWithCommas(pkg.globals.size()) << "\n";
@@ -290,6 +331,39 @@ int runStats(const Args& args, std::ostream& out, std::ostream& err) {
         printCoverageLine("machines:  ", icons.machines_present, icons.machines_waived, icons.machines_total);
         if (icons.options_total > 0) {
             printCoverageLine("options:   ", icons.options_present, icons.options_waived, icons.options_total);
+        }
+        if (icons.ui_icons_total > 0) {
+            printCoverageLine("ui:        ", icons.ui_icons_present, icons.ui_icons_waived, icons.ui_icons_total);
+        }
+        if (icons.optional_variants_total > 0) {
+            out << "  variants:  " << icons.optional_variants_present << "/"
+                << icons.optional_variants_total << " (optional)\n";
+        }
+    }
+
+    const bool hasAnyUiExtensions =
+        profilesWithNodeView > 0 || profilesWithIconParam > 0 || profilesWithIconBadge > 0 ||
+        machinesWithIconParam > 0 || machinesWithIconBadge > 0 ||
+        pkg.recipe_picker.is_present || pkg.has_totals_sections || !pkg.panels.empty();
+    if (hasAnyUiExtensions) {
+        out << "\nUI extensions:\n";
+        out << "  node_view:       " << profilesWithNodeView << "/" << pkg.profiles.size() << " profiles\n";
+        out << "  icon_param:      " << machinesWithIconParam << "/" << pkg.machines.size() << " machines ("
+            << profilesWithIconParam << " profiles)\n";
+        out << "  icon_badge:      " << machinesWithIconBadge << "/" << pkg.machines.size() << " machines ("
+            << profilesWithIconBadge << " profiles)\n";
+        if (pkg.recipe_picker.is_present) {
+            out << "  recipe_picker:   " << pkg.recipe_picker.tabs.custom_tabs.size() << " custom tabs, "
+                << pkg.recipe_picker.filters.size() << " filters, "
+                << pkg.recipe_picker.row_meta.size() << " row_meta, "
+                << pkg.recipe_picker.sorts.size() << " sorts\n";
+        }
+        if (pkg.has_totals_sections) {
+            out << "  totals_sections: " << pkg.totals_sections.size() << " sections\n";
+        }
+        if (!pkg.panels.empty()) {
+            out << "  panels:          " << pkg.panels.size() << " standalone panel"
+                << (pkg.panels.size() == 1 ? "" : "s") << "\n";
         }
     }
 

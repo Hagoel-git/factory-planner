@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -120,12 +121,31 @@ struct GameMetadata {
     std::string notes;
 };
 
+// Validates a 6-digit hex color string of the exact form "#RRGGBB" (V-UI-2).
+inline bool isValidHexColor(std::string_view s) {
+    if (s.size() != 7 || s[0] != '#') {
+        return false;
+    }
+    for (size_t i = 1; i < 7; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        const bool isHex =
+            (c >= '0' && c <= '9') ||
+            (c >= 'a' && c <= 'f') ||
+            (c >= 'A' && c <= 'F');
+        if (!isHex) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct ResourceKindDef {
     std::string id;
     std::string label;
     std::string display_unit;
     double display_scale = 1.0;
     bool rate_invariant = false;
+    std::string color; // Optional validated "#RRGGBB" hex color (empty = theme default)
     std::string notes;
 };
 
@@ -355,6 +375,15 @@ struct ParameterDef {
     std::vector<std::string> resources;
     std::string tag;
     std::vector<std::string> candidate_resources; // Resolved candidate resource IDs in declaration order
+    std::unordered_set<std::string> candidate_resource_set; // O(1) membership index for candidate_resources
+
+    bool hasCandidateResource(std::string_view resId) const {
+        if (!candidate_resource_set.empty()) {
+            return candidate_resource_set.find(std::string(resId)) != candidate_resource_set.end();
+        }
+        return std::find(candidate_resources.begin(), candidate_resources.end(), resId) !=
+               candidate_resources.end();
+    }
 
     bool allow_none = false;
 
@@ -376,8 +405,14 @@ struct OptionDef {
     std::string key;
     std::string label;
     std::string tooltip;
+    std::string badge_color; // Optional validated "#RRGGBB" hex color (empty = unset)
+    std::string badge_label; // Optional short badge text (empty => UI falls back to label)
     std::unordered_map<std::string, expr::EvalValue> attrs;
     std::string notes;
+
+    const std::string& effectiveBadgeLabel() const {
+        return badge_label.empty() ? label : badge_label;
+    }
 };
 
 struct OptionSet {
@@ -469,6 +504,96 @@ struct ProfileMetricEntry {
     std::string notes;
 };
 
+enum class IconBadgePosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight
+};
+
+inline std::optional<IconBadgePosition> iconBadgePositionFromString(std::string_view s) {
+    if (s == "top_left") return IconBadgePosition::TopLeft;
+    if (s == "top_right") return IconBadgePosition::TopRight;
+    if (s == "bottom_left") return IconBadgePosition::BottomLeft;
+    if (s == "bottom_right") return IconBadgePosition::BottomRight;
+    return std::nullopt;
+}
+
+inline std::string iconBadgePositionToString(IconBadgePosition pos) {
+    switch (pos) {
+        case IconBadgePosition::TopLeft:
+            return "top_left";
+        case IconBadgePosition::TopRight:
+            return "top_right";
+        case IconBadgePosition::BottomLeft:
+            return "bottom_left";
+        case IconBadgePosition::BottomRight:
+            return "bottom_right";
+    }
+    return "bottom_right";
+}
+
+struct IconBadgeDef {
+    std::string param;
+    IconBadgePosition position = IconBadgePosition::BottomRight;
+    bool icon_only = false; // If true, suppress text pill fallback when option PNG is absent
+    BoolOrExpr visible_if;  // Optional PreSolveLet boolean guard (default: always visible)
+    std::string notes;
+};
+
+enum class NodeViewBadgeKind {
+    Param,
+    Setup,
+    Expr
+};
+
+enum class BadgeIconRefKind {
+    None,
+    Ui,
+    Resource
+};
+
+struct NodeViewHeaderBadge {
+    NodeViewBadgeKind kind = NodeViewBadgeKind::Param;
+    std::string param_id; // For Kind::Param
+    std::string expr_src; // For Kind::Expr
+    expr::CompiledExpr compiled_expr;
+    std::string format;   // Optional printf-style format for numeric Kind::Expr
+    BadgeIconRefKind icon_kind = BadgeIconRefKind::None;
+    std::string icon_id;  // Validated ui_icons or resource id
+    std::string color;    // Optional static "#RRGGBB" pill tint
+    std::string tooltip;  // Optional static hover tooltip
+    BoolOrExpr visible_if;
+    std::string notes;
+};
+
+enum class NodeViewRowKind {
+    Param,
+    Metric,
+    Setup,
+    Text
+};
+
+struct NodeViewRow {
+    NodeViewRowKind kind = NodeViewRowKind::Param;
+    std::string id;       // Param id (Kind::Param) or Metric id (Kind::Metric)
+    std::string label;    // Display label (used by Kind::Text, optional override on others)
+    std::string expr_src; // For Kind::Text
+    expr::CompiledExpr compiled_expr;
+    std::string format;   // Optional printf-style format for numeric Kind::Text
+    BoolOrExpr visible_if;
+    std::string notes;
+};
+
+struct NodeViewDef {
+    bool is_present = false;        // True if either header_badges or rows was explicitly configured
+    bool has_header_badges = false; // True if header_badges was explicitly configured
+    bool has_rows = false;          // True if rows was explicitly configured (false => fallback body rows)
+    std::vector<NodeViewHeaderBadge> header_badges;
+    std::vector<NodeViewRow> rows;
+    std::string notes;
+};
+
 struct Profile {
     std::string id;
     std::string extends;
@@ -502,12 +627,22 @@ struct Profile {
     std::vector<std::string> metric_order;
     std::unordered_map<std::string, ProfileMetricEntry> metrics;
 
+    // UI extensions (ADD-3, inherited/replaced via extends)
+    std::optional<std::string> icon_param;
+    std::vector<IconBadgeDef> icon_badges;
+    NodeViewDef node_view;
+
     std::string notes;
 };
 
 // ============================================================================
 // 4. Entities: Resources, Machines, Recipes (§2.6–§2.8, §4.4)
 // ============================================================================
+
+struct UiIconDef {
+    std::string id;
+    std::string notes;
+};
 
 struct Resource {
     std::string id;
@@ -527,6 +662,14 @@ struct Machine {
     double speed = 1.0;
     std::unordered_map<std::string, expr::EvalValue> attrs;
     BoolOrExpr visible_if; // Picker visibility (game.*, global.*, machine.*)
+
+    // Optional per-machine overrides of Profile::icon_param / Profile::icon_badges.
+    // When *_overridden is true and the optional/vector is empty, explicitly disables the inherited setting.
+    bool icon_param_overridden = false;
+    std::optional<std::string> icon_param;
+    bool icon_badge_overridden = false;
+    std::vector<IconBadgeDef> icon_badges;
+
     std::string notes;
 };
 
@@ -630,6 +773,237 @@ struct Recipe {
 
     std::string notes;
 };
+
+// ============================================================================
+// 4b. UI Schema: Recipe Picker Configuration (ADD-3 §4)
+// ============================================================================
+
+enum class RecipePickerTabMode {
+    ByMachine,
+    ByCategory,
+    Custom
+};
+
+struct RecipePickerCustomTab {
+    std::string id;
+    std::string label;
+    std::optional<std::string> icon_machine;
+    std::string match_expr_src;
+    expr::CompiledExpr compiled_match;
+    std::string notes;
+};
+
+struct RecipePickerTabsDef {
+    bool is_explicit = false;
+    RecipePickerTabMode mode = RecipePickerTabMode::ByMachine;
+    std::vector<RecipePickerCustomTab> custom_tabs;
+    std::string notes;
+};
+
+enum class RecipePickerFilterType {
+    Enum,
+    Tristate,
+    Range
+};
+
+struct RecipePickerFilterDef {
+    std::string id;
+    std::string label;
+    RecipePickerFilterType type = RecipePickerFilterType::Tristate;
+    std::string option_set;      // For Type::Enum
+    bool allow_none = true;      // For Type::Enum (default true)
+    std::string unit;            // Optional display unit for Type::Range
+    std::string match_expr_src;  // Bool expr (Enum, Tristate) or Number expr (Range)
+    expr::CompiledExpr compiled_match;
+    std::string notes;
+};
+
+struct RecipePickerRowMetaDef {
+    std::string label;
+    std::string expr_src;
+    expr::CompiledExpr compiled_expr;
+    std::string format;
+    BoolOrExpr visible_if;
+    std::string notes;
+};
+
+struct RecipePickerSortDef {
+    std::string id;
+    std::string label;
+    std::string expr_src;
+    expr::CompiledExpr compiled_expr;
+    std::string notes;
+};
+
+struct RecipePickerDef {
+    bool is_present = false;
+    RecipePickerTabsDef tabs;
+    std::vector<RecipePickerFilterDef> filters;
+    std::vector<RecipePickerRowMetaDef> row_meta;
+    std::vector<RecipePickerSortDef> sorts;
+    std::string notes;
+};
+
+// ============================================================================
+// 4c. UI Schema: Flexible Totals Sections & Standalone Custom Panels (ADD-3 §5)
+// ============================================================================
+
+enum class PanelBlockKind {
+    MetricsSummary,
+    GroupBreakdown,
+    ResourceBalance,
+    GlobalsGroup,
+    NodeList
+};
+
+enum class CountRoundingMode {
+    SumCeil, // sum(ceil(max(0, node.machines - 1e-6)))
+    CeilSum  // ceil(max(0, sum(node.machines) - 1e-6))
+};
+
+enum class GroupKeyKind {
+    MachineId,
+    MachineName,
+    MachineSpeed,
+    MachineAttr,
+    RecipeId,
+    RecipeName,
+    RecipeCategory,
+    RecipeAttr,
+    Param
+};
+
+struct GroupKeySelector {
+    GroupKeyKind kind = GroupKeyKind::MachineId;
+    std::string field; // Attribute name or parameter ID when applicable
+    std::string raw;   // Original selector text (e.g. "machine.id", "param.voltage_tier")
+};
+
+enum class GroupRowIconMode {
+    NodeIcon, // Dynamic icon_param with base machine fallback
+    Machine,  // Base machine icon
+    Param,    // Option or resource icon from param.<id>
+    None
+};
+
+enum class GroupBreakdownSort {
+    RoundedDesc,
+    RoundedAsc,
+    ExactDesc,
+    ExactAsc,
+    LabelAsc,
+    LabelDesc,
+    MetricDesc,
+    MetricAsc
+};
+
+struct GroupBreakdownRowDef {
+    GroupRowIconMode icon_mode = GroupRowIconMode::NodeIcon;
+    std::string icon_param_id; // Used when icon_mode == Param
+    std::optional<GroupKeySelector> label;
+    std::optional<GroupKeySelector> badge;
+    bool badge_explicitly_null = false;
+    bool show_exact = true;
+    bool show_rounded = true;
+    std::optional<std::string> inline_metric;
+    std::string notes;
+};
+
+enum class GroupTooltipMetricsMode {
+    All,
+    None,
+    Explicit
+};
+
+struct GroupBreakdownTooltipDef {
+    GroupTooltipMetricsMode metrics_mode = GroupTooltipMetricsMode::All;
+    std::vector<std::string> metrics; // Used when metrics_mode == Explicit
+    bool show_nodes = true;
+    std::string notes;
+};
+
+struct PanelSectionDef {
+    PanelBlockKind kind = PanelBlockKind::MetricsSummary;
+    std::string title;
+    bool default_open = true;
+    std::string notes;
+
+    // metrics_summary
+    bool has_explicit_metrics = false;
+    std::vector<std::string> metrics;
+
+    // group_breakdown & node_list
+    BoolOrExpr filter;
+
+    // group_breakdown
+    std::vector<GroupKeySelector> group_by;
+    CountRoundingMode count_rounding = CountRoundingMode::SumCeil;
+    GroupBreakdownRowDef row;
+    GroupBreakdownTooltipDef tooltip;
+    GroupBreakdownSort sort = GroupBreakdownSort::RoundedDesc;
+
+    // resource_balance
+    std::vector<std::string> resource_kinds; // Empty = all resource kinds
+    bool show_inputs = true;
+    bool show_outputs = true;
+    bool show_excess = true;
+
+    // globals_group
+    bool has_explicit_globals = false;
+    std::vector<std::string> globals;
+
+    // node_list
+    std::vector<std::string> columns; // "machine_count", metric IDs, or "param.<id>"
+
+    // Global-only visibility predicate (game.*, global.*)
+    BoolOrExpr visible_if;
+};
+
+struct CustomPanelDef {
+    std::string id;
+    std::string title;
+    bool default_open = false;
+    BoolOrExpr visible_if; // Global-only visibility predicate (game.*, global.*)
+    std::vector<PanelSectionDef> sections;
+    std::string notes;
+};
+
+inline std::vector<PanelSectionDef> makeDefaultTotalsSections() {
+    std::vector<PanelSectionDef> sections;
+    sections.reserve(3);
+
+    PanelSectionDef metricsSec;
+    metricsSec.kind = PanelBlockKind::MetricsSummary;
+    metricsSec.title = "Metrics";
+    metricsSec.default_open = true;
+    sections.push_back(std::move(metricsSec));
+
+    PanelSectionDef balanceSec;
+    balanceSec.kind = PanelBlockKind::ResourceBalance;
+    balanceSec.title = "Resource I/O Balance";
+    balanceSec.default_open = true;
+    balanceSec.show_inputs = true;
+    balanceSec.show_outputs = true;
+    balanceSec.show_excess = true;
+    sections.push_back(std::move(balanceSec));
+
+    PanelSectionDef machinesSec;
+    machinesSec.kind = PanelBlockKind::GroupBreakdown;
+    machinesSec.title = "Machines";
+    machinesSec.default_open = true;
+    machinesSec.group_by.push_back(GroupKeySelector{GroupKeyKind::MachineId, {}, "machine.id"});
+    machinesSec.count_rounding = CountRoundingMode::SumCeil;
+    machinesSec.row.icon_mode = GroupRowIconMode::NodeIcon;
+    machinesSec.row.label = GroupKeySelector{GroupKeyKind::MachineName, {}, "machine.name"};
+    machinesSec.row.show_exact = true;
+    machinesSec.row.show_rounded = true;
+    machinesSec.tooltip.metrics_mode = GroupTooltipMetricsMode::All;
+    machinesSec.tooltip.show_nodes = true;
+    machinesSec.sort = GroupBreakdownSort::RoundedDesc;
+    sections.push_back(std::move(machinesSec));
+
+    return sections;
+}
 
 // ============================================================================
 // 5. LoadReport & GamePackage (§2.9, §9.1–§9.2)
@@ -750,6 +1124,7 @@ inline std::string formatWaivedWarningsNote(const std::map<std::string, size_t>&
 struct LoadReport {
     bool fatal = false;
     bool degraded = false; // True when loaded via ignore_errors ("Load anyway") with errors
+    bool cancelled = false; // True when aborted via LoadOptions::cancel_flag
     std::string game_id;   // Parsed game.id from manifest when available (even if load fails later)
     std::vector<LoadDiagnostic> errors;
     std::vector<LoadDiagnostic> warnings;
@@ -760,7 +1135,7 @@ struct LoadReport {
     LoadTimingMs timing_ms;
     std::vector<LoadedFileInfo> loaded_files;
 
-    bool ok() const { return !fatal && errors.empty(); }
+    bool ok() const { return !fatal && !cancelled && errors.empty(); }
 
     size_t totalWaivedWarnings() const {
         size_t total = 0;
@@ -845,6 +1220,9 @@ struct GamePackage {
     std::vector<Resource> resources;
     std::unordered_map<std::string, size_t> resource_index;
 
+    std::vector<UiIconDef> ui_icons;
+    std::unordered_map<std::string, size_t> ui_icon_index;
+
     std::vector<OptionSet> option_sets;
     std::unordered_map<std::string, size_t> option_set_index;
 
@@ -880,6 +1258,14 @@ struct GamePackage {
     // Optional warning waivers loaded from manifest / waiver shards (§9.3)
     std::vector<WarningWaiver> warning_waivers;
 
+    // Optional declarative recipe picker configuration (ADD-3 §4)
+    RecipePickerDef recipe_picker;
+
+    // Optional declarative Totals & Balance sections and standalone custom panels (ADD-3 §5)
+    bool has_totals_sections = false;
+    std::vector<PanelSectionDef> totals_sections;
+    std::vector<CustomPanelDef> panels;
+
     // True when any loaded profile, machine, or recipe defines visible_if / recipe_visible_if.
     bool has_entity_visibility = false;
 
@@ -904,6 +1290,11 @@ struct GamePackage {
     const Resource* findResource(std::string_view id) const {
         auto it = resource_index.find(std::string(id));
         return (it != resource_index.end()) ? &resources[it->second] : nullptr;
+    }
+
+    const UiIconDef* findUiIcon(std::string_view id) const {
+        auto it = ui_icon_index.find(std::string(id));
+        return (it != ui_icon_index.end()) ? &ui_icons[it->second] : nullptr;
     }
 
     const OptionSet* findOptionSet(std::string_view id) const {
@@ -944,6 +1335,15 @@ struct GamePackage {
     const Recipe* findRecipe(std::string_view id) const {
         auto it = recipe_index.find(std::string(id));
         return (it != recipe_index.end()) ? &recipes[it->second] : nullptr;
+    }
+
+    const CustomPanelDef* findPanel(std::string_view id) const {
+        for (const auto& p : panels) {
+            if (p.id == id) {
+                return &p;
+            }
+        }
+        return nullptr;
     }
 
     Resource* findResourceMut(std::string_view id) {
@@ -1039,6 +1439,44 @@ struct GamePackage {
     bool isResourceRateInvariant(std::string_view resource_id) const {
         const ResourceKindDef* kind = findResourceKindForResource(resource_id);
         return (kind != nullptr) && kind->rate_invariant;
+    }
+
+    std::string resourceKindColor(std::string_view resource_id) const {
+        const ResourceKindDef* kind = findResourceKindForResource(resource_id);
+        return (kind != nullptr) ? kind->color : std::string{};
+    }
+
+    std::optional<std::string> effectiveMachineIconParam(const Machine& mach) const {
+        if (mach.icon_param_overridden) {
+            return mach.icon_param;
+        }
+        const Profile* prof = findProfile(mach.profile);
+        return (prof != nullptr) ? prof->icon_param : std::nullopt;
+    }
+
+    const std::vector<IconBadgeDef>& effectiveMachineIconBadges(const Machine& mach) const {
+        static const std::vector<IconBadgeDef> kEmpty;
+        if (mach.icon_badge_overridden) {
+            return mach.icon_badges;
+        }
+        const Profile* prof = findProfile(mach.profile);
+        return (prof != nullptr) ? prof->icon_badges : kEmpty;
+    }
+
+    std::optional<IconBadgeDef> effectiveMachineIconBadge(const Machine& mach) const {
+        const auto& badges = effectiveMachineIconBadges(mach);
+        if (!badges.empty()) {
+            return badges.front();
+        }
+        return std::nullopt;
+    }
+
+    bool hasRecipePickerTabs() const {
+        if (recipe_picker.tabs.is_explicit) {
+            return recipe_picker.tabs.mode != RecipePickerTabMode::Custom ||
+                   !recipe_picker.tabs.custom_tabs.empty();
+        }
+        return machines.size() > 1;
     }
 };
 

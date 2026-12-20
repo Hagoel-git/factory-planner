@@ -71,6 +71,7 @@ const AppSettings& SettingsManager::getSettings() const {
 
 void SettingsManager::setSettings(const AppSettings &settings) {
     m_settings = settings;
+    m_settings.gridSnapSize = grid_snap::clampGridSnapSize(m_settings.gridSnapSize);
     m_settings.autoSaveIntervalMinutes = std::clamp(m_settings.autoSaveIntervalMinutes, 1, 60);
     m_settings.windowWidth = std::max(640, m_settings.windowWidth);
     m_settings.windowHeight = std::max(480, m_settings.windowHeight);
@@ -147,8 +148,20 @@ void SettingsManager::loadAppSettings() {
         if (j.contains("showGrid") && j["showGrid"].is_boolean()) {
             m_settings.showGrid = j["showGrid"].get<bool>();
         }
-        if (j.contains("showResourceNames") && j["showResourceNames"].is_boolean()) {
-            m_settings.showResourceNames = j["showResourceNames"].get<bool>();
+        if (j.contains("snapToGrid") && j["snapToGrid"].is_boolean()) {
+            m_settings.snapToGrid = j["snapToGrid"].get<bool>();
+        }
+        if (j.contains("gridSnapSize") && j["gridSnapSize"].is_number()) {
+            m_settings.gridSnapSize = grid_snap::clampGridSnapSize(j["gridSnapSize"].get<float>());
+        }
+        if (j.contains("snapModifierMode") && j["snapModifierMode"].is_string()) {
+            m_settings.snapModifierMode = snapModifierModeFromString(j["snapModifierMode"].get<std::string>());
+        }
+        if (j.contains("nodeDensity") && j["nodeDensity"].is_string()) {
+            m_settings.nodeDensity = nodeDensityFromString(j["nodeDensity"].get<std::string>());
+        }
+        if (j.contains("linkStyle") && j["linkStyle"].is_string()) {
+            m_settings.linkStyle = linkStyleFromString(j["linkStyle"].get<std::string>());
         }
         if (j.contains("showDebug") && j["showDebug"].is_boolean()) {
             m_settings.showDebugInfo = j["showDebug"].get<bool>();
@@ -224,7 +237,11 @@ void SettingsManager::saveAppSettings() const {
     j["fontName"] = m_settings.fontName;
     j["fontSize"] = m_settings.fontSize;
     j["showGrid"] = m_settings.showGrid;
-    j["showResourceNames"] = m_settings.showResourceNames;
+    j["snapToGrid"] = m_settings.snapToGrid;
+    j["gridSnapSize"] = grid_snap::clampGridSnapSize(m_settings.gridSnapSize);
+    j["snapModifierMode"] = snapModifierModeToString(m_settings.snapModifierMode);
+    j["nodeDensity"] = nodeDensityToString(m_settings.nodeDensity);
+    j["linkStyle"] = linkStyleToString(m_settings.linkStyle);
     j["showDebug"] = m_settings.showDebugInfo;
     j["autoSaveEnabled"] = m_settings.autoSaveEnabled;
     j["autoSaveIntervalMinutes"] = m_settings.autoSaveIntervalMinutes;

@@ -1,21 +1,19 @@
-#define IMGUI_DEFINE_MATH_OPERATORS
 #include <gtest/gtest.h>
 #include <filesystem>
+#include <fstream>
 #include <cmath>
 #include <cstdlib>
 #include <vector>
-#include <imgui.h>
-#include <imgui_node_editor.h>
 
 #include "core/data/GameData.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/FactorySolver.h"
+#include "core/graph/NodeLayout.h"
 #include "services/ProjectIo.h"
 #include "services/SettingsManager.h"
 #include "common/FilesystemUtils.h"
-#include "common/IdUtils.h"
 
 namespace {
 
@@ -103,13 +101,7 @@ protected:
 // =============================================================================
 
 TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPositions) {
-    ImGuiContext* imguiCtx = ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = nullptr;
-    ax::NodeEditor::Config cfg;
-    cfg.SettingsFile = nullptr;
-    auto* origEdCtx = ax::NodeEditor::CreateEditor(&cfg);
-    ax::NodeEditor::SetCurrentEditor(origEdCtx);
-
+    // Runs 100% headlessly (no ImGui / NodeEditor / GLFW context).
     FactoryGraph origGraph(satisfactoryGameData);
 
     // Node 1: Miner 1 ("iron-ore", 0 inputs, 1 output "iron-ore")
@@ -118,16 +110,16 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n1 = origGraph.addNode(recOre->name, "iron-ore");
     setClock(origGraph, n1, 125.0);
     setOutputMult(origGraph, n1, 100.0);
-    ImVec2 pos1(100.0f, 150.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n1), pos1);
+    Vec2 pos1{100.0f, 150.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n1, pos1));
     setConstraintPerMin(origGraph, origGraph.getNode(n1)->output_ports[0], 120.0);
 
     // Node 2: Miner 2 ("iron-ore") - for fan-in into Smelter input port
     uint64_t n2 = origGraph.addNode(recOre->name, "iron-ore");
     setClock(origGraph, n2, 75.0);
     setOutputMult(origGraph, n2, 100.0);
-    ImVec2 pos2(100.0f, 350.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n2), pos2);
+    Vec2 pos2{100.0f, 350.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n2, pos2));
     setConstraintPerMin(origGraph, origGraph.getNode(n2)->output_ports[0], 60.0);
 
     // Node 3: Smelter ("iron-ingot", 1 in "iron-ore", 1 out "iron-ingot")
@@ -137,8 +129,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n3 = origGraph.addNode(recIngot->name, "iron-ingot");
     setClock(origGraph, n3, 100.0);
     setOutputMult(origGraph, n3, 150.0);
-    ImVec2 pos3(350.0f, 250.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n3), pos3);
+    Vec2 pos3{350.0f, 250.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n3, pos3));
     setConstraintPerMin(origGraph, origGraph.getNode(n3)->input_ports[0], 90.0);
 
     // Node 4: Plate Constructor ("iron-plate", 1 in "iron-ingot", 1 out "iron-plate")
@@ -147,8 +139,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n4 = origGraph.addNode(recPlate->name, "iron-plate");
     setClock(origGraph, n4, 110.0);
     setOutputMult(origGraph, n4, 100.0);
-    ImVec2 pos4(600.0f, 150.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n4), pos4);
+    Vec2 pos4{600.0f, 150.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n4, pos4));
 
     // Node 5: Rod Constructor ("iron-rod", 1 in "iron-ingot", 1 out "iron-rod")
     const auto* recRod = satisfactoryGameData.findRecipe("iron-rod");
@@ -156,8 +148,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n5 = origGraph.addNode(recRod->name, "iron-rod");
     setClock(origGraph, n5, 90.0);
     setOutputMult(origGraph, n5, 100.0);
-    ImVec2 pos5(600.0f, 350.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n5), pos5);
+    Vec2 pos5{600.0f, 350.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n5, pos5));
 
     // Node 6: Screw Constructor ("screw", 1 in "iron-rod", 1 out "screw")
     const auto* recScrew = satisfactoryGameData.findRecipe("screw");
@@ -165,8 +157,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     uint64_t n6 = origGraph.addNode(recScrew->name, "screw");
     setClock(origGraph, n6, 100.0);
     setOutputMult(origGraph, n6, 100.0);
-    ImVec2 pos6(850.0f, 350.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n6), pos6);
+    Vec2 pos6{850.0f, 350.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n6, pos6));
 
     // Node 7: Multi-port Assembler ("reinforced-iron-plate", 2 inputs, 1 output)
     const auto* recRfp = satisfactoryGameData.findRecipe("reinforced-iron-plate");
@@ -176,8 +168,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     ASSERT_EQ(origGraph.getNode(n7)->output_ports.size(), 1);
     setClock(origGraph, n7, 140.0);
     setOutputMult(origGraph, n7, 200.0);
-    ImVec2 pos7(1100.0f, 250.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n7), pos7);
+    Vec2 pos7{1100.0f, 250.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n7, pos7));
     setConstraintPerMin(origGraph, origGraph.getNode(n7)->output_ports[0], 25.0);
 
     // Node 8: Multi-port Refinery ("plastic", 1 input "crude-oil", 2 outputs: "plastic" and "heavy-oil-residue")
@@ -188,8 +180,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     ASSERT_EQ(origGraph.getNode(n8)->output_ports.size(), 2);
     setClock(origGraph, n8, 100.0);
     setOutputMult(origGraph, n8, 100.0);
-    ImVec2 pos8(350.0f, 500.0f);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(n8), pos8);
+    Vec2 pos8{350.0f, 500.0f};
+    ASSERT_TRUE(origGraph.setNodePosition(n8, pos8));
     setConstraintPerMin(origGraph, origGraph.getNode(n8)->output_ports[0], 40.0);
     setConstraintPerMin(origGraph, origGraph.getNode(n8)->output_ports[1], 20.0);
 
@@ -219,16 +211,23 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     ASSERT_NE(c7, (uint64_t)-1);
 
     std::filesystem::path tempPath = std::filesystem::temp_directory_path() / "golden_roundtrip_test.fpp";
-    bool saveOk = ProjectIO::saveProject(tempPath.string(), origGraph, origEdCtx);
+    bool saveOk = ProjectIO::saveProject(tempPath.string(), origGraph);
     ASSERT_TRUE(saveOk);
 
-    // Destroy original editor context
-    ax::NodeEditor::SetCurrentEditor(nullptr);
-    ax::NodeEditor::DestroyEditor(origEdCtx);
-
-    // Create fresh editor context for loading
-    auto* loadedEdCtx = ax::NodeEditor::CreateEditor(&cfg);
-    ax::NodeEditor::SetCurrentEditor(loadedEdCtx);
+    // Verify v2 JSON format: format_version == 2, pos serialized, size NEVER serialized
+    {
+        std::ifstream ifs(tempPath);
+        ASSERT_TRUE(ifs.is_open());
+        nlohmann::json savedJson;
+        ifs >> savedJson;
+        EXPECT_EQ(savedJson.at("format_version").get<int>(), 2);
+        EXPECT_TRUE(savedJson.contains("camera"));
+        EXPECT_FALSE(savedJson.contains("editor_settings"));
+        for (const auto& nj : savedJson.at("graph_data").at("nodes")) {
+            EXPECT_TRUE(nj.contains("pos"));
+            EXPECT_FALSE(nj.contains("size"));
+        }
+    }
 
     FactoryGraph loadedGraph(satisfactoryGameData);
     bool loadOk = ProjectIO::loadProject(tempPath.string(), loadedGraph);
@@ -254,8 +253,8 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
         EXPECT_EQ(lNode->input_ports, oNode.input_ports);
         EXPECT_EQ(lNode->output_ports, oNode.output_ports);
 
-        // Position verification in editor context
-        ImVec2 loadedPos = ax::NodeEditor::GetNodePosition(IdUtils::toNodeId(lNode->id));
+        // App-owned position verification (headless)
+        const Vec2 loadedPos = lNode->position;
         if (oNode.id == n1) {
             EXPECT_FLOAT_EQ(loadedPos.x, pos1.x);
             EXPECT_FLOAT_EQ(loadedPos.y, pos1.y);
@@ -281,6 +280,13 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
             EXPECT_FLOAT_EQ(loadedPos.x, pos8.x);
             EXPECT_FLOAT_EQ(loadedPos.y, pos8.y);
         }
+
+        // Size is deterministically recomputed from computeNodeLayout()
+        const NodeLayout expectedLayout = computeNodeLayout(
+            *lNode, loadedGraph.getGameData(), NodeDensity::Default, loadedGraph.getNodeEval(lNode->id));
+        EXPECT_EQ(lNode->size, expectedLayout.size);
+        EXPECT_GT(lNode->size.x, 0.0f);
+        EXPECT_GT(lNode->size.y, 0.0f);
     }
 
     // 2. Ports count and constraints
@@ -314,11 +320,48 @@ TEST_F(GoldenTest, ProjectRoundTrip_MultiPortFanOutFanInConstraintsParametersPos
     }
 
     // Cleanup
-    ax::NodeEditor::SetCurrentEditor(nullptr);
-    ax::NodeEditor::DestroyEditor(loadedEdCtx);
-    ImGui::DestroyContext(imguiCtx);
     std::error_code ec;
     std::filesystem::remove(tempPath, ec);
+}
+
+TEST_F(GoldenTest, ComputeNodeLayout_DeterministicAcrossDensitiesAndPorts) {
+    FactoryGraph graph(satisfactoryGameData);
+    uint64_t n = graph.addNode("Reinforced Iron Plate", "reinforced-iron-plate");
+    const Node* node = graph.getNode(n);
+    ASSERT_NE(node, nullptr);
+    const auto* eval = graph.getNodeEval(n);
+
+    const NodeLayout minimal  = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Minimal, eval);
+    const NodeLayout standard = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Default, eval);
+    const NodeLayout detailed = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Detailed, eval);
+
+    // Repeat call is bit-for-bit deterministic
+    const NodeLayout standard2 = computeNodeLayout(*node, graph.getGameData(), NodeDensity::Default, eval);
+    EXPECT_EQ(standard.size, standard2.size);
+    EXPECT_EQ(standard.headerRect, standard2.headerRect);
+    EXPECT_EQ(standard.inputPinRects, standard2.inputPinRects);
+    EXPECT_EQ(standard.outputPinRects, standard2.outputPinRects);
+
+    // Gutter & pin counts
+    EXPECT_FLOAT_EQ(standard.outsideLabelGutter, NodeLayoutMetrics::kOutsideLabelGutter);
+    EXPECT_GT(standard.outsideLabelGutter, 0.0f);
+    EXPECT_EQ(minimal.inputPinRects.size(), 2u);
+    EXPECT_EQ(minimal.outputPinRects.size(), 1u);
+    EXPECT_EQ(standard.inputPinRects.size(), 2u);
+    EXPECT_EQ(standard.outputPinRects.size(), 1u);
+    EXPECT_EQ(detailed.inputPinRects.size(), 2u);
+    EXPECT_EQ(detailed.outputPinRects.size(), 1u);
+
+    // Density progression: Minimal < Default <= Detailed in height/width
+    EXPECT_FALSE(minimal.showHeader);
+    EXPECT_TRUE(standard.showHeader);
+    EXPECT_TRUE(detailed.showHeader);
+    EXPECT_FALSE(standard.showResourceNames);
+    EXPECT_TRUE(detailed.showResourceNames);
+
+    EXPECT_LT(minimal.size.y, standard.size.y);
+    EXPECT_LT(standard.size.x, detailed.size.x);
+    EXPECT_LE(standard.size.y, detailed.size.y);
 }
 
 // =============================================================================
@@ -930,4 +973,293 @@ TEST_F(GoldenTest, SolverGolden_Chain7_Aluminum_ClosedLoopWaterRecycling) {
     EXPECT_NEAR(connRatePerMin(graph, c_bauxite), 240.0, 0.001);
     EXPECT_NEAR(connRatePerMin(graph, c_coal), 120.0, 0.001);
     EXPECT_NEAR(connRatePerMin(graph, c_alumina), 240.0, 0.001);
+}
+
+// =============================================================================
+// Subgraphs Task S.1: Additive .fpp v2 Persistence, Backward Compatibility & Recovery
+// =============================================================================
+
+TEST_F(GoldenTest, ProjectRoundTrip_SubgraphsNestedPortalsCamerasCrossingWaypoints) {
+    FactoryGraph orig(satisfactoryGameData);
+
+    // Hierarchy: Root -> Outer -> Inner, plus sibling Empty
+    const uint64_t sgOuter = orig.addSubgraph("Iron Works", kRootSubgraphId, Vec2{320.0f, 140.0f});
+    const uint64_t sgInner = orig.addSubgraph("Stamping", sgOuter, Vec2{80.0f, -60.0f});
+    const uint64_t sgEmpty = orig.addSubgraph("Reserved", kRootSubgraphId, Vec2{700.0f, 50.0f});
+
+    ASSERT_TRUE(orig.setSubgraphAccentColor(sgOuter, "teal"));
+    ASSERT_TRUE(orig.setSubgraphIcon(sgOuter, SubgraphIconSpec{SubgraphIconKind::Resource, "iron-plate"}));
+    ASSERT_TRUE(orig.setSubgraphHideUnwiredPins(sgOuter, true));
+    ASSERT_TRUE(orig.setSubgraphCamera(sgOuter, SubgraphCamera{Vec2{-120.0f, -40.0f}, 0.85f, true}));
+
+    ASSERT_TRUE(orig.setSubgraphAccentColor(sgInner, "#AA44CC"));
+    ASSERT_TRUE(orig.setSubgraphIcon(sgInner, SubgraphIconSpec{SubgraphIconKind::Machine, "constructor"}));
+    ASSERT_TRUE(orig.setSubgraphMuted(sgInner, false));
+    ASSERT_TRUE(orig.setSubgraphCamera(sgInner, SubgraphCamera{Vec2{15.5f, 25.0f}, 1.25f, true}));
+
+    ASSERT_TRUE(orig.setSubgraphMuted(sgEmpty, true));
+    // sgEmpty camera remains initialized = false to verify omission & round-trip of uninitialized camera
+
+    // Nodes across Root, Outer, Inner (including virtual terminals inside a subgraph)
+    const uint64_t nMiner = orig.addNode("Root Miner", "iron-ore");
+    const uint64_t nSmelter = orig.addNode("Outer Smelter", "iron-ingot");
+    const uint64_t nPlate = orig.addNode("Inner Plate", "iron-plate");
+    const uint64_t nSink = orig.addVirtualNode(NodeKind::ResourceSink, "iron-plate", "Plate Export");
+
+    ASSERT_TRUE(orig.setNodeSubgraph(nSmelter, sgOuter));
+    ASSERT_TRUE(orig.setNodeSubgraph(nPlate, sgInner));
+    ASSERT_TRUE(orig.setNodeSubgraph(nSink, sgOuter));
+
+    const uint64_t pMinerOut = orig.getNode(nMiner)->output_ports[0];
+    const uint64_t pSmelterIn = orig.getNode(nSmelter)->input_ports[0];
+    const uint64_t pSmelterOut = orig.getNode(nSmelter)->output_ports[0];
+    const uint64_t pPlateIn = orig.getNode(nPlate)->input_ports[0];
+    const uint64_t pPlateOut = orig.getNode(nPlate)->output_ports[0];
+    const uint64_t pSinkIn = orig.getNode(nSink)->input_ports[0];
+
+    ASSERT_NE(orig.addConnection(pMinerOut, pSmelterIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(orig.addConnection(pSmelterOut, pPlateIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(orig.addConnection(pPlateOut, pSinkIn), static_cast<uint64_t>(-1));
+    setConstraintPerMin(orig, pSinkIn, 40.0);
+
+    // Saved portal positions on Outer and Inner
+    ASSERT_TRUE(orig.setSubgraphPortalPosition(sgOuter, pMinerOut, Vec2{-260.0f, 12.0f}));
+    ASSERT_TRUE(orig.setSubgraphPortalPosition(sgInner, pSmelterOut, Vec2{-210.0f, -15.0f}));
+    ASSERT_TRUE(orig.setSubgraphPortalPosition(sgInner, pSinkIn, Vec2{240.0f, 30.0f}));
+
+    // Per-canvas crossing waypoints on Root, Outer, and Inner
+    const CrossingWaypointKey cwRoot{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pMinerOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgOuter, "iron-ore", false}
+    };
+    const CrossingWaypointKey cwOuter{
+        sgOuter,
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgInner, "iron-plate", true},
+        VisualEndpointKey{VisualEndpointKind::RealPort, pSinkIn, "", false}
+    };
+    const CrossingWaypointKey cwInner{
+        sgInner,
+        VisualEndpointKey{VisualEndpointKind::BoundaryPortal, pSmelterOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::RealPort, pPlateIn, "", false}
+    };
+    orig.setCrossingWaypoints(cwRoot, CrossingWaypointData{{Vec2{150.0f, 90.0f}, Vec2{220.0f, 110.0f}}, 1u});
+    orig.setCrossingWaypoints(cwOuter, CrossingWaypointData{{Vec2{180.0f, 0.0f}}, 0u});
+    orig.setCrossingWaypoints(cwInner, CrossingWaypointData{{Vec2{-80.0f, 5.0f}}, std::nullopt});
+
+    ASSERT_TRUE(orig.setActiveSubgraphId(sgInner));
+
+    FactorySolver origSolver;
+    ASSERT_EQ(origSolver.solve(orig).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    const std::filesystem::path tempPath = std::filesystem::temp_directory_path() / "golden_subgraphs_roundtrip.fpp";
+    ASSERT_TRUE(ProjectIO::saveProject(tempPath, orig));
+
+    // Verify JSON structure matches §9.1 additive v2 contract
+    {
+        std::ifstream ifs(tempPath);
+        ASSERT_TRUE(ifs.is_open());
+        nlohmann::json savedJson;
+        ifs >> savedJson;
+        EXPECT_EQ(savedJson.at("format_version").get<int>(), 2);
+        const auto& gd = savedJson.at("graph_data");
+        EXPECT_EQ(gd.at("active_subgraph_id").get<uint64_t>(), sgInner);
+        EXPECT_TRUE(gd.contains("subgraphs"));
+        EXPECT_TRUE(gd.contains("crossing_waypoints"));
+        EXPECT_TRUE(gd.contains("next_subgraph_id"));
+        // Root node must omit subgraph_id; subgraph nodes must include it
+        for (const auto& nj : gd.at("nodes")) {
+            const uint64_t nid = nj.at("id").get<uint64_t>();
+            if (nid == nMiner) {
+                EXPECT_FALSE(nj.contains("subgraph_id"));
+            } else {
+                EXPECT_TRUE(nj.contains("subgraph_id"));
+            }
+        }
+    }
+
+    FactoryGraph loaded(satisfactoryGameData);
+    ASSERT_TRUE(ProjectIO::loadProject(tempPath, loaded));
+    std::error_code ec;
+    std::filesystem::remove(tempPath, ec);
+
+    EXPECT_TRUE(loaded.getLoadWarnings().empty());
+    EXPECT_EQ(loaded.getActiveSubgraphId(), sgInner);
+    EXPECT_EQ(loaded.getSubgraphs().size(), 3u);
+
+    const Subgraph* lOuter = loaded.getSubgraph(sgOuter);
+    ASSERT_NE(lOuter, nullptr);
+    EXPECT_EQ(lOuter->name, "Iron Works");
+    EXPECT_EQ(lOuter->parent_id, kRootSubgraphId);
+    EXPECT_EQ(lOuter->position, (Vec2{320.0f, 140.0f}));
+    EXPECT_FALSE(lOuter->muted);
+    EXPECT_TRUE(lOuter->hide_unwired_pins);
+    EXPECT_EQ(lOuter->accent_color, "teal");
+    EXPECT_EQ(lOuter->icon, (SubgraphIconSpec{SubgraphIconKind::Resource, "iron-plate"}));
+    EXPECT_TRUE(lOuter->camera.initialized);
+    EXPECT_EQ(lOuter->camera.scroll, (Vec2{-120.0f, -40.0f}));
+    EXPECT_FLOAT_EQ(lOuter->camera.zoom, 0.85f);
+    ASSERT_TRUE(lOuter->portal_positions.contains(pMinerOut));
+    EXPECT_EQ(lOuter->portal_positions.at(pMinerOut), (Vec2{-260.0f, 12.0f}));
+
+    const Subgraph* lInner = loaded.getSubgraph(sgInner);
+    ASSERT_NE(lInner, nullptr);
+    EXPECT_EQ(lInner->parent_id, sgOuter);
+    EXPECT_EQ(lInner->accent_color, "#AA44CC");
+    EXPECT_EQ(lInner->icon, (SubgraphIconSpec{SubgraphIconKind::Machine, "constructor"}));
+    EXPECT_TRUE(lInner->camera.initialized);
+    ASSERT_TRUE(lInner->portal_positions.contains(pSmelterOut));
+    ASSERT_TRUE(lInner->portal_positions.contains(pSinkIn));
+    EXPECT_EQ(lInner->portal_positions.at(pSmelterOut), (Vec2{-210.0f, -15.0f}));
+    EXPECT_EQ(lInner->portal_positions.at(pSinkIn), (Vec2{240.0f, 30.0f}));
+
+    const Subgraph* lEmpty = loaded.getSubgraph(sgEmpty);
+    ASSERT_NE(lEmpty, nullptr);
+    EXPECT_TRUE(lEmpty->muted);
+    EXPECT_FALSE(lEmpty->camera.initialized);
+    EXPECT_EQ(lEmpty->icon.kind, SubgraphIconKind::Auto);
+    EXPECT_TRUE(lEmpty->portal_positions.empty());
+
+    // Node subgraph memberships preserved (including virtual terminal)
+    EXPECT_EQ(loaded.getNode(nMiner)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(loaded.getNode(nSmelter)->subgraph_id, sgOuter);
+    EXPECT_EQ(loaded.getNode(nPlate)->subgraph_id, sgInner);
+    EXPECT_EQ(loaded.getNode(nSink)->subgraph_id, sgOuter);
+
+    // Crossing waypoints round-tripped identically
+    ASSERT_NE(loaded.getCrossingWaypoints(cwRoot), nullptr);
+    EXPECT_EQ(loaded.getCrossingWaypoints(cwRoot)->waypoints, (std::vector<Vec2>{Vec2{150.0f, 90.0f}, Vec2{220.0f, 110.0f}}));
+    EXPECT_EQ(loaded.getCrossingWaypoints(cwRoot)->label_waypoint_index, std::optional<size_t>(1u));
+    ASSERT_NE(loaded.getCrossingWaypoints(cwOuter), nullptr);
+    EXPECT_EQ(loaded.getCrossingWaypoints(cwOuter)->waypoints, (std::vector<Vec2>{Vec2{180.0f, 0.0f}}));
+    EXPECT_EQ(loaded.getCrossingWaypoints(cwOuter)->label_waypoint_index, std::optional<size_t>(0u));
+    ASSERT_NE(loaded.getCrossingWaypoints(cwInner), nullptr);
+    EXPECT_EQ(loaded.getCrossingWaypoints(cwInner)->waypoints, (std::vector<Vec2>{Vec2{-80.0f, 5.0f}}));
+    EXPECT_FALSE(loaded.getCrossingWaypoints(cwInner)->label_waypoint_index.has_value());
+
+    // Solved flow rates match identically after reload
+    FactorySolver loadedSolver;
+    ASSERT_EQ(loadedSolver.solve(loaded).status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(portRatePerMin(loaded, pSinkIn), portRatePerMin(orig, pSinkIn), 1e-6);
+    EXPECT_NEAR(loaded.getNode(nPlate)->machine_count, orig.getNode(nPlate)->machine_count, 1e-6);
+    EXPECT_NEAR(loaded.getNode(nSmelter)->machine_count, orig.getNode(nSmelter)->machine_count, 1e-6);
+}
+
+TEST_F(GoldenTest, ProjectRoundTrip_RootOnlyOmitsSubgraphFieldsAndLoadsV2LegacyCleanly) {
+    FactoryGraph g(satisfactoryGameData);
+    const uint64_t n1 = g.addNode("Miner", "iron-ore");
+    const uint64_t n2 = g.addNode("Smelter", "iron-ingot");
+    ASSERT_NE(g.addConnection(g.getNode(n1)->output_ports[0], g.getNode(n2)->input_ports[0]), static_cast<uint64_t>(-1));
+
+    const nlohmann::json serialized = g.serialize();
+    // Cleanliness rule (§9.1): omit all subgraph fields when no subgraphs exist
+    EXPECT_FALSE(serialized.contains("subgraphs"));
+    EXPECT_FALSE(serialized.contains("crossing_waypoints"));
+    EXPECT_FALSE(serialized.contains("next_subgraph_id"));
+    EXPECT_FALSE(serialized.contains("active_subgraph_id"));
+    for (const auto& nj : serialized.at("nodes")) {
+        EXPECT_FALSE(nj.contains("subgraph_id"));
+    }
+
+    // Reloading a v2 JSON without subgraph keys produces zero warnings and defaults cleanly
+    FactoryGraph loaded(satisfactoryGameData);
+    ASSERT_TRUE(loaded.deserialize(serialized, satisfactoryGameData));
+    EXPECT_TRUE(loaded.getLoadWarnings().empty());
+    EXPECT_TRUE(loaded.getSubgraphs().empty());
+    EXPECT_EQ(loaded.getActiveSubgraphId(), kRootSubgraphId);
+    EXPECT_EQ(loaded.getNode(n1)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(loaded.getNode(n2)->subgraph_id, kRootSubgraphId);
+}
+
+TEST_F(GoldenTest, SubgraphLoadRecovery_CyclesOrphansDuplicatesAndNonFinite) {
+    FactoryGraph base(satisfactoryGameData);
+    const uint64_t nMiner = base.addNode("Miner", "iron-ore");
+    const uint64_t nSmelter = base.addNode("Smelter", "iron-ingot");
+    const uint64_t pOut = base.getNode(nMiner)->output_ports[0];
+    const uint64_t pIn = base.getNode(nSmelter)->input_ports[0];
+    ASSERT_NE(base.addConnection(pOut, pIn), static_cast<uint64_t>(-1));
+
+    nlohmann::json corrupted = base.serialize();
+    const double nanVal = std::numeric_limits<double>::quiet_NaN();
+    corrupted["active_subgraph_id"] = 777; // Dangling active subgraph
+    corrupted["subgraphs"] = nlohmann::json::array({
+        { {"id", 0}, {"name", "ReservedZero"} },                                       // Invalid ID 0 -> skipped
+        { {"name", "MissingId"} },                                                     // Missing ID -> skipped
+        { {"id", 1}, {"name", "SelfCycle"}, {"parent_id", 1}, {"pos", {nanVal, 5.0}},  // Self-cycle + NaN pos
+          {"camera", {{"scroll", {nanVal, 10.0}}, {"zoom", -3.0}}},                    // Invalid camera values
+          {"portal_positions", {{"999999", {10.0, 20.0}}, {"badkey", {1.0, 2.0}},      // Stale + malformed portal
+                                {std::to_string(pOut), {nanVal, 0.0}}}} },             // Non-finite portal
+        { {"id", 1}, {"name", "DuplicateOne"}, {"parent_id", 0} },                     // Duplicate ID -> skipped
+        { {"id", 2}, {"name", "CycleA"}, {"parent_id", 3} },                           // 2-node cycle 2 <-> 3
+        { {"id", 3}, {"name", "CycleB"}, {"parent_id", 2} },
+        { {"id", 4}, {"name", "OrphanParent"}, {"parent_id", 888} }                    // Missing parent -> Root
+    });
+    // Point nMiner to missing subgraph 555 (orphan node), nSmelter to valid subgraph 4
+    for (auto& nj : corrupted["nodes"]) {
+        if (nj["id"].get<uint64_t>() == nMiner) {
+            nj["subgraph_id"] = 555;
+        } else if (nj["id"].get<uint64_t>() == nSmelter) {
+            nj["subgraph_id"] = 4;
+        }
+    }
+    // Add one valid crossing waypoint (Root: pOut -> proxy(4, iron-ore, in)) and one orphaned crossing waypoint
+    corrupted["crossing_waypoints"] = nlohmann::json::array({
+        {
+            {"canvas", 0},
+            {"from", {{"kind", "port"}, {"id", pOut}}},
+            {"to", {{"kind", "proxy"}, {"id", 4}, {"resource", "iron-ore"}, {"output", false}}},
+            {"waypoints", {{100.0, 200.0}, {nanVal, 0.0}}},
+            {"label_waypoint", 0}
+        },
+        {
+            {"canvas", 0},
+            {"from", {{"kind", "port"}, {"id", 999999}}},
+            {"to", {{"kind", "proxy"}, {"id", 4}, {"resource", "iron-ore"}, {"output", false}}},
+            {"waypoints", {{10.0, 20.0}}}
+        }
+    });
+
+    FactoryGraph recovered(satisfactoryGameData);
+    ASSERT_TRUE(recovered.deserialize(corrupted, satisfactoryGameData));
+
+    // Must emit load warnings for corrupted entries
+    EXPECT_FALSE(recovered.getLoadWarnings().empty());
+
+    // Dangling active_subgraph_id reset to Root
+    EXPECT_EQ(recovered.getActiveSubgraphId(), kRootSubgraphId);
+
+    // Valid unique subgraphs 1, 2, 3, 4 survived; ID 0, missing ID, and duplicate ID 1 skipped
+    EXPECT_EQ(recovered.getSubgraphs().size(), 4u);
+    ASSERT_NE(recovered.getSubgraph(1), nullptr);
+    EXPECT_EQ(recovered.getSubgraph(1)->name, "SelfCycle");
+    EXPECT_EQ(recovered.getSubgraph(1)->parent_id, kRootSubgraphId);
+    EXPECT_EQ(recovered.getSubgraph(1)->position, (Vec2{0.0f, 0.0f}));
+    EXPECT_EQ(recovered.getSubgraph(1)->camera.scroll, (Vec2{0.0f, 0.0f}));
+    EXPECT_FLOAT_EQ(recovered.getSubgraph(1)->camera.zoom, 1.0f);
+    EXPECT_TRUE(recovered.getSubgraph(1)->portal_positions.empty()); // Stale + NaN + malformed all pruned
+
+    // Cycle 2 <-> 3 broken deterministically into an acyclic forest terminating at Root
+    ASSERT_NE(recovered.getSubgraph(2), nullptr);
+    ASSERT_NE(recovered.getSubgraph(3), nullptr);
+    EXPECT_TRUE(recovered.isSubgraphDescendantOf(2, kRootSubgraphId));
+    EXPECT_TRUE(recovered.isSubgraphDescendantOf(3, kRootSubgraphId));
+
+    // Orphan parent re-parented to Root
+    ASSERT_NE(recovered.getSubgraph(4), nullptr);
+    EXPECT_EQ(recovered.getSubgraph(4)->parent_id, kRootSubgraphId);
+
+    // Orphan node moved to Root; valid node kept in subgraph 4
+    EXPECT_EQ(recovered.getNode(nMiner)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(recovered.getNode(nSmelter)->subgraph_id, 4u);
+
+    // Valid crossing waypoint preserved (with NaN stripped); orphaned crossing waypoint pruned
+    const CrossingWaypointKey validKey{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, 4u, "iron-ore", false}
+    };
+    EXPECT_EQ(recovered.getAllCrossingWaypoints().size(), 1u);
+    ASSERT_NE(recovered.getCrossingWaypoints(validKey), nullptr);
+    EXPECT_EQ(recovered.getCrossingWaypoints(validKey)->waypoints, (std::vector<Vec2>{Vec2{100.0f, 200.0f}}));
+    EXPECT_EQ(recovered.getCrossingWaypoints(validKey)->label_waypoint_index, std::optional<size_t>(0u));
 }

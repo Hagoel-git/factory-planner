@@ -375,7 +375,7 @@ Phase 5 — Verify & Icons
     `raw/<game>/` — not just item/entity sprite directories, but also loose user-added PNGs/SVGs in
     `raw/<game>/`, UI/HUD icon directories, and game icon fonts (`.ttf`/`.otf` + glyph maps, which
     can be rendered cleanly via ImageMagick in the game's official palette color).
-  - Resize/pad transparently to square PNG <= 64x64 (area/box downscale) into `.tmp_icons/` (or
+  - Resize/pad transparently to square PNG <= 128x128 (64x64 recommended for resources/options/UI, up to 128x128 for machines; area/box downscale) into `.tmp_icons/` (or
     `packs/<game>/<pkg>/icons/`) using stdlib / `common/png_resize.py` / existing system tool.
   - For intentionally text-only `option_sets` (e.g. multiplier presets or abstract labels) or
     entities confirmed to have no game art anywhere in `raw/`, default to waiving `V-W-1` in

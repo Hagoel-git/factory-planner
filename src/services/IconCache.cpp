@@ -94,6 +94,12 @@ void IconCache::ensureInitialized() {
         return out;
     };
 
+    // Release open icons.pak handles when a worker drains its queue so external tools
+    // (e.g. gamedata_tool pack-icons on Windows) can replace icons.pak in place.
+    cfg.on_worker_idle_fn = [this](size_t workerIndex) {
+        m_workerStreams[workerIndex % m_workerStreams.size()].clear();
+    };
+
     cfg.upload_fn = [](const uint8_t* rgba, int width, int height) -> TextureHandle {
         if (glfwGetCurrentContext() == nullptr) {
             return 0;
@@ -137,7 +143,12 @@ std::string IconCache::registerPackage(const GameData& pkg) {
         pkg.icon_root,
         pkg.game.id,
         pkg.game.data_version);
-    return m_resolver.registerPackage(desc);
+    bool sourcesChanged = false;
+    const std::string pkgId = m_resolver.registerPackage(desc, &sourcesChanged);
+    if (sourcesChanged && m_loader) {
+        m_loader->invalidate(pkgId);
+    }
+    return pkgId;
 }
 
 ImTextureID IconCache::getResourceIcon(std::string_view packageId, const Resource& res) {
@@ -154,6 +165,23 @@ ImTextureID IconCache::getMachineIcon(std::string_view packageId, const Machine&
     ref.package_id = std::string(packageId);
     ref.kind = IconKind::Machine;
     ref.id = mach.id;
+    ref.name = mach.name;
+    return get(ref);
+}
+
+ImTextureID IconCache::getMachineIcon(
+    std::string_view packageId,
+    const Machine& mach,
+    std::string_view variantIconId) {
+    IconRef ref;
+    ref.package_id = std::string(packageId);
+    ref.kind = IconKind::Machine;
+    if (!variantIconId.empty() && variantIconId != mach.id) {
+        ref.id = std::string(variantIconId);
+        ref.fallback_id = mach.id;
+    } else {
+        ref.id = mach.id;
+    }
     ref.name = mach.name;
     return get(ref);
 }
@@ -192,17 +220,52 @@ ImTextureID IconCache::getOptionIconIfReady(
     return isReady ? static_cast<ImTextureID>(handle) : ImTextureID{0};
 }
 
+ImTextureID IconCache::getUiIconIfReady(
+    std::string_view packageId,
+    std::string_view uiIconId) {
+    if (uiIconId.empty()) {
+        return 0;
+    }
+    ensureInitialized();
+    IconRef ref;
+    ref.package_id = std::string(packageId);
+    ref.kind = IconKind::Ui;
+    ref.id = std::string(uiIconId);
+    bool isReady = false;
+    const TextureHandle handle = m_loader->get(ref, &isReady);
+    return isReady ? static_cast<ImTextureID>(handle) : ImTextureID{0};
+}
+
+ImTextureID IconCache::getResourceIconIfReady(
+    std::string_view packageId,
+    const Resource& res) {
+    if (res.id.empty()) {
+        return 0;
+    }
+    ensureInitialized();
+    IconRef ref;
+    ref.package_id = std::string(packageId);
+    ref.kind = IconKind::Resource;
+    ref.id = res.id;
+    ref.name = res.name;
+    bool isReady = false;
+    const TextureHandle handle = m_loader->get(ref, &isReady);
+    return isReady ? static_cast<ImTextureID>(handle) : ImTextureID{0};
+}
+
 bool IconCache::busy() const {
     return m_loader ? m_loader->busy() : false;
 }
 
 void IconCache::invalidate(std::string_view packageId) {
+    m_resolver.invalidatePackage(packageId);
     if (m_loader) {
         m_loader->invalidate(packageId);
     }
 }
 
 void IconCache::invalidateAll() {
+    m_resolver.invalidateAllPackageStates();
     if (m_loader) {
         m_loader->invalidateAll();
     }
@@ -221,7 +284,7 @@ void IconCache::updateSettings(
 void IconCache::refreshScannedPackages(const std::vector<GameDataPackage>& scannedPackages) {
     m_resolver.setScannedPackages(scannedPackages);
     if (m_loader) {
-        m_loader->invalidateFallbackAndMissing();
+        m_loader->invalidateAll();
     }
 }
 

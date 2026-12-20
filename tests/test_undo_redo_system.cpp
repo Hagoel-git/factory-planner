@@ -301,7 +301,6 @@ protected:
         m_imguiContext = ImGui::CreateContext();
         ImGui::GetIO().IniFilename = nullptr;
         ax::NodeEditor::Config cfg;
-        cfg.SettingsFile = nullptr;
         m_editorContext = ax::NodeEditor::CreateEditor(&cfg);
         ax::NodeEditor::SetCurrentEditor(m_editorContext);
 
@@ -348,7 +347,7 @@ protected:
 };
 
 TEST_F(ConcreteCommandsTest, AddNodeCommand_Standalone_UndoRedo) {
-    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, ImVec2(100.0f, 200.0f));
+    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, Vec2{100.0f, 200.0f});
     EXPECT_EQ(cmd->getDescription(), "Add Node: Mine Iron Ore");
     EXPECT_TRUE(cmd->getFlags().needsSolve);
     EXPECT_TRUE(cmd->getFlags().needsRebuild);
@@ -362,18 +361,20 @@ TEST_F(ConcreteCommandsTest, AddNodeCommand_Standalone_UndoRedo) {
     EXPECT_EQ(node->name, "Mine Iron Ore");
     EXPECT_EQ(node->selected_recipe_key, "mine_ore");
     EXPECT_EQ(node->output_ports.size(), 1);
+    EXPECT_FLOAT_EQ(node->position.x, 100.0f);
+    EXPECT_FLOAT_EQ(node->position.y, 200.0f);
 
     // Undo: node and its ports should be removed
     manager->undo(*graph);
     EXPECT_TRUE(graph->getNodes().empty());
     EXPECT_TRUE(graph->getPorts().empty());
 
-    // Redo: node and its ports should be restored with identical ID
+    // Redo: node and its ports should be restored with identical ID and position
     manager->redo(*graph);
     ASSERT_EQ(graph->getNodes().size(), 1);
-    EXPECT_NE(graph->getNode(nodeId), nullptr);
+    ASSERT_NE(graph->getNode(nodeId), nullptr);
     EXPECT_EQ(graph->getNode(nodeId)->output_ports.size(), 1);
-    ImVec2 pos = ax::NodeEditor::GetNodePosition(IdUtils::toNodeId(nodeId));
+    const Vec2 pos = graph->getNode(nodeId)->position;
     EXPECT_FLOAT_EQ(pos.x, 100.0f);
     EXPECT_FLOAT_EQ(pos.y, 200.0f);
 }
@@ -386,7 +387,7 @@ TEST_F(ConcreteCommandsTest, AddNodeCommand_ConnectedToExistingPort_UndoRedo) {
     uint64_t minerOutPort = minerNode->output_ports[0];
 
     // Add smelter connected to miner's output port
-    auto cmd = std::make_unique<AddNodeCommand>("Smelt Iron Ingot", "smelt_ingot", minerOutPort, ImVec2(350.0f, 200.0f));
+    auto cmd = std::make_unique<AddNodeCommand>("Smelt Iron Ingot", "smelt_ingot", minerOutPort, Vec2{350.0f, 200.0f});
     manager->executeCommand(std::move(cmd), *graph);
 
     ASSERT_EQ(graph->getNodes().size(), 2);
@@ -419,7 +420,7 @@ TEST_F(ConcreteCommandsTest, RemoveNodeCommand_UndoRedo) {
     uint64_t inPort = graph->getNode(smelterId)->input_ports[0];
     uint64_t connId = graph->addConnection(outPort, inPort);
     ASSERT_NE(connId, (uint64_t)-1);
-    ax::NodeEditor::SetNodePosition(IdUtils::toNodeId(minerId), ImVec2(150.0f, 250.0f));
+    graph->setNodePosition(minerId, Vec2{150.0f, 250.0f});
 
     ASSERT_EQ(graph->getNodes().size(), 2);
     ASSERT_EQ(graph->getConnections().size(), 1);
@@ -444,7 +445,7 @@ TEST_F(ConcreteCommandsTest, RemoveNodeCommand_UndoRedo) {
     ASSERT_EQ(graph->getConnections().size(), 1);
     EXPECT_EQ(graph->getConnections()[0].from_port, outPort);
     EXPECT_EQ(graph->getConnections()[0].to_port, inPort);
-    ImVec2 pos = ax::NodeEditor::GetNodePosition(IdUtils::toNodeId(minerId));
+    const Vec2 pos = graph->getNode(minerId)->position;
     EXPECT_FLOAT_EQ(pos.x, 150.0f);
     EXPECT_FLOAT_EQ(pos.y, 250.0f);
 
@@ -505,8 +506,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_InternalConnections_UndoRedo) {
     n1.name = "Miner Copy";
     n1.selected_recipe_key = "mine_ore";
     n1.output_ports = {1001};
+    n1.position = Vec2{50.0f, 60.0f};
     buffer.nodes[100] = n1;
-    buffer.nodePositions[100] = ImVec2(50.0f, 60.0f);
 
     Port p1;
     p1.id = 1001;
@@ -521,8 +522,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_InternalConnections_UndoRedo) {
     n2.selected_recipe_key = "smelt_ingot";
     n2.input_ports = {2001};
     n2.output_ports = {2002};
+    n2.position = Vec2{250.0f, 60.0f};
     buffer.nodes[200] = n2;
-    buffer.nodePositions[200] = ImVec2(250.0f, 60.0f);
 
     Port p2;
     p2.id = 2001;
@@ -704,8 +705,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_ExternalConnections_UndoRedo) {
     smelterCopy.selected_recipe_key = "smelt_ingot";
     smelterCopy.input_ports = {2001};
     smelterCopy.output_ports = {2002};
+    smelterCopy.position = Vec2{300.0f, 100.0f};
     buffer.nodes[200] = smelterCopy;
-    buffer.nodePositions[200] = ImVec2(300.0f, 100.0f);
 
     Port pIn;
     pIn.id = 2001;
@@ -761,8 +762,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_MultipleUndoRedoCycles) {
     n.name = "Miner Node";
     n.selected_recipe_key = "mine_ore";
     n.output_ports = {501};
+    n.position = Vec2{10.0f, 20.0f};
     buffer.nodes[50] = n;
-    buffer.nodePositions[50] = ImVec2(10.0f, 20.0f);
 
     Port p;
     p.id = 501;
@@ -786,7 +787,7 @@ TEST_F(ConcreteCommandsTest, PasteCommand_MultipleUndoRedoCycles) {
 }
 
 TEST_F(ConcreteCommandsTest, AddNodeCommand_MultipleUndoRedoCycles) {
-    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, ImVec2(100.0f, 200.0f));
+    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, Vec2{100.0f, 200.0f});
     manager->executeCommand(std::move(cmd), *graph);
     ASSERT_EQ(graph->getNodes().size(), 1);
     uint64_t nodeId = graph->getNodes()[0].id;
@@ -829,8 +830,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_PreservesMachineClockMultiplier_UndoRe
     n.machine_key = "constructor";
     n.params["clock"] = gamedata::ParamValue{175.0};
     n.params["output_mult"] = gamedata::ParamValue{250.0};
+    n.position = Vec2{100.0f, 150.0f};
     buffer.nodes[500] = n;
-    buffer.nodePositions[500] = ImVec2(100.0f, 150.0f);
 
     auto pasteCmd = std::make_unique<PasteCommand>(buffer, false);
     manager->executeCommand(std::move(pasteCmd), *graph);
@@ -865,8 +866,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_NodeWithMorePortsThanClipboard_Restore
     n.name = "Plates Node";
     n.selected_recipe_key = "make_plates"; // has 1 input port and 1 output port
     // Clipboard node has 0 input and 0 output ports (fewer than the recipe has)
+    n.position = Vec2{100.0f, 150.0f};
     buffer.nodes[700] = n;
-    buffer.nodePositions[700] = ImVec2(100.0f, 150.0f);
 
     auto pasteCmd = std::make_unique<PasteCommand>(buffer, false);
     manager->executeCommand(std::move(pasteCmd), *graph);
@@ -900,7 +901,6 @@ TEST_F(ConcreteCommandsTest, PasteCommand_MissingNodePosition_DoesNotThrow) {
     n.name = "Plates Node";
     n.selected_recipe_key = "make_plates";
     buffer.nodes[600] = n;
-    // Notice: buffer.nodePositions intentionally omits ID 600
 
     auto pasteCmd = std::make_unique<PasteCommand>(buffer, false);
     EXPECT_NO_THROW(manager->executeCommand(std::move(pasteCmd), *graph));
@@ -950,54 +950,88 @@ protected:
     }
 };
 
-TEST_F(HeadlessUndoRedoTest, AddNodeCommand_WithoutEditorContext_DoesNotCrash) {
-    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, ImVec2(100.0f, 200.0f));
+TEST_F(HeadlessUndoRedoTest, AddNodeCommand_WithoutEditorContext_SetsAndRestoresPosition) {
+    auto cmd = std::make_unique<AddNodeCommand>("Mine Iron Ore", "mine_ore", (uint64_t)-1, Vec2{100.0f, 200.0f});
     manager->executeCommand(std::move(cmd), *graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    const uint64_t nodeId = graph->getNodes()[0].id;
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{100.0f, 200.0f}));
 
     manager->undo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 0);
+    EXPECT_EQ(graph->getNodes().size(), 0u);
 
     manager->redo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    ASSERT_NE(graph->getNode(nodeId), nullptr);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{100.0f, 200.0f}));
 }
 
-TEST_F(HeadlessUndoRedoTest, RemoveNodeCommand_WithoutEditorContext_DoesNotCrash) {
+TEST_F(HeadlessUndoRedoTest, RemoveNodeCommand_WithoutEditorContext_PreservesPosition) {
     uint64_t nodeId = graph->addNode("Mine Iron Ore", "mine_ore");
+    ASSERT_TRUE(graph->setNodePosition(nodeId, Vec2{320.0f, -140.0f}));
     auto cmd = std::make_unique<RemoveNodeCommand>(nodeId);
     manager->executeCommand(std::move(cmd), *graph);
-    EXPECT_EQ(graph->getNodes().size(), 0);
+    EXPECT_EQ(graph->getNodes().size(), 0u);
 
     manager->undo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 1u);
+    ASSERT_NE(graph->getNode(nodeId), nullptr);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{320.0f, -140.0f}));
 }
 
-TEST_F(HeadlessUndoRedoTest, MoveNodeCommand_WithoutEditorContext_DoesNotCrash) {
+TEST_F(HeadlessUndoRedoTest, MoveNodeCommand_WithoutEditorContext_UpdatesAndRestoresPosition) {
     uint64_t nodeId = graph->addNode("Mine Iron Ore", "mine_ore");
-    auto cmd = std::make_unique<MoveNodeCommand>(nodeId, ImVec2(0.0f, 0.0f), ImVec2(100.0f, 200.0f));
+    ASSERT_TRUE(graph->setNodePosition(nodeId, Vec2{10.0f, 20.0f}));
+
+    auto cmd = std::make_unique<MoveNodeCommand>(nodeId, Vec2{10.0f, 20.0f}, Vec2{110.0f, 220.0f});
     manager->executeCommand(std::move(cmd), *graph);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{110.0f, 220.0f}));
+
     manager->undo(*graph);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{10.0f, 20.0f}));
+
     manager->redo(*graph);
+    EXPECT_EQ(graph->getNode(nodeId)->position, (Vec2{110.0f, 220.0f}));
 }
 
-TEST_F(HeadlessUndoRedoTest, PasteCommand_WithoutEditorContext_DoesNotCrash) {
+TEST_F(HeadlessUndoRedoTest, PasteCommand_WithoutEditorContext_CentersAroundAnchorAndUndoes) {
     CopyBuffer buffer;
-    Node n;
-    n.id = 100;
-    n.name = "Mine Iron Ore";
-    n.selected_recipe_key = "mine_ore";
-    buffer.nodes[100] = n;
-    buffer.nodePositions[100] = ImVec2(50.0f, 50.0f);
+    Node n1;
+    n1.id = 100;
+    n1.name = "Mine Iron Ore 1";
+    n1.selected_recipe_key = "mine_ore";
+    n1.position = Vec2{0.0f, 0.0f};
+    buffer.nodes[100] = n1;
 
-    auto cmd = std::make_unique<PasteCommand>(buffer, false);
+    Node n2;
+    n2.id = 101;
+    n2.name = "Mine Iron Ore 2";
+    n2.selected_recipe_key = "mine_ore";
+    n2.position = Vec2{200.0f, 100.0f};
+    buffer.nodes[101] = n2;
+
+    // Original center = (100, 50); anchor = (500, 300) -> offset = (+400, +250)
+    // Expected pasted positions: (400, 250) and (600, 350)
+    auto cmd = std::make_unique<PasteCommand>(buffer, false, Vec2{500.0f, 300.0f});
     manager->executeCommand(std::move(cmd), *graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 2u);
+
+    auto findPosByName = [&](const std::string& name) -> Vec2 {
+        for (const auto& n : graph->getNodes()) {
+            if (n.name == name) return n.position;
+        }
+        return Vec2{-9999.0f, -9999.0f};
+    };
+    EXPECT_EQ(findPosByName("Mine Iron Ore 1"), (Vec2{400.0f, 250.0f}));
+    EXPECT_EQ(findPosByName("Mine Iron Ore 2"), (Vec2{600.0f, 350.0f}));
 
     manager->undo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 0);
+    EXPECT_EQ(graph->getNodes().size(), 0u);
 
     manager->redo(*graph);
-    EXPECT_EQ(graph->getNodes().size(), 1);
+    ASSERT_EQ(graph->getNodes().size(), 2u);
+    EXPECT_EQ(findPosByName("Mine Iron Ore 1"), (Vec2{400.0f, 250.0f}));
+    EXPECT_EQ(findPosByName("Mine Iron Ore 2"), (Vec2{600.0f, 350.0f}));
 }
 
 TEST_F(ConcreteCommandsTest, SetPortConstraintModeCommand_UndoRedo) {
@@ -1026,8 +1060,8 @@ TEST_F(ConcreteCommandsTest, PasteCommand_PreservesPortConstraintAndMode_UndoRed
     graph->setPortConstraint(outPortId, 30.0, ConstraintMode::LIMIT);
 
     CopyBuffer buffer;
+    origNode->position = Vec2{10.0f, 20.0f};
     buffer.nodes[n1] = *origNode;
-    buffer.nodePositions[n1] = ImVec2(10.0f, 20.0f);
     buffer.ports[inPortId] = *graph->getPort(inPortId);
     buffer.ports[outPortId] = *graph->getPort(outPortId);
 
@@ -1454,6 +1488,997 @@ TEST(UndoRedoV4Test, SetGlobalParamCommand_CreateClearAndUndoRedo) {
     EXPECT_DOUBLE_EQ(g.getPortBySlot(nid, "out:0")->amount_per_craft, 10.0);
     EXPECT_FALSE(g.serialize()["globals"].contains("difficulty"));
 }
+
+TEST(UndoRedoV4Test, AddNodeCommand_ExplicitMachineSelection_UndoRedoSymmetric) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "explicit_machine_place", "name": "Explicit Machine Place" },
+        "units": { "recipe_time": "s", "default_rate": "s" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "steel_ingot", "name": "Steel Ingot" },
+            { "id": "coolant", "name": "Coolant" }
+        ],
+        "parameters": {
+            "parallels": { "label": "Parallels", "type": "int", "default": 4, "min": 1, "max": 256 }
+        },
+        "profiles": {
+            "basic_bf": {
+                "craft_time": "recipe.time"
+            },
+            "mega_bf": {
+                "params": ["parallels"],
+                "craft_time": "recipe.time / param.parallels",
+                "extra_ports": [
+                    { "id": "coolant", "dir": "in", "resource": "coolant", "amount": "10.0" }
+                ]
+            }
+        },
+        "machines": [
+            { "id": "ebf",      "name": "Electric Blast Furnace", "profile": "basic_bf" },
+            { "id": "mega_ebf", "name": "Mega Blast Furnace",     "profile": "mega_bf" },
+            { "id": "volcanus", "name": "Volcanus",               "profile": "basic_bf", "speed": 2.0 },
+            { "id": "macerator","name": "Macerator",              "profile": "basic_bf" }
+        ],
+        "recipes": [
+            { "id": "smelt_steel", "name": "Steel Ingot", "time": 10.0,
+              "machines": ["ebf", "mega_ebf", "volcanus"],
+              "in": [{ "res": "iron_ore", "amount": 1.0 }],
+              "out": [{ "res": "steel_ingot", "amount": 1.0 }] }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr(20);
+
+    // 1. Default placement (no explicit machine) selects the first compatible machine ("ebf").
+    mgr.executeCommand(std::make_unique<AddNodeCommand>("Steel Ingot", "smelt_steel", static_cast<uint64_t>(-1), Vec2{0, 0}), g);
+    ASSERT_EQ(g.getNodes().size(), 1u);
+    EXPECT_EQ(g.getNodes()[0].machine_key, "ebf");
+    EXPECT_EQ(g.getPortBySlot(g.getNodes()[0].id, "xin:coolant"), nullptr);
+
+    // 2. Explicit placement with "mega_ebf" selects Mega Blast Furnace (with its extra port & param).
+    mgr.executeCommand(std::make_unique<AddNodeCommand>("Steel Ingot", "smelt_steel", static_cast<uint64_t>(-1), Vec2{200, 0}, "mega_ebf"), g);
+    ASSERT_EQ(g.getNodes().size(), 2u);
+    const uint64_t megaNodeId = g.getNodes()[1].id;
+    EXPECT_EQ(g.getNode(megaNodeId)->machine_key, "mega_ebf");
+    ASSERT_NE(g.getPortBySlot(megaNodeId, "xin:coolant"), nullptr);
+    const uint64_t coolantPortId = g.getPortBySlot(megaNodeId, "xin:coolant")->id;
+    ASSERT_TRUE(g.getNodeParam(megaNodeId, "parallels").has_value());
+    EXPECT_DOUBLE_EQ(g.getNodeParam(megaNodeId, "parallels")->asNumber(), 4.0);
+
+    // 3. Undo removes the Mega Blast Furnace node; Redo restores exact node, machine, and extra port ID.
+    mgr.undo(g);
+    EXPECT_EQ(g.getNodes().size(), 1u);
+    EXPECT_EQ(g.getNode(megaNodeId), nullptr);
+
+    mgr.redo(g);
+    ASSERT_EQ(g.getNodes().size(), 2u);
+    ASSERT_NE(g.getNode(megaNodeId), nullptr);
+    EXPECT_EQ(g.getNode(megaNodeId)->machine_key, "mega_ebf");
+    ASSERT_NE(g.getPortBySlot(megaNodeId, "xin:coolant"), nullptr);
+    EXPECT_EQ(g.getPortBySlot(megaNodeId, "xin:coolant")->id, coolantPortId);
+    ASSERT_TRUE(g.getNodeParam(megaNodeId, "parallels").has_value());
+    EXPECT_DOUBLE_EQ(g.getNodeParam(megaNodeId, "parallels")->asNumber(), 4.0);
+
+    // 4. Explicit compatible machine overrides user preferred machine, while incompatible falls back to preferred.
+    g.setMachinePreferred("mega_ebf", true);
+    const uint64_t volcId = g.addNode("Steel Ingot", "smelt_steel", "volcanus");
+    ASSERT_NE(volcId, static_cast<uint64_t>(-1));
+    EXPECT_EQ(g.getNode(volcId)->machine_key, "volcanus");
+
+    const uint64_t fallbackId = g.addNode("Steel Ingot", "smelt_steel", "macerator");
+    ASSERT_NE(fallbackId, static_cast<uint64_t>(-1));
+    EXPECT_EQ(g.getNode(fallbackId)->machine_key, "mega_ebf");
+}
+
+TEST(UndoRedoV4CommandsTest, FormulaSourceOfTruthMachineConstraintAndMuteCommands) {
+    const std::string pkg_json = R"json({
+        "schema_version": 4,
+        "game": { "id": "undo_formula_test", "name": "Undo Formula Test" },
+        "units": { "recipe_time": "s", "default_rate": "min" },
+        "resources": [
+            { "id": "iron_ore", "name": "Iron Ore" },
+            { "id": "iron_plate", "name": "Iron Plate" }
+        ],
+        "globals": {
+            "belt_speed": { "type": "number", "default": 60.0, "min": 1.0, "max": 10000.0 }
+        },
+        "parameters": {
+            "clock": { "type": "number", "default": 100.0, "min": 1.0, "max": 250.0 }
+        },
+        "profiles": {
+            "p": { "params": ["clock"], "craft_time": "recipe.time / (param.clock / 100.0)" }
+        },
+        "machines": [
+            { "id": "m1", "name": "M1", "profile": "p" },
+            { "id": "m2", "name": "M2", "profile": "p", "speed": 2.0 }
+        ],
+        "recipes": [
+            {
+                "id": "smelt", "name": "Smelt", "time": 2.0, "machines": ["m1", "m2"],
+                "in": [{ "res": "iron_ore", "amount": 1.0 }],
+                "out": [{ "res": "iron_plate", "amount": 1.0 }]
+            }
+        ]
+    })json";
+
+    gamedata::LoadReport report;
+    gamedata::GamePackage pkg;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(pkg_json, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr(50);
+
+    const uint64_t n1 = g.addNode("Smelt 1", "smelt", "m1");
+    const uint64_t n2 = g.addNode("Smelt 2", "smelt", "m1");
+    ASSERT_NE(n1, static_cast<uint64_t>(-1));
+    ASSERT_NE(n2, static_cast<uint64_t>(-1));
+    const uint64_t outPortId = g.getPortBySlot(n1, "out:0")->id;
+
+    // 1. SetPortConstraintCommand formula + unit symmetry
+    mgr.executeCommand(std::make_unique<SetPortConstraintCommand>(
+        outPortId, "", gamedata::RateUnit::PerMinute, "144*16", gamedata::RateUnit::PerMinute), g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "144*16");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+    EXPECT_NEAR(g.getPort(outPortId)->user_constraint, 2304.0 / 60.0, 1e-9);
+
+    mgr.executeCommand(std::make_unique<SetPortConstraintCommand>(
+        outPortId, "144*16", gamedata::RateUnit::PerMinute, "(144*16)/60", gamedata::RateUnit::PerSecond), g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "(144*16)/60");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+    EXPECT_NEAR(g.getPort(outPortId)->user_constraint, 2304.0 / 60.0, 1e-9);
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "144*16");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerMinute);
+
+    mgr.redo(g);
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr, "(144*16)/60");
+    EXPECT_EQ(g.getPort(outPortId)->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+
+    // 2. ChangeNodeParamCommand::forFormula & SetGlobalParamCommand::forFormula + createClear
+    mgr.executeCommand(ChangeNodeParamCommand::forFormula(n1, "clock", std::nullopt, "100/3"), g);
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_NEAR(g.getNodeParam(n1, "clock")->asNumber(), 100.0 / 3.0, 1e-9);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getNodeParamExpr(n1, "clock").has_value());
+    mgr.redo(g);
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+
+    mgr.executeCommand(SetGlobalParamCommand::forFormula("belt_speed", std::nullopt, "60*8"), g);
+    EXPECT_EQ(g.getGlobalParamExpr("belt_speed"), std::optional<std::string>("60*8"));
+    EXPECT_DOUBLE_EQ(g.getGlobalParam("belt_speed")->asNumber(), 480.0);
+
+    mgr.executeCommand(SetGlobalParamCommand::createClear(
+        "belt_speed", g.getGlobalParam("belt_speed"), g.getGlobalParamExpr("belt_speed")), g);
+    EXPECT_FALSE(g.getGlobalParamExpr("belt_speed").has_value());
+    mgr.undo(g);
+    EXPECT_EQ(g.getGlobalParamExpr("belt_speed"), std::optional<std::string>("60*8"));
+    EXPECT_DOUBLE_EQ(g.getGlobalParam("belt_speed")->asNumber(), 480.0);
+
+    // 3. SetNodeMachineConstraintCommand (expr + mode)
+    mgr.executeCommand(std::make_unique<SetNodeMachineConstraintCommand>(
+        n1, "", "2*4", ConstraintMode::AUTO, ConstraintMode::TARGET), g);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_DOUBLE_EQ(g.getNode(n1)->machine_constraint, 8.0);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_mode, ConstraintMode::TARGET);
+    mgr.undo(g);
+    EXPECT_TRUE(g.getNode(n1)->machine_constraint_expr.empty());
+    EXPECT_DOUBLE_EQ(g.getNode(n1)->machine_constraint, -1.0);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_mode, ConstraintMode::AUTO);
+    mgr.redo(g);
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_mode, ConstraintMode::TARGET);
+
+    // 4. ToggleNodeMutedCommand (single & composite)
+    auto multiMute = std::make_unique<CompositeCommand>("Mute Nodes");
+    multiMute->addCommand(std::make_unique<ToggleNodeMutedCommand>(n1, false, true));
+    multiMute->addCommand(std::make_unique<ToggleNodeMutedCommand>(n2, false, true));
+    mgr.executeCommand(std::move(multiMute), g);
+    EXPECT_TRUE(g.getNode(n1)->muted);
+    EXPECT_TRUE(g.getNode(n2)->muted);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getNode(n1)->muted);
+    EXPECT_FALSE(g.getNode(n2)->muted);
+    mgr.redo(g);
+    EXPECT_TRUE(g.getNode(n1)->muted);
+    EXPECT_TRUE(g.getNode(n2)->muted);
+
+    // 5. ChangeMachineCommand & PasteCommand preserve formulas, machine constraint, and mute
+    mgr.executeCommand(std::make_unique<ChangeMachineCommand>(n1, "m1", "m2"), g);
+    EXPECT_EQ(g.getNode(n1)->machine_key, "m2");
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_TRUE(g.getNode(n1)->muted);
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(n1)->machine_key, "m1");
+    EXPECT_EQ(g.getNodeParamExpr(n1, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_EQ(g.getNode(n1)->machine_constraint_expr, "2*4");
+    EXPECT_TRUE(g.getNode(n1)->muted);
+
+    CopyBuffer buf;
+    buf.nodes[n1] = *g.getNode(n1);
+    for (uint64_t pid : g.getNode(n1)->input_ports) buf.ports[pid] = *g.getPort(pid);
+    for (uint64_t pid : g.getNode(n1)->output_ports) buf.ports[pid] = *g.getPort(pid);
+    mgr.executeCommand(std::make_unique<PasteCommand>(buf, false), g);
+    ASSERT_EQ(g.getNodes().size(), 3u);
+    const Node& pasted = g.getNodes().back();
+    EXPECT_EQ(g.getNodeParamExpr(pasted.id, "clock"), std::optional<std::string>("100/3"));
+    EXPECT_EQ(pasted.machine_constraint_expr, "2*4");
+    EXPECT_DOUBLE_EQ(pasted.machine_constraint, 8.0);
+    EXPECT_EQ(pasted.machine_constraint_mode, ConstraintMode::TARGET);
+    EXPECT_TRUE(pasted.muted);
+    const Port* pastedOut = g.getPortBySlot(pasted.id, "out:0");
+    ASSERT_NE(pastedOut, nullptr);
+    EXPECT_EQ(pastedOut->constraint_expr, "(144*16)/60");
+    EXPECT_EQ(pastedOut->constraint_expr_unit, gamedata::RateUnit::PerSecond);
+}
+
+// ============================================================================
+// Subgraphs Task S.2: Full Headless Undo/Redo Commands & Recursive Clipboard Tests
+// ============================================================================
+
+namespace {
+
+gamedata::GamePackage makeSubgraphUndoPackage() {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sg_undo_test", "name": "Subgraph Undo Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Iron Ore" },
+        { "id": "ingot", "name": "Iron Ingot" },
+        { "id": "plate", "name": "Iron Plate" }
+      ],
+      "machines": [
+        { "id": "miner", "name": "Miner" },
+        { "id": "smelter", "name": "Smelter" },
+        { "id": "press", "name": "Press" }
+      ],
+      "recipes": [
+        { "id": "mine", "name": "Mine", "time": 1.0, "machines": ["miner"],
+          "in": [], "out": [["ore", 10.0]] },
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 10.0]], "out": [["ingot", 10.0]] },
+        { "id": "press_plate", "name": "Press Plate", "time": 1.0, "machines": ["press"],
+          "in": [["ingot", 10.0]], "out": [["plate", 5.0]] }
+      ]
+    })JSON";
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    const bool ok = gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report);
+    EXPECT_TRUE(ok);
+    return pkg;
+}
+
+} // namespace
+
+TEST(SubgraphUndoTest, CreateRenameStyleMuteMovePortalAndCrossingWaypointsSymmetry) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    const uint64_t nMiner = g.addNode("Miner", "mine");
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+
+    // 1. CreateSubgraphCommand
+    auto createCmd = std::make_unique<CreateSubgraphCommand>("Alpha", kRootSubgraphId, Vec2{100.0f, 50.0f});
+    const CreateSubgraphCommand* rawCreate = createCmd.get();
+    mgr.executeCommand(std::move(createCmd), g);
+    const uint64_t sgId = rawCreate->getCreatedSubgraphId();
+    ASSERT_NE(sgId, kRootSubgraphId);
+    ASSERT_NE(g.getSubgraph(sgId), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Alpha");
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{100.0f, 50.0f}));
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId), nullptr);
+    mgr.redo(g);
+    ASSERT_NE(g.getSubgraph(sgId), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgId)->id, sgId);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{100.0f, 50.0f}));
+
+    // 2. RenameSubgraphCommand
+    mgr.executeCommand(std::make_unique<RenameSubgraphCommand>(sgId, "Alpha", "Smelting"), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Smelting");
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Alpha");
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->name, "Smelting");
+
+    // 3. SetSubgraphStyleCommand (accent, icon, hide_unwired_pins)
+    mgr.executeCommand(std::make_unique<SetSubgraphStyleCommand>(
+        sgId,
+        std::string(""), std::string("teal"),
+        SubgraphIconSpec{SubgraphIconKind::Auto, ""}, SubgraphIconSpec{SubgraphIconKind::Resource, "ingot"},
+        false, true), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->accent_color, "teal");
+    EXPECT_EQ(g.getSubgraph(sgId)->icon.kind, SubgraphIconKind::Resource);
+    EXPECT_EQ(g.getSubgraph(sgId)->icon.id, "ingot");
+    EXPECT_TRUE(g.getSubgraph(sgId)->hide_unwired_pins);
+    mgr.undo(g);
+    EXPECT_TRUE(g.getSubgraph(sgId)->accent_color.empty());
+    EXPECT_EQ(g.getSubgraph(sgId)->icon.kind, SubgraphIconKind::Auto);
+    EXPECT_FALSE(g.getSubgraph(sgId)->hide_unwired_pins);
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->accent_color, "teal");
+    EXPECT_TRUE(g.getSubgraph(sgId)->hide_unwired_pins);
+
+    // 4. ToggleSubgraphMutedCommand
+    mgr.executeCommand(std::make_unique<ToggleSubgraphMutedCommand>(sgId, false, true), g);
+    EXPECT_TRUE(g.getSubgraph(sgId)->muted);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->muted);
+    mgr.redo(g);
+    EXPECT_TRUE(g.getSubgraph(sgId)->muted);
+
+    // 5. MoveSubgraphCommand
+    mgr.executeCommand(std::make_unique<MoveSubgraphCommand>(sgId, Vec2{100.0f, 50.0f}, Vec2{250.0f, 180.0f}), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{250.0f, 180.0f}));
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{100.0f, 50.0f}));
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->position, (Vec2{250.0f, 180.0f}));
+
+    // 6. MovePortalCommand (auto-placed nullopt -> saved -> moved -> undo restores exact optionality)
+    mgr.executeCommand(std::make_unique<MovePortalCommand>(sgId, pMinerOut, std::nullopt, Vec2{-180.0f, 40.0f}), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-180.0f, 40.0f}));
+    mgr.executeCommand(std::make_unique<MovePortalCommand>(
+        sgId, pMinerOut, Vec2{-180.0f, 40.0f}, Vec2{-210.0f, 90.0f}), g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-210.0f, 90.0f}));
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-180.0f, 40.0f}));
+    mgr.undo(g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->portal_positions.contains(pMinerOut));
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(pMinerOut), (Vec2{-180.0f, 40.0f}));
+
+    // 7. SetCrossingWaypointsCommand
+    const CrossingWaypointKey cKey{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pMinerOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgId, "ore", false}
+    };
+    const CrossingWaypointData wp1{{Vec2{120.0f, 60.0f}, Vec2{180.0f, 90.0f}}, 1u};
+    mgr.executeCommand(std::make_unique<SetCrossingWaypointsCommand>(cKey, std::nullopt, wp1), g);
+    ASSERT_NE(g.getCrossingWaypoints(cKey), nullptr);
+    EXPECT_EQ(*g.getCrossingWaypoints(cKey), wp1);
+    mgr.undo(g);
+    EXPECT_EQ(g.getCrossingWaypoints(cKey), nullptr);
+    mgr.redo(g);
+    ASSERT_NE(g.getCrossingWaypoints(cKey), nullptr);
+    EXPECT_EQ(*g.getCrossingWaypoints(cKey), wp1);
+}
+
+TEST(SubgraphUndoTest, GroupAndUngroupWithWaypointsAndMutedBakeSymmetry) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    const uint64_t nMiner = g.addNode("Miner", "mine");
+    const uint64_t nSmelt = g.addNode("Smelter", "smelt");
+    const uint64_t nPress = g.addNode("Press", "press_plate");
+    const uint64_t sgInner = g.addSubgraph("Inner", kRootSubgraphId, Vec2{500.0f, 200.0f});
+
+    g.setNodePosition(nMiner, Vec2{0.0f, 100.0f});
+    g.setNodePosition(nSmelt, Vec2{200.0f, 100.0f});
+    g.setNodePosition(nPress, Vec2{400.0f, 100.0f});
+    const Vec2 origSmeltPos = g.getNodePosition(nSmelt);
+    const Vec2 origPressPos = g.getNodePosition(nPress);
+    const Vec2 origInnerPos = g.getSubgraph(sgInner)->position;
+
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+    const uint64_t pSmeltIn = g.getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = g.getNode(nSmelt)->output_ports[0];
+    const uint64_t pPressIn = g.getNode(nPress)->input_ports[0];
+
+    const uint64_t cExt = g.addConnection(pMinerOut, pSmeltIn);
+    const uint64_t cInt = g.addConnection(pSmeltOut, pPressIn);
+    g.setConnectionWaypoints(cExt, {Vec2{100.0f, 120.0f}});
+    g.setConnectionLabelWaypoint(cExt, 0u);
+    g.setConnectionWaypoints(cInt, {Vec2{300.0f, 120.0f}});
+    g.setConnectionLabelWaypoint(cInt, 0u);
+
+    // Crossing waypoint on Root between nPress and sgInner (will migrate inside grouped subgraph!)
+    const CrossingWaypointKey cwKey{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, g.getNode(nPress)->output_ports[0], "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgInner, "plate", false}
+    };
+    g.setCrossingWaypoints(cwKey, CrossingWaypointData{{Vec2{460.0f, 150.0f}}, 0u});
+
+    // Group {nSmelt, nPress} + {sgInner} with smart auto-name ("Iron Plate")
+    auto groupCmd = std::make_unique<GroupSubgraphCommand>(
+        kRootSubgraphId,
+        std::vector<uint64_t>{nSmelt, nPress},
+        std::vector<uint64_t>{sgInner});
+    const GroupSubgraphCommand* rawGroup = groupCmd.get();
+    mgr.executeCommand(std::move(groupCmd), g);
+
+    const uint64_t sgNew = rawGroup->getCreatedSubgraphId();
+    ASSERT_NE(sgNew, kRootSubgraphId);
+    ASSERT_NE(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgNew)->name, "Iron Plate");
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, sgNew);
+    EXPECT_EQ(g.getNode(nPress)->subgraph_id, sgNew);
+    EXPECT_EQ(g.getSubgraph(sgInner)->parent_id, sgNew);
+    // Relative displacement between Smelt and Press preserved
+    EXPECT_NEAR((g.getNodePosition(nPress) - g.getNodePosition(nSmelt)).x, 200.0f, 1e-3f);
+    // Newly crossing connection cExt had its flat waypoints cleared
+    EXPECT_TRUE(g.getConnection(cExt)->waypoints.empty());
+    // Internal connection cInt waypoints translated by same delta as nSmelt
+    const Vec2 groupDelta = g.getNodePosition(nSmelt) - origSmeltPos;
+    ASSERT_EQ(g.getConnection(cInt)->waypoints.size(), 1u);
+    EXPECT_NEAR(g.getConnection(cInt)->waypoints[0].x, 300.0f + groupDelta.x, 1e-3f);
+    EXPECT_EQ(g.getConnection(cInt)->label_waypoint_index, std::optional<size_t>(0u));
+    // Crossing waypoint migrated from Root to sgNew
+    EXPECT_EQ(g.getCrossingWaypoints(cwKey), nullptr);
+    CrossingWaypointKey migratedKey = cwKey;
+    migratedKey.canvas_subgraph_id = sgNew;
+    ASSERT_NE(g.getCrossingWaypoints(migratedKey), nullptr);
+    EXPECT_NEAR(g.getCrossingWaypoints(migratedKey)->waypoints[0].x, 460.0f + groupDelta.x, 1e-3f);
+
+    // Undo GroupSubgraphCommand -> restores EVERYTHING verbatim!
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNode(nPress)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getSubgraph(sgInner)->parent_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNodePosition(nSmelt), origSmeltPos);
+    EXPECT_EQ(g.getNodePosition(nPress), origPressPos);
+    EXPECT_EQ(g.getSubgraph(sgInner)->position, origInnerPos);
+    ASSERT_EQ(g.getConnection(cExt)->waypoints.size(), 1u);
+    EXPECT_EQ(g.getConnection(cExt)->waypoints[0], (Vec2{100.0f, 120.0f}));
+    EXPECT_EQ(g.getConnection(cExt)->label_waypoint_index, std::optional<size_t>(0u));
+    ASSERT_EQ(g.getConnection(cInt)->waypoints.size(), 1u);
+    EXPECT_EQ(g.getConnection(cInt)->waypoints[0], (Vec2{300.0f, 120.0f}));
+    ASSERT_NE(g.getCrossingWaypoints(cwKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(migratedKey), nullptr);
+
+    // Redo GroupSubgraphCommand restores exact subgraph ID
+    mgr.redo(g);
+    ASSERT_NE(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, sgNew);
+
+    // Now mute sgNew (leaving nSmelt.muted == false, nPress.muted == true, sgInner.muted == false)
+    ASSERT_TRUE(g.setNodeMuted(nPress, true));
+    ASSERT_TRUE(g.setSubgraphMuted(sgNew, true));
+    ASSERT_FALSE(g.getNode(nSmelt)->muted);
+    ASSERT_TRUE(g.getNode(nPress)->muted);
+    ASSERT_FALSE(g.getSubgraph(sgInner)->muted);
+
+    // Ungroup muted sgNew -> bakes muted=true onto direct children (INV-SOLVE-2)
+    auto ungroupCmd = std::make_unique<UngroupSubgraphCommand>(sgNew);
+    const UngroupSubgraphCommand* rawUngroup = ungroupCmd.get();
+    mgr.executeCommand(std::move(ungroupCmd), g);
+
+    EXPECT_EQ(g.getSubgraph(sgNew), nullptr);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNode(nPress)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getSubgraph(sgInner)->parent_id, kRootSubgraphId);
+    EXPECT_TRUE(g.getNode(nSmelt)->muted);       // Baked!
+    EXPECT_TRUE(g.getNode(nPress)->muted);       // Stayed muted
+    EXPECT_TRUE(g.getSubgraph(sgInner)->muted);  // Baked!
+    EXPECT_EQ(rawUngroup->getUngroupedNodeIds().size(), 2u);
+    EXPECT_EQ(rawUngroup->getUngroupedSubgraphIds(), std::vector<uint64_t>{sgInner});
+    // Crossing waypoint migrated back to Root
+    ASSERT_NE(g.getCrossingWaypoints(cwKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(migratedKey), nullptr);
+
+    // Undo UngroupSubgraphCommand -> restores sgNew AND restores nSmelt.muted=false & sgInner.muted=false!
+    mgr.undo(g);
+    ASSERT_NE(g.getSubgraph(sgNew), nullptr);
+    EXPECT_TRUE(g.getSubgraph(sgNew)->muted);
+    EXPECT_EQ(g.getNode(nSmelt)->subgraph_id, sgNew);
+    EXPECT_FALSE(g.getNode(nSmelt)->muted);
+    EXPECT_TRUE(g.getNode(nPress)->muted);
+    EXPECT_FALSE(g.getSubgraph(sgInner)->muted);
+    ASSERT_NE(g.getCrossingWaypoints(migratedKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(cwKey), nullptr);
+}
+
+TEST(SubgraphUndoTest, SetMembershipDeleteSubgraphAndMultiItemMoveWithWaypoints) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    const uint64_t sgA = g.addSubgraph("A", kRootSubgraphId, Vec2{100.0f, 100.0f});
+    const uint64_t sgB = g.addSubgraph("B", sgA, Vec2{50.0f, 50.0f});
+    const uint64_t sgTarget = g.addSubgraph("Target", kRootSubgraphId, Vec2{600.0f, 100.0f});
+
+    const uint64_t nExisting = g.addNode("ExistingInTarget", "mine");
+    ASSERT_TRUE(g.setNodeSubgraph(nExisting, sgTarget));
+    g.setNodePosition(nExisting, Vec2{0.0f, 0.0f});
+
+    const uint64_t n1 = g.addNode("Miner", "mine");
+    const uint64_t n2 = g.addNode("Smelt", "smelt");
+    g.setNodePosition(n1, Vec2{10.0f, 20.0f});
+    g.setNodePosition(n2, Vec2{210.0f, 20.0f});
+    const uint64_t c12 = g.addConnection(g.getNode(n1)->output_ports[0], g.getNode(n2)->input_ports[0]);
+    g.setConnectionWaypoints(c12, {Vec2{110.0f, 40.0f}});
+
+    // Cycle-creating SetSubgraphMembershipCommand (moving A into its descendant B) is a safe no-op
+    auto badMove = std::make_unique<SetSubgraphMembershipCommand>(sgB, std::vector<uint64_t>{}, std::vector<uint64_t>{sgA});
+    const SetSubgraphMembershipCommand* rawBad = badMove.get();
+    mgr.executeCommand(std::move(badMove), g);
+    EXPECT_FALSE(rawBad->didMoveAnything());
+    EXPECT_EQ(g.getSubgraph(sgA)->parent_id, kRootSubgraphId);
+
+    // Valid SetSubgraphMembershipCommand: move {n1, n2} into non-empty sgTarget
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        sgTarget, std::vector<uint64_t>{n1, n2}), g);
+    EXPECT_EQ(g.getNode(n1)->subgraph_id, sgTarget);
+    EXPECT_EQ(g.getNode(n2)->subgraph_id, sgTarget);
+    // Placed to the right of nExisting without overlap
+    EXPECT_GT(g.getNodePosition(n1).x, g.getNodePosition(nExisting).x);
+    // Internal connection c12 waypoints co-translated with n1 & n2!
+    const Vec2 moveDelta = g.getNodePosition(n1) - Vec2{10.0f, 20.0f};
+    ASSERT_EQ(g.getConnection(c12)->waypoints.size(), 1u);
+    EXPECT_NEAR(g.getConnection(c12)->waypoints[0].x, 110.0f + moveDelta.x, 1e-3f);
+
+    // Undo restores exact positions, parent, and waypoints
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(n1)->subgraph_id, kRootSubgraphId);
+    EXPECT_EQ(g.getNodePosition(n1), (Vec2{10.0f, 20.0f}));
+    EXPECT_EQ(g.getConnection(c12)->waypoints[0], (Vec2{110.0f, 40.0f}));
+
+    // Build cross-boundary topology for DeleteSubgraphCommand & multi-item drag test:
+    // Root: n1 -> A > B > nInB; crossing waypoint on Root; sibling portal in sgTarget
+    const uint64_t nInB = g.addNode("InB", "smelt");
+    ASSERT_TRUE(g.setNodeSubgraph(nInB, sgB));
+    const uint64_t pN1Out = g.getNode(n1)->output_ports[0];
+    const uint64_t pInBIn = g.getNode(nInB)->input_ports[0];
+    const uint64_t cCross = g.addConnection(pN1Out, pInBIn);
+    ASSERT_NE(cCross, static_cast<uint64_t>(-1));
+
+    const CrossingWaypointKey rootCrossKey{
+        kRootSubgraphId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pN1Out, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgA, "ore", false}
+    };
+    g.setCrossingWaypoints(rootCrossKey, CrossingWaypointData{{Vec2{60.0f, 80.0f}}, 0u});
+    g.setSubgraphPortalPosition(sgTarget, pInBIn, Vec2{300.0f, 40.0f});
+
+    // Multi-item drag on Root moving n1 (+50, +10) and sgA (+50, +10) co-translates rootCrossKey!
+    auto dragCmd = buildMoveCanvasItemsWithWaypointsCommand(
+        g, kRootSubgraphId,
+        {NodeMoveSpec{n1, Vec2{10.0f, 20.0f}, Vec2{60.0f, 30.0f}}},
+        {SubgraphMoveSpec{sgA, Vec2{100.0f, 100.0f}, Vec2{150.0f, 110.0f}}});
+    ASSERT_NE(dragCmd, nullptr);
+    mgr.executeCommand(std::move(dragCmd), g);
+    EXPECT_EQ(g.getNodePosition(n1), (Vec2{60.0f, 30.0f}));
+    EXPECT_EQ(g.getSubgraph(sgA)->position, (Vec2{150.0f, 110.0f}));
+    ASSERT_NE(g.getCrossingWaypoints(rootCrossKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey)->waypoints[0], (Vec2{110.0f, 90.0f}));
+    mgr.undo(g);
+    EXPECT_EQ(g.getNodePosition(n1), (Vec2{10.0f, 20.0f}));
+    EXPECT_EQ(g.getSubgraph(sgA)->position, (Vec2{100.0f, 100.0f}));
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey)->waypoints[0], (Vec2{60.0f, 80.0f}));
+
+    // DeleteSubgraphCommand on sgA removes A, nested B, nInB, cCross, rootCrossKey, and sibling portal!
+    mgr.executeCommand(std::make_unique<DeleteSubgraphCommand>(sgA), g);
+    EXPECT_EQ(g.getSubgraph(sgA), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgB), nullptr);
+    EXPECT_EQ(g.getNode(nInB), nullptr);
+    EXPECT_EQ(g.getConnection(cCross), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey), nullptr);
+    EXPECT_FALSE(g.getSubgraph(sgTarget)->portal_positions.contains(pInBIn));
+
+    // Undo DeleteSubgraphCommand restores exact IDs, nested hierarchy, connection, crossing waypoints & sibling portal!
+    mgr.undo(g);
+    ASSERT_NE(g.getSubgraph(sgA), nullptr);
+    ASSERT_NE(g.getSubgraph(sgB), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgB)->parent_id, sgA);
+    ASSERT_NE(g.getNode(nInB), nullptr);
+    EXPECT_EQ(g.getNode(nInB)->subgraph_id, sgB);
+    ASSERT_NE(g.getConnection(cCross), nullptr);
+    ASSERT_NE(g.getCrossingWaypoints(rootCrossKey), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(rootCrossKey)->waypoints[0], (Vec2{60.0f, 80.0f}));
+    EXPECT_EQ(g.getSubgraph(sgTarget)->portal_positions.at(pInBIn), (Vec2{300.0f, 40.0f}));
+
+    // Redo re-deletes cleanly
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraph(sgA), nullptr);
+    EXPECT_EQ(g.getSubgraph(sgB), nullptr);
+    EXPECT_EQ(g.getNode(nInB), nullptr);
+}
+
+TEST(SubgraphUndoTest, RecursiveCopyAndPasteCommandWithAndWithoutExternalConnections) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    // External Root Miner -> Subgraph Outer (pos 100,100) containing:
+    //   Direct node Smelt (pos 10, 20)
+    //   Nested Subgraph Inner (pos 200, 30, accent="blue") containing Press (pos 5, 15)
+    //   Internal wire Smelt -> Press + crossing waypoint on Outer + portal position in Outer & Inner
+    const uint64_t nExtMiner = g.addNode("ExtMiner", "mine");
+    g.setNodePosition(nExtMiner, Vec2{-200.0f, 100.0f});
+
+    const uint64_t sgOuter = g.addSubgraph("Outer", kRootSubgraphId, Vec2{100.0f, 100.0f});
+    ASSERT_TRUE(g.setSubgraphAccentColor(sgOuter, "green"));
+    const uint64_t sgInner = g.addSubgraph("Inner", sgOuter, Vec2{200.0f, 30.0f});
+    ASSERT_TRUE(g.setSubgraphAccentColor(sgInner, "blue"));
+
+    const uint64_t nSmelt = g.addNode("Smelt", "smelt");
+    const uint64_t nPress = g.addNode("Press", "press_plate");
+    ASSERT_TRUE(g.setNodeSubgraph(nSmelt, sgOuter));
+    ASSERT_TRUE(g.setNodeSubgraph(nPress, sgInner));
+    g.setNodePosition(nSmelt, Vec2{10.0f, 20.0f});
+    g.setNodePosition(nPress, Vec2{5.0f, 15.0f});
+
+    const uint64_t pExtOut = g.getNode(nExtMiner)->output_ports[0];
+    const uint64_t pSmeltIn = g.getNode(nSmelt)->input_ports[0];
+    const uint64_t pSmeltOut = g.getNode(nSmelt)->output_ports[0];
+    const uint64_t pPressIn = g.getNode(nPress)->input_ports[0];
+
+    ASSERT_NE(g.addConnection(pExtOut, pSmeltIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmeltOut, pPressIn), static_cast<uint64_t>(-1));
+
+    // Saved portal inside Outer (for external pExtOut) and inside Inner (for internal pSmeltOut)
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgOuter, pExtOut, Vec2{-180.0f, 20.0f}));
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgInner, pSmeltOut, Vec2{-150.0f, 15.0f}));
+
+    // Crossing waypoint inside Outer: Smelt.out -> Inner(ingot)
+    const CrossingWaypointKey outerCwKey{
+        sgOuter,
+        VisualEndpointKey{VisualEndpointKind::RealPort, pSmeltOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, sgInner, "ingot", false}
+    };
+    g.setCrossingWaypoints(outerCwKey, CrossingWaypointData{{Vec2{110.0f, 25.0f}}, 0u});
+
+    const CopyBuffer buf = buildCopyBufferFromSelection(
+        g, std::span<const uint64_t>{}, std::vector<uint64_t>{sgOuter});
+    EXPECT_EQ(buf.subgraphs.size(), 2u);
+    EXPECT_EQ(buf.rootCopiedSubgraphIds.size(), 1u);
+    EXPECT_EQ(buf.nodes.size(), 2u);
+    EXPECT_EQ(buf.connections.size(), 2u);
+    EXPECT_EQ(buf.crossingWaypoints.size(), 1u);
+
+    // 1. Paste without mapExternalConnections at (500, 400)
+    auto pasteNoExt = std::make_unique<PasteCommand>(
+        buf, /*map_external_connections=*/false, Vec2{500.0f, 400.0f}, kRootSubgraphId);
+    const PasteCommand* rawNoExt = pasteNoExt.get();
+    mgr.executeCommand(std::move(pasteNoExt), g);
+
+    ASSERT_EQ(rawNoExt->getPastedSubgraphs().size(), 2u);
+    ASSERT_EQ(rawNoExt->getPastedTopLevelSubgraphIds().size(), 1u);
+    const uint64_t newOuterId = rawNoExt->getPastedTopLevelSubgraphIds()[0];
+    const Subgraph* newOuter = g.getSubgraph(newOuterId);
+    ASSERT_NE(newOuter, nullptr);
+    EXPECT_NE(newOuterId, sgOuter);
+    EXPECT_EQ(newOuter->name, "Outer");
+    EXPECT_EQ(newOuter->accent_color, "green");
+    EXPECT_EQ(newOuter->position, (Vec2{500.0f, 400.0f}));
+    // External portal NOT mapped when mapExternalConnections == false
+    EXPECT_TRUE(newOuter->portal_positions.empty());
+
+    const auto newOuterChildSgs = g.getDirectChildSubgraphs(newOuterId);
+    ASSERT_EQ(newOuterChildSgs.size(), 1u);
+    const uint64_t newInnerId = newOuterChildSgs[0];
+    const Subgraph* newInner = g.getSubgraph(newInnerId);
+    ASSERT_NE(newInner, nullptr);
+    EXPECT_EQ(newInner->accent_color, "blue");
+    // Inner subgraph keeps its exact relative position (200, 30)!
+    EXPECT_EQ(newInner->position, (Vec2{200.0f, 30.0f}));
+    // Inner node Smelt & Press keep their exact relative positions!
+    const auto newSmelts = g.getDirectChildNodes(newOuterId);
+    const auto newPresses = g.getDirectChildNodes(newInnerId);
+    ASSERT_EQ(newSmelts.size(), 1u);
+    ASSERT_EQ(newPresses.size(), 1u);
+    EXPECT_EQ(g.getNodePosition(newSmelts[0]), (Vec2{10.0f, 20.0f}));
+    EXPECT_EQ(g.getNodePosition(newPresses[0]), (Vec2{5.0f, 15.0f}));
+    // Internal portal in newInner remapped to newSmelt's output port!
+    const uint64_t newSmeltOut = g.getNode(newSmelts[0])->output_ports[0];
+    ASSERT_TRUE(newInner->portal_positions.contains(newSmeltOut));
+    EXPECT_EQ(newInner->portal_positions.at(newSmeltOut), (Vec2{-150.0f, 15.0f}));
+    // Internal wire newSmelt -> newPress exists, external wire pExtOut -> newSmelt does NOT
+    EXPECT_TRUE(g.connectionExists(newSmeltOut, g.getNode(newPresses[0])->input_ports[0]));
+    EXPECT_FALSE(g.connectionExists(pExtOut, g.getNode(newSmelts[0])->input_ports[0]));
+    // Internal crossing waypoint remapped to newOuterId & preserved untranslated
+    const CrossingWaypointKey expectedNewCw{
+        newOuterId,
+        VisualEndpointKey{VisualEndpointKind::RealPort, newSmeltOut, "", true},
+        VisualEndpointKey{VisualEndpointKind::SubgraphProxyPin, newInnerId, "ingot", false}
+    };
+    ASSERT_NE(g.getCrossingWaypoints(expectedNewCw), nullptr);
+    EXPECT_EQ(g.getCrossingWaypoints(expectedNewCw)->waypoints[0], (Vec2{110.0f, 25.0f}));
+
+    // Undo & Redo symmetry
+    mgr.undo(g);
+    EXPECT_EQ(g.getSubgraphs().size(), 2u);
+    EXPECT_EQ(g.getNodes().size(), 3u);
+    EXPECT_EQ(g.getCrossingWaypoints(expectedNewCw), nullptr);
+
+    mgr.redo(g);
+    EXPECT_EQ(g.getSubgraphs().size(), 4u);
+    EXPECT_EQ(g.getNodes().size(), 5u);
+    ASSERT_NE(g.getSubgraph(newOuterId), nullptr);
+    ASSERT_NE(g.getCrossingWaypoints(expectedNewCw), nullptr);
+
+    // 2. Paste WITH mapExternalConnections = true into a target subgraph
+    const uint64_t sgDest = g.addSubgraph("Dest", kRootSubgraphId);
+    auto pasteWithExt = std::make_unique<PasteCommand>(
+        buf, /*map_external_connections=*/true, Vec2{50.0f, 50.0f}, sgDest);
+    const PasteCommand* rawWithExt = pasteWithExt.get();
+    mgr.executeCommand(std::move(pasteWithExt), g);
+
+    ASSERT_EQ(rawWithExt->getPastedTopLevelSubgraphIds().size(), 1u);
+    const uint64_t extOuterId = rawWithExt->getPastedTopLevelSubgraphIds()[0];
+    const Subgraph* extOuter = g.getSubgraph(extOuterId);
+    ASSERT_NE(extOuter, nullptr);
+    EXPECT_EQ(extOuter->parent_id, sgDest);
+    // External portal & external connection ARE mapped!
+    EXPECT_TRUE(extOuter->portal_positions.contains(pExtOut));
+    const auto extSmelts = g.getDirectChildNodes(extOuterId);
+    ASSERT_EQ(extSmelts.size(), 1u);
+    EXPECT_TRUE(g.connectionExists(pExtOut, g.getNode(extSmelts[0])->input_ports[0]));
+}
+
+TEST(SubgraphUndoRedoTest, MultiPortAtomicCreationAndPortalEraseUndoRedo) {
+    gamedata::GamePackage pkg = makeSubgraphUndoPackage();
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr(50);
+
+    const uint64_t sgId = g.addSubgraph("Smelting", kRootSubgraphId, Vec2{300.0f, 100.0f});
+    const uint64_t s1 = g.addNode("Smelter 1", "smelt");
+    const uint64_t s2 = g.addNode("Smelter 2", "smelt");
+    ASSERT_TRUE(g.setNodeSubgraph(s1, sgId));
+    ASSERT_TRUE(g.setNodeSubgraph(s2, sgId));
+    const uint64_t s1In = g.getNode(s1)->input_ports[0];
+    const uint64_t s2In = g.getNode(s2)->input_ports[0];
+
+    // 1. AddNodeCommand connecting to 2 inner ports atomically on Root canvas
+    auto addMiner = std::make_unique<AddNodeCommand>(
+        "Mine Ore", "mine", s1In, Vec2{40.0f, 100.0f}, std::string{}, kRootSubgraphId,
+        std::vector<uint64_t>{s2In});
+    const AddNodeCommand* rawMiner = addMiner.get();
+    mgr.executeCommand(std::move(addMiner), g);
+
+    const uint64_t minerId = rawMiner->getCreatedNodeId();
+    ASSERT_NE(minerId, static_cast<uint64_t>(-1));
+    const uint64_t minerOut = g.getNode(minerId)->output_ports[0];
+    EXPECT_EQ(g.getNode(minerId)->subgraph_id, kRootSubgraphId);
+    EXPECT_TRUE(g.connectionExists(minerOut, s1In));
+    EXPECT_TRUE(g.connectionExists(minerOut, s2In));
+    EXPECT_EQ(g.getConnections().size(), 2u);
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(minerId), nullptr);
+    EXPECT_TRUE(g.getConnections().empty());
+
+    mgr.redo(g);
+    ASSERT_NE(g.getNode(minerId), nullptr);
+    EXPECT_TRUE(g.connectionExists(minerOut, s1In));
+    EXPECT_TRUE(g.connectionExists(minerOut, s2In));
+    EXPECT_EQ(g.getConnections().size(), 2u);
+
+    // 2. AddVirtualNodeCommand connecting to 2 inner output ports atomically inside a target subgraph
+    const uint64_t s1Out = g.getNode(s1)->output_ports[0];
+    const uint64_t s2Out = g.getNode(s2)->output_ports[0];
+    auto addSink = std::make_unique<AddVirtualNodeCommand>(
+        NodeKind::ResourceSink, "ingot", s1Out, Vec2{520.0f, 100.0f},
+        std::string{}, kRootSubgraphId, std::vector<uint64_t>{s2Out});
+    const AddVirtualNodeCommand* rawSink = addSink.get();
+    mgr.executeCommand(std::move(addSink), g);
+
+    const uint64_t sinkId = rawSink->getCreatedNodeId();
+    const uint64_t sinkIn = rawSink->getCreatedPortId();
+    ASSERT_NE(sinkId, static_cast<uint64_t>(-1));
+    EXPECT_TRUE(g.connectionExists(s1Out, sinkIn));
+    EXPECT_TRUE(g.connectionExists(s2Out, sinkIn));
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(sinkId), nullptr);
+    EXPECT_EQ(g.getConnections().size(), 2u);
+
+    mgr.redo(g);
+    ASSERT_NE(g.getNode(sinkId), nullptr);
+    EXPECT_TRUE(g.connectionExists(s1Out, sinkIn));
+    EXPECT_TRUE(g.connectionExists(s2Out, sinkIn));
+
+    // 3. MovePortalCommand with std::nullopt erases saved portal position and restores on undo
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgId, minerOut, Vec2{-180.0f, 45.0f}));
+    ASSERT_TRUE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+
+    mgr.executeCommand(std::make_unique<MovePortalCommand>(
+        sgId, minerOut, std::optional<Vec2>(Vec2{-180.0f, 45.0f}), std::optional<Vec2>(std::nullopt)), g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+
+    mgr.undo(g);
+    ASSERT_TRUE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+    EXPECT_EQ(g.getSubgraph(sgId)->portal_positions.at(minerOut), (Vec2{-180.0f, 45.0f}));
+
+    mgr.redo(g);
+    EXPECT_FALSE(g.getSubgraph(sgId)->portal_positions.contains(minerOut));
+}
+
+TEST(UndoRedoSystemTest, VirtualTerminalStubReplacementAndPortalDetachSymmetry) {
+    auto pkg = makeSubgraphUndoPackage();
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr;
+
+    // Root Miner + Subgraph A { Import(ore) -> Smelt1, Smelt2 -> Export(ingot) }
+    // + Subgraph B { Import(ingot) -> Press1, Press2 }
+    const uint64_t nMiner = g.addNode("Miner", "mine");
+    const uint64_t sgA = g.addSubgraph("Smelting", kRootSubgraphId, Vec2{200.0f, 0.0f});
+    const uint64_t sgB = g.addSubgraph("Plates", kRootSubgraphId, Vec2{600.0f, 0.0f});
+
+    const uint64_t nImpOre = g.addVirtualNode(NodeKind::ResourceSource, "ore", "Ore In");
+    const uint64_t nSmelt1 = g.addNode("Smelt1", "smelt");
+    const uint64_t nSmelt2 = g.addNode("Smelt2", "smelt");
+    const uint64_t nExpIngot = g.addVirtualNode(NodeKind::ResourceSink, "ingot", "Ingot Out");
+    for (uint64_t id : {nImpOre, nSmelt1, nSmelt2, nExpIngot}) {
+        ASSERT_TRUE(g.setNodeSubgraph(id, sgA));
+    }
+
+    const uint64_t nImpIngot = g.addVirtualNode(NodeKind::ResourceSource, "ingot", "Ingot In");
+    const uint64_t nPress1 = g.addNode("Press1", "press_plate");
+    const uint64_t nPress2 = g.addNode("Press2", "press_plate");
+    for (uint64_t id : {nImpIngot, nPress1, nPress2}) {
+        ASSERT_TRUE(g.setNodeSubgraph(id, sgB));
+    }
+
+    const uint64_t pMinerOut = g.getNode(nMiner)->output_ports[0];
+    const uint64_t pImpOreOut = g.getNode(nImpOre)->output_ports[0];
+    const uint64_t pSmelt1In = g.getNode(nSmelt1)->input_ports[0];
+    const uint64_t pSmelt1Out = g.getNode(nSmelt1)->output_ports[0];
+    const uint64_t pSmelt2In = g.getNode(nSmelt2)->input_ports[0];
+    const uint64_t pSmelt2Out = g.getNode(nSmelt2)->output_ports[0];
+    const uint64_t pExpIngotIn = g.getNode(nExpIngot)->input_ports[0];
+    const uint64_t pImpIngotOut = g.getNode(nImpIngot)->output_ports[0];
+    const uint64_t pPress1In = g.getNode(nPress1)->input_ports[0];
+    const uint64_t pPress2In = g.getNode(nPress2)->input_ports[0];
+
+    ASSERT_NE(g.addConnection(pImpOreOut, pSmelt1In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pImpOreOut, pSmelt2In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmelt1Out, pExpIngotIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pSmelt2Out, pExpIngotIn), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pImpIngotOut, pPress1In), static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(pImpIngotOut, pPress2In), static_cast<uint64_t>(-1));
+    ASSERT_TRUE(g.setPortConstraint(pImpOreOut, 42.0, ConstraintMode::LIMIT));
+
+    // 1. SetNodeLocalOnlyCommand symmetry
+    mgr.executeCommand(std::make_unique<SetNodeLocalOnlyCommand>(nImpOre, false, true), g);
+    EXPECT_TRUE(g.getNode(nImpOre)->local_only);
+    mgr.undo(g);
+    EXPECT_FALSE(g.getNode(nImpOre)->local_only);
+
+    // 2. Single-stub ReplaceVirtualStubCommand: Root Miner replaces nImpOre (fan-out to Smelt1 & Smelt2)
+    mgr.executeCommand(std::make_unique<ReplaceVirtualStubCommand>(nImpOre, pMinerOut), g);
+    EXPECT_EQ(g.getNode(nImpOre), nullptr);
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt2In));
+
+    mgr.undo(g);
+    ASSERT_NE(g.getNode(nImpOre), nullptr);
+    EXPECT_NEAR(g.getPort(pImpOreOut)->user_constraint, 42.0, 1e-9);
+    EXPECT_TRUE(g.connectionExists(pImpOreOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pImpOreOut, pSmelt2In));
+    EXPECT_FALSE(g.connectionExists(pMinerOut, pSmelt1In));
+
+    mgr.redo(g);
+    EXPECT_EQ(g.getNode(nImpOre), nullptr);
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt2In));
+
+    // 3. Dual-stub ReplaceVirtualStubCommand::forStubPair: nExpIngot (2 producers) -> nImpIngot (2 consumers) = 4 wires
+    mgr.executeCommand(ReplaceVirtualStubCommand::forStubPair(nExpIngot, nImpIngot), g);
+    EXPECT_EQ(g.getNode(nExpIngot), nullptr);
+    EXPECT_EQ(g.getNode(nImpIngot), nullptr);
+    EXPECT_TRUE(g.connectionExists(pSmelt1Out, pPress1In));
+    EXPECT_TRUE(g.connectionExists(pSmelt1Out, pPress2In));
+    EXPECT_TRUE(g.connectionExists(pSmelt2Out, pPress1In));
+    EXPECT_TRUE(g.connectionExists(pSmelt2Out, pPress2In));
+
+    mgr.undo(g);
+    ASSERT_NE(g.getNode(nExpIngot), nullptr);
+    ASSERT_NE(g.getNode(nImpIngot), nullptr);
+    EXPECT_TRUE(g.connectionExists(pSmelt1Out, pExpIngotIn));
+    EXPECT_TRUE(g.connectionExists(pImpIngotOut, pPress2In));
+    EXPECT_FALSE(g.connectionExists(pSmelt1Out, pPress1In));
+
+    // 4. DetachPortalToVirtualTerminalCommand: detach pMinerOut portal inside sgA into a local Import terminal
+    ASSERT_TRUE(g.setSubgraphPortalPosition(sgA, pMinerOut, Vec2{-210.0f, 35.0f}));
+    auto detachCmd = std::make_unique<DetachPortalToVirtualTerminalCommand>(sgA, pMinerOut, Vec2{-210.0f, 35.0f});
+    const auto* rawDetach = detachCmd.get();
+    mgr.executeCommand(std::move(detachCmd), g);
+    const uint64_t newLocalImpId = rawDetach->getCreatedTerminalNodeId();
+    ASSERT_NE(newLocalImpId, static_cast<uint64_t>(-1));
+    const Node* newLocalImp = g.getNode(newLocalImpId);
+    ASSERT_NE(newLocalImp, nullptr);
+    EXPECT_EQ(newLocalImp->kind, NodeKind::ResourceSource);
+    EXPECT_EQ(newLocalImp->subgraph_id, sgA);
+    EXPECT_EQ(newLocalImp->position, (Vec2{-210.0f, 35.0f}));
+    EXPECT_FALSE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_FALSE(g.connectionExists(pMinerOut, pSmelt2In));
+    const uint64_t newImpPort = newLocalImp->output_ports[0];
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt2In));
+    EXPECT_FALSE(g.getSubgraph(sgA)->portal_positions.contains(pMinerOut));
+
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(newLocalImpId), nullptr);
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(pMinerOut, pSmelt2In));
+    ASSERT_TRUE(g.getSubgraph(sgA)->portal_positions.contains(pMinerOut));
+    EXPECT_EQ(g.getSubgraph(sgA)->portal_positions.at(pMinerOut), (Vec2{-210.0f, 35.0f}));
+
+    mgr.redo(g);
+    ASSERT_NE(g.getNode(newLocalImpId), nullptr);
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt1In));
+    EXPECT_TRUE(g.connectionExists(newImpPort, pSmelt2In));
+}
+
+TEST(UndoRedoSystemTest, MoveToParentAnchorsBesideSubgraphCardByFlowAndAvoidsCollisions) {
+    auto pkg = makeSubgraphUndoPackage();
+    FactoryGraph g(pkg);
+    UndoRedoManager mgr;
+
+    // Distant unrelated node in Root so global AABB is far away from the subgraph card
+    const uint64_t nFar = g.addNode("FarNode", "mine");
+    g.setNodePosition(nFar, Vec2{4000.0f, -2000.0f});
+
+    // Subgraph card sitting at (500, 300) in Root with size (180, 120)
+    const uint64_t sgId = g.addSubgraph("Module", kRootSubgraphId, Vec2{500.0f, 300.0f});
+    ASSERT_NE(sgId, static_cast<uint64_t>(-1));
+    g.getSubgraph(sgId)->size = Vec2{180.0f, 120.0f};
+
+    // Inside sg: imp1 -> smelt -> exp1, plus a second import imp2 -> smelt
+    const uint64_t nImp1 = g.addVirtualNode(NodeKind::ResourceSource, "ore", "Ore In 1");
+    const uint64_t nImp2 = g.addVirtualNode(NodeKind::ResourceSource, "ore", "Ore In 2");
+    const uint64_t nSmelt = g.addNode("Smelt", "smelt");
+    const uint64_t nExp1 = g.addVirtualNode(NodeKind::ResourceSink, "ingot", "Ingot Out");
+    for (uint64_t id : {nImp1, nImp2, nSmelt, nExp1}) {
+        ASSERT_TRUE(g.setNodeSubgraph(id, sgId));
+    }
+    g.setNodePosition(nImp1, Vec2{-200.0f, 0.0f});
+    g.setNodePosition(nImp2, Vec2{-200.0f, 60.0f});
+    g.setNodePosition(nSmelt, Vec2{0.0f, 0.0f});
+    g.setNodePosition(nExp1, Vec2{220.0f, 0.0f});
+    ASSERT_NE(g.addConnection(g.getNode(nImp1)->output_ports[0], g.getNode(nSmelt)->input_ports[0]),
+              static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(g.getNode(nImp2)->output_ports[0], g.getNode(nSmelt)->input_ports[0]),
+              static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(g.getNode(nSmelt)->output_ports[0], g.getNode(nExp1)->input_ports[0]),
+              static_cast<uint64_t>(-1));
+
+    // 1. Move feeding Import nImp1 to Parent (Root): must land to the LEFT of sg card, near Y=360 (not near nFar!)
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        kRootSubgraphId, std::vector<uint64_t>{nImp1}), g);
+    ASSERT_EQ(g.getNode(nImp1)->subgraph_id, kRootSubgraphId);
+    const Vec2 imp1Pos = g.getNodePosition(nImp1);
+    EXPECT_LT(imp1Pos.x + g.getNode(nImp1)->size.x, 500.0f);
+    EXPECT_GT(imp1Pos.x, 0.0f);
+    EXPECT_NEAR(imp1Pos.y + g.getNode(nImp1)->size.y * 0.5f, 360.0f, 2.0f);
+
+    // 2. Move second feeding Import nImp2 to Parent: must also land LEFT of sg card, nudged below nImp1 (no overlap!)
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        kRootSubgraphId, std::vector<uint64_t>{nImp2}), g);
+    ASSERT_EQ(g.getNode(nImp2)->subgraph_id, kRootSubgraphId);
+    const Vec2 imp2Pos = g.getNodePosition(nImp2);
+    EXPECT_LT(imp2Pos.x + g.getNode(nImp2)->size.x, 500.0f);
+    EXPECT_GE(imp2Pos.y, imp1Pos.y + g.getNode(nImp1)->size.y + 15.0f);
+
+    // 3. Move fed Export nExp1 to Parent: must land to the RIGHT of sg card (near x = 500 + 180 + 160 = 840, not 4000!)
+    mgr.executeCommand(std::make_unique<SetSubgraphMembershipCommand>(
+        kRootSubgraphId, std::vector<uint64_t>{nExp1}), g);
+    ASSERT_EQ(g.getNode(nExp1)->subgraph_id, kRootSubgraphId);
+    const Vec2 exp1Pos = g.getNodePosition(nExp1);
+    EXPECT_GT(exp1Pos.x, 500.0f + 180.0f);
+    EXPECT_LT(exp1Pos.x, 1200.0f);
+    EXPECT_NEAR(exp1Pos.y + g.getNode(nExp1)->size.y * 0.5f, 360.0f, 2.0f);
+
+    // 4. Undo restores exact original subgraph membership and position
+    mgr.undo(g);
+    EXPECT_EQ(g.getNode(nExp1)->subgraph_id, sgId);
+    EXPECT_EQ(g.getNodePosition(nExp1), (Vec2{220.0f, 0.0f}));
+}
+
+
 
 
 

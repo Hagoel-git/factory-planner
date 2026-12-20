@@ -861,7 +861,10 @@ private:
         return m_env.context == ExprContext::GlobalStatic ||
                m_env.context == ExprContext::MachineVisibility ||
                m_env.context == ExprContext::RecipeVisibility ||
-               m_env.context == ExprContext::ParamStatic;
+               m_env.context == ExprContext::RecipePickerFilter ||
+               m_env.context == ExprContext::ParamStatic ||
+               m_env.context == ExprContext::PanelNodeFilter ||
+               m_env.context == ExprContext::UserMath;
     }
 
     bool isCraftTimeAllowed() const {
@@ -900,9 +903,19 @@ private:
                 node.resolved_type = ExprType::number();
                 return node.resolved_type;
             case AstKind::BoolLit:
+                if (m_env.context == ExprContext::UserMath) {
+                    fail("V-EXPR-4", node.line, node.column,
+                         "boolean literals are not allowed in scalar math expressions");
+                    return ExprType::number();
+                }
                 node.resolved_type = ExprType::boolean();
                 return node.resolved_type;
             case AstKind::StringLit:
+                if (m_env.context == ExprContext::UserMath) {
+                    fail("V-EXPR-4", node.line, node.column,
+                         "string literals are not allowed in scalar math expressions");
+                    return ExprType::number();
+                }
                 node.resolved_type = ExprType::string();
                 return node.resolved_type;
             case AstKind::Ident:
@@ -922,6 +935,17 @@ private:
     ExprType checkBareIdent(AstNode& node) {
         const std::string& name = node.name;
 
+        if (m_env.context == ExprContext::UserMath) {
+            if (isNamespaceRoot(name) || name == "option" || name == "craft_time") {
+                fail("V-EXPR-3", node.line, node.column,
+                     "references ('" + name + "') are not supported in scalar math expressions");
+            } else {
+                fail("V-EXPR-2", node.line, node.column,
+                     "unknown identifier '" + name + "'");
+            }
+            return ExprType::number();
+        }
+
         // Namespace roots cannot be used as standalone values without '.field'
         if (isNamespaceRoot(name)) {
             fail("V-EXPR-4", node.line, node.column,
@@ -929,11 +953,11 @@ private:
             return ExprType::number();
         }
 
-        // 'option' candidate in allowed_if
+        // 'option' candidate in allowed_if or enum recipe_picker filters
         if (name == "option") {
             if (!m_env.allow_option) {
                 fail("V-EXPR-3", node.line, node.column,
-                     "'option' is only available in 'allowed_if' expressions");
+                     "'option' is only available in 'allowed_if' and enum 'recipe_picker' filter expressions");
                 return ExprType::number();
             }
             node.access_kind = ResolvedAccessKind::OptionCandidate;
@@ -993,6 +1017,12 @@ private:
     }
 
     ExprType checkNamespaceMember(AstNode& node, const std::string& root, const std::string& field) {
+        if (m_env.context == ExprContext::UserMath) {
+            fail("V-EXPR-3", node.line, node.column,
+                 "references ('" + root + "." + field + "') are not supported in scalar math expressions");
+            return ExprType::number();
+        }
+
         // 1. game.<field>
         if (root == "game") {
             if (field == "ticks_per_second") {
@@ -1040,13 +1070,18 @@ private:
         // 3. machine.<field>
         if (root == "machine") {
             if (m_env.context == ExprContext::GlobalStatic ||
-                m_env.context == ExprContext::RecipeVisibility) {
+                m_env.context == ExprContext::RecipeVisibility ||
+                m_env.context == ExprContext::RecipePickerFilter) {
+                std::string ctx_name;
+                if (m_env.context == ExprContext::GlobalStatic) {
+                    ctx_name = "global static";
+                } else if (m_env.context == ExprContext::RecipeVisibility) {
+                    ctx_name = "recipe visibility";
+                } else {
+                    ctx_name = "recipe picker";
+                }
                 fail("V-EXPR-3", node.line, node.column,
-                     "'machine." + field + "' is not available in " +
-                         (m_env.context == ExprContext::GlobalStatic
-                              ? std::string("global static")
-                              : std::string("recipe visibility")) +
-                         " expressions");
+                     "'machine." + field + "' is not available in " + ctx_name + " expressions");
                 return ExprType::number();
             }
             if (field == "id") {
@@ -1153,13 +1188,18 @@ private:
         if (root == "param") {
             if (m_env.context == ExprContext::GlobalStatic ||
                 m_env.context == ExprContext::MachineVisibility ||
-                m_env.context == ExprContext::RecipeVisibility) {
+                m_env.context == ExprContext::RecipeVisibility ||
+                m_env.context == ExprContext::RecipePickerFilter) {
+                std::string ctx_name;
+                if (m_env.context == ExprContext::GlobalStatic) {
+                    ctx_name = "global static";
+                } else if (m_env.context == ExprContext::RecipePickerFilter) {
+                    ctx_name = "recipe picker";
+                } else {
+                    ctx_name = "entity visibility";
+                }
                 fail("V-EXPR-3", node.line, node.column,
-                     "'param." + field + "' is not available in " +
-                         (m_env.context == ExprContext::GlobalStatic
-                              ? std::string("global static")
-                              : std::string("entity visibility")) +
-                         " expressions");
+                     "'param." + field + "' is not available in " + ctx_name + " expressions");
                 return ExprType::number();
             }
 
@@ -1302,9 +1342,10 @@ private:
 
         // 7. node.<field>
         if (root == "node") {
-            if (m_env.context != ExprContext::PostSolveMetricValue) {
+            if (m_env.context != ExprContext::PostSolveMetricValue &&
+                m_env.context != ExprContext::PanelNodeFilter) {
                 fail("V-EXPR-3", node.line, node.column,
-                     "'node." + field + "' is only available in post-solve 'value' metrics");
+                     "'node." + field + "' is only available in post-solve 'value' metrics and panel filter expressions");
                 return ExprType::number();
             }
             if (field == "machines") {
@@ -1477,6 +1518,11 @@ private:
             return node.resolved_type;
         }
         // UnaryOpKind::Not
+        if (m_env.context == ExprContext::UserMath) {
+            fail("V-EXPR-4", node.line, node.column,
+                 "logical '!' is not allowed in scalar math expressions");
+            return ExprType::number();
+        }
         if (op_type.kind != ValueKind::Bool) {
             fail("V-EXPR-4", node.line, node.column,
                  "logical '!' requires bool operand, got " + op_type.toString());
@@ -1530,6 +1576,11 @@ private:
         switch (node.binary_op) {
             case BinaryOpKind::Or:
             case BinaryOpKind::And: {
+                if (m_env.context == ExprContext::UserMath) {
+                    fail("V-EXPR-4", node.line, node.column,
+                         "logical operators are not allowed in scalar math expressions");
+                    return ExprType::number();
+                }
                 std::string op_name = (node.binary_op == BinaryOpKind::Or) ? "||" : "&&";
                 if (lt.kind != ValueKind::Bool || rt.kind != ValueKind::Bool) {
                     fail("V-EXPR-4", node.line, node.column,
@@ -1544,6 +1595,11 @@ private:
             case BinaryOpKind::Le:
             case BinaryOpKind::Gt:
             case BinaryOpKind::Ge: {
+                if (m_env.context == ExprContext::UserMath) {
+                    fail("V-EXPR-4", node.line, node.column,
+                         "comparison operators are not allowed in scalar math expressions");
+                    return ExprType::number();
+                }
                 if (lt.kind != ValueKind::Number || rt.kind != ValueKind::Number) {
                     fail("V-EXPR-4", node.line, node.column,
                          "relational comparison requires number operands, got " +
@@ -1555,6 +1611,11 @@ private:
             }
             case BinaryOpKind::Eq:
             case BinaryOpKind::Ne: {
+                if (m_env.context == ExprContext::UserMath) {
+                    fail("V-EXPR-4", node.line, node.column,
+                         "comparison operators are not allowed in scalar math expressions");
+                    return ExprType::number();
+                }
                 // Allowed equality combinations per §5.3:
                 // - number == number
                 // - bool == bool
@@ -1633,6 +1694,30 @@ private:
     ExprType checkCall(AstNode& node) {
         const std::string& fn = node.name;
         const size_t argc = node.args.size();
+
+        if (m_env.context == ExprContext::UserMath) {
+            const bool isScalarMathFn =
+                (fn == "min" || fn == "max" || fn == "clamp" ||
+                 fn == "floor" || fn == "ceil" || fn == "round" ||
+                 fn == "abs" || fn == "sqrt" || fn == "pow" ||
+                 fn == "exp" || fn == "ln" || fn == "log");
+            if (!isScalarMathFn) {
+                if (isBuiltinFunctionName(fn)) {
+                    fail("V-EXPR-3", node.line, node.column,
+                         "function '" + fn + "()' is not available in scalar math expressions");
+                } else {
+                    static const std::vector<std::string> kUserMathFns = {
+                        "abs", "ceil", "clamp", "exp", "floor", "ln", "log",
+                        "max", "min", "pow", "round", "sqrt"
+                    };
+                    std::string msg = appendSuggestion(
+                        "unknown function '" + fn + "'", fn, kUserMathFns, m_env.suggestion_budget);
+                    fail("V-EXPR-2", node.line, node.column, std::move(msg),
+                         OffendingSymbolKind::Function, fn);
+                }
+                return ExprType::number();
+            }
+        }
 
         if (!isBuiltinFunctionName(fn)) {
             std::vector<std::string> candidates;
@@ -1987,7 +2072,10 @@ private:
                      "argument of 'is_set()' must be a bare 'param.<id>' or 'global.<id>'");
                 return ExprType::boolean();
             }
-            if (arg_t.kind != ValueKind::Option &&
+            const bool allowAllParamTypes =
+                (m_env.context == ExprContext::PanelNodeFilter && ak == ResolvedAccessKind::ParamAccess);
+            if (!allowAllParamTypes &&
+                arg_t.kind != ValueKind::Option &&
                 arg_t.kind != ValueKind::Resource &&
                 arg_t.kind != ValueKind::Slots) {
                 fail("V-EXPR-4", node.args[0]->line, node.args[0]->column,

@@ -28,10 +28,9 @@
 # include "imgui_bezier_math.h"
 # include "imgui_canvas.h"
 
-# include "crude_json.h"
-
 # include <vector>
 # include <string>
+# include <unordered_map>
 
 
 //------------------------------------------------------------------------------
@@ -42,7 +41,6 @@ namespace Detail {
 
 //------------------------------------------------------------------------------
 namespace ed = ax::NodeEditor::Detail;
-namespace json = crude_json;
 
 
 //------------------------------------------------------------------------------
@@ -143,7 +141,6 @@ enum class ObjectType
 using ax::NodeEditor::PinKind;
 using ax::NodeEditor::StyleColor;
 using ax::NodeEditor::StyleVar;
-using ax::NodeEditor::SaveReasonFlags;
 
 using ax::NodeEditor::NodeId;
 using ax::NodeEditor::PinId;
@@ -182,6 +179,16 @@ struct EditorContext;
 struct Node;
 struct Pin;
 struct Link;
+
+struct WaypointRef
+{
+    LinkId Link  = LinkId::Invalid;
+    int    Index = -1;
+
+    bool IsValid() const { return Link != LinkId::Invalid && Index >= 0; }
+    bool operator==(const WaypointRef& rhs) const { return Link == rhs.Link && Index == rhs.Index; }
+    bool operator!=(const WaypointRef& rhs) const { return !(*this == rhs); }
+};
 
 template <typename T, typename Id = typename T::IdType>
 struct ObjectWrapper
@@ -352,37 +359,11 @@ struct Pin final: Object
     virtual Pin* AsPin() override final { return this; }
 };
 
-enum class NodeType
-{
-    Node,
-    Group
-};
-
-enum class NodeRegion : uint8_t
-{
-    None        = 0x00,
-    Top         = 0x01,
-    Bottom      = 0x02,
-    Left        = 0x04,
-    Right       = 0x08,
-    Center      = 0x10,
-    Header      = 0x20,
-    TopLeft     = Top | Left,
-    TopRight    = Top | Right,
-    BottomLeft  = Bottom | Left,
-    BottomRight = Bottom | Right,
-};
-
-inline NodeRegion operator |(NodeRegion lhs, NodeRegion rhs) { return static_cast<NodeRegion>(static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs)); }
-inline NodeRegion operator &(NodeRegion lhs, NodeRegion rhs) { return static_cast<NodeRegion>(static_cast<uint8_t>(lhs) & static_cast<uint8_t>(rhs)); }
-
-
 struct Node final: Object
 {
     using IdType = NodeId;
 
     NodeId   m_ID;
-    NodeType m_Type;
     ImRect   m_Bounds;
     float    m_ZPosition;
     int      m_Channel;
@@ -394,21 +375,11 @@ struct Node final: Object
     float    m_BorderWidth;
     float    m_Rounding;
 
-    ImU32    m_GroupColor;
-    ImU32    m_GroupBorderColor;
-    float    m_GroupBorderWidth;
-    float    m_GroupRounding;
-    ImRect   m_GroupBounds;
-
     bool     m_HighlightConnectedLinks;
-
-    bool     m_RestoreState;
-    bool     m_CenterOnScreen;
 
     Node(EditorContext* editor, NodeId id)
         : Object(editor)
         , m_ID(id)
-        , m_Type(NodeType::Node)
         , m_Bounds()
         , m_ZPosition(0.0f)
         , m_Channel(0)
@@ -418,10 +389,7 @@ struct Node final: Object
         , m_BorderColor(IM_COL32_BLACK)
         , m_BorderWidth(0)
         , m_Rounding(0)
-        , m_GroupBounds()
         , m_HighlightConnectedLinks(false)
-        , m_RestoreState(false)
-        , m_CenterOnScreen(false)
     {
     }
 
@@ -436,13 +404,6 @@ struct Node final: Object
 
     virtual void Draw(ImDrawList* drawList, DrawFlags flags = None) override final;
     void DrawBorder(ImDrawList* drawList, ImU32 color, float thickness = 1.0f, float offset = 0.0f);
-
-    void GetGroupedNodes(std::vector<Node*>& result, bool append = false);
-
-    void CenterOnScreenInNextFrame() { m_CenterOnScreen = true; }
-
-    ImRect GetRegionBounds(NodeRegion region) const;
-    NodeRegion GetRegion(const ImVec2& point) const;
 
     virtual ImRect GetBounds() const override final { return m_Bounds; }
 
@@ -462,25 +423,92 @@ struct Link final: Object
     ImVec2 m_Start;
     ImVec2 m_End;
 
+    vector<Vec2>    m_Waypoints;
+    WirePath        m_Path;
+    uint64_t        m_GeometryVersion;
+    ImVec2          m_CachedStart;
+    ImVec2          m_CachedEnd;
+    ImVec2          m_CachedStartDir;
+    ImVec2          m_CachedEndDir;
+    ::LinkStyle     m_CachedStyle;
+    float           m_CachedStrength;
+    bool            m_HasCachedPath;
+
+    string          m_LabelText;
+    int             m_LabelStaggerIndex;
+    int             m_LabelWaypointIndex;
+    float           m_LabelAlpha;
+    bool            m_HasLabelBorderOverride;
+    ImU32           m_LabelBorderOverride;
+    FlowLabelAnchor m_LabelAnchor;
+    ImRect          m_LabelRect;
+    bool            m_LabelVisible;
+
     Link(EditorContext* editor, LinkId id)
         : Object(editor)
         , m_ID(id)
         , m_StartPin(nullptr)
         , m_EndPin(nullptr)
         , m_Color(IM_COL32_WHITE)
+        , m_HighlightColor(IM_COL32_WHITE)
         , m_Thickness(1.0f)
+        , m_Start(0, 0)
+        , m_End(0, 0)
+        , m_GeometryVersion(0)
+        , m_CachedStart(0, 0)
+        , m_CachedEnd(0, 0)
+        , m_CachedStartDir(1, 0)
+        , m_CachedEndDir(-1, 0)
+        , m_CachedStyle(::LinkStyle::Bezier)
+        , m_CachedStrength(0.0f)
+        , m_HasCachedPath(false)
+        , m_LabelStaggerIndex(0)
+        , m_LabelWaypointIndex(-1)
+        , m_LabelAlpha(1.0f)
+        , m_HasLabelBorderOverride(false)
+        , m_LabelBorderOverride(0)
+        , m_LabelAnchor()
+        , m_LabelRect()
+        , m_LabelVisible(false)
     {
     }
 
     virtual ObjectId ID() override { return m_ID; }
 
+    virtual void Reset() override final
+    {
+        m_LabelText.clear();
+        m_LabelStaggerIndex = 0;
+        m_LabelWaypointIndex = -1;
+        m_LabelAlpha = 1.0f;
+        m_HasLabelBorderOverride = false;
+        m_LabelBorderOverride = 0;
+        m_LabelRect = ImRect();
+        m_LabelVisible = false;
+
+        Object::Reset();
+    }
+
+    int GetValidLabelWaypointIndex() const
+    {
+        return (m_LabelWaypointIndex >= 0 &&
+                static_cast<size_t>(m_LabelWaypointIndex) < m_Waypoints.size())
+            ? m_LabelWaypointIndex
+            : -1;
+    }
+
     virtual bool IsSelectable() override { return true; }
 
     virtual void Draw(ImDrawList* drawList, DrawFlags flags = None) override final;
     void Draw(ImDrawList* drawList, ImU32 color, float extraThickness = 0.0f) const;
+    void DrawWaypoints(ImDrawList* drawList, const WaypointRef& hoveredWp, const WaypointRef& selectedWp) const;
+    void DrawLabel(ImDrawList* drawList, bool linkHovered, bool linkSelected, bool labelHovered, bool labelSelected) const;
 
     void UpdateEndpoints();
+    void UpdateGeometry(bool forceRecompute = false);
+    void UpdateLabelGeometry();
 
+    int FindInsertIndex(const ImVec2& point) const;
     ImCubicBezierPoints GetCurve() const;
 
     virtual bool TestHit(const ImVec2& point, float extraThickness = 0.0f) const override final;
@@ -489,71 +517,6 @@ struct Link final: Object
     virtual ImRect GetBounds() const override final;
 
     virtual Link* AsLink() override final { return this; }
-};
-
-struct NodeSettings
-{
-    NodeId m_ID;
-    ImVec2 m_Location;
-    ImVec2 m_Size;
-    ImVec2 m_GroupSize;
-    bool   m_WasUsed;
-
-    bool            m_Saved;
-    bool            m_IsDirty;
-    SaveReasonFlags m_DirtyReason;
-
-    NodeSettings(NodeId id)
-        : m_ID(id)
-        , m_Location(0, 0)
-        , m_Size(0, 0)
-        , m_GroupSize(0, 0)
-        , m_WasUsed(false)
-        , m_Saved(false)
-        , m_IsDirty(false)
-        , m_DirtyReason(SaveReasonFlags::None)
-    {
-    }
-
-    void ClearDirty();
-    void MakeDirty(SaveReasonFlags reason);
-
-    json::value Serialize();
-
-    static bool Parse(const std::string& string, NodeSettings& settings);
-    static bool Parse(const json::value& data, NodeSettings& result);
-};
-
-struct Settings
-{
-    bool                 m_IsDirty;
-    SaveReasonFlags      m_DirtyReason;
-
-    vector<NodeSettings> m_Nodes;
-    vector<ObjectId>     m_Selection;
-    ImVec2               m_ViewScroll;
-    float                m_ViewZoom;
-    ImRect               m_VisibleRect;
-
-    Settings()
-        : m_IsDirty(false)
-        , m_DirtyReason(SaveReasonFlags::None)
-        , m_ViewScroll(0, 0)
-        , m_ViewZoom(1.0f)
-        , m_VisibleRect()
-    {
-    }
-
-    NodeSettings* AddNode(NodeId id);
-    NodeSettings* FindNode(NodeId id);
-    void RemoveNode(NodeId id);
-
-    void ClearDirty(Node* node = nullptr);
-    void MakeDirty(SaveReasonFlags reason, Node* node = nullptr);
-
-    std::string Serialize();
-
-    static bool Parse(const std::string& string, Settings& settings);
 };
 
 struct Control
@@ -574,10 +537,19 @@ struct Control
     Link*   ActiveLink;
     Link*   ClickedLink;
     Link*   DoubleClickedLink;
+    WaypointRef HotWaypoint;
+    WaypointRef ActiveWaypoint;
+    WaypointRef ClickedWaypoint;
+    WaypointRef DoubleClickedWaypoint;
+    Link*   HotLabelLink;
+    Link*   ActiveLabelLink;
+    ImVec2  DoubleClickedLinkPos;
+    int     DoubleClickedLinkInsertIndex;
     bool    BackgroundHot;
     bool    BackgroundActive;
     int     BackgroundClickButtonIndex;
     int     BackgroundDoubleClickButtonIndex;
+    int     ClickedButtonIndex;
 
     Control()
         : Control(nullptr, nullptr, nullptr, nullptr, false, false, -1, -1)
@@ -585,7 +557,12 @@ struct Control
     }
 
     Control(Object* hotObject, Object* activeObject, Object* clickedObject, Object* doubleClickedObject,
-        bool backgroundHot, bool backgroundActive, int backgroundClickButtonIndex, int backgroundDoubleClickButtonIndex)
+        bool backgroundHot, bool backgroundActive, int backgroundClickButtonIndex, int backgroundDoubleClickButtonIndex,
+        WaypointRef hotWaypoint = {}, WaypointRef activeWaypoint = {},
+        WaypointRef clickedWaypoint = {}, WaypointRef doubleClickedWaypoint = {},
+        Link* hotLabelLink = nullptr, Link* activeLabelLink = nullptr,
+        ImVec2 doubleClickedLinkPos = ImVec2(0, 0), int doubleClickedLinkInsertIndex = -1,
+        int clickedButtonIndex = -1)
         : HotObject(hotObject)
         , ActiveObject(activeObject)
         , ClickedObject(clickedObject)
@@ -602,10 +579,19 @@ struct Control
         , ActiveLink(nullptr)
         , ClickedLink(nullptr)
         , DoubleClickedLink(nullptr)
+        , HotWaypoint(hotWaypoint)
+        , ActiveWaypoint(activeWaypoint)
+        , ClickedWaypoint(clickedWaypoint)
+        , DoubleClickedWaypoint(doubleClickedWaypoint)
+        , HotLabelLink(hotLabelLink)
+        , ActiveLabelLink(activeLabelLink)
+        , DoubleClickedLinkPos(doubleClickedLinkPos)
+        , DoubleClickedLinkInsertIndex(doubleClickedLinkInsertIndex)
         , BackgroundHot(backgroundHot)
         , BackgroundActive(backgroundActive)
         , BackgroundClickButtonIndex(backgroundClickButtonIndex)
         , BackgroundDoubleClickButtonIndex(backgroundDoubleClickButtonIndex)
+        , ClickedButtonIndex(clickedButtonIndex)
     {
         if (hotObject)
         {
@@ -641,13 +627,11 @@ struct Control
 };
 
 struct NavigateAction;
-struct SizeAction;
 struct DragAction;
 struct SelectAction;
 struct CreateItemAction;
 struct DeleteItemsAction;
 struct ContextMenuAction;
-struct ShortcutAction;
 
 struct AnimationController;
 struct FlowAnimationController;
@@ -704,35 +688,21 @@ private:
 struct FlowAnimation final: Animation
 {
     FlowAnimationController* Controller;
-    Link* m_Link;
-    float m_Speed;
-    float m_MarkerDistance;
-    float m_Offset;
+    Link*  m_Link;
+    LinkId m_LinkId;
+    float  m_Speed;
+    float  m_MarkerDistance;
+    float  m_Offset;
+    bool   m_InFreePool;
 
     FlowAnimation(FlowAnimationController* controller);
 
     void Flow(Link* link, float markerDistance, float speed, float duration);
 
-    void Draw(ImDrawList* drawList);
+    void Draw(ImDrawList* drawList, const wire_geom::FlowLodParams& lod, size_t& outGlowDraws, size_t& outMarkerDraws);
 
 private:
-    struct CurvePoint
-    {
-        float  Distance;
-        ImVec2 Point;
-    };
-
-    ImVec2 m_LastStart;
-    ImVec2 m_LastEnd;
-    float  m_PathLength;
-    vector<CurvePoint> m_Path;
-
     bool IsLinkValid() const;
-    bool IsPathValid() const;
-    void UpdatePath();
-    void ClearPath();
-
-    ImVec2 SamplePath(float distance) const;
 
     void OnUpdate(float progress) override final;
     void OnStop() override final;
@@ -763,16 +733,30 @@ struct FlowAnimationController final : AnimationController
     virtual ~FlowAnimationController();
 
     void Flow(Link* link, FlowDirection direction = FlowDirection::Forward);
+    void StopForLink(Link* link);
+    void StopAll();
 
     virtual void Draw(ImDrawList* drawList) override final;
 
     void Release(FlowAnimation* animation);
 
+    size_t GetActiveAnimationCount() const { return m_ActiveAnimations.size(); }
+    size_t GetFreePoolCount() const { return m_FreePool.size(); }
+    size_t GetTotalAllocatedCount() const { return m_ActiveAnimations.size() + m_FreePool.size(); }
+    size_t GetLastFrameGlowDraws() const { return m_LastFrameGlowDraws; }
+    size_t GetLastFrameMarkerDraws() const { return m_LastFrameMarkerDraws; }
+    int    GetLastFrameMarkerSegments() const { return m_LastFrameMarkerSegments; }
+
 private:
     FlowAnimation* GetOrCreate(Link* link);
 
-    vector<FlowAnimation*> m_Animations;
-    vector<FlowAnimation*> m_FreePool;
+    vector<FlowAnimation*>                 m_ActiveAnimations;
+    std::unordered_map<uintptr_t, size_t>  m_ActiveByLinkId;
+    vector<FlowAnimation*>                 m_FreePool;
+
+    size_t m_LastFrameGlowDraws      = 0;
+    size_t m_LastFrameMarkerDraws    = 0;
+    int    m_LastFrameMarkerSegments = 0;
 };
 
 struct EditorAction
@@ -799,13 +783,11 @@ struct EditorAction
     virtual void ShowMetrics() {}
 
     virtual NavigateAction*     AsNavigate()     { return nullptr; }
-    virtual SizeAction*         AsSize()         { return nullptr; }
     virtual DragAction*         AsDrag()         { return nullptr; }
     virtual SelectAction*       AsSelect()       { return nullptr; }
     virtual CreateItemAction*   AsCreateItem()   { return nullptr; }
     virtual DeleteItemsAction*  AsDeleteItems()  { return nullptr; }
     virtual ContextMenuAction*  AsContextMenu()  { return nullptr; }
-    virtual ShortcutAction* AsCutCopyPaste() { return nullptr; }
 
     EditorContext* Editor;
 };
@@ -895,48 +877,24 @@ private:
     static const int   s_DefaultZoomLevelCount;
 };
 
-struct SizeAction final: EditorAction
-{
-    bool  m_IsActive;
-    bool  m_Clean;
-    Node* m_SizedNode;
-
-    SizeAction(EditorContext* editor);
-
-    virtual const char* GetName() const override final { return "Size"; }
-
-    virtual AcceptResult Accept(const Control& control) override final;
-    virtual bool Process(const Control& control) override final;
-
-    virtual ImGuiMouseCursor GetCursor() override final { return m_Cursor; }
-
-    virtual void ShowMetrics() override final;
-
-    virtual SizeAction* AsSize() override final { return this; }
-
-    virtual bool IsDragging() override final { return m_IsActive; }
-
-    const ImRect& GetStartGroupBounds() const { return m_StartGroupBounds; }
-
-private:
-    NodeRegion GetRegion(Node* node);
-    ImGuiMouseCursor ChooseCursor(NodeRegion region);
-
-    ImRect           m_StartBounds;
-    ImRect           m_StartGroupBounds;
-    ImVec2           m_LastSize;
-    ImVec2           m_MinimumSize;
-    ImVec2           m_LastDragOffset;
-    ed::NodeRegion   m_Pivot;
-    ImGuiMouseCursor m_Cursor;
-};
-
 struct DragAction final: EditorAction
 {
-    bool            m_IsActive;
-    bool            m_Clear;
-    Object*         m_DraggedObject;
-    vector<Object*> m_Objects;
+    bool                m_IsActive;
+    bool                m_Clear;
+    Object*             m_DraggedObject;
+    vector<Object*>     m_Objects;
+    vector<DraggedNode> m_FrameDraggedNodes;
+    bool                m_FrameDragFinished;
+
+    bool                m_IsDraggingWaypoint;
+    bool                m_IsDraggingNewWaypoint;
+    size_t              m_NewWaypointOriginalCount;
+    WaypointRef         m_DraggedWaypoint;
+    ImVec2              m_WaypointDragStart;
+    ImVec2              m_WaypointDragCurrent;
+    bool                m_HasFrameDraggedWaypoint;
+    bool                m_FrameWaypointDragFinished;
+    DraggedWaypoint     m_FrameDraggedWaypoint;
 
     DragAction(EditorContext* editor);
 
@@ -952,13 +910,19 @@ struct DragAction final: EditorAction
     virtual void ShowMetrics() override final;
 
     virtual DragAction* AsDrag() override final { return this; }
+
+    void ClearFrameDragState();
+    void Reset();
+    int  QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished = nullptr) const;
+    bool QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished = nullptr) const;
+    bool IsDraggingWaypoint() const { return m_IsActive && m_IsDraggingWaypoint; }
+    bool IsDraggingWaypoint(LinkId linkId) const { return m_IsActive && m_IsDraggingWaypoint && m_DraggedWaypoint.Link == linkId; }
 };
 
 struct SelectAction final: EditorAction
 {
     bool            m_IsActive;
 
-    bool            m_SelectGroups;
     bool            m_SelectLinkMode;
     bool            m_CommitSelection;
     ImVec2          m_StartPoint;
@@ -982,15 +946,20 @@ struct SelectAction final: EditorAction
     virtual SelectAction* AsSelect() override final { return this; }
 
     void Draw(ImDrawList* drawList);
+    void Reset();
 };
 
 struct ContextMenuAction final: EditorAction
 {
-    enum Menu { None, Node, Pin, Link, Background };
+    enum Menu { None, Node, Pin, Link, Waypoint, Background };
 
     Menu m_CandidateMenu;
     Menu m_CurrentMenu;
     ObjectId m_ContextId;
+    WaypointRef m_CandidateWaypoint;
+    WaypointRef m_CurrentWaypoint;
+    ImVec2 m_LinkClickPos;
+    int m_LinkInsertIndex;
 
     ContextMenuAction(EditorContext* editor);
 
@@ -1006,39 +975,10 @@ struct ContextMenuAction final: EditorAction
 
     bool ShowNodeContextMenu(NodeId* nodeId);
     bool ShowPinContextMenu(PinId* pinId);
-    bool ShowLinkContextMenu(LinkId* linkId);
+    bool ShowLinkContextMenu(LinkId* linkId, ImVec2* outCanvasPos = nullptr, int* outInsertIndex = nullptr);
+    bool ShowWaypointContextMenu(LinkId* linkId, int* waypointIndex);
     bool ShowBackgroundContextMenu();
-};
-
-struct ShortcutAction final: EditorAction
-{
-    enum Action { None, Cut, Copy, Paste, Duplicate, CreateNode };
-
-    bool            m_IsActive;
-    bool            m_InAction;
-    Action          m_CurrentAction;
-    vector<Object*> m_Context;
-
-    ShortcutAction(EditorContext* editor);
-
-    virtual const char* GetName() const override final { return "Shortcut"; }
-
-    virtual AcceptResult Accept(const Control& control) override final;
-    virtual bool Process(const Control& control) override final;
-    virtual void Reject() override final;
-
-    virtual void ShowMetrics() override final;
-
-    virtual ShortcutAction* AsCutCopyPaste() override final { return this; }
-
-    bool Begin();
-    void End();
-
-    bool AcceptCut();
-    bool AcceptCopy();
-    bool AcceptPaste();
-    bool AcceptDuplicate();
-    bool AcceptCreateNode();
+    void Reset();
 };
 
 struct CreateItemAction final : EditorAction
@@ -1113,6 +1053,7 @@ struct CreateItemAction final : EditorAction
 
     Result QueryLink(PinId* startId, PinId* endId);
     Result QueryNode(PinId* pinId);
+    void Reset();
 
 private:
     bool m_IsInGlobalSpace;
@@ -1150,6 +1091,7 @@ struct DeleteItemsAction final: EditorAction
 
     bool AcceptItem(bool deleteDependencies);
     void RejectItem();
+    void Reset();
 
 private:
     enum IteratorType { Unknown, Link, Node };
@@ -1178,6 +1120,9 @@ struct NodeBuilder
     Pin*  m_CurrentPin;
 
     ImRect m_NodeRect;
+    bool   m_HasExplicitSize;
+
+    ImRect m_PinSavedLastItemRect;
 
     ImRect m_PivotRect;
     ImVec2 m_PivotAlignment;
@@ -1186,17 +1131,14 @@ struct NodeBuilder
     bool   m_ResolvePinRect;
     bool   m_ResolvePivot;
 
-    ImRect m_GroupBounds;
-    bool   m_IsGroup;
-
     ImDrawListSplitter m_Splitter;
     ImDrawListSplitter m_PinSplitter;
 
     NodeBuilder(EditorContext* editor);
     ~NodeBuilder();
 
-    void Begin(NodeId nodeId);
-    void End();
+    void Begin(NodeId nodeId, const ImVec2& position, const ImVec2& size = ImVec2(0.0f, 0.0f));
+    void End(ImVec2* outMeasured = nullptr);
 
     void BeginPin(PinId pinId, PinKind kind);
     void EndPin();
@@ -1207,30 +1149,8 @@ struct NodeBuilder
     void PinPivotScale(const ImVec2& scale);
     void PinPivotAlignment(const ImVec2& alignment);
 
-    void Group(const ImVec2& size);
-
     ImDrawList* GetUserBackgroundDrawList() const;
     ImDrawList* GetUserBackgroundDrawList(Node* node) const;
-};
-
-struct HintBuilder
-{
-    EditorContext* const Editor;
-    bool  m_IsActive;
-    Node* m_CurrentNode;
-    float m_LastFringe = 1.0f;
-    int   m_LastChannel = 0;
-
-    HintBuilder(EditorContext* editor);
-
-    bool Begin(NodeId nodeId);
-    void End();
-
-    ImVec2 GetGroupMin();
-    ImVec2 GetGroupMax();
-
-    ImDrawList* GetForegroundDrawList();
-    ImDrawList* GetBackgroundDrawList();
 };
 
 struct Style: ax::NodeEditor::Style
@@ -1269,14 +1189,6 @@ private:
 struct Config: ax::NodeEditor::Config
 {
     Config(const ax::NodeEditor::Config* config);
-
-    std::string Load();
-    std::string LoadNode(NodeId nodeId);
-
-    void BeginSave();
-    bool Save(const std::string& data, SaveReasonFlags flags);
-    bool SaveNode(NodeId nodeId, const std::string& data, SaveReasonFlags flags);
-    void EndSave();
 };
 
 enum class SuspendFlags : uint8_t
@@ -1301,20 +1213,21 @@ struct EditorContext
     void Begin(const char* id, const ImVec2& size = ImVec2(0, 0));
     void End();
 
-    bool DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU32 color, float thickness);
+    bool DoLink(LinkId id, PinId startPinId, PinId endPinId, ImU32 color, float thickness, std::span<const ImVec2> waypoints = {});
+    void SetLinkLabel(LinkId id, const char* text, int staggerIndex = 0, float alpha = 1.0f, const ImVec4* borderOverride = nullptr, int labelWaypointIndex = -1);
 
 
     NodeBuilder& GetNodeBuilder() { return m_NodeBuilder; }
-    HintBuilder& GetHintBuilder() { return m_HintBuilder; }
 
     EditorAction* GetCurrentAction() { return m_CurrentAction; }
 
     CreateItemAction& GetItemCreator() { return m_CreateItemAction; }
     DeleteItemsAction& GetItemDeleter() { return m_DeleteItemsAction; }
     ContextMenuAction& GetContextMenu() { return m_ContextMenuAction; }
-    ShortcutAction& GetShortcut() { return m_ShortcutAction; }
     NavigateAction& GetNavigateAction() { return m_NavigateAction; }
     const NavigateAction& GetNavigateAction() const { return m_NavigateAction; }
+    DragAction& GetDragAction() { return m_DragAction; }
+    const DragAction& GetDragAction() const { return m_DragAction; }
 
     ImGuiEx::Canvas& GetCanvas() { return m_Canvas; }
     const ImGuiEx::Canvas& GetCanvas() const { return m_Canvas; }
@@ -1350,18 +1263,25 @@ struct EditorContext
     const ImRect& GetViewRect() const { return m_Canvas.ViewRect(); }
     const ImRect& GetRect() const { return m_Canvas.Rect(); }
 
-    void SetNodePosition(NodeId nodeId, const ImVec2& screenPosition);
-    void SetGroupSize(NodeId nodeId, const ImVec2& size);
-    ImVec2 GetNodePosition(NodeId nodeId);
-    ImVec2 GetNodeSize(NodeId nodeId);
-
     void SetNodeZPosition(NodeId nodeId, float z);
     float GetNodeZPosition(NodeId nodeId);
 
-    void MarkNodeToRestoreState(Node* node);
-    void UpdateNodeState(Node* node);
-
-    void RemoveSettings(Object* object);
+    void GetViewState(ImVec2* scroll, float* zoom) const;
+    void SetViewState(const ImVec2& scroll, float zoom);
+    void ResetTransientState();
+    int  QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished = nullptr) const;
+    bool QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished = nullptr) const;
+    bool QueryDeletedWaypoint(LinkId* outLinkId, int* outIndex) const;
+    bool GetHoveredWaypoint(LinkId* outLinkId, int* outIndex) const;
+    bool GetHoveredLinkLabel(LinkId* outLinkId) const;
+    bool GetSelectedWaypoint(LinkId* outLinkId, int* outIndex) const;
+    void SelectWaypoint(LinkId linkId, int index);
+    void ClearSelectedWaypoint();
+    bool HasValidSelectedWaypoint() const;
+    WaypointRef GetSelectedWaypointRef() const { return m_SelectedWaypoint; }
+    void RequestDeleteWaypoint(const WaypointRef& wp);
+    bool GetDoubleClickedWaypoint(LinkId* outLinkId, int* outIndex) const;
+    bool GetDoubleClickedLinkInfo(LinkId* outLinkId, ImVec2* outCanvasPos, int* outInsertIndex) const;
 
     void ClearSelection();
     void SelectObject(Object* object);
@@ -1403,9 +1323,6 @@ struct EditorContext
     bool IsHoveredWithoutOverlapp() const;
     bool CanAcceptUserInput() const;
 
-    void MakeDirty(SaveReasonFlags reason);
-    void MakeDirty(SaveReasonFlags reason, Node* node);
-
     int CountLiveNodes() const;
     int CountLivePins() const;
     int CountLiveLinks() const;
@@ -1424,6 +1341,8 @@ struct EditorContext
     Link*  GetLink(LinkId id);
 
     Link* FindLinkAt(const ImVec2& p);
+    Link* FindLinkLabelAt(const ImVec2& p) const;
+    WaypointRef FindWaypointAt(const ImVec2& p) const;
 
     template <typename T>
     ImRect GetBounds(const std::vector<T*>& objects)
@@ -1471,6 +1390,8 @@ struct EditorContext
 
     void RegisterAnimation(Animation* animation);
     void UnregisterAnimation(Animation* animation);
+    size_t GetLiveAnimationCount() const { return m_LiveAnimations.size(); }
+    const FlowAnimationController& GetFlowAnimationController() const { return m_FlowAnimationController; }
 
     void Flow(Link* link, FlowDirection direction);
 
@@ -1490,29 +1411,36 @@ struct EditorContext
     ImGuiMouseButton GetBackgroundClickButtonIndex()       const { return m_BackgroundClickButtonIndex; }
     ImGuiMouseButton GetBackgroundDoubleClickButtonIndex() const { return m_BackgroundDoubleClickButtonIndex; }
 
-    std::string SerializeSettingsToString();
-    void ApplySettingsFromString(const std::string &serializedSettings);
+    bool ShouldSnapToGrid() const
+    {
+        return grid_snap::shouldSnapToGrid(m_Config.SnapToGrid, m_Config.SnapModifierMode, ImGui::GetIO().KeyAlt);
+    }
 
     float AlignPointToGrid(float p) const
     {
-        if (!ImGui::GetIO().KeyAlt)
-            return p - ImFmod(p, 16.0f);
+        if (ShouldSnapToGrid())
+            return grid_snap::snapScalarToGrid(p, grid_snap::clampGridSnapSize(m_Config.GridSnapSize));
         else
             return p;
     }
 
     ImVec2 AlignPointToGrid(const ImVec2& p) const
     {
-        return ImVec2(AlignPointToGrid(p.x), AlignPointToGrid(p.y));
+        if (ShouldSnapToGrid())
+        {
+            const float step = grid_snap::clampGridSnapSize(m_Config.GridSnapSize);
+            return ImVec2(grid_snap::snapScalarToGrid(p.x, step),
+                          grid_snap::snapScalarToGrid(p.y, step));
+        }
+        return p;
     }
 
     ImDrawList* GetDrawList() { return m_DrawList; }
+    ImDrawList* GetCanvasOverlayDrawList();
+    PinId       GetActiveCreatePin() const;
 
 
 private:
-    void LoadSettings();
-    void SaveSettings();
-
     Control BuildControl(bool allowOffscreen);
 
     void ShowMetrics(const Control& control);
@@ -1531,9 +1459,12 @@ private:
 
     Style               m_Style;
 
-    vector<ObjectWrapper<Node>> m_Nodes;
-    vector<ObjectWrapper<Pin>>  m_Pins;
-    vector<ObjectWrapper<Link>> m_Links;
+    vector<ObjectWrapper<Node>>             m_Nodes;
+    std::unordered_map<uintptr_t, Node*>    m_NodeMap;
+    vector<ObjectWrapper<Pin>>              m_Pins;
+    std::unordered_map<uintptr_t, Pin*>     m_PinMap;
+    vector<ObjectWrapper<Link>>             m_Links;
+    std::unordered_map<uintptr_t, Link*>    m_LinkMap;
 
     vector<Object*>     m_SelectedObjects;
 
@@ -1541,23 +1472,23 @@ private:
     uint64_t            m_SelectionId;
 
     Link*               m_LastActiveLink;
+    Link*               m_LastActiveLabelLink;
+    WaypointRef         m_LastActiveWaypoint;
 
-    vector<Animation*>  m_LiveAnimations;
-    vector<Animation*>  m_LastLiveAnimations;
+    vector<Animation*>                        m_LiveAnimations;
+    std::unordered_map<Animation*, size_t>    m_LiveAnimationIndices;
+    vector<Animation*>                        m_LastLiveAnimations;
 
     ImGuiEx::Canvas     m_Canvas;
     bool                m_IsCanvasVisible;
 
     NodeBuilder         m_NodeBuilder;
-    HintBuilder         m_HintBuilder;
 
     EditorAction*       m_CurrentAction;
     NavigateAction      m_NavigateAction;
-    SizeAction          m_SizeAction;
     DragAction          m_DragAction;
     SelectAction        m_SelectAction;
     ContextMenuAction   m_ContextMenuAction;
-    ShortcutAction      m_ShortcutAction;
     CreateItemAction    m_CreateItemAction;
     DeleteItemsAction   m_DeleteItemsAction;
 
@@ -1570,11 +1501,17 @@ private:
     NodeId              m_DoubleClickedNode;
     PinId               m_DoubleClickedPin;
     LinkId              m_DoubleClickedLink;
+    ImVec2              m_DoubleClickedLinkPos;
+    int                 m_DoubleClickedLinkInsertIndex;
+    WaypointRef         m_HoveredWaypoint;
+    LinkId              m_HoveredLabelLink;
+    WaypointRef         m_SelectedWaypoint;
+    WaypointRef         m_DoubleClickedWaypoint;
+    WaypointRef         m_DeletedWaypoint;
     int                 m_BackgroundClickButtonIndex;
     int                 m_BackgroundDoubleClickButtonIndex;
 
     bool                m_IsInitialized;
-    Settings            m_Settings;
 
     ImDrawList*         m_DrawList;
     int                 m_ExternalChannel;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.30)
-project(factory_planner VERSION 0.1 LANGUAGES CXX)
+project(factory_planner VERSION 0.13.0 LANGUAGES CXX)
 
 # Define FACTORY_PLANNER_ROOT_DIR pointing to project root directory
 get_filename_component(FACTORY_PLANNER_ROOT_DIR ${CMAKE_SOURCE_DIR}/.. ABSOLUTE CACHE)
@@ -74,6 +74,17 @@ add_library(imgui STATIC ${IMGUI_SOURCES} ${IMGUI_BACKENDS})
 target_include_directories(imgui PUBLIC ${EXTERNAL_DIR}/imgui)
 target_link_libraries(imgui PUBLIC OpenGL::GL glfw)
 
+# ---- Headless graph_geometry static lib (ImGui-free Vec2/Rect, GridSnap & WireGeometry) ----
+set(GRAPH_GEOMETRY_SRC
+        src/core/graph/GraphMath.h
+        src/core/graph/GridSnap.h
+        src/core/graph/WireGeometry.h
+        src/core/graph/WireGeometry.cpp
+)
+add_library(graph_geometry STATIC ${GRAPH_GEOMETRY_SRC})
+target_include_directories(graph_geometry PUBLIC ${CMAKE_SOURCE_DIR}/src)
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${GRAPH_GEOMETRY_SRC})
+
 # ---- ImGui Node Editor static lib ----
 file(GLOB NODE_EDITOR_SOURCES
         ${EXTERNAL_DIR}/imgui-node-editor/*.cpp
@@ -86,11 +97,12 @@ endif()
 
 add_library(imgui_node_editor STATIC ${NODE_EDITOR_SOURCES})
 target_include_directories(imgui_node_editor PUBLIC ${EXTERNAL_DIR}/imgui-node-editor)
-target_link_libraries(imgui_node_editor PUBLIC imgui)
+target_link_libraries(imgui_node_editor PUBLIC imgui graph_geometry)
 
 # ---- Headless core_gamedata static lib (no ImGui, GLFW, GL, NFD, or OR-Tools) ----
 set(CORE_GAMEDATA_SRC
         src/common/FilesystemUtils.h
+        src/common/NumberFormat.h
         src/common/StringUtils.h
 
         src/core/expr/ExprValue.h
@@ -102,11 +114,18 @@ set(CORE_GAMEDATA_SRC
         src/core/expr/ExprCompiler.cpp
         src/core/expr/ExprEvaluator.h
         src/core/expr/ExprEvaluator.cpp
+        src/core/expr/UserMathExpr.h
+        src/core/expr/UserMathExpr.cpp
 
         src/core/data/GameData.h
         src/core/data/GameDataV4.h
         src/core/data/GameDataLoader.h
+        src/core/data/GameDataLoaderInternal.h
         src/core/data/GameDataLoader.cpp
+        src/core/data/GameDataLoaderEntities.cpp
+        src/core/data/GameDataLoaderProfiles.cpp
+        src/core/data/GameDataLoaderRecipes.cpp
+        src/core/data/GameDataLoaderUi.cpp
         src/core/data/NodeEvaluator.h
         src/core/data/NodeEvaluator.cpp
         src/core/data/GameDataScanner.h
@@ -209,9 +228,20 @@ set(FACTORY_PLANNER_LIB_SRC
 
         src/core/graph/Connection.h
         src/core/graph/Port.h
+        src/core/graph/Subgraph.h
+        src/core/graph/SubgraphView.h
+        src/core/graph/SubgraphView.cpp
         src/core/graph/Node.h
+        src/core/graph/NodeLayout.h
+        src/core/graph/NodeLayout.cpp
         src/core/graph/FactoryGraph.h
         src/core/graph/FactoryGraph.cpp
+        src/core/graph/ProjectMigrator.h
+        src/core/graph/ProjectMigrator.cpp
+        src/core/graph/GraphDiagnostics.h
+        src/core/graph/GraphDiagnostics.cpp
+        src/core/graph/ScopedTotals.h
+        src/core/graph/ScopedTotals.cpp
 
         src/core/graph/FactorySolver.h
         src/core/graph/FactorySolver.cpp
@@ -219,9 +249,31 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/data/GameDataManager.h
         src/core/data/GameDataManager.cpp
 
+        src/editor/Theme.h
+        src/editor/Theme.cpp
         src/editor/factory_planner/FactoryNodeEditor.h
+        src/editor/factory_planner/FactoryNodeEditorInternal.h
         src/editor/factory_planner/FactoryNodeEditor.cpp
+        src/editor/factory_planner/FactoryNodeEditorHelpers.cpp
+        src/editor/factory_planner/FactoryNodeEditorNavigation.cpp
+        src/editor/factory_planner/FactoryNodeEditorActions.cpp
+        src/editor/factory_planner/FactoryNodeEditorCanvasRender.cpp
+        src/editor/factory_planner/FactoryNodeEditorInteractions.cpp
+        src/editor/factory_planner/FactoryNodeEditorRecipePicker.cpp
+        src/editor/factory_planner/FactoryNodeEditorParameters.cpp
+        src/editor/factory_planner/FactoryNodeEditorTooltips.cpp
+        src/editor/factory_planner/FactoryNodeEditorTotalsPanels.cpp
+        src/editor/factory_planner/FactoryNodeEditorInspector.cpp
+        src/editor/factory_planner/FactoryNodeEditorSidePanels.cpp
+        src/editor/widgets/MathInput.h
+        src/editor/widgets/MathInput.cpp
+        src/editor/widgets/VectorIcons.h
+        src/editor/widgets/VectorIcons.cpp
 
+        src/services/BulkEdit.h
+        src/services/BulkEdit.cpp
+        src/services/GameDataCache.h
+        src/services/GameDataCache.cpp
         src/services/ProjectIo.cpp
         src/services/ProjectIo.h
         src/services/UndoRedoSystem.cpp
@@ -238,6 +290,8 @@ set(FACTORY_PLANNER_LIB_SRC
         src/common/TextureUtils.cpp
         src/services/TextureManager.h
         src/services/TextureManager.cpp
+        src/services/FontRegistry.h
+        src/services/FontRegistry.cpp
         src/services/IconSourceResolver.h
         src/services/IconSourceResolver.cpp
         src/services/IconLoader.h
@@ -274,6 +328,7 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${FACTORY_PLANNER_LIB_SRC})
 target_link_libraries(factory_planner_lib
         PUBLIC
         core_gamedata
+        graph_geometry
         imgui
         imgui_node_editor
         nfd

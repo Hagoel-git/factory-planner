@@ -143,9 +143,9 @@ void ax::NodeEditor::End()
     s_Editor->End();
 }
 
-void ax::NodeEditor::BeginNode(NodeId id)
+void ax::NodeEditor::BeginNode(NodeId id, const ImVec2& position, const ImVec2& size)
 {
-    s_Editor->GetNodeBuilder().Begin(id);
+    s_Editor->GetNodeBuilder().Begin(id, position, size);
 }
 
 void ax::NodeEditor::BeginPin(PinId id, PinKind kind)
@@ -183,44 +183,9 @@ void ax::NodeEditor::EndPin()
     s_Editor->GetNodeBuilder().EndPin();
 }
 
-void ax::NodeEditor::Group(const ImVec2& size)
+void ax::NodeEditor::EndNode(ImVec2* outMeasured)
 {
-    s_Editor->GetNodeBuilder().Group(size);
-}
-
-void ax::NodeEditor::EndNode()
-{
-    s_Editor->GetNodeBuilder().End();
-}
-
-bool ax::NodeEditor::BeginGroupHint(NodeId nodeId)
-{
-    return s_Editor->GetHintBuilder().Begin(nodeId);
-}
-
-ImVec2 ax::NodeEditor::GetGroupMin()
-{
-    return s_Editor->GetHintBuilder().GetGroupMin();
-}
-
-ImVec2 ax::NodeEditor::GetGroupMax()
-{
-    return s_Editor->GetHintBuilder().GetGroupMax();
-}
-
-ImDrawList* ax::NodeEditor::GetHintForegroundDrawList()
-{
-    return s_Editor->GetHintBuilder().GetForegroundDrawList();
-}
-
-ImDrawList* ax::NodeEditor::GetHintBackgroundDrawList()
-{
-    return s_Editor->GetHintBuilder().GetBackgroundDrawList();
-}
-
-void ax::NodeEditor::EndGroupHint()
-{
-    s_Editor->GetHintBuilder().End();
+    s_Editor->GetNodeBuilder().End(outMeasured);
 }
 
 ImDrawList* ax::NodeEditor::GetNodeBackgroundDrawList(NodeId nodeId)
@@ -231,9 +196,19 @@ ImDrawList* ax::NodeEditor::GetNodeBackgroundDrawList(NodeId nodeId)
         return nullptr;
 }
 
-bool ax::NodeEditor::Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color/* = ImVec4(1, 1, 1, 1)*/, float thickness/* = 1.0f*/)
+ImDrawList* ax::NodeEditor::GetCanvasOverlayDrawList()
 {
-    return s_Editor->DoLink(id, startPinId, endPinId, ImColor(color), thickness);
+    return s_Editor ? s_Editor->GetCanvasOverlayDrawList() : nullptr;
+}
+
+bool ax::NodeEditor::Link(LinkId id, PinId startPinId, PinId endPinId, const ImVec4& color/* = ImVec4(1, 1, 1, 1)*/, float thickness/* = 1.0f*/, std::span<const ImVec2> waypoints/* = {}*/)
+{
+    return s_Editor->DoLink(id, startPinId, endPinId, ImColor(color), thickness, waypoints);
+}
+
+void ax::NodeEditor::SetLinkLabel(LinkId id, const char* text, int staggerIndex, float alpha, const ImVec4* borderOverride, int labelWaypointIndex)
+{
+    s_Editor->SetLinkLabel(id, text, staggerIndex, alpha, borderOverride, labelWaypointIndex);
 }
 
 void ax::NodeEditor::Flow(LinkId linkId, FlowDirection direction)
@@ -253,6 +228,11 @@ bool ax::NodeEditor::BeginCreate(const ImVec4& color, float thickness)
     }
     else
         return false;
+}
+
+ax::NodeEditor::PinId ax::NodeEditor::GetActiveCreatePin()
+{
+    return s_Editor ? s_Editor->GetActiveCreatePin() : PinId::Invalid;
 }
 
 bool ax::NodeEditor::QueryNewLink(PinId* startId, PinId* endId)
@@ -387,30 +367,54 @@ void ax::NodeEditor::EndDelete()
     context.End();
 }
 
-void ax::NodeEditor::SetNodePosition(NodeId nodeId, const ImVec2& position)
+int ax::NodeEditor::QueryDraggedNodes(DraggedNode* outNodes, int maxCount, bool* outFinished)
 {
-    s_Editor->SetNodePosition(nodeId, position);
+    return s_Editor->QueryDraggedNodes(outNodes, maxCount, outFinished);
 }
 
-void ax::NodeEditor::SetGroupSize(NodeId nodeId, const ImVec2& size)
+bool ax::NodeEditor::QueryDraggedWaypoint(DraggedWaypoint* outWaypoint, bool* outFinished)
 {
-    s_Editor->SetGroupSize(nodeId, size);
+    return s_Editor->QueryDraggedWaypoint(outWaypoint, outFinished);
 }
 
-ImVec2 ax::NodeEditor::GetNodePosition(NodeId nodeId)
+bool ax::NodeEditor::QueryDeletedWaypoint(LinkId* outLinkId, int* outIndex)
 {
-    return s_Editor->GetNodePosition(nodeId);
+    return s_Editor->QueryDeletedWaypoint(outLinkId, outIndex);
 }
 
-ImVec2 ax::NodeEditor::GetNodeSize(NodeId nodeId)
+bool ax::NodeEditor::GetHoveredWaypoint(LinkId* outLinkId, int* outIndex)
 {
-    return s_Editor->GetNodeSize(nodeId);
+    return s_Editor->GetHoveredWaypoint(outLinkId, outIndex);
 }
 
-void ax::NodeEditor::CenterNodeOnScreen(NodeId nodeId)
+bool ax::NodeEditor::GetHoveredLinkLabel(LinkId* outLinkId)
 {
-    if (auto node = s_Editor->FindNode(nodeId))
-        node->CenterOnScreenInNextFrame();
+    return s_Editor->GetHoveredLinkLabel(outLinkId);
+}
+
+bool ax::NodeEditor::GetSelectedWaypoint(LinkId* outLinkId, int* outIndex)
+{
+    return s_Editor->GetSelectedWaypoint(outLinkId, outIndex);
+}
+
+void ax::NodeEditor::SelectWaypoint(LinkId linkId, int index)
+{
+    s_Editor->SelectWaypoint(linkId, index);
+}
+
+void ax::NodeEditor::ClearSelectedWaypoint()
+{
+    s_Editor->ClearSelectedWaypoint();
+}
+
+bool ax::NodeEditor::GetDoubleClickedWaypoint(LinkId* outLinkId, int* outIndex)
+{
+    return s_Editor->GetDoubleClickedWaypoint(outLinkId, outIndex);
+}
+
+bool ax::NodeEditor::GetDoubleClickedLinkInfo(LinkId* outLinkId, ImVec2* outCanvasPos, int* outInsertIndex)
+{
+    return s_Editor->GetDoubleClickedLinkInfo(outLinkId, outCanvasPos, outInsertIndex);
 }
 
 void ax::NodeEditor::SetNodeZPosition(NodeId nodeId, float z)
@@ -423,10 +427,19 @@ float ax::NodeEditor::GetNodeZPosition(NodeId nodeId)
     return s_Editor->GetNodeZPosition(nodeId);
 }
 
-void ax::NodeEditor::RestoreNodeState(NodeId nodeId)
+void ax::NodeEditor::GetViewState(ImVec2* scroll, float* zoom)
 {
-    if (auto node = s_Editor->FindNode(nodeId))
-        s_Editor->MarkNodeToRestoreState(node);
+    s_Editor->GetViewState(scroll, zoom);
+}
+
+void ax::NodeEditor::SetViewState(const ImVec2& scroll, float zoom)
+{
+    s_Editor->SetViewState(scroll, zoom);
+}
+
+void ax::NodeEditor::ResetTransientState()
+{
+    s_Editor->ResetTransientState();
 }
 
 void ax::NodeEditor::Suspend()
@@ -498,7 +511,7 @@ void ax::NodeEditor::ClearSelection()
 
 void ax::NodeEditor::SelectNode(NodeId nodeId, bool append)
 {
-    if (auto node = s_Editor->FindNode(nodeId))
+    if (auto node = s_Editor->GetNode(nodeId))
     {
         if (append)
             s_Editor->SelectObject(node);
@@ -591,9 +604,14 @@ bool ax::NodeEditor::ShowPinContextMenu(PinId* pinId)
     return s_Editor->GetContextMenu().ShowPinContextMenu(pinId);
 }
 
-bool ax::NodeEditor::ShowLinkContextMenu(LinkId* linkId)
+bool ax::NodeEditor::ShowLinkContextMenu(LinkId* linkId, ImVec2* outCanvasPos, int* outInsertIndex)
 {
-    return s_Editor->GetContextMenu().ShowLinkContextMenu(linkId);
+    return s_Editor->GetContextMenu().ShowLinkContextMenu(linkId, outCanvasPos, outInsertIndex);
+}
+
+bool ax::NodeEditor::ShowWaypointContextMenu(LinkId* linkId, int* waypointIndex)
+{
+    return s_Editor->GetContextMenu().ShowWaypointContextMenu(linkId, waypointIndex);
 }
 
 bool ax::NodeEditor::ShowBackgroundContextMenu()
@@ -609,62 +627,6 @@ void ax::NodeEditor::EnableShortcuts(bool enable)
 bool ax::NodeEditor::AreShortcutsEnabled()
 {
     return s_Editor->AreShortcutsEnabled();
-}
-
-bool ax::NodeEditor::BeginShortcut()
-{
-    return s_Editor->GetShortcut().Begin();
-}
-
-bool ax::NodeEditor::AcceptCut()
-{
-    return s_Editor->GetShortcut().AcceptCut();
-}
-
-bool ax::NodeEditor::AcceptCopy()
-{
-    return s_Editor->GetShortcut().AcceptCopy();
-}
-
-bool ax::NodeEditor::AcceptPaste()
-{
-    return s_Editor->GetShortcut().AcceptPaste();
-}
-
-bool ax::NodeEditor::AcceptDuplicate()
-{
-    return s_Editor->GetShortcut().AcceptDuplicate();
-}
-
-bool ax::NodeEditor::AcceptCreateNode()
-{
-    return s_Editor->GetShortcut().AcceptCreateNode();
-}
-
-int ax::NodeEditor::GetActionContextSize()
-{
-    return static_cast<int>(s_Editor->GetShortcut().m_Context.size());
-}
-
-int ax::NodeEditor::GetActionContextNodes(NodeId* nodes, int size)
-{
-    return BuildIdList(s_Editor->GetSelectedObjects(), nodes, size, [](auto object)
-    {
-        return object->AsNode() != nullptr;
-    });
-}
-
-int ax::NodeEditor::GetActionContextLinks(LinkId* links, int size)
-{
-    return BuildIdList(s_Editor->GetSelectedObjects(), links, size, [](auto object)
-    {
-        return object->AsLink() != nullptr;
-    });
-}
-
-void ax::NodeEditor::EndShortcut()
-{
-    return s_Editor->GetShortcut().End();
 }
 
 float ax::NodeEditor::GetCurrentZoom()
@@ -764,14 +726,4 @@ int ax::NodeEditor::GetNodeCount()
 int ax::NodeEditor::GetOrderedNodeIds(NodeId* nodes, int size)
 {
     return s_Editor->GetNodeIds(nodes, size);
-}
-
-
-std::string ax::NodeEditor::SerializeSettingsToString()
-{
-    return s_Editor->SerializeSettingsToString();
-}
-
-void ax::NodeEditor::ApplySettingsFromString(const std::string &serializedSettings) {
-    s_Editor->ApplySettingsFromString(serializedSettings);
 }

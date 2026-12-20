@@ -1,4 +1,5 @@
 #include "ProjectIo.h"
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <absl/log/log.h>
@@ -7,7 +8,6 @@
 
 #include "NotificationManager.h"
 #include "common/FilesystemUtils.h"
-#include "common/IdUtils.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
@@ -33,13 +33,16 @@ bool failProjectLoad(const std::string& logMsg, const std::string& userMsg, std:
     return false;
 }
 
-bool validateProjectFormatVersion(const json& projectData, const std::filesystem::path& path, std::string* outError) {
+bool validateProjectFormatVersionPure(
+    const json& projectData,
+    const std::filesystem::path& path,
+    std::string& outLogMsg,
+    std::string& outUserMsg) {
     if (!projectData.contains("format_version")) {
-        return failProjectLoad(
-            "Project file is missing required 'format_version': " + pathToUtf8(path),
-            "Unsupported project file: missing 'format_version' (this build supports version " +
-                std::to_string(ProjectIO::kFormatVersion) + ").",
-            outError);
+        outLogMsg = "Project file is missing required 'format_version': " + pathToUtf8(path);
+        outUserMsg = "Unsupported project file: missing 'format_version' (this build supports version " +
+            std::to_string(ProjectIO::kFormatVersion) + ").";
+        return false;
     }
 
     const json& verJson = projectData["format_version"];
@@ -47,82 +50,110 @@ bool validateProjectFormatVersion(const json& projectData, const std::filesystem
         std::string gotDesc = verJson.is_number_float()
             ? ("non-integer number " + verJson.dump())
             : std::string(verJson.type_name());
-        return failProjectLoad(
-            "Invalid project 'format_version' in " + pathToUtf8(path) + ": expected integer " +
-                std::to_string(ProjectIO::kFormatVersion) + ", got " + gotDesc,
-            "Invalid project format version: expected integer " +
-                std::to_string(ProjectIO::kFormatVersion) + ", got " + gotDesc + ".",
-            outError);
+        outLogMsg = "Invalid project 'format_version' in " + pathToUtf8(path) + ": expected integer " +
+            std::to_string(ProjectIO::kFormatVersion) + ", got " + gotDesc;
+        outUserMsg = "Invalid project format version: expected integer " +
+            std::to_string(ProjectIO::kFormatVersion) + ", got " + gotDesc + ".";
+        return false;
     }
 
     constexpr auto kExpected = static_cast<uint64_t>(ProjectIO::kFormatVersion);
     if (verJson.is_number_unsigned()) {
         const uint64_t version = verJson.get<uint64_t>();
         if (version > kExpected) {
-            return failProjectLoad(
-                "Unsupported newer project format_version " + std::to_string(version) +
-                    " in " + pathToUtf8(path) + " (supported: " + std::to_string(ProjectIO::kFormatVersion) + ")",
-                "Unsupported project format version " + std::to_string(version) +
-                    " (newer than supported version " + std::to_string(ProjectIO::kFormatVersion) +
-                    "). Please update Factory Planner.",
-                outError);
+            outLogMsg = "Unsupported newer project format_version " + std::to_string(version) +
+                " in " + pathToUtf8(path) + " (supported: " + std::to_string(ProjectIO::kFormatVersion) + ")";
+            outUserMsg = "Unsupported project format version " + std::to_string(version) +
+                " (newer than supported version " + std::to_string(ProjectIO::kFormatVersion) +
+                "). Please update Factory Planner.";
+            return false;
         }
         if (version < kExpected) {
-            return failProjectLoad(
-                "Unsupported project format_version " + std::to_string(version) +
-                    " in " + pathToUtf8(path) + " (supported: " + std::to_string(ProjectIO::kFormatVersion) + ")",
-                "Unsupported project format version " + std::to_string(version) +
-                    " (this build supports version " + std::to_string(ProjectIO::kFormatVersion) + ").",
-                outError);
+            outLogMsg = "Unsupported project format_version " + std::to_string(version) +
+                " in " + pathToUtf8(path) + " (supported: " + std::to_string(ProjectIO::kFormatVersion) + ")";
+            outUserMsg = "Unsupported project format version " + std::to_string(version) +
+                " (this build supports version " + std::to_string(ProjectIO::kFormatVersion) + ").";
+            return false;
         }
     } else {
         const int64_t version = verJson.get<int64_t>();
         if (version != static_cast<int64_t>(ProjectIO::kFormatVersion)) {
-            return failProjectLoad(
-                "Unsupported project format_version " + std::to_string(version) +
-                    " in " + pathToUtf8(path) + " (supported: " + std::to_string(ProjectIO::kFormatVersion) + ")",
-                "Unsupported project format version " + std::to_string(version) +
-                    " (this build supports version " + std::to_string(ProjectIO::kFormatVersion) + ").",
-                outError);
+            outLogMsg = "Unsupported project format_version " + std::to_string(version) +
+                " in " + pathToUtf8(path) + " (supported: " + std::to_string(ProjectIO::kFormatVersion) + ")";
+            outUserMsg = "Unsupported project format version " + std::to_string(version) +
+                " (this build supports version " + std::to_string(ProjectIO::kFormatVersion) + ").";
+            return false;
         }
     }
 
     return true;
 }
 
+bool parseProjectCameraPure(const json& projectData, SubgraphCamera& outCamera) {
+    outCamera = SubgraphCamera{};
+    if (!projectData.contains("camera") || !projectData["camera"].is_object()) {
+        return false;
+    }
+    const auto& camJson = projectData["camera"];
+    Vec2 scroll{0.0f, 0.0f};
+    float zoom = 1.0f;
+    if (camJson.contains("scroll") && camJson["scroll"].is_array() && camJson["scroll"].size() >= 2 &&
+        camJson["scroll"][0].is_number() && camJson["scroll"][1].is_number()) {
+        const float sx = camJson["scroll"][0].get<float>();
+        const float sy = camJson["scroll"][1].get<float>();
+        if (std::isfinite(sx) && std::isfinite(sy)) {
+            scroll = Vec2{sx, sy};
+        }
+    }
+    if (camJson.contains("zoom") && camJson["zoom"].is_number()) {
+        const float z = camJson["zoom"].get<float>();
+        if (std::isfinite(z) && z > 0.0f) {
+            zoom = z;
+        }
+    }
+    outCamera.scroll = scroll;
+    outCamera.zoom = zoom;
+    outCamera.initialized = true;
+    return true;
+}
+
 } // namespace
 
-bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGraph &factoryGraph, ax::NodeEditor::EditorContext *context) {
+bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGraph &factoryGraph,
+                            ax::NodeEditor::EditorContext *context,
+                            const SubgraphCamera* rootCameraOverride) {
+    ed::EditorContext* prevEditor = ed::GetCurrentEditor();
     try {
         json projectData;
         projectData["format_version"] = kFormatVersion;
 
-        // Serialize editor settings only if context is valid
-        if (context != nullptr) {
-            ed::SetCurrentEditor(context);
-            std::string editorSettings = ed::SerializeSettingsToString();
-            ed::SetCurrentEditor(nullptr);
-
-            // Parse editor settings as JSON (with error handling)
-            if (!editorSettings.empty()) {
-                try {
-                    projectData["editor_settings"] = json::parse(editorSettings);
-                } catch (const json::parse_error& e) {
-                    LOG(ERROR) << "Failed to parse editor settings: " << e.what();
-                    // Continue without editor settings rather than failing completely
-                    NotificationManager::instance().addNotification(
-                        "Warning Saving Project",
-                        "Failed to parse editor settings, saving project without them.",
-                        NotificationType::Warning);
-                    projectData["editor_settings"] = json::object();
-                }
-            } else {
-                projectData["editor_settings"] = json::object();
+        // Serialize Root camera view state directly via nlohmann::json (Subgraphs spec §9.1, S16)
+        ImVec2 scroll(0.0f, 0.0f);
+        float zoom = 1.0f;
+        if (rootCameraOverride != nullptr && rootCameraOverride->initialized) {
+            if (rootCameraOverride->scroll.isFinite()) {
+                scroll = ImVec2(rootCameraOverride->scroll.x, rootCameraOverride->scroll.y);
             }
-            VLOG(2) << "Editor settings serialized.";
-        } else {
-            projectData["editor_settings"] = json::object();
+            if (std::isfinite(rootCameraOverride->zoom) && rootCameraOverride->zoom > 0.0f) {
+                zoom = rootCameraOverride->zoom;
+            }
+            VLOG(2) << "Root camera override view state serialized.";
+        } else if (context != nullptr) {
+            ed::SetCurrentEditor(context);
+            ed::GetViewState(&scroll, &zoom);
+            ed::SetCurrentEditor(prevEditor);
+            if (!std::isfinite(scroll.x) || !std::isfinite(scroll.y)) {
+                scroll = ImVec2(0.0f, 0.0f);
+            }
+            if (!std::isfinite(zoom) || zoom <= 0.0f) {
+                zoom = 1.0f;
+            }
+            VLOG(2) << "Camera view state serialized.";
         }
+        projectData["camera"] = {
+            {"scroll", json::array({scroll.x, scroll.y})},
+            {"zoom", zoom}
+        };
 
         // Serialize graph data
         projectData["graph_data"] = factoryGraph.serialize();
@@ -190,7 +221,7 @@ bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGrap
             std::filesystem::remove(tmp, rmEc); // Clean up temp file
             return false;
         }
-        NotificationManager::instance().addNotification(
+        NotificationManager::instance().addToast(
             "Project Saved",
             "Project saved successfully",
             NotificationType::Info,
@@ -203,111 +234,185 @@ bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGrap
             "Error Saving Project",
             "An error occurred while saving the project: " + std::string(e.what()),
             NotificationType::Error);
-        ed::SetCurrentEditor(nullptr);
+        ed::SetCurrentEditor(prevEditor);
         return false;
     }
 }
 
-bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &factoryGraph, std::string* outError) {
-    if (outError) {
-        outError->clear();
-    }
+bool ProjectIO::readAndValidateProjectHeader(
+    const std::filesystem::path& path,
+    ProjectLoadHeader& outHeader,
+    std::string& outError) {
+    outHeader = ProjectLoadHeader{};
+    outError.clear();
 
     try {
-        // Check if file exists
-        if (!std::filesystem::exists(path)) {
-            return failProjectLoad(
-                "Project file does not exist: " + pathToUtf8(path),
-                "Project file does not exist: " + pathToUtf8(path),
-                outError);
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) || ec) {
+            outError = "Project file does not exist: " + pathToUtf8(path);
+            LOG(ERROR) << outError;
+            return false;
         }
 
         std::ifstream ifs(path);
         if (!ifs) {
-            return failProjectLoad(
-                "Failed to open project file: " + pathToUtf8(path),
-                "Failed to open project file: " + pathToUtf8(path),
-                outError);
+            outError = "Failed to open project file: " + pathToUtf8(path);
+            LOG(ERROR) << outError;
+            return false;
         }
 
         json projectData;
         try {
             ifs >> projectData;
         } catch (const json::parse_error& e) {
-            return failProjectLoad(
-                "Failed to parse project file: " + std::string(e.what()),
-                "Failed to parse project file: " + std::string(e.what()),
-                outError);
+            outError = "Failed to parse project file: " + std::string(e.what());
+            LOG(ERROR) << outError;
+            return false;
         }
 
         VLOG(2) << "Project file parsed successfully.";
 
         if (!projectData.is_object()) {
-            return failProjectLoad(
-                "Invalid project file format: root is not an object.",
-                "Invalid project file format.",
-                outError);
-        }
-
-        if (!validateProjectFormatVersion(projectData, path, outError)) {
+            LOG(ERROR) << "Invalid project file format: root is not an object.";
+            outError = "Invalid project file format.";
             return false;
         }
 
-        // Load graph data first
+        std::string logMsg;
+        if (!validateProjectFormatVersionPure(projectData, path, logMsg, outError)) {
+            if (!logMsg.empty()) {
+                LOG(ERROR) << logMsg;
+            }
+            return false;
+        }
+
         if (!projectData.contains("graph_data") || !projectData["graph_data"].is_object()) {
-            return failProjectLoad(
-                "Project file does not contain valid graph_data: " + pathToUtf8(path),
-                "Project file does not contain valid graph data: " + pathToUtf8(path),
-                outError);
+            outError = "Project file does not contain valid graph data: " + pathToUtf8(path);
+            LOG(ERROR) << "Project file does not contain valid graph_data: " << pathToUtf8(path);
+            return false;
+        }
+
+        const auto& graphDataJson = projectData["graph_data"];
+        if (graphDataJson.contains("game") && graphDataJson["game"].is_object()) {
+            outHeader.game_id = graphDataJson["game"].value("id", "");
+            outHeader.data_version = graphDataJson["game"].value("data_version", "");
+        }
+        outHeader.project_json = std::move(projectData);
+        return true;
+    } catch (const std::exception& e) {
+        outError = "An error occurred while loading the project: " + std::string(e.what());
+        LOG(ERROR) << "Exception during project header read: " << e.what();
+        return false;
+    }
+}
+
+std::filesystem::path ProjectIO::resolvePackageManifestForProject(
+    const std::string& gameId,
+    const std::string& dataVersion,
+    const std::filesystem::path& gameDataRoot) {
+    if (gameId.empty()) {
+        return {};
+    }
+
+    const std::vector<GameDataPackage> packages = scanForGameData(gameDataRoot);
+    std::error_code ec;
+    auto resolvePkgPath = [&](const GameDataPackage& pkg) {
+        if (pkg.dataFilePath.is_absolute() || (std::filesystem::exists(pkg.dataFilePath, ec) && !ec)) {
+            return pkg.dataFilePath;
+        }
+        return gameDataRoot / pkg.dataFilePath;
+    };
+
+    // Prefer exact (game.id, data_version) match first, then fallback to matching game.id.
+    if (!dataVersion.empty()) {
+        for (const auto& pkg : packages) {
+            if (pkg.uuid == gameId && pkg.dataVersion == dataVersion) {
+                return resolvePkgPath(pkg);
+            }
+        }
+    }
+    for (const auto& pkg : packages) {
+        if (pkg.uuid == gameId) {
+            return resolvePkgPath(pkg);
+        }
+    }
+    return {};
+}
+
+bool ProjectIO::deserializeProjectFromHeader(
+    const ProjectLoadHeader& header,
+    std::shared_ptr<const LoadedPack> pack,
+    ProjectLoadResult& outResult) {
+    outResult = ProjectLoadResult{};
+
+    if (!pack || !pack->game_data) {
+        outResult.error = "Game data package is not loaded.";
+        LOG(ERROR) << outResult.error;
+        return false;
+    }
+    if (!header.project_json.is_object() ||
+        !header.project_json.contains("graph_data") ||
+        !header.project_json["graph_data"].is_object()) {
+        outResult.error = "Project header does not contain valid graph data.";
+        LOG(ERROR) << outResult.error;
+        return false;
+    }
+
+    try {
+        auto graph = std::make_unique<FactoryGraph>(pack->game_data);
+        if (!graph->deserialize(header.project_json["graph_data"], pack->game_data)) {
+            outResult.error = graph->getLastLoadError().empty()
+                ? "Failed to deserialize graph data."
+                : graph->getLastLoadError();
+            return false;
+        }
+
+        outResult.warnings = graph->getLoadWarnings();
+        parseProjectCameraPure(header.project_json, outResult.root_camera);
+        outResult.pack = std::move(pack);
+        outResult.graph = std::move(graph);
+        outResult.ok = true;
+        return true;
+    } catch (const std::exception& e) {
+        outResult.error = "Failed to deserialize graph data: " + std::string(e.what());
+        LOG(ERROR) << outResult.error;
+        return false;
+    }
+}
+
+bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &factoryGraph,
+                            std::string* outError, SubgraphCamera* outRootCamera) {
+    if (outError) {
+        outError->clear();
+    }
+    if (outRootCamera) {
+        *outRootCamera = SubgraphCamera{};
+    }
+
+    try {
+        ProjectLoadHeader header;
+        std::string headerErr;
+        if (!readAndValidateProjectHeader(path, header, headerErr)) {
+            return failProjectLoad("", headerErr, outError);
         }
 
         try {
-            const auto& graphDataJson = projectData["graph_data"];
-            std::string targetGameId;
-            std::string targetVersion;
-            if (graphDataJson.contains("game") && graphDataJson["game"].is_object()) {
-                targetGameId = graphDataJson["game"].value("id", "");
-                targetVersion = graphDataJson["game"].value("data_version", "");
-            }
+            const auto& graphDataJson = header.project_json["graph_data"];
 
             if (factoryGraph.getGameData().game.id.empty() && factoryGraph.getGameData().recipes.empty()) {
                 GameDataManager game_data_manager;
                 std::string error;
-                std::vector<GameDataPackage> packages =
-                    scanForGameData(SettingsManager::instance().getSettings().gameDataPath);
-                std::filesystem::path gameDataPath;
-                std::error_code ec;
-
-                auto resolvePkgPath = [&](const GameDataPackage& pkg) {
-                    if (pkg.dataFilePath.is_absolute() || (std::filesystem::exists(pkg.dataFilePath, ec) && !ec)) {
-                        return pkg.dataFilePath;
-                    }
-                    return SettingsManager::instance().getSettings().gameDataPath / pkg.dataFilePath;
-                };
-
-                // Prefer exact (game.id, data_version) match first, then fallback to matching game.id
-                for (const auto& pkg : packages) {
-                    if (!targetGameId.empty() && pkg.uuid == targetGameId &&
-                        !targetVersion.empty() && pkg.dataVersion == targetVersion) {
-                        gameDataPath = resolvePkgPath(pkg);
-                        break;
-                    }
-                }
-                if (gameDataPath.empty()) {
-                    for (const auto& pkg : packages) {
-                        if (!targetGameId.empty() && pkg.uuid == targetGameId) {
-                            gameDataPath = resolvePkgPath(pkg);
-                            break;
-                        }
-                    }
-                }
+                const std::filesystem::path gameDataPath = resolvePackageManifestForProject(
+                    header.game_id,
+                    header.data_version,
+                    SettingsManager::instance().getSettings().gameDataPath);
 
                 if (gameDataPath.empty()) {
                     return failProjectLoad(
                         "Game data package not found for project: " + pathToUtf8(path) +
-                            " (game.id: " + targetGameId + ")",
+                            " (game.id: " + header.game_id + ")",
                         "Game data package not found for project: " + pathToUtf8(path) +
-                            " (game.id: " + targetGameId + ")",
+                            " (game.id: " + header.game_id + ")",
                         outError);
                 }
                 if (!game_data_manager.loadFromFile(gameDataPath, error)) {
@@ -346,78 +451,17 @@ bool ProjectIO::loadProject(const std::filesystem::path &path, FactoryGraph &fac
         }
         VLOG(2) << "Graph data deserialized successfully.";
 
-        // Load editor settings
-        if (projectData.contains("editor_settings") && ed::GetCurrentEditor() != nullptr) {
-            try {
-                std::string editorSettings = projectData["editor_settings"].dump();
-                ed::ApplySettingsFromString(editorSettings);
-
-                // Apply node positions
-                const auto &editorJson = projectData["editor_settings"];
-                if (editorJson.contains("nodes") && editorJson["nodes"].is_object()) {
-                    const auto &nodesJson = editorJson["nodes"];
-
-                    for (auto it = nodesJson.begin(); it != nodesJson.end(); ++it) {
-                        try {
-                            const std::string& key = it.key();
-                            const auto &nodeVal = it.value();
-
-                            // Extract numeric portion after ':' if present
-                            size_t sep = key.find(':');
-                            std::string idStr = (sep == std::string::npos) ? key : key.substr(sep + 1);
-
-                            // Parse number safely
-                            char* endPtr;
-                            errno = 0;
-                            unsigned long long rawId = strtoull(idStr.c_str(), &endPtr, 10);
-
-                            // Check for parsing errors
-                            if (errno != 0 || *endPtr != '\0' || rawId == 0) {
-                                LOG(WARNING) << "Invalid node ID in editor settings: " << key;
-                                continue; // Skip invalid node ID
-                            }
-
-                            // Convert saved id -> engine id
-                            ed::NodeId savedEdNodeId(rawId);
-                            uint64_t engineNodeId = IdUtils::fromNodeId(savedEdNodeId);
-
-                            // Verify this node actually exists in our graph
-                            if (!factoryGraph.getNode(engineNodeId)) {
-                                LOG(WARNING) << "Node ID " << engineNodeId << " from editor settings does not exist in the graph.";
-                                continue; // Skip nodes that don't exist in the graph
-                            }
-
-                            // Read and apply location
-                            if (nodeVal.contains("location") && nodeVal["location"].is_object()) {
-                                const auto& location = nodeVal["location"];
-
-                                if (location.contains("x") && location.contains("y") &&
-                                    location["x"].is_number() && location["y"].is_number()) {
-
-                                    auto x = location.value("x", 0.0f);
-                                    auto y = location.value("y", 0.0f);
-
-                                    ed::NodeId editorNodeId = IdUtils::toNodeId(engineNodeId);
-                                    ed::SetNodePosition(editorNodeId, ImVec2(x, y));
-                                }
-                            }
-                        } catch (const std::exception& e) {
-                            // Continue processing other nodes even if one fails
-                            LOG(WARNING) << "Error processing node position: " << e.what();
-                            continue;
-                        }
-                    }
-                }
-            } catch (const std::exception& e) {
-                LOG(ERROR) << "Failed to apply editor settings: " << e.what();
-                NotificationManager::instance().addNotification(
-                    "Warning Loading Project",
-                    "Failed to apply editor settings, loaded project without them.",
-                    NotificationType::Warning);
-                // Don't fail the entire load just because editor settings failed
+        // Parse Root camera view state if present; expose to caller and apply to editor context when active
+        SubgraphCamera parsedCam;
+        if (parseProjectCameraPure(header.project_json, parsedCam)) {
+            if (outRootCamera) {
+                *outRootCamera = parsedCam;
+            }
+            if (ed::GetCurrentEditor() != nullptr) {
+                ed::SetViewState(ImVec2(parsedCam.scroll.x, parsedCam.scroll.y), parsedCam.zoom);
+                VLOG(2) << "Camera view state applied successfully.";
             }
         }
-        VLOG(2) << "Editor settings applied successfully.";
         return true;
 
     } catch (const std::exception& e) {

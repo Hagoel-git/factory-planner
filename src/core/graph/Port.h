@@ -6,6 +6,8 @@
 #include <string>
 #include <utility>
 
+#include "core/data/GameDataV4.h"
+
 
 enum class ConstraintMode {
     AUTO,
@@ -35,7 +37,10 @@ struct Port {
     using ConstraintMode = ::ConstraintMode;
 
     double rate = 0.0; // Rate of the port, e.g., how much resource it can handle per second
-    double user_constraint = -1.0; // User-defined constraint for the port, -1 means no constraint
+    double user_constraint = -1.0; // Derived runtime cache from constraint_expr (-1 means no constraint)
+    std::string constraint_expr;   // Source of truth: math formula string (empty = unconstrained)
+    gamedata::RateUnit constraint_expr_unit = gamedata::RateUnit::PerSecond; // Unit in which constraint_expr was authored
+    std::string constraint_expr_error; // Runtime diagnostic if constraint_expr failed to evaluate (not serialized)
     ConstraintMode constraint_mode = ConstraintMode::AUTO;
     // Solver output (not serialized). For wired output ports: production not consumed downstream.
     // Unwired output ports and input ports always report excess_rate = 0.0.

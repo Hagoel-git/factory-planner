@@ -14,14 +14,14 @@ This document provides workspace rules and operational guidelines for Antigravit
 - **Graph Interaction:** `imgui-node-editor` (vendored in `external/imgui-node-editor`)
 - **LP Solver:** Google OR-Tools (GLOP linear solver, prebuilt binaries in `external/or-tools`)
 - **Serialization:** nlohmann/json (`external/nlohmann/json.hpp`)
-- **Logging & Utilities:** Google Abseil (`absl::log`, `absl::log_sink`, `absl::flags`, `absl::failure_signal_handler`), Native File Dialog Extended (`nfd`), `stb_image` (vendored inside `external/imgui-node-editor/external/stb_image`)
+- **Logging & Utilities:** Google Abseil (`absl::log`, `absl::log_sink`, `absl::flags`, `absl::failure_signal_handler`), Native File Dialog Extended (`nfd`), `stb_image` (vendored in `external/stb/stb_image.h`)
 - **Spatial Indexing:** pvigier Quadtree (`external/pvigier/Quadtree.h`) for viewport culling in the node editor
 - **Testing Framework:** GoogleTest (`gtest_main`, via CMake `FetchContent`)
 
 ### `external/` layout
 - `external/imgui`, `external/nativefiledialog-extended`: git submodules (`git submodule update --init --recursive`).
 - `external/imgui-node-editor`: vendored directly in git (not a submodule) and **heavily modified locally**. Do not "restore" it to upstream. Change it only when the task explicitly covers it.
-- `external/nlohmann`, `external/pvigier`: vendored single headers.
+- `external/nlohmann`, `external/pvigier`, `external/stb`: vendored single headers.
 - `external/or-tools`: prebuilt OR-Tools archive, **not tracked in git**. It must exist locally to build.
 
 ---
@@ -112,7 +112,7 @@ The codebase is organized into modules under `src/`:
 
 ### `src/core/data/` (Game Data Definitions & Management)
 - `src/core/data/GameData.h` / `GameDataV4.h`: Core GameData v4 data structures for resources, machines, profiles, parameters, metrics, globals, and recipes (headless, no ImGui/GL types, part of `core_gamedata`).
-- `src/core/data/GameDataLoader.h` / `GameDataLoader.cpp`: Loads, merges sharded JSON, compiles expressions, and validates GameData v4 packages (`core_gamedata`).
+- `src/core/data/GameDataLoader.h` / `GameDataLoaderInternal.h` / `GameDataLoader*.cpp`: Loads, merges sharded JSON, compiles expressions, and validates GameData v4 packages (`core_gamedata`), split by pipeline stage (`GameDataLoader.cpp` orchestration/SAX/Stage 0/Stage 9/public API, `GameDataLoaderEntities.cpp` Stages 1–5, `GameDataLoaderProfiles.cpp` Stage 6, `GameDataLoaderRecipes.cpp` Stages 7–8, `GameDataLoaderUi.cpp` Stages 8b–8c).
 - `src/core/data/NodeEvaluator.h` / `NodeEvaluator.cpp`: Evaluates project globals, pre-solve node formulas, and post-solve metrics (`core_gamedata`).
 - `src/core/data/GameDataScanner.h`: Discovers GameData v4 packages (`<game_data>/<game>/<pkg>/game.json`) on disk (`core_gamedata`).
 - `src/core/data/ReportGrouping.*`, `PngInfo.*`, `IconPak.*`, `RecipeSearchIndex.*`: Diagnostic root-cause grouping, PNG IHDR inspection, `icons.pak` v1 container reader/writer, and indexed 50k recipe search (`core_gamedata`).
@@ -129,7 +129,7 @@ The codebase is organized into modules under `src/`:
 - `src/core/graph/FactorySolver.h` / `FactorySolver.cpp`: Translates the graph into an OR-Tools linear program solved lexicographically in 3 phases (target water-filling, per-depth throughput, waste minimization with fair splitting). See `docs/solver.md`.
 
 ### `src/editor/` (User Interface & Canvas)
-- `src/editor/factory_planner/FactoryNodeEditor.h` / `FactoryNodeEditor.cpp`: The node canvas for editing production lines (rendering, wiring, interactions, quadtree culling).
+- `src/editor/factory_planner/FactoryNodeEditor.h` / `FactoryNodeEditorInternal.h` / `FactoryNodeEditor*.cpp`: The node canvas and side-panel UI for editing production lines, split into modular translation units (`FactoryNodeEditor.cpp` core/lifecycle/caches/I/O, `Helpers`, `Navigation`, `Actions`, `CanvasRender`, `Interactions`, `RecipePicker`, `Parameters`, `Tooltips`, `TotalsPanels`, `Inspector`, `SidePanels`).
 - `src/editor/settings_editor/SettingsEditor.h` / `SettingsEditor.cpp`: Settings window for theme, font, grid, and autosave interval.
 
 ### `src/services/` (Cross-Cutting Application Services)
@@ -156,7 +156,7 @@ The codebase is organized into modules under `src/`:
 - `tests/test_golden.cpp`: End-to-end solver and project round-trip regression tests against frozen fixtures in `tests/data/`.
 - `tests/test_expr.cpp`, `tests/test_gamedata_v4.cpp`, `tests/test_gamedata_tool.cpp`, `tests/test_gamedata_icons.cpp`, `tests/test_lazy_icons.cpp`: Expression engine, GameData v4 loader/evaluator, `gamedata_tool` commands, `IconPak`/`PngInfo`, and lazy icon/search tests.
 - `tests/test_undo_redo_system.cpp`, `tests/test_frame_pacer.cpp`, `tests/test_number_format.cpp`: Undo/redo commands, frame pacing, and number formatting.
-- `tests/test_application.cpp`: Application shell and tab/dialog flows. **Creates a GLFW window: needs a display (or `xvfb-run`).**
+- `tests/ApplicationTestFixture.h`, `tests/test_application.cpp`, `tests/test_editor_v4_ui.cpp`, `tests/test_editor_canvas_and_workbench.cpp`, `tests/test_editor_subgraphs_ui.cpp`: Application shell, tab/dialog flows, GameData v4 UI, canvas/workbench, and subgraph UI integration suites sharing `ApplicationLifecycleTest`. **Creates a GLFW window: needs a display (or `xvfb-run`).**
 - `tests/data/`: Frozen, trimmed JSON test fixtures (path injected via `FP_TEST_DATA_DIR`), keeping tests independent of `factory-planner-packs`.
 - `tests/gamedata_tool_smoke.cmake`: CTest end-to-end CLI smoke test (`init` → `validate` → `eval` → `pack-icons` → `validate`).
 
@@ -191,7 +191,12 @@ The codebase is organized into modules under `src/`:
 
 ### Changelog Policy
 - `docs/CHANGELOG.md` is the **user-facing** changelog used for release notes, following [Keep a Changelog](https://keepachangelog.com/).
-- Add entries **only for changes a user of the app would notice**: new features, changed behavior, bug fixes, removed functionality. Put them under `## Unreleased` at the top, in `### Added`, `### Changed`, `### Fixed`, or `### Removed`.
+- `## Unreleased` documents the net user-visible delta **relative to the last released version** (the section directly below `## Unreleased`), not a commit-by-commit development log.
+- Add entries **only for changes a user upgrading from the last released version would notice**: new features, changed behavior, bug fixes, removed functionality. Put them under `## Unreleased` at the top, in `### Added`, `### Changed`, `### Fixed`, or `### Removed`.
+- **No inter-version / redundant entries:** Before editing `docs/CHANGELOG.md`, read `## Unreleased` (and check whether the affected feature existed in the last released version):
+  - **Fixing or optimizing an unreleased feature** (a bug or performance issue introduced after the last released version): do **not** add a `### Fixed` entry; describe it in the commit message only.
+  - **Modifying or extending an unreleased feature:** update the existing `## Unreleased` entry in place to describe the final behavior instead of adding a second bullet under `### Changed` or `### Added`.
+  - **Removing an unreleased feature:** delete its existing `## Unreleased` entry instead of adding a `### Removed` bullet.
 - Internal changes (CI, agent rules, docs, refactors without behavior change, tests) do **not** get changelog entries. They are described in the commit message.
 
 ### Commit Messages (suggested by the agent, committed by the human)

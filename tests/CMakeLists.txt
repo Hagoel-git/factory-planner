@@ -9,13 +9,26 @@ add_executable(
         test_undo_redo_system.cpp
         test_frame_pacer.cpp
         test_number_format.cpp
+        ApplicationTestFixture.h
         test_application.cpp
+        test_editor_v4_ui.cpp
+        test_editor_canvas_and_workbench.cpp
+        test_editor_subgraphs_ui.cpp
         test_golden.cpp
         test_expr.cpp
         test_gamedata_v4.cpp
         test_gamedata_tool.cpp
         test_gamedata_icons.cpp
         test_lazy_icons.cpp
+        test_workbench_helpers.cpp
+        test_wire_geometry_and_waypoints.cpp
+        test_node_cards_and_terminals.cpp
+        test_snap_and_flow_perf.cpp
+        test_subgraphs.cpp
+        test_pack_migration.cpp
+        test_notifications.cpp
+        test_gamedata_cache.cpp
+        test_async_load.cpp
 )
 
 target_link_libraries(

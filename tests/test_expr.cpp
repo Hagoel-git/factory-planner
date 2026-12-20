@@ -6,6 +6,7 @@
 #include "core/expr/ExprEnv.h"
 #include "core/expr/ExprEvaluator.h"
 #include "core/expr/ExprValue.h"
+#include "core/expr/UserMathExpr.h"
 
 #include <cmath>
 #include <string>
@@ -996,4 +997,306 @@ TEST(ExprEvalTest, EvalEnvWithBaseDelegatesPackTablesWithoutCopying) {
     EXPECT_DOUBLE_EQ(evalNum("param.voltage_tier.v", cenv, env), 512.0);
     EXPECT_DOUBLE_EQ(evalNum("lookup(\"gt_voltage\", 2)", cenv, env), 128.0);
     EXPECT_DOUBLE_EQ(evalNum("lookup(\"coil_heat\", \"cupronickel\")", cenv, env), 1801.0);
+}
+
+TEST(ExprTypeAndContextTest, RecipePickerFilterContextAllowsRecipeGlobalsAndEnumOption) {
+    CompileEnv env = makeStandardCompileEnv();
+    env.let_types["c"] = ExprType::number();
+    env.context = ExprContext::RecipePickerFilter;
+    env.check_profile_params = false;
+    env.profile_params.clear();
+
+    // Allowed without option: game.*, global.*, recipe.*, tables
+    EXPECT_TRUE(compile("recipe.eut <= 512 && game.ticks_per_second == 20", env, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("recipe.time + global.mining_prod_level + lookup(\"gt_voltage\", 1)", env, ExpectedType::Number).ok);
+
+    // Forbidden in RecipePickerFilter: machine.*, param.*, port.*, node.*, craft_time, let, option (when !allow_option)
+    for (const char* forbidden : {"machine.speed", "param.clock", "port.amount", "node.machines", "craft_time", "c"}) {
+        CompileResult bad = compile(forbidden, env, ExpectedType::Any);
+        EXPECT_FALSE(bad.ok) << "expected failure for: " << forbidden;
+        EXPECT_EQ(bad.error.rule_id, "V-EXPR-3") << "for: " << forbidden;
+    }
+    CompileResult noOpt = compile("option.v >= recipe.eut", env, ExpectedType::Bool);
+    EXPECT_FALSE(noOpt.ok);
+    EXPECT_EQ(noOpt.error.rule_id, "V-EXPR-3");
+
+    // Enum filter: allow_option = true binds option as Option<S>
+    env.allow_option = true;
+    env.option_type = ExprType::option("gt_tiers");
+    CompileResult enumPred = compile("recipe.eut <= option.v && option != 'ulv'", env, ExpectedType::Bool);
+    ASSERT_TRUE(enumPred.ok) << enumPred.error.message;
+
+    // Invalid option key literal is caught at compile time (V-EXPR-2)
+    CompileResult badOptKey = compile("option == 'nonexistent_tier'", env, ExpectedType::Bool);
+    EXPECT_FALSE(badOptKey.ok);
+    EXPECT_EQ(badOptKey.error.rule_id, "V-EXPR-2");
+
+    // Runtime evaluation with bound option_value
+    EvalEnv eenv = makeStandardEvalEnv();
+    eenv.recipe.attrs["eut"] = EvalValue::number(120.0);
+    eenv.option_value = EvalValue::option("gt_tiers", "hv");
+    EvalResult rHv = evaluate(enumPred.expr, eenv);
+    ASSERT_TRUE(rHv.ok) << rHv.error;
+    EXPECT_TRUE(rHv.value.asBool());
+
+    eenv.option_value = EvalValue::option("gt_tiers", "lv");
+    EvalResult rLv = evaluate(enumPred.expr, eenv);
+    ASSERT_TRUE(rLv.ok) << rLv.error;
+    EXPECT_FALSE(rLv.value.asBool());
+}
+
+// ============================================================================
+// 6. Inline User Math Expressions (`evalUserMathExpr`, `ADD-4`)
+// ============================================================================
+
+TEST(UserMathExprTest, PrecedenceAssociativityUnaryAndBuiltins) {
+    auto expectOk = [](std::string_view exprStr, double expected, bool expectFormula = true,
+                       const UserMathOptions& opts = {}) {
+        UserMathEvalResult r = evalUserMathExpr(exprStr, opts);
+        ASSERT_TRUE(r.ok) << "expr='" << exprStr << "' error='" << r.error << "'";
+        EXPECT_NEAR(r.value, expected, 1e-9) << "expr='" << exprStr << "'";
+        EXPECT_EQ(r.is_formula, expectFormula) << "expr='" << exprStr << "'";
+    };
+
+    // Plain literals vs formulas
+    expectOk("120", 120.0, false);
+    expectOk("  0.5  ", 0.5, false);
+    expectOk("-3.25", -3.25, false);
+    expectOk(".5", 0.5, false);
+    expectOk("+12.5", 12.5, true);
+
+    // Arithmetic precedence & right-associative power
+    expectOk("2 + 3 * 4", 14.0);
+    expectOk("(2 + 3) * 4", 20.0);
+    expectOk("144 * 16", 2304.0);
+    expectOk("2^3^2", 512.0);
+    expectOk("-2^2", -4.0);
+    expectOk("(-2)^2", 4.0);
+    expectOk("10 % 3", 1.0);
+    expectOk(".5 + .25", 0.75);
+    expectOk("100 / 3", 100.0 / 3.0);
+
+    // Math built-in functions
+    expectOk("min(10, 3, 7)", 3.0);
+    expectOk("max(2, 9, 4)", 9.0);
+    expectOk("clamp(15, 0, 10)", 10.0);
+    expectOk("floor(2.9)", 2.0);
+    expectOk("ceil(2.1)", 3.0);
+    expectOk("round(2.6)", 3.0);
+    expectOk("abs(-4.5)", 4.5);
+    expectOk("sqrt(9)", 3.0);
+    expectOk("pow(2, 5)", 32.0);
+    expectOk("exp(0)", 1.0);
+    expectOk("ln(1)", 0.0);
+    expectOk("log(100, 10)", 2.0);
+}
+
+TEST(UserMathExprTest, SiSuffixExpansionAndValidation) {
+    const auto mwSpec = numfmt::parseSiUnit("MW");
+    ASSERT_TRUE(mwSpec.has_value());
+    UserMathOptions powerOpts;
+    powerOpts.si_unit = mwSpec;
+    powerOpts.allow_negative = false;
+
+    auto expectPower = [&](std::string_view text, double expectedMw) {
+        UserMathEvalResult r = evalUserMathExpr(text, powerOpts);
+        ASSERT_TRUE(r.ok) << "expr='" << text << "' err='" << r.error << "'";
+        EXPECT_NEAR(r.value, expectedMw, 1e-9) << "expr='" << text << "'";
+        EXPECT_TRUE(r.is_formula) << "expr='" << text << "'";
+    };
+
+    expectPower("500 kW", 0.5);
+    expectPower("2 * 512 kW", 1.024);
+    expectPower("1.5 GW / 3", 500.0);
+    expectPower("500 kW + 250 kW", 0.75);
+    expectPower("(1 + 0.5) GW", 1500.0);
+    expectPower("500k + 250k", 0.75);
+
+    const auto mjSpec = numfmt::parseSiUnit("MJ");
+    ASSERT_TRUE(mjSpec.has_value());
+    UserMathOptions energyOpts;
+    energyOpts.si_unit = mjSpec;
+    UserMathEvalResult energyRes = evalUserMathExpr("250 kJ * 4", energyOpts);
+    ASSERT_TRUE(energyRes.ok) << energyRes.error;
+    EXPECT_NEAR(energyRes.value, 1.0, 1e-9);
+
+    // Mismatched family or SI suffix without si_unit must fail
+    EXPECT_FALSE(evalUserMathExpr("500 kJ", powerOpts).ok);
+    EXPECT_FALSE(evalUserMathExpr("500 kW", UserMathOptions{}).ok);
+}
+
+TEST(UserMathExprTest, DecimalCommaHintAndStrictRejections) {
+    for (const char* commaExpr : {"1,5", "1,5 * 2", "(1,5 + 2)", "round(1,5)"}) {
+        UserMathEvalResult r = evalUserMathExpr(commaExpr);
+        EXPECT_FALSE(r.ok) << "expected failure for: " << commaExpr;
+        EXPECT_NE(r.error.find("use '.' for decimals"), std::string::npos)
+            << "expr='" << commaExpr << "' err='" << r.error << "'";
+    }
+
+    // Valid multi-arg function calls with commas still succeed
+    EXPECT_TRUE(evalUserMathExpr("min(1, 5)").ok);
+    EXPECT_TRUE(evalUserMathExpr("clamp(2, 0, 5)").ok);
+    EXPECT_TRUE(evalUserMathExpr("pow(2, 3)").ok);
+
+    // Entity references, booleans, comparisons, strings, non-finite values rejected
+    for (const char* bad : {
+             "", "   ", "global.speed", "param.clock", "recipe.time", "machine.speed",
+             "true", "false", "1 == 1", "1 < 2", "'abc'", "1 / 0", "sqrt(-1)", "10 ^ 400",
+             "nan", "inf"}) {
+        EXPECT_FALSE(evalUserMathExpr(bad).ok) << "expected failure for: " << bad;
+    }
+
+    // Negative / integer / bounds validation
+    UserMathOptions nonNeg;
+    nonNeg.allow_negative = false;
+    EXPECT_TRUE(evalUserMathExpr("0", nonNeg).ok);
+    EXPECT_FALSE(evalUserMathExpr("-1", nonNeg).ok);
+    EXPECT_FALSE(evalUserMathExpr("3 - 5", nonNeg).ok);
+
+    UserMathOptions intOpts;
+    intOpts.integer_mode = true;
+    UserMathEvalResult rIntOk = evalUserMathExpr("6 / 2", intOpts);
+    ASSERT_TRUE(rIntOk.ok);
+    EXPECT_DOUBLE_EQ(rIntOk.value, 3.0);
+    EXPECT_FALSE(evalUserMathExpr("5 / 2", intOpts).ok);
+
+    UserMathOptions boundedStrict;
+    boundedStrict.min_value = 10.0;
+    boundedStrict.max_value = 20.0;
+    boundedStrict.clamp_to_bounds = false;
+    EXPECT_FALSE(evalUserMathExpr("5", boundedStrict).ok);
+    EXPECT_FALSE(evalUserMathExpr("25", boundedStrict).ok);
+
+    UserMathOptions boundedClamp = boundedStrict;
+    boundedClamp.clamp_to_bounds = true;
+    UserMathEvalResult clamped = evalUserMathExpr("25", boundedClamp);
+    ASSERT_TRUE(clamped.ok);
+    EXPECT_DOUBLE_EQ(clamped.value, 20.0);
+}
+
+TEST(UserMathExprTest, HelpersFormatAndRewriteScaledExpr) {
+    EXPECT_FALSE(isMathFormula(""));
+    EXPECT_FALSE(isMathFormula("120"));
+    EXPECT_FALSE(isMathFormula(" -3.5 "));
+    EXPECT_TRUE(isMathFormula("144*16"));
+    EXPECT_TRUE(isMathFormula("100/3"));
+    EXPECT_TRUE(isMathFormula("500 kW"));
+    EXPECT_TRUE(isMathFormula("min(1, 2)"));
+
+    EXPECT_EQ(formatNumberAsFormula(-0.0), "0");
+    EXPECT_EQ(formatNumberAsFormula(120.0), "120");
+    EXPECT_EQ(formatNumberAsFormula(2.5), "2.5");
+    EXPECT_EQ(formatNumberAsFormula(3.0, true), "3");
+
+    // Rate-unit safety expression rewriting
+    EXPECT_EQ(rewriteScaledExpr("144*16", 60.0, 1.0), "(144*16)/60");
+    EXPECT_EQ(rewriteScaledExpr("144*16", 1.0, 60.0), "(144*16)*60");
+    EXPECT_EQ(rewriteScaledExpr("1", 1.0, 60.0), "60");
+    EXPECT_EQ(rewriteScaledExpr("120", 60.0, 3600.0), "7200");
+    EXPECT_EQ(rewriteScaledExpr("60", 60.0, 1.0), "1");
+    EXPECT_EQ(rewriteScaledExpr("100", 60.0, 1.0), "100/60");
+    EXPECT_EQ(rewriteScaledExpr("144*16", 60.0, 60.0), "144*16");
+
+    // Inverse-factor cancellation & multi-step factor combining across /tick, /s, /min, /h
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/3600", 1.0, 3600.0), "7*64+52");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)*3600", 3600.0, 1.0), "7*64+52");
+    EXPECT_EQ(rewriteScaledExpr("100/60", 1.0, 60.0), "100");
+    // Multi-step transitions combine instead of stacking ((...)/3600)*60 or ((...)/60)/60
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/3600", 1.0, 60.0), "(7*64+52)/60");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/60", 60.0, 1.0), "(7*64+52)/3600");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)*60", 60.0, 3600.0), "(7*64+52)*3600");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/3600", 1.0, 0.05), "(7*64+52)/72000");
+    EXPECT_EQ(rewriteScaledExpr("(7*64+52)/72000", 0.05, 3600.0), "7*64+52");
+    // Pre-existing stacked wrappers unwind completely
+    EXPECT_EQ(rewriteScaledExpr("(((7*64+52)/3600)*3600)/3600", 1.0, 3600.0), "7*64+52");
+    EXPECT_EQ(rewriteScaledExpr("(((7*64+52)/3600)*3600)/3600", 1.0, 60.0), "(7*64+52)/60");
+    // Non-rate user factors (e.g. *16) are preserved intact
+    EXPECT_EQ(rewriteScaledExpr("(144*16)/60", 1.0, 60.0), "144*16");
+    EXPECT_EQ(rewriteScaledExpr("(144*16)/60", 1.0, 3600.0), "(144*16)*60");
+    // Top-level '+' or '-' in prefix must NOT be stripped (precedence safety)
+    EXPECT_EQ(rewriteScaledExpr("1 + 2*3600", 3600.0, 1.0), "(1 + 2*3600)/3600");
+    EXPECT_EQ(rewriteScaledExpr("10 - 3/60", 1.0, 60.0), "(10 - 3/60)*60");
+}
+
+TEST(ExprPanelNodeFilterTest, CrossProfileSafeParamsAndContextRules) {
+    CompileEnv cenv = makeStandardCompileEnv();
+    cenv.context = ExprContext::PanelNodeFilter;
+    cenv.check_profile_params = false;
+    cenv.profile_params.clear();
+    cenv.allow_option = false;
+    cenv.allow_port_in_static = false;
+
+    // Allowed namespaces: game.*, global.*, machine.*, recipe.*, node.machines/crafts, and any param.*
+    EXPECT_TRUE(compile("node.machines > 0 && node.crafts >= 0", cenv, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("param.voltage_tier == 'hv' || param.clock > 100", cenv, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("is_set(param.voltage_tier) && is_set(param.clock) && is_set(param.hydrated)",
+                        cenv, ExpectedType::Bool).ok);
+    EXPECT_TRUE(compile("is_set(param.prolif) || count(param.modules) > 0", cenv, ExpectedType::Bool).ok);
+
+    // Forbidden namespaces in PanelNodeFilter: port.*, craft_time, option, let vars
+    EXPECT_EQ(compile("port.amount > 0", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+    EXPECT_EQ(compile("craft_time > 1", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+    EXPECT_EQ(compile("option == 'hv'", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+    cenv.let_types["x"] = ExprType::number();
+    EXPECT_EQ(compile("x > 0", cenv, ExpectedType::Bool).error.rule_id, "V-EXPR-3");
+
+    // Non-PanelNodeFilter contexts still reject is_set() on scalar number/bool params
+    CompileEnv strictEnv = makeStandardCompileEnv();
+    strictEnv.context = ExprContext::PostSolveMetricValue;
+    EXPECT_EQ(compile("is_set(param.clock)", strictEnv, ExpectedType::Bool).error.rule_id, "V-EXPR-4");
+
+    // Evaluate with cross_profile_safe_params = true against a node whose profile omits all params
+    EvalEnv base = makeStandardEvalEnv();
+    EvalEnv emptyProfileEnv = EvalEnv::withBase(base);
+    emptyProfileEnv.cross_profile_safe_params = true;
+    emptyProfileEnv.globals["allow_hv"] = EvalValue::boolean(true);
+    emptyProfileEnv.machine.id = "boiler";
+    emptyProfileEnv.machine.speed = 1.0;
+    emptyProfileEnv.recipe.id = "boil";
+    emptyProfileEnv.node.machines = 2.5;
+    emptyProfileEnv.node.crafts = 1.25;
+
+    auto evalFilter = [&](const std::string& src, const EvalEnv& env) {
+        CompileResult cr = compile(src, cenv, ExpectedType::Bool);
+        EXPECT_TRUE(cr.ok) << src << " failed compile: " << cr.error.message;
+        return evaluate(cr.expr, env);
+    };
+
+    // Option param absent -> unset/null safely
+    EXPECT_FALSE(evalFilter("is_set(param.voltage_tier)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.voltage_tier == 'hv'", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("param.voltage_tier != 'hv'", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("is_set(param.voltage_tier) && param.voltage_tier.t >= 3", emptyProfileEnv).value.asBool());
+
+    // Number param absent -> never spuriously matches 0, comparisons safely return false
+    EXPECT_FALSE(evalFilter("is_set(param.clock)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock == 0", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock == 250", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("param.clock != 250", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock > 100", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.clock <= 100", emptyProfileEnv).value.asBool());
+    // Arithmetic on unset param returns clean error (never throws std::bad_variant_access)
+    EXPECT_FALSE(evalFilter("param.clock + 1 > 0", emptyProfileEnv).ok);
+
+    // Bool param absent -> safe falsy short-circuiting and equality
+    EXPECT_FALSE(evalFilter("is_set(param.hydrated)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.hydrated == true", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.hydrated == false", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("param.hydrated || node.machines > 2", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("param.hydrated && node.machines > 2", emptyProfileEnv).value.asBool());
+
+    // Slots & ResourceChoice params absent -> empty slots / unset resource
+    EXPECT_FALSE(evalFilter("is_set(param.prolif)", emptyProfileEnv).value.asBool());
+    EXPECT_FALSE(evalFilter("is_set(param.modules)", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("count(param.modules) == 0", emptyProfileEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("sum(param.modules.speed) == 0", emptyProfileEnv).value.asBool());
+
+    // Present params evaluate normally
+    EvalEnv populatedEnv = emptyProfileEnv;
+    populatedEnv.params["voltage_tier"] = EvalValue::option("gt_tiers", "hv");
+    populatedEnv.params["clock"] = EvalValue::number(200.0);
+    populatedEnv.params["hydrated"] = EvalValue::boolean(true);
+    EXPECT_TRUE(evalFilter("is_set(param.voltage_tier) && param.voltage_tier == 'hv'", populatedEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("is_set(param.clock) && param.clock > 150", populatedEnv).value.asBool());
+    EXPECT_TRUE(evalFilter("is_set(param.hydrated) && param.hydrated", populatedEnv).value.asBool());
 }

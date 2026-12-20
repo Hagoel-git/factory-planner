@@ -27,6 +27,11 @@ enum class ExprContext {
     // allows game.*, global.*, and recipe.* only.
     RecipeVisibility,
 
+    // recipe_picker tabs.custom[].match, filters[].match, row_meta[].expr/visible_if,
+    // and sorts[].expr: allows game.*, global.*, recipe.*, and option (if allow_option
+    // is true, e.g. enum filters where option has type Option<S>).
+    RecipePickerFilter,
+
     // min, max, count, visible_if, allowed_if on a node parameter (§3.1, §5.4):
     // allows game.*, global.*, machine.*, recipe.*, earlier param.* in profile.params,
     // option (if allow_option is true), and port.* excluding port.resource (if allow_port_in_static is true).
@@ -57,7 +62,18 @@ enum class ExprContext {
 
     // post-solve metric value formula (§5.4, §6.2, §7.6):
     // allows PreSolveAfterCraftTime + node.machines, node.crafts (no port.*).
-    PostSolveMetricValue
+    PostSolveMetricValue,
+
+    // totals_sections / panels[] node filter expressions (ADD-3 §5):
+    // allows game.*, global.*, machine.*, recipe.*, node.machines, node.crafts,
+    // and cross-profile safe param.* (any declared parameter; missing params on a
+    // node's profile evaluate safely as unset/null without runtime ERROR).
+    PanelNodeFilter,
+
+    // Pure scalar user math expression (ADD-4 / D-UI-8):
+    // allows numeric literals, arithmetic (+ - * / % ^ unary -), parentheses, and scalar
+    // math built-ins only (no entity roots, variables, strings, or booleans).
+    UserMath
 };
 
 enum class AttrType {
@@ -161,6 +177,8 @@ struct RecipeEvalInfo {
     double output_items_total = 0.0;
     double output_fluids_total = 0.0;
     std::unordered_map<std::string, EvalValue> attrs;
+    // Optional non-owning pointer for zero-copy batch evaluation over large recipe catalogs.
+    const std::unordered_map<std::string, EvalValue>* attrs_ptr = nullptr;
 };
 
 struct PortEvalInfo {
@@ -226,6 +244,9 @@ struct EvalEnv {
 
     double craft_time = 1.0;
     std::optional<EvalValue> option_value; // Bound during allowed_if evaluation
+    // When true (PanelNodeFilter), missing param.* entries evaluate safely as unset/null
+    // instead of returning an unbound-parameter runtime ERROR.
+    bool cross_profile_safe_params = false;
 
     std::unordered_map<std::string, ResourceEvalData> resources;
     std::unordered_map<std::string, OptionSetEvalData> option_sets;

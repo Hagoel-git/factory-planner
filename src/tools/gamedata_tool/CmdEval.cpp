@@ -121,6 +121,7 @@ struct SingleEvalOutput {
     gamedata::NodeEval node_eval;
     std::optional<gamedata::NodeMetricsResult> metrics_result;
     std::unordered_map<std::string, gamedata::ParamValue> input_params;
+    gamedata::ResolvedGlobals resolved_globals;
 };
 
 SingleEvalOutput evaluateSingle(
@@ -134,6 +135,7 @@ SingleEvalOutput evaluateSingle(
     out.recipe_id = recipeId;
     out.machine_id = machineId;
     out.input_params = params;
+    out.resolved_globals = globals;
     if (const auto* m = pkg.findMachine(machineId)) {
         out.profile_id = m->profile;
     }
@@ -256,6 +258,76 @@ json singleEvalToJson(
         }
         j["metrics"] = std::move(metJson);
     }
+
+    const gamedata::ResolvedNodeIcon resolvedIcon = gamedata::resolveNodeIcon(
+        pkg, ev.machine_id, ev.node_eval, ev.recipe_id, &ev.resolved_globals);
+    json iconJson;
+    iconJson["icon_id"] = resolvedIcon.icon_id;
+    iconJson["fallback_icon_id"] = resolvedIcon.fallback_icon_id;
+    json iconBadgesJson = json::array();
+    for (const auto& b : resolvedIcon.badges) {
+        iconBadgesJson.push_back({
+            {"position", gamedata::iconBadgePositionToString(b.position)},
+            {"param", b.param_id},
+            {"option_set", b.option_set},
+            {"option_key", b.option_key},
+            {"label", b.label},
+            {"color", b.color},
+            {"icon_only", b.icon_only}
+        });
+    }
+    iconJson["badges"] = std::move(iconBadgesJson);
+    j["icon"] = std::move(iconJson);
+
+    const double solvedMachines = machinesCount.value_or(1.0);
+    const double solvedCrafts = (ev.node_eval.craft_time_s > 0.0)
+        ? (solvedMachines / ev.node_eval.craft_time_s)
+        : 0.0;
+    const gamedata::EvaluatedNodeView nv = gamedata::evaluateNodeView(
+        pkg, ev.machine_id, ev.recipe_id, ev.node_eval,
+        ev.metrics_result.has_value() ? &(*ev.metrics_result) : nullptr,
+        solvedMachines, solvedCrafts, ev.resolved_globals);
+    json nvJson;
+    nvJson["using_fallback"] = nv.using_fallback;
+    json hbArr = json::array();
+    for (const auto& hb : nv.header_badges) {
+        if (!hb.visible) continue;
+        const char* kstr = (hb.kind == gamedata::NodeViewBadgeKind::Param)
+            ? "param"
+            : (hb.kind == gamedata::NodeViewBadgeKind::Setup ? "setup" : "expr");
+        json bj = {
+            {"kind", kstr},
+            {"text", hb.text}
+        };
+        if (!hb.param_id.empty()) bj["param"] = hb.param_id;
+        if (hb.icon_kind == gamedata::BadgeIconRefKind::Ui && !hb.icon_id.empty()) {
+            bj["icon"] = "ui:" + hb.icon_id;
+        } else if (hb.icon_kind == gamedata::BadgeIconRefKind::Resource && !hb.icon_id.empty()) {
+            bj["icon"] = "resource:" + hb.icon_id;
+        }
+        if (!hb.color.empty()) bj["color"] = hb.color;
+        if (!hb.tooltip.empty()) bj["tooltip"] = hb.tooltip;
+        hbArr.push_back(std::move(bj));
+    }
+    nvJson["header_badges"] = std::move(hbArr);
+    json rowArr = json::array();
+    for (const auto& r : nv.rows) {
+        if (!r.visible) continue;
+        const char* kstr = "param";
+        switch (r.kind) {
+            case gamedata::NodeViewRowKind::Param: kstr = "param"; break;
+            case gamedata::NodeViewRowKind::Metric: kstr = "metric"; break;
+            case gamedata::NodeViewRowKind::Setup: kstr = "setup"; break;
+            case gamedata::NodeViewRowKind::Text: kstr = "text"; break;
+        }
+        json rj = {{"kind", kstr}};
+        if (!r.id.empty()) rj["id"] = r.id;
+        if (!r.label.empty()) rj["label"] = r.label;
+        if (!r.text.empty()) rj["text"] = r.text;
+        rowArr.push_back(std::move(rj));
+    }
+    nvJson["rows"] = std::move(rowArr);
+    j["node_view"] = std::move(nvJson);
 
     return j;
 }
@@ -604,7 +676,13 @@ int runEvalCases(
                         const gamedata::EvaluatedPort* port = ev.node_eval.findPort(slot);
                         if (port == nullptr) {
                             co.passed = false;
-                            co.diffs.push_back("port '" + slot + "': not found");
+                            std::string avail;
+                            for (size_t pi = 0; pi < ev.node_eval.ports.size(); ++pi) {
+                                if (pi > 0) avail += ", ";
+                                avail += ev.node_eval.ports[pi].slot_key;
+                            }
+                            if (avail.empty()) avail = "none";
+                            co.diffs.push_back("port '" + slot + "': not found (available: " + avail + ")");
                             continue;
                         }
                         if (pexp.is_number()) {
@@ -782,6 +860,266 @@ int runEvalCases(
                             co.diffs.push_back(
                                 "resolved_param '" + pid + "': expected " + expectedPv->toJson().dump() +
                                 ", got " + resIt->second.toJson().dump());
+                        }
+                    }
+                }
+
+                if (exp.contains("icon")) {
+                    const gamedata::ResolvedNodeIcon icon = gamedata::resolveNodeIcon(
+                        pkg, machineId, ev.node_eval, recipeId, &resolvedGlobals);
+                    const nlohmann::json& iexp = exp["icon"];
+                    if (iexp.is_string()) {
+                        const std::string want = iexp.get<std::string>();
+                        if (icon.icon_id != want) {
+                            co.passed = false;
+                            co.diffs.push_back("icon.icon_id: expected '" + want + "', got '" + icon.icon_id + "'");
+                        }
+                    } else if (iexp.is_object()) {
+                        if (iexp.contains("icon_id") && iexp["icon_id"].is_string()) {
+                            const std::string want = iexp["icon_id"].get<std::string>();
+                            if (icon.icon_id != want) {
+                                co.passed = false;
+                                co.diffs.push_back("icon.icon_id: expected '" + want + "', got '" + icon.icon_id + "'");
+                            }
+                        }
+                        if (iexp.contains("fallback_icon_id") && iexp["fallback_icon_id"].is_string()) {
+                            const std::string want = iexp["fallback_icon_id"].get<std::string>();
+                            if (icon.fallback_icon_id != want) {
+                                co.passed = false;
+                                co.diffs.push_back(
+                                    "icon.fallback_icon_id: expected '" + want + "', got '" + icon.fallback_icon_id + "'");
+                            }
+                        }
+                        if (iexp.contains("badges") && iexp["badges"].is_array()) {
+                            const auto& barr = iexp["badges"];
+                            if (icon.badges.size() != barr.size()) {
+                                co.passed = false;
+                                co.diffs.push_back(
+                                    "icon.badges count: expected " + std::to_string(barr.size()) +
+                                    ", got " + std::to_string(icon.badges.size()));
+                            } else {
+                                for (size_t bi = 0; bi < barr.size(); ++bi) {
+                                    const auto& bExp = barr[bi];
+                                    const auto& bAct = icon.badges[bi];
+                                    const std::string pfx = "icon.badges[" + std::to_string(bi) + "]";
+                                    if (!bExp.is_object()) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ": expected object");
+                                        continue;
+                                    }
+                                    if (bExp.contains("position") && bExp["position"].is_string()) {
+                                        const std::string want = bExp["position"].get<std::string>();
+                                        const std::string got = gamedata::iconBadgePositionToString(bAct.position);
+                                        if (got != want) {
+                                            co.passed = false;
+                                            co.diffs.push_back(pfx + ".position: expected '" + want + "', got '" + got + "'");
+                                        }
+                                    }
+                                    if (bExp.contains("param") && bExp["param"].is_string()) {
+                                        const std::string want = bExp["param"].get<std::string>();
+                                        if (bAct.param_id != want) {
+                                            co.passed = false;
+                                            co.diffs.push_back(pfx + ".param: expected '" + want + "', got '" + bAct.param_id + "'");
+                                        }
+                                    }
+                                    if (bExp.contains("option_key") && bExp["option_key"].is_string()) {
+                                        const std::string want = bExp["option_key"].get<std::string>();
+                                        if (bAct.option_key != want) {
+                                            co.passed = false;
+                                            co.diffs.push_back(pfx + ".option_key: expected '" + want + "', got '" + bAct.option_key + "'");
+                                        }
+                                    }
+                                    if (bExp.contains("label") && bExp["label"].is_string()) {
+                                        const std::string want = bExp["label"].get<std::string>();
+                                        if (bAct.label != want) {
+                                            co.passed = false;
+                                            co.diffs.push_back(pfx + ".label: expected '" + want + "', got '" + bAct.label + "'");
+                                        }
+                                    }
+                                    if (bExp.contains("color") && bExp["color"].is_string()) {
+                                        const std::string want = bExp["color"].get<std::string>();
+                                        if (bAct.color != want) {
+                                            co.passed = false;
+                                            co.diffs.push_back(pfx + ".color: expected '" + want + "', got '" + bAct.color + "'");
+                                        }
+                                    }
+                                    if (bExp.contains("icon_only") && bExp["icon_only"].is_boolean()) {
+                                        const bool want = bExp["icon_only"].get<bool>();
+                                        if (bAct.icon_only != want) {
+                                            co.passed = false;
+                                            co.diffs.push_back(
+                                                pfx + ".icon_only: expected " + (want ? "true" : "false") +
+                                                ", got " + (bAct.icon_only ? "true" : "false"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (exp.contains("node_view") && exp["node_view"].is_object()) {
+                    const double solvedM = caseMachines.value_or(1.0);
+                    const double solvedC = (ev.node_eval.craft_time_s > 0.0)
+                        ? (solvedM / ev.node_eval.craft_time_s)
+                        : 0.0;
+                    const gamedata::EvaluatedNodeView nv = gamedata::evaluateNodeView(
+                        pkg, machineId, recipeId, ev.node_eval,
+                        ev.metrics_result.has_value() ? &(*ev.metrics_result) : nullptr,
+                        solvedM, solvedC, resolvedGlobals);
+                    const nlohmann::json& nvExp = exp["node_view"];
+
+                    if (nvExp.contains("using_fallback") && nvExp["using_fallback"].is_boolean()) {
+                        const bool want = nvExp["using_fallback"].get<bool>();
+                        if (nv.using_fallback != want) {
+                            co.passed = false;
+                            co.diffs.push_back(
+                                std::string("node_view.using_fallback: expected ") + (want ? "true" : "false") +
+                                ", got " + (nv.using_fallback ? "true" : "false"));
+                        }
+                    }
+
+                    if (nvExp.contains("header_badges") && nvExp["header_badges"].is_array()) {
+                        std::vector<const gamedata::EvaluatedNodeViewBadge*> visBadges;
+                        for (const auto& hb : nv.header_badges) {
+                            if (hb.visible) visBadges.push_back(&hb);
+                        }
+                        const auto& barr = nvExp["header_badges"];
+                        if (visBadges.size() != barr.size()) {
+                            co.passed = false;
+                            co.diffs.push_back(
+                                "node_view.header_badges count: expected " + std::to_string(barr.size()) +
+                                ", got " + std::to_string(visBadges.size()));
+                        } else {
+                            for (size_t bi = 0; bi < barr.size(); ++bi) {
+                                const auto& bExp = barr[bi];
+                                const auto& bAct = *visBadges[bi];
+                                const std::string pfx = "node_view.header_badges[" + std::to_string(bi) + "]";
+                                if (bExp.is_string()) {
+                                    const std::string want = bExp.get<std::string>();
+                                    if (bAct.text != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".text: expected '" + want + "', got '" + bAct.text + "'");
+                                    }
+                                    continue;
+                                }
+                                if (!bExp.is_object()) {
+                                    co.passed = false;
+                                    co.diffs.push_back(pfx + ": expected string or object");
+                                    continue;
+                                }
+                                if (bExp.contains("kind") && bExp["kind"].is_string()) {
+                                    const std::string want = bExp["kind"].get<std::string>();
+                                    const std::string got = (bAct.kind == gamedata::NodeViewBadgeKind::Param)
+                                        ? "param"
+                                        : (bAct.kind == gamedata::NodeViewBadgeKind::Setup ? "setup" : "expr");
+                                    if (got != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".kind: expected '" + want + "', got '" + got + "'");
+                                    }
+                                }
+                                if (bExp.contains("param") && bExp["param"].is_string()) {
+                                    const std::string want = bExp["param"].get<std::string>();
+                                    if (bAct.param_id != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".param: expected '" + want + "', got '" + bAct.param_id + "'");
+                                    }
+                                }
+                                if (bExp.contains("text") && bExp["text"].is_string()) {
+                                    const std::string want = bExp["text"].get<std::string>();
+                                    if (bAct.text != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".text: expected '" + want + "', got '" + bAct.text + "'");
+                                    }
+                                }
+                                if (bExp.contains("icon") && bExp["icon"].is_string()) {
+                                    const std::string want = bExp["icon"].get<std::string>();
+                                    std::string got;
+                                    if (bAct.icon_kind == gamedata::BadgeIconRefKind::Ui && !bAct.icon_id.empty()) {
+                                        got = "ui:" + bAct.icon_id;
+                                    } else if (bAct.icon_kind == gamedata::BadgeIconRefKind::Resource && !bAct.icon_id.empty()) {
+                                        got = "resource:" + bAct.icon_id;
+                                    }
+                                    if (got != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".icon: expected '" + want + "', got '" + got + "'");
+                                    }
+                                }
+                                if (bExp.contains("color") && bExp["color"].is_string()) {
+                                    const std::string want = bExp["color"].get<std::string>();
+                                    if (bAct.color != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".color: expected '" + want + "', got '" + bAct.color + "'");
+                                    }
+                                }
+                                if (bExp.contains("tooltip") && bExp["tooltip"].is_string()) {
+                                    const std::string want = bExp["tooltip"].get<std::string>();
+                                    if (bAct.tooltip != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".tooltip: expected '" + want + "', got '" + bAct.tooltip + "'");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (nvExp.contains("rows") && nvExp["rows"].is_array()) {
+                        std::vector<const gamedata::EvaluatedNodeViewRow*> visRows;
+                        for (const auto& r : nv.rows) {
+                            if (r.visible) visRows.push_back(&r);
+                        }
+                        const auto& rarr = nvExp["rows"];
+                        if (visRows.size() != rarr.size()) {
+                            co.passed = false;
+                            co.diffs.push_back(
+                                "node_view.rows count: expected " + std::to_string(rarr.size()) +
+                                ", got " + std::to_string(visRows.size()));
+                        } else {
+                            for (size_t ri = 0; ri < rarr.size(); ++ri) {
+                                const auto& rExp = rarr[ri];
+                                const auto& rAct = *visRows[ri];
+                                const std::string pfx = "node_view.rows[" + std::to_string(ri) + "]";
+                                if (!rExp.is_object()) {
+                                    co.passed = false;
+                                    co.diffs.push_back(pfx + ": expected object");
+                                    continue;
+                                }
+                                if (rExp.contains("kind") && rExp["kind"].is_string()) {
+                                    const std::string want = rExp["kind"].get<std::string>();
+                                    std::string got = "param";
+                                    switch (rAct.kind) {
+                                        case gamedata::NodeViewRowKind::Param: got = "param"; break;
+                                        case gamedata::NodeViewRowKind::Metric: got = "metric"; break;
+                                        case gamedata::NodeViewRowKind::Setup: got = "setup"; break;
+                                        case gamedata::NodeViewRowKind::Text: got = "text"; break;
+                                    }
+                                    if (got != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".kind: expected '" + want + "', got '" + got + "'");
+                                    }
+                                }
+                                if (rExp.contains("id") && rExp["id"].is_string()) {
+                                    const std::string want = rExp["id"].get<std::string>();
+                                    if (rAct.id != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".id: expected '" + want + "', got '" + rAct.id + "'");
+                                    }
+                                }
+                                if (rExp.contains("label") && rExp["label"].is_string()) {
+                                    const std::string want = rExp["label"].get<std::string>();
+                                    if (rAct.label != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".label: expected '" + want + "', got '" + rAct.label + "'");
+                                    }
+                                }
+                                if (rExp.contains("text") && rExp["text"].is_string()) {
+                                    const std::string want = rExp["text"].get<std::string>();
+                                    if (rAct.text != want) {
+                                        co.passed = false;
+                                        co.diffs.push_back(pfx + ".text: expected '" + want + "', got '" + rAct.text + "'");
+                                    }
+                                }
+                            }
                         }
                     }
                 }

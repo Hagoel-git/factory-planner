@@ -16,13 +16,15 @@
 namespace gamedata_tool {
 
 struct ReferencedIcon {
-    enum class Kind { Resource, Machine, Option };
+    enum class Kind { Resource, Machine, Option, Ui };
 
     Kind kind = Kind::Resource;
-    std::string key;          // "resources/<id>" | "machines/<id>" | "options/<set>/<key>"
-    std::string name_slug;    // slugify(display_name) for resources/machines; empty for options
+    std::string key;          // "resources/<id>" | "machines/<id>" | "machines/<id>_<opt>" | "options/<set>/<key>" | "ui/<id>"
+    std::string name_slug;    // slugify(display_name) for resources/machines; empty for options, ui icons & optional variants
     std::string rel_png;      // "<key>.png"
-    std::string json_pointer; // "/resources/<i>" | "/machines/<i>" | "/option_sets/<set>/options/<i>"
+    std::string json_pointer; // "/resources/<i>" | "/machines/<i>" | "/option_sets/<set>/options/<i>" | "/ui_icons/<i>"
+    bool optional = false;    // True for icon_param machine variants (machines/<id>_<opt>)
+    std::string fallback_key; // Base key for optional variants (e.g. "machines/<id>")
 };
 
 std::vector<ReferencedIcon> collectReferencedIcons(const gamedata::GamePackage& pkg);
@@ -100,6 +102,11 @@ struct PackageIconCoverage {
     size_t options_present = 0;
     size_t options_waived = 0;
     size_t options_total = 0;
+    size_t ui_icons_present = 0;
+    size_t ui_icons_waived = 0;
+    size_t ui_icons_total = 0;
+    size_t optional_variants_present = 0;
+    size_t optional_variants_total = 0;
 };
 
 PackageIconCoverage computePackageIconCoverage(const gamedata::GamePackage& pkg);

@@ -23,7 +23,10 @@ int runPruneIcons(const Args& args, std::ostream& out, std::ostream& err) {
     const std::filesystem::path pkgPath = pathFromUtf8(args.target);
     gamedata::GamePackage pkg;
     gamedata::LoadReport report;
-    if (!gamedata::loadGamePackage(pkgPath, pkg, report, /*ignoreErrors=*/false)) {
+    gamedata::LoadOptions loadOpts;
+    loadOpts.ignore_errors = false;
+    loadOpts.skip_recipes = true;
+    if (!gamedata::loadGamePackage(pkgPath, pkg, report, loadOpts)) {
         if (!report.errors.empty()) {
             err << "error: " << report.errors.front().formatted << "\n";
         } else {

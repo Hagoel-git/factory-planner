@@ -7,6 +7,101 @@
 
 #include "common/FilesystemUtils.h"
 #include "core/data/GameDataScanner.h"
+#include "core/graph/GridSnap.h"
+#include "core/graph/NodeLayout.h"
+#include "core/graph/WireGeometry.h"
+
+inline const char* linkStyleToString(LinkStyle style) {
+    switch (style) {
+        case LinkStyle::Straight:   return "straight";
+        case LinkStyle::RightAngle: return "right_angle";
+        case LinkStyle::Bezier:
+        default:                    return "bezier";
+    }
+}
+
+inline const char* linkStyleDisplayLabel(LinkStyle style) {
+    switch (style) {
+        case LinkStyle::Straight:   return "Straight";
+        case LinkStyle::RightAngle: return "Right-Angle";
+        case LinkStyle::Bezier:
+        default:                    return "Bezier";
+    }
+}
+
+inline const char* linkStyleShortLabel(LinkStyle style) {
+    switch (style) {
+        case LinkStyle::Straight:   return "Straight";
+        case LinkStyle::RightAngle: return "Ortho";
+        case LinkStyle::Bezier:
+        default:                    return "Bezier";
+    }
+}
+
+inline LinkStyle linkStyleFromString(std::string_view s) {
+    if (s == "straight" || s == "Straight") return LinkStyle::Straight;
+    if (s == "right_angle" || s == "right-angle" || s == "Right-Angle" ||
+        s == "ortho" || s == "Ortho" || s == "RightAngle") {
+        return LinkStyle::RightAngle;
+    }
+    return LinkStyle::Bezier;
+}
+
+inline const char* nodeDensityToString(NodeDensity density) {
+    switch (density) {
+        case NodeDensity::Minimal:  return "minimal";
+        case NodeDensity::Detailed: return "detailed";
+        case NodeDensity::Default:
+        default:                    return "default";
+    }
+}
+
+inline const char* nodeDensityDisplayLabel(NodeDensity density) {
+    switch (density) {
+        case NodeDensity::Minimal:  return "Minimal";
+        case NodeDensity::Detailed: return "Detailed";
+        case NodeDensity::Default:
+        default:                    return "Default";
+    }
+}
+
+inline const char* nodeDensityShortLabel(NodeDensity density) {
+    switch (density) {
+        case NodeDensity::Minimal:  return "Min";
+        case NodeDensity::Detailed: return "Det";
+        case NodeDensity::Default:
+        default:                    return "Std";
+    }
+}
+
+inline NodeDensity nodeDensityFromString(std::string_view s) {
+    if (s == "minimal" || s == "Minimal") return NodeDensity::Minimal;
+    if (s == "detailed" || s == "Detailed") return NodeDensity::Detailed;
+    return NodeDensity::Default;
+}
+
+inline const char* snapModifierModeToString(SnapModifierMode mode) {
+    switch (mode) {
+        case SnapModifierMode::HoldInvert: return "hold_invert";
+        case SnapModifierMode::TapToggle:
+        default:                           return "tap_toggle";
+    }
+}
+
+inline const char* snapModifierModeDisplayLabel(SnapModifierMode mode) {
+    switch (mode) {
+        case SnapModifierMode::HoldInvert: return "Hold to Invert";
+        case SnapModifierMode::TapToggle:
+        default:                           return "Tap to Toggle";
+    }
+}
+
+inline SnapModifierMode snapModifierModeFromString(std::string_view s) {
+    if (s == "hold_invert" || s == "hold-invert" || s == "HoldInvert" || s == "Hold to Invert") {
+        return SnapModifierMode::HoldInvert;
+    }
+    return SnapModifierMode::TapToggle;
+}
 
 struct IconFallbackSettings {
     bool enabled = false;
@@ -28,10 +123,14 @@ struct AppSettings {
     std::filesystem::path gameDataPath = executablePath / "game_data";
     std::filesystem::path defaultProjectPath = executablePath / "projects";
     std::string themeName = "Dark";
-    std::string fontName = "DroidSans.ttf"; // must match ImFont debug name
+    std::string fontName = "NotoSans-Regular.ttf"; // must match ImFont debug name
     float fontSize = 18;
     bool showGrid = false;
-    bool showResourceNames = false;
+    bool snapToGrid = false;
+    float gridSnapSize = grid_snap::kDefaultGridSnapSize;
+    SnapModifierMode snapModifierMode = SnapModifierMode::TapToggle;
+    NodeDensity nodeDensity = NodeDensity::Default;
+    LinkStyle linkStyle = LinkStyle::Bezier;
     bool showDebugInfo = false;
     bool autoSaveEnabled = true;
     int autoSaveIntervalMinutes = 5;

@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1078,6 +1079,341 @@ TEST(GameDataToolEvalTest, RateInvariantResourceKindIgnoresRateUnitInJsonAndHuma
     EXPECT_NE(humanRes.out.find("(0.5 MW per machine)"), std::string::npos) << humanRes.out;
     EXPECT_NE(humanRes.out.find("(600 L/min per machine)"), std::string::npos) << humanRes.out;
     EXPECT_EQ(humanRes.out.find("MW/min"), std::string::npos) << humanRes.out;
+}
+
+TEST(GameDataToolValidateTest, ValidatesUiCoreExtensionsAndReportsVUiRules) {
+    TempDirGuard tmp("val_ui_ext");
+    const std::filesystem::path goodDir = tmp.path() / "good";
+    const std::filesystem::path badDir = tmp.path() / "bad";
+
+    const std::string goodManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ui-good", "name": "UI Good" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",  "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L", "display_scale": 1, "color": "#3794FF" }
+      },
+      "attributes": {
+        "recipe": { "eut": { "type": "number", "default": 32 } }
+      },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "v": { "type": "number", "default": 32 } },
+          "options": [
+            { "key": "lv", "label": "LV", "badge_color": "#CCCCCC", "attrs": { "v": 32 } },
+            { "key": "hv", "label": "HV", "badge_color": "#FFFF1E", "attrs": { "v": 512 } }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "option_set": "tiers", "default": "lv" }
+      },
+      "metrics": {
+        "eut": { "label": "EU/t", "unit": "EU/t" }
+      },
+      "profiles": {
+        "gt": {
+          "params": ["tier"],
+          "metrics": { "eut": { "per_machine": "recipe.eut" } },
+          "icon_param": "tier",
+          "icon_badge": { "param": "tier", "position": "top_right" },
+          "node_view": {
+            "header_badges": [{ "param": "tier" }],
+            "rows": [{ "kind": "metric", "id": "eut" }]
+          }
+        }
+      },
+      "resources": [
+        { "id": "ore", "name": "Ore", "kind": "item" },
+        { "id": "water", "name": "Water", "kind": "fluid" }
+      ],
+      "machines": [
+        { "id": "macerator", "name": "Macerator", "profile": "gt", "categories": ["mac"] }
+      ],
+      "recipes": [
+        { "id": "r1", "name": "R1", "category": "mac", "time": 2, "in": [["ore", 1]], "out": [["water", 10]] }
+      ],
+      "recipe_picker": {
+        "tabs": { "by": "machine" },
+        "filters": [
+          { "id": "max-tier", "label": "Max Tier", "type": "enum", "option_set": "tiers", "match": "recipe.eut <= option.v" }
+        ],
+        "row_meta": [
+          { "label": "EU/t", "expr": "recipe.eut", "format": "%.0f EU/t", "visible_if": "recipe.eut > 0" }
+        ],
+        "sorts": [
+          { "id": "eut", "label": "EU/t", "expr": "recipe.eut" }
+        ]
+      }
+    })JSON";
+    ASSERT_TRUE(atomicWriteFile(goodDir / "game.json", goodManifest));
+
+    auto goodRes = runCli({"validate", pathToUtf8(goodDir), "--werror", "--json"});
+    ASSERT_EQ(goodRes.code, kExitOk) << goodRes.out << goodRes.err;
+    nlohmann::json jGood = nlohmann::json::parse(goodRes.out);
+    EXPECT_TRUE(jGood["ok"].get<bool>());
+    EXPECT_EQ(jGood["counts"]["errors"], 0);
+    EXPECT_EQ(jGood["counts"]["warnings"], 0);
+
+    // Verify all 4 V-UI rules surface in grouped validate --json output
+    const std::string badManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ui-bad", "name": "UI Bad" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "fluid": { "label": "Fluid", "color": "not-a-color" }
+      },
+      "parameters": {
+        "clock": { "type": "number", "default": 100 }
+      },
+      "profiles": {
+        "p": {
+          "params": ["clock"],
+          "icon_param": "clock",
+          "node_view": {
+            "rows": [{ "kind": "metric", "id": "unknown_metric" }]
+          }
+        }
+      },
+      "resources": [{ "id": "a", "name": "A" }],
+      "machines": [{ "id": "m1", "name": "M1", "categories": ["c"] }],
+      "recipes": [{ "id": "r1", "name": "R1", "category": "c", "time": 1, "out": [["a", 1]] }],
+      "recipe_picker": {
+        "sorts": [{ "id": "bad", "expr": "machine.speed" }]
+      }
+    })JSON";
+    ASSERT_TRUE(atomicWriteFile(badDir / "game.json", badManifest));
+
+    auto badRes = runCli({"validate", pathToUtf8(badDir), "--no-icons", "--json"});
+    EXPECT_EQ(badRes.code, kExitError);
+    nlohmann::json jBad = nlohmann::json::parse(badRes.out);
+    std::set<std::string> rules;
+    for (const auto& g : jBad["groups"]) {
+        rules.insert(g["rule"].get<std::string>());
+    }
+    EXPECT_TRUE(rules.count("V-UI-1")) << badRes.out;
+    EXPECT_TRUE(rules.count("V-UI-2")) << badRes.out;
+    EXPECT_TRUE(rules.count("V-UI-3")) << badRes.out;
+    EXPECT_TRUE(rules.count("V-UI-4")) << badRes.out;
+}
+
+TEST(GameDataToolValidateTest, Synthetic50kWithUiCoreExtensionsLoadTimeUnaffected) {
+    TempDirGuard tmp("synth_50k_ui_ext");
+    test_helpers::SyntheticPackageConfig cfg;
+    cfg.recipe_count = 50000;
+    cfg.shard_count = 20;
+    auto gen = test_helpers::writeSyntheticPackage(tmp.path(), cfg);
+    ASSERT_TRUE(gen.ok) << gen.error;
+
+    // Add UI core extensions (color, badge_color, icon_param, icon_badge, node_view, recipe_picker)
+    // to the 50k synthetic manifest and confirm zero per-recipe compile/eval overhead at load time.
+    const std::filesystem::path manifestPath = tmp.path() / "game.json";
+    nlohmann::ordered_json m = nlohmann::ordered_json::parse(readFileBytes(manifestPath));
+    m["resource_kinds"]["fluid"]["color"] = "#3794FF";
+    for (auto& opt : m["option_sets"]["gt_tiers"]["options"]) {
+        opt["badge_color"] = "#CCCCCC";
+    }
+    m["profiles"]["gt_single"]["icon_param"] = "voltage_tier";
+    m["profiles"]["gt_single"]["icon_badge"] = {
+        {"param", "voltage_tier"},
+        {"position", "top_right"}
+    };
+    m["profiles"]["gt_single"]["node_view"] = {
+        {"header_badges", nlohmann::ordered_json::array({
+            nlohmann::ordered_json{{"param", "voltage_tier"}},
+            nlohmann::ordered_json{{"expr", "oc"}, {"format", "OC %.0fx"}, {"visible_if", "oc > 0"}}
+        })},
+        {"rows", nlohmann::ordered_json::array({
+            nlohmann::ordered_json{{"kind", "param"}, {"id", "voltage_tier"}},
+            nlohmann::ordered_json{{"kind", "metric"}, {"id", "eut"}}
+        })}
+    };
+    m["recipe_picker"] = {
+        {"tabs", {{"by", "machine"}}},
+        {"filters", nlohmann::ordered_json::array({
+            nlohmann::ordered_json{
+                {"id", "max-tier"}, {"label", "Max Tier"}, {"type", "enum"},
+                {"option_set", "gt_tiers"}, {"allow_none", true}, {"match", "recipe.eut <= option.v"}
+            },
+            nlohmann::ordered_json{
+                {"id", "eut-range"}, {"label", "EU/t"}, {"type", "range"},
+                {"unit", "EU/t"}, {"match", "recipe.eut"}
+            }
+        })},
+        {"row_meta", nlohmann::ordered_json::array({
+            nlohmann::ordered_json{
+                {"label", "EU/t"}, {"expr", "recipe.eut"},
+                {"format", "%.0f EU/t"}, {"visible_if", "recipe.eut > 0"}
+            }
+        })},
+        {"sorts", nlohmann::ordered_json::array({
+            nlohmann::ordered_json{{"id", "eut"}, {"label", "EU/t"}, {"expr", "recipe.eut"}}
+        })}
+    };
+    ASSERT_TRUE(atomicWriteFile(manifestPath, m.dump(2)));
+
+    auto res = runCli({"validate", pathToUtf8(tmp.path()), "--no-icons", "--werror", "--json"});
+    ASSERT_EQ(res.code, kExitOk) << res.out << res.err;
+    nlohmann::json j = nlohmann::json::parse(res.out);
+    EXPECT_TRUE(j["ok"].get<bool>());
+    EXPECT_EQ(j["counts"]["errors"], 0);
+    EXPECT_EQ(j["counts"]["warnings"], 0);
+
+    const double loadMs = j["timing_ms"]["load"].get<double>();
+    const double parseMs = j["timing_ms"]["parse"].get<double>();
+    const double compileMs = j["timing_ms"]["compile"].get<double>();
+    EXPECT_GT(loadMs, 0.0);
+    // Generous non-flaky catastrophic-regression guard per ui-decisions.md §7.3
+    EXPECT_LT(loadMs, 30000.0);
+    std::cout << "[50k UI-ext benchmark] load=" << loadMs
+              << " ms (parse=" << parseMs << " ms, compile=" << compileMs << " ms)\n";
+}
+
+TEST(GameDataToolTest, EvalCasesUiAssertionsPortHintsAndStatsUiCoverage) {
+    TempDirGuard tmp("eval_ui_and_stats");
+    const std::filesystem::path pkgDir = tmp.path() / "pack";
+    const std::filesystem::path casesPath = tmp.path() / "cases.json";
+    std::filesystem::create_directories(pkgDir);
+
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "eval_ui_test", "name": "Eval UI Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "ui_icons": ["somersloop"],
+      "option_sets": {
+        "tiers": {
+          "options": [
+            { "key": "lv", "label": "LV", "badge_color": "#AAAAAA" },
+            { "key": "hv", "label": "HV", "badge_color": "#FFFF1E" }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv" },
+        "sloops": { "label": "Somersloops", "type": "int", "default": 0, "min": "0", "max": "4" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "p_ui": {
+          "params": ["tier", "sloops"],
+          "extra_ports": [
+            { "id": "coolant", "dir": "in", "resource": "ore", "amount": "1", "enabled": "true" }
+          ],
+          "metrics": { "power": { "per_machine": "10" } },
+          "icon_param": "tier",
+          "icon_badge": [
+            { "param": "tier", "position": "top_right", "icon_only": false }
+          ],
+          "node_view": {
+            "header_badges": [
+              { "param": "tier" },
+              { "expr": "param.sloops", "format": "x%.0f", "icon": "ui:somersloop",
+                "color": "#C084FC", "tooltip": "Sloops", "visible_if": "param.sloops > 0" }
+            ],
+            "rows": [
+              { "kind": "metric", "id": "power" }
+            ]
+          }
+        }
+      },
+      "resources": [{ "id": "ore", "name": "Ore" }],
+      "machines": [{ "id": "m1", "name": "M1", "profile": "p_ui" }],
+      "recipes": [{ "id": "r1", "name": "R1", "machines": ["m1"], "time": 2, "in": [["ore", 1]], "out": [["ore", 2]] }],
+      "totals_sections": [{ "kind": "metrics_summary", "title": "Summary" }],
+      "panels": [{ "id": "p_extra", "title": "Extra", "sections": [{ "kind": "metrics_summary" }] }]
+    })JSON";
+    ASSERT_TRUE(atomicWriteFile(pkgDir / "game.json", manifest));
+
+    // 1. Passing UI assertions in eval --cases (icon + node_view)
+    const std::string passCases = R"JSON([
+      {
+        "name": "hv with 2 sloops",
+        "recipe": "r1",
+        "machine": "m1",
+        "params": { "tier": "hv", "sloops": 2 },
+        "machines": 1,
+        "expect": {
+          "status": "OK",
+          "ports": { "in:0": 1, "xin:coolant": 1, "out:0": 2 },
+          "icon": {
+            "icon_id": "m1_hv",
+            "fallback_icon_id": "m1",
+            "badges": [
+              { "position": "top_right", "param": "tier", "option_key": "hv", "label": "HV", "color": "#FFFF1E", "icon_only": false }
+            ]
+          },
+          "node_view": {
+            "using_fallback": false,
+            "header_badges": [
+              { "kind": "param", "param": "tier", "text": "HV" },
+              { "kind": "expr", "text": "x2", "icon": "ui:somersloop", "color": "#C084FC", "tooltip": "Sloops" }
+            ],
+            "rows": [
+              { "kind": "metric", "id": "power" }
+            ]
+          }
+        }
+      }
+    ])JSON";
+    ASSERT_TRUE(atomicWriteFile(casesPath, passCases));
+    {
+        auto res = runCli({"eval", pathToUtf8(pkgDir), "--cases", pathToUtf8(casesPath), "--json"});
+        ASSERT_EQ(res.code, kExitOk) << res.out << res.err;
+        nlohmann::json j = nlohmann::json::parse(res.out);
+        EXPECT_TRUE(j["ok"].get<bool>());
+        EXPECT_EQ(j["passed"], 1);
+    }
+
+    // 2. Failing port mismatch lists available evaluated slot keys (including xin:coolant)
+    const std::string failCases = R"JSON([
+      {
+        "name": "bad port key",
+        "recipe": "r1",
+        "machine": "m1",
+        "expect": {
+          "ports": { "in:coolant": 1 },
+          "icon": "m1_lv"
+        }
+      }
+    ])JSON";
+    ASSERT_TRUE(atomicWriteFile(casesPath, failCases));
+    {
+        auto res = runCli({"eval", pathToUtf8(pkgDir), "--cases", pathToUtf8(casesPath), "--json"});
+        ASSERT_EQ(res.code, kExitError);
+        nlohmann::json j = nlohmann::json::parse(res.out);
+        EXPECT_FALSE(j["ok"].get<bool>());
+        ASSERT_EQ(j["cases"][0]["diffs"].size(), 1u);
+        const std::string diff = j["cases"][0]["diffs"][0].get<std::string>();
+        EXPECT_NE(diff.find("available:"), std::string::npos) << diff;
+        EXPECT_NE(diff.find("xin:coolant"), std::string::npos) << diff;
+        EXPECT_NE(diff.find("out:0"), std::string::npos) << diff;
+    }
+
+    // 3. stats reports UI extensions, ui_icons, and optional_variants in JSON & human output
+    {
+        auto resJson = runCli({"stats", pathToUtf8(pkgDir), "--json"});
+        ASSERT_EQ(resJson.code, kExitOk) << resJson.err;
+        nlohmann::json j = nlohmann::json::parse(resJson.out);
+        EXPECT_EQ(j["counts"]["ui_icons"], 1);
+        EXPECT_EQ(j["icons"]["ui"]["total"], 1);
+        EXPECT_EQ(j["icons"]["optional_variants"]["total"], 2);
+        EXPECT_EQ(j["ui"]["profiles_with_node_view"], 1);
+        EXPECT_EQ(j["ui"]["profiles_with_icon_param"], 1);
+        EXPECT_EQ(j["ui"]["profiles_with_icon_badge"], 1);
+        EXPECT_EQ(j["ui"]["machines_with_icon_param"], 1);
+        EXPECT_EQ(j["ui"]["machines_with_icon_badge"], 1);
+        EXPECT_EQ(j["ui"]["totals_sections"]["explicit"], true);
+        EXPECT_EQ(j["ui"]["totals_sections"]["count"], 1);
+        EXPECT_EQ(j["ui"]["panels"], 1);
+
+        auto resHuman = runCli({"stats", pathToUtf8(pkgDir)});
+        ASSERT_EQ(resHuman.code, kExitOk) << resHuman.err;
+        EXPECT_NE(resHuman.out.find("ui_icons:"), std::string::npos);
+        EXPECT_NE(resHuman.out.find("UI extensions:"), std::string::npos);
+    }
 }
 
 } // namespace
