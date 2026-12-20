@@ -255,6 +255,8 @@ set(FACTORY_PLANNER_LIB_SRC
 
         src/services/BulkEdit.h
         src/services/BulkEdit.cpp
+        src/services/GameDataCache.h
+        src/services/GameDataCache.cpp
         src/services/ProjectIo.cpp
         src/services/ProjectIo.h
         src/services/UndoRedoSystem.cpp

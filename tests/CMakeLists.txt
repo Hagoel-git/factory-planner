@@ -23,6 +23,7 @@ add_executable(
         test_subgraphs.cpp
         test_pack_migration.cpp
         test_notifications.cpp
+        test_gamedata_cache.cpp
 )
 
 target_link_libraries(

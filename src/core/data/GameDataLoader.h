@@ -3,16 +3,25 @@
 
 #include "core/data/GameDataV4.h"
 
+#include <atomic>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
 namespace gamedata {
 
+struct LoadProgress {
+    std::string stage;      // e.g. "Parsing shards (3/8)", "Validating recipes"
+    float fraction = -1.0f; // [0.0..1.0], or < 0 if indeterminate
+};
+
 struct LoadOptions {
     bool ignore_errors = false;
     bool skip_recipes = false; // Metadata-only load: skips recipe parsing/compilation and post-machine stages
+    const std::atomic<bool>* cancel_flag = nullptr;
+    std::function<void(const LoadProgress&)> progress_cb;
 };
 
 // Loads and validates a GameData v4 package from disk (§2.1–§2.9, §9.1–§9.2).

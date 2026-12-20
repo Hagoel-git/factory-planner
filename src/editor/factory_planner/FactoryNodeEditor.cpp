@@ -581,6 +581,135 @@ std::string toLowerAsciiLocal(std::string_view s) {
 }
 }
 
+const gamedata::RecipeSearchIndex& FactoryNodeEditor::recipeSearchIndex() const {
+    static const gamedata::RecipeSearchIndex kEmptyIndex;
+    return m_recipeSearchIndex ? *m_recipeSearchIndex : kEmptyIndex;
+}
+
+void FactoryNodeEditor::initializeEditorContextAndStyle() {
+    m_nextAutosaveTime = std::chrono::steady_clock::now() +
+                       std::chrono::minutes(std::max(1, SettingsManager::instance().getSettings().autoSaveIntervalMinutes));
+
+    ed::Config cfg = ed::Config();
+    cfg.DisableInternalFitView = true;
+    const AppSettings& initSettings = SettingsManager::instance().getSettings();
+    cfg.ShowGrid = initSettings.showGrid;
+    cfg.SnapToGrid = initSettings.snapToGrid;
+    cfg.GridSnapSize = grid_snap::clampGridSnapSize(initSettings.gridSnapSize);
+    cfg.SnapModifierMode = initSettings.snapModifierMode;
+    cfg.NavigateButtonIndex = initSettings.navigationButtonIndex;
+    cfg.LinkStyle = initSettings.linkStyle;
+    m_context = ed::CreateEditor(&cfg);
+    ed::SetCurrentEditor(m_context);
+
+    auto& ed_style = ed::GetStyle();
+    ed_style.NodePadding = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    ed_style.NodeRounding = 5.0f;
+    ed_style.PinRounding = 0.0f;
+    ed_style.NodeBorderWidth = 1.0f;
+    ed_style.HoveredNodeBorderWidth = 1.5f;
+    ed_style.HoverNodeBorderOffset = ed_style.NodeBorderWidth;
+    ed_style.SelectedNodeBorderWidth = 1.5f;
+    ed_style.SelectedNodeBorderOffset = ed_style.NodeBorderWidth;
+    ed_style.PinRadius = 0.0f;
+    ed_style.PivotAlignment = ImVec2(0.5f, 0.5f);
+    m_lastRenderedDensity = SettingsManager::instance().getSettings().nodeDensity;
+
+    ed_style.FlowDuration = 6.0f;
+}
+
+void FactoryNodeEditor::finalizeEditorInitialization(
+    const SubgraphCamera& loadedRootCamera,
+    bool hasLoadedRootCamera,
+    bool applyRootCameraToEditor,
+    const FactorySolver::SolverResult* precomputedSolveResult) {
+    // Initialize Root camera from loaded file (or default origin for brand-new projects)
+    if (hasLoadedRootCamera && loadedRootCamera.initialized) {
+        m_rootCamera = loadedRootCamera;
+    } else {
+        m_rootCamera = SubgraphCamera{Vec2{0.0f, 0.0f}, 1.0f, /*initialized=*/true};
+    }
+
+    // Sync active subgraph scope, history, ancestor fallback chain, and active camera (§7.1, §9.1, S16)
+    m_activeSubgraphId = m_graph->getActiveSubgraphId();
+    if (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr) {
+        m_activeSubgraphId = kRootSubgraphId;
+        m_graph->setActiveSubgraphId(kRootSubgraphId);
+    }
+    m_navHistory.reset(m_activeSubgraphId);
+    refreshAncestorFallbackChain();
+
+    if (m_activeSubgraphId != kRootSubgraphId) {
+        const Subgraph* activeSg = m_graph->getSubgraph(m_activeSubgraphId);
+        if (activeSg && activeSg->camera.initialized) {
+            const ImVec2 sc(activeSg->camera.scroll.isFinite() ? activeSg->camera.scroll.x : 0.0f,
+                            activeSg->camera.scroll.isFinite() ? activeSg->camera.scroll.y : 0.0f);
+            const float zm = (std::isfinite(activeSg->camera.zoom) && activeSg->camera.zoom > 0.0f)
+                ? activeSg->camera.zoom : 1.0f;
+            ed::SetViewState(sc, zm);
+            m_lastZoom = zm;
+            m_pendingAutoFitOnEntry = false;
+        } else {
+            ImVec2 baseScroll(0.0f, 0.0f);
+            float baseZoom = 1.0f;
+            ed::GetViewState(&baseScroll, &baseZoom);
+            m_pendingAutoFitBaselineScroll = Vec2{baseScroll.x, baseScroll.y};
+            m_pendingAutoFitBaselineZoom = baseZoom;
+            m_pendingAutoFitOnEntry = true;
+        }
+    } else {
+        if (applyRootCameraToEditor && hasLoadedRootCamera && m_rootCamera.initialized) {
+            const ImVec2 sc(m_rootCamera.scroll.isFinite() ? m_rootCamera.scroll.x : 0.0f,
+                            m_rootCamera.scroll.isFinite() ? m_rootCamera.scroll.y : 0.0f);
+            const float zm = (std::isfinite(m_rootCamera.zoom) && m_rootCamera.zoom > 0.0f)
+                ? m_rootCamera.zoom : 1.0f;
+            ed::SetViewState(sc, zm);
+            m_lastZoom = zm;
+        } else {
+            ImVec2 rootScroll(0.0f, 0.0f);
+            float rootZoom = 1.0f;
+            ed::GetViewState(&rootScroll, &rootZoom);
+            if (std::isfinite(rootZoom) && rootZoom > 0.0f) {
+                m_lastZoom = rootZoom;
+            }
+        }
+    }
+
+    // Register package with IconCache and ensure RecipeSearchIndex is available.
+    m_iconPackageId = IconCache::instance().registerPackage(m_graph->getGameData());
+    m_resolvedTotalsSectionDefs = resolveTotalsSections(m_graph->getGameData());
+    m_customPanelCaches.assign(m_graph->getGameData().panels.size(), CachedScopedPanel{});
+    if (!m_recipeSearchIndex) {
+        const auto indexStart = std::chrono::steady_clock::now();
+        m_recipeSearchIndex = std::make_shared<const gamedata::RecipeSearchIndex>(
+            gamedata::RecipeSearchIndex::build(m_graph->getGameData()));
+        const double indexMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - indexStart).count();
+        LOG(INFO) << "Built RecipeSearchIndex for " << m_recipeSearchIndex->recipeCount()
+                  << " recipes in " << indexMs << " ms.";
+    }
+
+    // Initialize quadtree dynamically based on graph nodes or default minimum size
+    rebuildQuadtree();
+
+    if (precomputedSolveResult != nullptr && m_solver) {
+        m_debugInfo.lastTotalSolveDurationMs = precomputedSolveResult->total_solve_time_ms;
+        m_debugInfo.lastSetupSolveDurationMs = precomputedSolveResult->setup_time_ms;
+        m_debugInfo.lastSolverDurationMs = precomputedSolveResult->solve_time_ms;
+        m_debugInfo.lastUpdateFactoryDurationMs = precomputedSolveResult->update_factory_time_ms;
+        m_debugInfo.lastSolverResult = precomputedSolveResult->status;
+        m_debugInfo.lastSolverStatus = m_solver->getLastSolverStatus();
+        ++m_solveGen;
+    } else {
+        if (!m_solver) {
+            m_solver = std::make_unique<FactorySolver>();
+        }
+        runSolve(/*updateDebugTiming=*/true);
+    }
+
+    m_quadtreeNeedsRebuild = true;
+}
+
 FactoryNodeEditor::FactoryNodeEditor(const GameData& game_data, const std::filesystem::path &projectFilePath, std::string title)
     : FactoryNodeEditor(FactoryGraph::makeSharedGameData(game_data), projectFilePath, std::move(title)) {}
 
@@ -592,35 +721,7 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
         m_graph = std::make_unique<FactoryGraph>(std::move(game_data));
         m_solver = std::make_unique<FactorySolver>();
 
-        m_nextAutosaveTime = std::chrono::steady_clock::now() +
-                           std::chrono::minutes(std::max(1, SettingsManager::instance().getSettings().autoSaveIntervalMinutes));
-
-        ed::Config cfg = ed::Config();
-        cfg.DisableInternalFitView = true;
-        const AppSettings& initSettings = SettingsManager::instance().getSettings();
-        cfg.ShowGrid = initSettings.showGrid;
-        cfg.SnapToGrid = initSettings.snapToGrid;
-        cfg.GridSnapSize = grid_snap::clampGridSnapSize(initSettings.gridSnapSize);
-        cfg.SnapModifierMode = initSettings.snapModifierMode;
-        cfg.NavigateButtonIndex = initSettings.navigationButtonIndex;
-        cfg.LinkStyle = initSettings.linkStyle;
-        m_context = ed::CreateEditor(&cfg);
-        ed::SetCurrentEditor(m_context);
-
-        auto& ed_style = ed::GetStyle();
-        ed_style.NodePadding = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-        ed_style.NodeRounding = 5.0f;
-        ed_style.PinRounding = 0.0f;
-        ed_style.NodeBorderWidth = 1.0f;
-        ed_style.HoveredNodeBorderWidth = 1.5f;
-        ed_style.HoverNodeBorderOffset = ed_style.NodeBorderWidth;
-        ed_style.SelectedNodeBorderWidth = 1.5f;
-        ed_style.SelectedNodeBorderOffset = ed_style.NodeBorderWidth;
-        ed_style.PinRadius = 0.0f;
-        ed_style.PivotAlignment = ImVec2(0.5f, 0.5f);
-        m_lastRenderedDensity = SettingsManager::instance().getSettings().nodeDensity;
-
-        ed_style.FlowDuration = 6.0f;
+        initializeEditorContextAndStyle();
 
         SubgraphCamera loadedRootCamera;
         bool loadedProjectFromFile = false;
@@ -632,68 +733,12 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
             }
         }
 
-        // Initialize Root camera from loaded file (or default origin for brand-new projects)
-        if (loadedProjectFromFile && loadedRootCamera.initialized) {
-            m_rootCamera = loadedRootCamera;
-        } else {
-            m_rootCamera = SubgraphCamera{Vec2{0.0f, 0.0f}, 1.0f, /*initialized=*/true};
-        }
+        finalizeEditorInitialization(
+            loadedRootCamera,
+            loadedProjectFromFile,
+            /*applyRootCameraToEditor=*/false,
+            /*precomputedSolveResult=*/nullptr);
 
-        // Sync active subgraph scope, history, ancestor fallback chain, and active camera (§7.1, §9.1, S16)
-        m_activeSubgraphId = m_graph->getActiveSubgraphId();
-        if (m_activeSubgraphId != kRootSubgraphId && m_graph->getSubgraph(m_activeSubgraphId) == nullptr) {
-            m_activeSubgraphId = kRootSubgraphId;
-            m_graph->setActiveSubgraphId(kRootSubgraphId);
-        }
-        m_navHistory.reset(m_activeSubgraphId);
-        refreshAncestorFallbackChain();
-
-        if (m_activeSubgraphId != kRootSubgraphId) {
-            const Subgraph* activeSg = m_graph->getSubgraph(m_activeSubgraphId);
-            if (activeSg && activeSg->camera.initialized) {
-                const ImVec2 sc(activeSg->camera.scroll.isFinite() ? activeSg->camera.scroll.x : 0.0f,
-                                activeSg->camera.scroll.isFinite() ? activeSg->camera.scroll.y : 0.0f);
-                const float zm = (std::isfinite(activeSg->camera.zoom) && activeSg->camera.zoom > 0.0f)
-                    ? activeSg->camera.zoom : 1.0f;
-                ed::SetViewState(sc, zm);
-                m_lastZoom = zm;
-                m_pendingAutoFitOnEntry = false;
-            } else {
-                ImVec2 baseScroll(0.0f, 0.0f);
-                float baseZoom = 1.0f;
-                ed::GetViewState(&baseScroll, &baseZoom);
-                m_pendingAutoFitBaselineScroll = Vec2{baseScroll.x, baseScroll.y};
-                m_pendingAutoFitBaselineZoom = baseZoom;
-                m_pendingAutoFitOnEntry = true;
-            }
-        } else {
-            ImVec2 rootScroll(0.0f, 0.0f);
-            float rootZoom = 1.0f;
-            ed::GetViewState(&rootScroll, &rootZoom);
-            if (std::isfinite(rootZoom) && rootZoom > 0.0f) {
-                m_lastZoom = rootZoom;
-            }
-        }
-
-        // Register package with IconCache and build RecipeSearchIndex after final GameData is loaded.
-        m_iconPackageId = IconCache::instance().registerPackage(m_graph->getGameData());
-        m_resolvedTotalsSectionDefs = resolveTotalsSections(m_graph->getGameData());
-        m_customPanelCaches.assign(m_graph->getGameData().panels.size(), CachedScopedPanel{});
-        {
-            const auto indexStart = std::chrono::steady_clock::now();
-            m_recipeSearchIndex = gamedata::RecipeSearchIndex::build(m_graph->getGameData());
-            const double indexMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - indexStart).count();
-            LOG(INFO) << "Built RecipeSearchIndex for " << m_recipeSearchIndex.recipeCount()
-                      << " recipes in " << indexMs << " ms.";
-        }
-
-        // Initialize quadtree dynamically based on graph nodes or default minimum size
-        rebuildQuadtree();
-
-        runSolve(/*updateDebugTiming=*/true);
-
-        m_quadtreeNeedsRebuild = true;
         if (m_loadedSuccessfully) {
             LOG(INFO) << "FactoryNodeEditor initialized successfully for project: " << projectFilePath;
         } else {
@@ -710,10 +755,71 @@ FactoryNodeEditor::FactoryNodeEditor(std::shared_ptr<const GameData> game_data, 
     }
 }
 
+FactoryNodeEditor::FactoryNodeEditor(PreparedProject&& prepared)
+    : m_editorName(std::move(prepared.title)),
+      m_projectFilePath(std::move(prepared.project_file_path)),
+      m_selectedPortId(static_cast<uint64_t>(-1)),
+      m_contextNodeId(0),
+      m_contextPinId(0),
+      m_contextLinkId(0),
+      m_contextWaypointLinkId(0),
+      m_undoRedoManager(SettingsManager::instance().getSettings().maxUndoHistory) {
+    try {
+        VLOG(1) << "Initializing FactoryNodeEditor from PreparedProject: " << m_projectFilePath;
+        m_loadedPack = std::move(prepared.pack);
+        if (m_loadedPack && m_loadedPack->recipe_search_index) {
+            m_recipeSearchIndex = m_loadedPack->recipe_search_index;
+        }
+
+        m_graph = std::move(prepared.graph);
+        if (!m_graph) {
+            if (m_loadedPack && m_loadedPack->game_data) {
+                m_graph = std::make_unique<FactoryGraph>(m_loadedPack->game_data);
+            } else {
+                m_loadedSuccessfully = false;
+                return;
+            }
+        }
+
+        m_solver = std::move(prepared.solver);
+        const bool hasPrecomputedSolve = (m_solver != nullptr);
+
+        initializeEditorContextAndStyle();
+
+        for (const auto& warn : prepared.load_warnings) {
+            NotificationManager::instance().addNotification(
+                "Project Load Warning",
+                warn,
+                NotificationType::Warning);
+        }
+
+        finalizeEditorInitialization(
+            prepared.root_camera,
+            prepared.root_camera.initialized,
+            /*applyRootCameraToEditor=*/true,
+            hasPrecomputedSolve ? &prepared.initial_solve_result : nullptr);
+
+        if (m_loadedSuccessfully) {
+            LOG(INFO) << "FactoryNodeEditor initialized from PreparedProject: " << m_projectFilePath;
+        }
+    } catch (const std::exception& e) {
+        m_loadedSuccessfully = false;
+        LOG(ERROR) << "Exception initializing FactoryNodeEditor from PreparedProject: " << e.what();
+        NotificationManager::instance().addNotification(
+            "Error Initializing Editor",
+            "An error occurred while initializing the editor: " + std::string(e.what()),
+            NotificationType::Error
+        );
+    }
+}
+
 FactoryNodeEditor::~FactoryNodeEditor() {
-    // Clear graph and solver
+    // Clear graph and solver before releasing cached pack references
     if (m_graph) m_graph->clear();
+    m_graph.reset();
     m_solver = nullptr;
+    m_recipeSearchIndex.reset();
+    m_loadedPack.reset();
 
     // Destroy node editor context
     if (m_context) {
@@ -2491,7 +2597,9 @@ bool FactoryNodeEditor::applyMigration(MigrationResult&& result, bool createBack
     m_recipePicker.customSortIndex = -1;
     m_recipePicker.sortDescending = false;
     m_recipeSearchState.reset();
-    m_recipeSearchIndex = gamedata::RecipeSearchIndex::build(m_graph->getGameData());
+    m_loadedPack.reset();
+    m_recipeSearchIndex = std::make_shared<const gamedata::RecipeSearchIndex>(
+        gamedata::RecipeSearchIndex::build(m_graph->getGameData()));
 
     // Invalidate all generation caches
     m_canvasViewValid = false;
@@ -9776,7 +9884,7 @@ void FactoryNodeEditor::confirmRecipeSelection(
                 : gamedata::RecipeSearchContextKind::ConsumingResource;
             selectedMachineId = m_recipeSearchState.findCompatibleMachineForContext(
                 gameData,
-                m_recipeSearchIndex,
+                recipeSearchIndex(),
                 static_cast<uint32_t>(rit->second),
                 ctxKind,
                 portResourceKey,
@@ -10044,7 +10152,7 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
         req.sort_kind = m_recipePicker.sortKind;
         req.custom_sort_index = m_recipePicker.customSortIndex;
         req.sort_descending = m_recipePicker.sortDescending;
-        return m_recipeSearchState.update(gameData, m_recipeSearchIndex, req);
+        return m_recipeSearchState.update(gameData, recipeSearchIndex(), req);
     };
 
     // Keep match count accurate on frame 1 (no 1-frame 0/N flash).
@@ -10108,7 +10216,7 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
         }
 
         // Precompute right-side badge width so search box stretches cleanly
-        const size_t totalVisibleRecipes = m_recipeSearchIndex.recipeCount();
+        const size_t totalVisibleRecipes = recipeSearchIndex().recipeCount();
         const size_t curMatchCount = m_recipeSearchState.results().size();
         const std::string countText =
             gamedata::formatWaivedCountWithCommas(curMatchCount) + " / " +
@@ -10363,95 +10471,6 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                 auto& rng = m_recipePicker.rangeFilters[fdef.id];
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextDisabled("%s:", fdef.label.c_str());
-                ImGui::SameLine(0.0f, 3.0f);
-
-                char minBuf[32] = {};
-                std::snprintf(minBuf, sizeof(minBuf), "%s", bufs.first.c_str());
-                ImGui::SetNextItemWidth(52.0f);
-                if (ImGui::InputTextWithHint("##rmin", "Min", minBuf, sizeof(minBuf))) {
-                    bufs.first = minBuf;
-                    rng.min_val = parseOptionalFiniteDouble(bufs.first);
-                }
-                if (ImGui::IsItemActive()) {
-                    rangeInputActive = true;
-                }
-
-                ImGui::SameLine(0.0f, 2.0f);
-                ImGui::TextDisabled("-");
-                ImGui::SameLine(0.0f, 2.0f);
-
-                char maxBuf[32] = {};
-                std::snprintf(maxBuf, sizeof(maxBuf), "%s", bufs.second.c_str());
-                ImGui::SetNextItemWidth(52.0f);
-                if (ImGui::InputTextWithHint("##rmax", "Max", maxBuf, sizeof(maxBuf))) {
-                    bufs.second = maxBuf;
-                    rng.max_val = parseOptionalFiniteDouble(bufs.second);
-                }
-                if (ImGui::IsItemActive()) {
-                    rangeInputActive = true;
-                }
-
-                if (!fdef.unit.empty()) {
-                    ImGui::SameLine(0.0f, 3.0f);
-                    ImGui::TextDisabled("%s", fdef.unit.c_str());
-                }
-            }
-            ImGui::PopID();
-        }
-
-        // Determine if any non-default filter/scope/tab is active
-        bool anyFilterActive = (m_recipePicker.quickScope != gamedata::RecipeSearchScope::Any) ||
-                               (m_recipePicker.activeTabIndex >= 0);
-        if (!anyFilterActive) {
-            for (const auto& [_, v] : m_recipePicker.enumFilters) {
-                if (!v.empty()) { anyFilterActive = true; break; }
-            }
-        }
-        if (!anyFilterActive) {
-            for (const auto& [_, v] : m_recipePicker.tristateFilters) {
-                if (v != gamedata::RecipePickerTristate::Any) { anyFilterActive = true; break; }
-            }
-        }
-        if (!anyFilterActive) {
-            for (const auto& [_, v] : m_recipePicker.rangeFilters) {
-                if (v.active()) { anyFilterActive = true; break; }
-            }
-        }
-
-        if (anyFilterActive) {
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-            if (ImGui::SmallButton("Reset##reset_picker_filters")) {
-                m_recipePicker.quickScope = gamedata::RecipeSearchScope::Any;
-                m_recipePicker.activeTabIndex = -1;
-                m_recipePicker.enumFilters.clear();
-                m_recipePicker.tristateFilters.clear();
-                m_recipePicker.rangeFilters.clear();
-                m_recipePicker.rangeTextBufs.clear();
-                m_recipePicker.focusSearchNextFrame = true;
-            }
-            ImGui::PopItemFlag();
-        }
-
-        // Right-aligned Sort selector + Asc/Desc button
-        std::string sortLabel = "Relevance";
-        switch (m_recipePicker.sortKind) {
-            case gamedata::RecipePickerSortKind::Relevance: sortLabel = "Relevance"; break;
-            case gamedata::RecipePickerSortKind::Quantity:  sortLabel = "Quantity"; break;
-            case gamedata::RecipePickerSortKind::Name:      sortLabel = "Name"; break;
-            case gamedata::RecipePickerSortKind::CraftTime: sortLabel = "Craft Time"; break;
-            case gamedata::RecipePickerSortKind::Inputs:    sortLabel = "Inputs"; break;
-            case gamedata::RecipePickerSortKind::Custom:
-                if (m_recipePicker.customSortIndex >= 0 &&
-                    static_cast<size_t>(m_recipePicker.customSortIndex) < gameData.recipe_picker.sorts.size()) {
-                    sortLabel = gameData.recipe_picker.sorts[static_cast<size_t>(m_recipePicker.customSortIndex)].label;
-                }
-                break;
-        }
-
-        const bool showDirToggle = (m_recipePicker.sortKind != gamedata::RecipePickerSortKind::Relevance);
-        const float sortComboW = 112.0f;
-        const float sortBlockW = ImGui::CalcTextSize("Sort:").x + 6.0f + sortComboW +
                                  (showDirToggle ? (frameH + 4.0f) : 0.0f);
         const float availForSort = ImGui::GetContentRegionAvail().x;
         if (availForSort > sortBlockW + 10.0f) {
@@ -10579,8 +10598,8 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                 entry.label = gameData.machines[ti].name;
                 entry.iconMachineId = gameData.machines[ti].id;
             } else if (tabMode == gamedata::RecipePickerTabMode::ByCategory) {
-                entry.label = m_recipeSearchIndex.categories()[ti];
-                entry.iconMachineId = m_recipeSearchIndex.categoryIconMachineId(ti);
+                entry.label = recipeSearchIndex().categories()[ti];
+                entry.iconMachineId = recipeSearchIndex().categoryIconMachineId(ti);
             } else {
                 const auto& ctab = gameData.recipe_picker.tabs.custom_tabs[ti];
                 entry.label = ctab.label;
@@ -10908,12 +10927,12 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                             ? gamedata::RecipeSearchContextKind::ProducingResource
                             : gamedata::RecipeSearchContextKind::ConsumingResource;
                         activeMachId = m_recipeSearchState.findCompatibleMachineForContext(
-                            gameData, m_recipeSearchIndex, recipeIdx, ctxKind, portResourceKey,
+                            gameData, recipeSearchIndex(), recipeIdx, ctxKind, portResourceKey,
                             &resolvedGlobals, globalsRevision, &visibility);
                     }
                     std::vector<const Machine*> compatMachines;
                     compatMachines.reserve(recipe.compatible_machine_ids.size());
-                    for (uint32_t mIdx : m_recipeSearchIndex.recipeMachines(recipeIdx)) {
+                    for (uint32_t mIdx : recipeSearchIndex().recipeMachines(recipeIdx)) {
                         if (mIdx < gameData.machines.size() && visibility.isMachineVisible(mIdx)) {
                             compatMachines.push_back(&gameData.machines[mIdx]);
                         }
@@ -10928,7 +10947,7 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                     }
                     const std::string primaryMachId = !compatMachines.empty() ? compatMachines[0]->id : std::string{};
                     const auto& visibleExtraPorts = m_recipeSearchState.evaluateVisibleExtraPorts(
-                        gameData, m_recipeSearchIndex, recipeIdx, primaryMachId,
+                        gameData, recipeSearchIndex(), recipeIdx, primaryMachId,
                         &resolvedGlobals, globalsRevision);
 
                     // ---- Column 0: Full-row Selectable + Per-Craft Inputs & Setup ----

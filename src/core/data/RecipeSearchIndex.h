@@ -4,8 +4,10 @@
 #include "core/data/GameDataV4.h"
 #include "core/data/NodeEvaluator.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -113,7 +115,10 @@ int stepRecipePickerHighlight(int currentRow, int rowCount, int delta);
 // picker filter/sort/tab expressions at build time.
 class RecipeSearchIndex {
 public:
-    static RecipeSearchIndex build(const GamePackage& pkg);
+    static RecipeSearchIndex build(
+        const GamePackage& pkg,
+        const std::atomic<bool>* cancelFlag = nullptr,
+        const std::function<void(float)>& progressCb = nullptr);
     static std::string toAsciiLower(std::string_view text);
 
     size_t recipeCount() const { return m_spans.size(); }

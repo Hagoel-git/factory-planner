@@ -14,6 +14,7 @@
 #include "core/graph/SubgraphView.h"
 #include "editor/widgets/MathInput.h"
 #include "services/BulkEdit.h"
+#include "services/GameDataCache.h"
 #include <GLFW/glfw3.h>
 #include <optional>
 #include <span>
@@ -80,12 +81,26 @@ struct DebugInfo {
     size_t redoStackSize = 0;
 };
 
+struct PreparedProject {
+    std::filesystem::path project_file_path;
+    std::string title;
+    bool is_new_project = false; // Brand-new file not yet on disk
+    bool add_to_recent = true;
+    std::shared_ptr<const LoadedPack> pack;
+    std::unique_ptr<FactoryGraph> graph;
+    std::unique_ptr<FactorySolver> solver; // Already solved on worker
+    FactorySolver::SolverResult initial_solve_result{};
+    SubgraphCamera root_camera;
+    std::vector<std::string> load_warnings;
+};
+
 class FactoryNodeEditor {
     friend class ApplicationLifecycleTest;
 public:
 
     FactoryNodeEditor(std::shared_ptr<const GameData> game_data, const std::filesystem::path& projectFilePath, std::string title);
     FactoryNodeEditor(const GameData& game_data, const std::filesystem::path& projectFilePath, std::string title);
+    explicit FactoryNodeEditor(PreparedProject&& prepared);
 
     ~FactoryNodeEditor();
 
@@ -189,6 +204,8 @@ public:
 
     const std::string& getName() const { return m_editorName; }
     const std::string& getIconPackageId() const { return m_iconPackageId; }
+    const std::shared_ptr<const LoadedPack>& getLoadedPack() const { return m_loadedPack; }
+    const std::shared_ptr<const gamedata::RecipeSearchIndex>& getRecipeSearchIndex() const { return m_recipeSearchIndex; }
     const std::filesystem::path& getProjectFilePath() const { return m_projectFilePath; }
     void setName(const std::string& newName) { m_editorName = newName; }
     bool isLoadedSuccessfully() const { return m_loadedSuccessfully; }
@@ -414,9 +431,18 @@ private:
 
     RecipePickerUiState m_recipePicker;
     std::string m_iconPackageId;
-    gamedata::RecipeSearchIndex m_recipeSearchIndex;
+    std::shared_ptr<const LoadedPack> m_loadedPack;
+    std::shared_ptr<const gamedata::RecipeSearchIndex> m_recipeSearchIndex;
     gamedata::RecipeSearchState m_recipeSearchState;
     size_t m_lastRecipePickerDrawnRows = 0;
+
+    const gamedata::RecipeSearchIndex& recipeSearchIndex() const;
+    void initializeEditorContextAndStyle();
+    void finalizeEditorInitialization(
+        const SubgraphCamera& loadedRootCamera,
+        bool hasLoadedRootCamera,
+        bool applyRootCameraToEditor,
+        const FactorySolver::SolverResult* precomputedSolveResult);
 
     bool m_showFitViewConfirmation = false;
 

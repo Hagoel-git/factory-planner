@@ -9556,6 +9556,59 @@ TEST_F(ApplicationLifecycleTest, StatusBarProblemsButtonTogglesPanel) {
     EXPECT_FALSE(app.isProblemsOpen());
 }
 
+TEST_F(ApplicationLifecycleTest, PreparedProjectEditorSharesPackAndReleasesOnDestroy) {
+    GameDataCache cache;
+    const fs::path manifest = fs::path(FP_TEST_DATA_DIR) / "satisfactory" / "game.json";
+    auto acquired = cache.acquire(manifest);
+    ASSERT_TRUE(acquired.ok) << acquired.error;
+    ASSERT_NE(acquired.pack, nullptr);
+    const gamedata::RecipeSearchIndex* expectedIdxPtr = acquired.pack->recipe_search_index.get();
+    ASSERT_NE(expectedIdxPtr, nullptr);
+
+    auto graph = std::make_unique<FactoryGraph>(acquired.pack->game_data);
+    auto solver = std::make_unique<FactorySolver>();
+    const auto solveRes = solver->solve(*graph);
+
+    NotificationManager::instance().clearNotifications();
+
+    PreparedProject prepared;
+    prepared.project_file_path = dirA / "prepared_test.fpp";
+    prepared.title = "PreparedTest";
+    prepared.pack = std::move(acquired.pack);
+    prepared.graph = std::move(graph);
+    prepared.solver = std::move(solver);
+    prepared.initial_solve_result = solveRes;
+    prepared.root_camera = SubgraphCamera{Vec2{250.0f, -125.0f}, 0.8f, /*initialized=*/true};
+    prepared.load_warnings = {"Synthetic migration warning"};
+
+    {
+        FactoryNodeEditor editor(std::move(prepared));
+        EXPECT_TRUE(editor.isLoadedSuccessfully());
+        EXPECT_EQ(editor.getRecipeSearchIndex().get(), expectedIdxPtr);
+        EXPECT_NE(editor.getLoadedPack(), nullptr);
+        EXPECT_EQ(cache.residentCount(), 1u);
+        EXPECT_FLOAT_EQ(editor.getRootCamera().scroll.x, 250.0f);
+        EXPECT_FLOAT_EQ(editor.getRootCamera().scroll.y, -125.0f);
+        EXPECT_FLOAT_EQ(editor.getRootCamera().zoom, 0.8f);
+        EXPECT_FLOAT_EQ(editor.getCurrentZoom(), 0.8f);
+
+        const auto notifs = NotificationManager::instance().getNotificationsSnapshot();
+        ASSERT_EQ(notifs.size(), 1u);
+        EXPECT_EQ(notifs[0].type, NotificationType::Warning);
+        EXPECT_EQ(notifs[0].message, "Synthetic migration warning");
+    }
+
+    // Editor was the sole remaining holder of the LoadedPack -> weak_ptr must expire immediately.
+    EXPECT_EQ(cache.residentCount(), 0u);
+}
+
+TEST_F(ApplicationLifecycleTest, SyncIconCacheRescanInvalidatesGameDataCacheEpoch) {
+    const uint64_t epochBefore = GameDataCache::instance().epoch();
+    Application app; // Constructor calls syncIconCacheWithSettings(/*forceRescan=*/true)
+    EXPECT_GT(GameDataCache::instance().epoch(), epochBefore);
+}
+
+
 
 
 

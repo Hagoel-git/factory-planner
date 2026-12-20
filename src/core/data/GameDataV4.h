@@ -1124,6 +1124,7 @@ inline std::string formatWaivedWarningsNote(const std::map<std::string, size_t>&
 struct LoadReport {
     bool fatal = false;
     bool degraded = false; // True when loaded via ignore_errors ("Load anyway") with errors
+    bool cancelled = false; // True when aborted via LoadOptions::cancel_flag
     std::string game_id;   // Parsed game.id from manifest when available (even if load fails later)
     std::vector<LoadDiagnostic> errors;
     std::vector<LoadDiagnostic> warnings;
@@ -1134,7 +1135,7 @@ struct LoadReport {
     LoadTimingMs timing_ms;
     std::vector<LoadedFileInfo> loaded_files;
 
-    bool ok() const { return !fatal && errors.empty(); }
+    bool ok() const { return !fatal && !cancelled && errors.empty(); }
 
     size_t totalWaivedWarnings() const {
         size_t total = 0;

@@ -21,6 +21,7 @@
 #include "core/graph/ScopedTotals.h"
 #include "services/FontRegistry.h"
 #include "services/IconCache.h"
+#include "services/GameDataCache.h"
 #include "services/NotificationManager.h"
 #include "services/ProjectIo.h"
 #include "services/SettingsManager.h"
@@ -142,6 +143,7 @@ void Application::syncIconCacheWithSettings(bool forceRescan) {
     const bool pathChanged = forceRescan || (settings.gameDataPath != m_currentGameDataPath);
 
     if (pathChanged) {
+        GameDataCache::instance().invalidateAll();
         m_currentGameDataPath = settings.gameDataPath;
         m_cachedGameDataPackages = scanForGameData(m_currentGameDataPath);
 

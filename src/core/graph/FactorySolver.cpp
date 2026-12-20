@@ -4,7 +4,6 @@
 #include <cmath>
 #include <map>
 #include <queue>
-#include <absl/log/globals.h>
 
 #include "services/NotificationManager.h"
 
@@ -65,6 +64,7 @@ FactorySolver::FactorySolver(const std::string& solver_name) {
     }
 
     m_solver = std::make_unique<operations_research::MPSolver>("FactorySolver", m_problemType);
+    m_solver->SuppressOutput();
     if (m_problemType == MPSolver::GLOP_LINEAR_PROGRAMMING) {
         // GLOP's default preprocessor_zero_tolerance (1e-9) uses a relative bound comparison while its final
         // solution_feasibility_tolerance (1e-6) checks absolute residuals on '= 0' rows, which can snap tight
@@ -1104,7 +1104,6 @@ FactorySolver::SolverResult FactorySolver::solve(FactoryGraph& factory_graph) {
 
         SolverResultStatus overall_result = SolverResultStatus::SUCCESS;
         std::unordered_set<uint64_t> failed_nodes;
-        absl::SetStderrThreshold(absl::LogSeverityAtLeast::kWarning);
 
         for (auto& comp : components) {
             absl::Time t_comp_setup_start = absl::Now();
@@ -1183,8 +1182,6 @@ FactorySolver::SolverResult FactorySolver::solve(FactoryGraph& factory_graph) {
         evaluatePostSolveMetrics(factory_graph, failed_nodes);
         update_ms += absl::ToDoubleMilliseconds(absl::Now() - t_metrics_start);
 
-        absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
-
         m_lastSolverStatus = toString(overall_result);
         const double total_ms = absl::ToDoubleMilliseconds(absl::Now() - t_start);
         m_lastSolveTime = total_ms;
@@ -1203,7 +1200,6 @@ FactorySolver::SolverResult FactorySolver::solve(FactoryGraph& factory_graph) {
             update_ms
         };
     } catch (const std::exception& e) {
-        absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
         LOG(ERROR) << "Exception during solving: " << e.what();
         NotificationManager::instance().addNotification(
             "Solver Error",

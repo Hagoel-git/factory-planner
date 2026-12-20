@@ -653,18 +653,25 @@ public:
         const std::unordered_map<std::string, std::string>* virtual_shards,
         GamePackage& out_pkg,
         LoadReport& out_report,
-        bool skip_recipes = false)
+        const LoadOptions& options)
         : m_packageRoot(package_root),
           m_virtualShards(virtual_shards),
           m_pkg(out_pkg),
           m_report(out_report),
-          m_skipRecipes(skip_recipes) {}
+          m_skipRecipes(options.skip_recipes),
+          m_cancelFlag(options.cancel_flag),
+          m_progressCb(options.progress_cb) {}
 
     bool loadFromManifestText(std::string_view manifest_text, const std::string& manifest_rel_name) {
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
 
+        if (checkCancelled()) {
+            return false;
+        }
+
         // Stage 0: Parse manifest & shards
+        reportProgress("Parsing manifest", 0.0f);
         recordLoadedFile(manifest_rel_name, manifest_text.size());
         if (!runStage0(manifest_text, manifest_rel_name)) {
             const auto t_fail = Clock::now();
@@ -676,30 +683,76 @@ public:
         const auto t1 = Clock::now();
         m_report.timing_ms.parse = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+        if (checkCancelled()) {
+            m_report.timing_ms.total = m_report.timing_ms.parse;
+            return false;
+        }
+
+        auto finishCancelled = [&]() {
+            const auto t_cancel = Clock::now();
+            m_report.timing_ms.compile = std::chrono::duration<double, std::milli>(t_cancel - t1).count();
+            m_report.timing_ms.total = std::chrono::duration<double, std::milli>(t_cancel - t0).count();
+            return false;
+        };
+
         // Stage 1: game, resource_kinds, attributes
+        reportProgress("Loading metadata & attributes", 0.35f);
         runStage1();
+        if (checkCancelled()) return finishCancelled();
+
         // Stage 2: resources
+        reportProgress("Loading resources", 0.37f);
         runStage2();
+        if (checkCancelled()) return finishCancelled();
+
         // Stage 3: option_sets & tables
+        reportProgress("Loading option sets & tables", 0.40f);
         runStage3();
+        if (checkCancelled()) return finishCancelled();
+
         // Stage 4: parameters & globals
+        reportProgress("Loading parameters & globals", 0.42f);
         runStage4();
+        if (checkCancelled()) return finishCancelled();
+
         // Stage 5: metrics
+        reportProgress("Loading metrics", 0.44f);
         runStage5();
+        if (checkCancelled()) return finishCancelled();
+
         // Stage 6: profiles
+        reportProgress("Loading profiles", 0.46f);
         runStage6();
+        if (checkCancelled()) return finishCancelled();
+
         // Stage 7: machines
+        reportProgress("Loading machines", 0.48f);
         runStage7();
+        if (checkCancelled()) return finishCancelled();
+
         if (!m_skipRecipes) {
             // Stage 8: recipes
+            reportProgress("Validating recipes", 0.50f);
             runStage8();
+            if (checkCancelled()) return finishCancelled();
+
             // Stage 8b: recipe_picker UI config (ADD-3 §4, V-UI-4)
+            reportProgress("Loading UI configuration", 0.90f);
             runStage8bRecipePicker();
+            if (checkCancelled()) return finishCancelled();
+
             // Stage 8c: totals_sections & standalone panels UI config (ADD-3 §5, V-UI-5)
+            reportProgress("Loading panel configuration", 0.93f);
             runStage8cTotalsAndPanels();
+            if (checkCancelled()) return finishCancelled();
+
             // Stage 9: V-W-2 unused warnings & base EvalEnv assembly
+            reportProgress("Finalizing package", 0.96f);
             runStage9();
+            if (checkCancelled()) return finishCancelled();
         }
+
+        reportProgress("Package loaded", 1.0f);
 
         const auto t2 = Clock::now();
         m_report.timing_ms.compile = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -1459,6 +1512,9 @@ private:
 
         // Collect manifest sections first
         collectTopLevelSections(m, manifest_rel_name, true);
+        if (checkCancelled()) {
+            return false;
+        }
 
         // Process include shards (§2.9, V-INC-1..3)
         if (m.contains("include")) {
@@ -1469,8 +1525,12 @@ private:
             } else {
                 std::unordered_set<std::string> seen_shard_paths;
                 seen_shard_paths.insert("game.json");
+                std::vector<PendingShard> pending_shards;
 
                 for (size_t i = 0; i < inc.size(); ++i) {
+                    if (checkCancelled()) {
+                        return false;
+                    }
                     std::string ptr = "/include/" + std::to_string(i);
                     if (!inc[i].is_string()) {
                         addError("V-STRUCT-2", manifest_rel_name, ptr,
@@ -1492,20 +1552,49 @@ private:
                         continue;
                     }
 
-                    expandAndLoadIncludeEntry(raw_inc, rel_inc, ptr, manifest_rel_name, seen_shard_paths);
+                    collectPendingShardsForInclude(
+                        raw_inc, rel_inc, ptr, manifest_rel_name, seen_shard_paths, pending_shards);
+                }
+
+                const size_t total_shards = pending_shards.size();
+                for (size_t si = 0; si < total_shards; ++si) {
+                    if (checkCancelled()) {
+                        return false;
+                    }
+                    const float frac = 0.05f + 0.30f * (static_cast<float>(si) / static_cast<float>(total_shards));
+                    reportProgress(
+                        "Parsing shards (" + std::to_string(si + 1) + "/" + std::to_string(total_shards) + ")",
+                        frac);
+                    const PendingShard& ps = pending_shards[si];
+                    if (ps.virtual_text != nullptr) {
+                        loadSingleShardText(ps.rel_name, *ps.virtual_text);
+                    } else {
+                        loadSingleShardFile(ps.rel_name, ps.full_path);
+                    }
                 }
             }
         }
 
+        if (checkCancelled()) {
+            return false;
+        }
+        reportProgress("Manifest & shards parsed", 0.35f);
         return true;
     }
 
-    void expandAndLoadIncludeEntry(
+    struct PendingShard {
+        std::string rel_name;
+        std::filesystem::path full_path;
+        const std::string* virtual_text = nullptr;
+    };
+
+    void collectPendingShardsForInclude(
         const std::string& raw_inc,
         const std::filesystem::path& rel_inc,
         const std::string& inc_ptr,
         const std::string& manifest_rel_name,
-        std::unordered_set<std::string>& seen_shard_paths) {
+        std::unordered_set<std::string>& seen_shard_paths,
+        std::vector<PendingShard>& out_pending) {
         std::string norm_rel = rel_inc.lexically_normal().generic_string();
         if (norm_rel == ".") {
             norm_rel = "";
@@ -1517,7 +1606,7 @@ private:
             if (exact_it != m_virtualShards->end() &&
                 (raw_inc.empty() || raw_inc.back() != '/')) {
                 if (seen_shard_paths.insert(norm_rel).second) {
-                    loadSingleShardText(norm_rel, exact_it->second);
+                    out_pending.push_back(PendingShard{norm_rel, {}, &exact_it->second});
                 }
                 return;
             }
@@ -1544,7 +1633,7 @@ private:
                 for (const std::string& vf : matched_virtual_files) {
                     std::string norm_vf = std::filesystem::path(vf).lexically_normal().generic_string();
                     if (seen_shard_paths.insert(norm_vf).second) {
-                        loadSingleShardText(norm_vf, m_virtualShards->at(vf));
+                        out_pending.push_back(PendingShard{norm_vf, {}, &m_virtualShards->at(vf)});
                     }
                 }
                 return;
@@ -1602,7 +1691,7 @@ private:
 
                 for (const auto& [rel_str, fpath] : dir_files) {
                     if (seen_shard_paths.insert(rel_str).second) {
-                        loadSingleShardFile(rel_str, fpath);
+                        out_pending.push_back(PendingShard{rel_str, fpath, nullptr});
                     }
                 }
                 return;
@@ -1611,7 +1700,7 @@ private:
             if (std::filesystem::is_regular_file(full_path, ec)) {
                 std::string rel_generic = canon_target.lexically_relative(canon_root).generic_string();
                 if (rel_generic != "game.json" && seen_shard_paths.insert(rel_generic).second) {
-                    loadSingleShardFile(rel_generic, full_path);
+                    out_pending.push_back(PendingShard{rel_generic, full_path, nullptr});
                 }
                 return;
             }
@@ -7077,6 +7166,14 @@ private:
         std::vector<std::string_view> unknown_keys;
 
         for (size_t raw_idx = 0; raw_idx < m_rawRecipes.size(); ++raw_idx) {
+            if ((raw_idx & 1023u) == 0 && checkCancelled()) {
+                return;
+            }
+            if ((raw_idx & 2047u) == 0 && !m_rawRecipes.empty()) {
+                const float frac = 0.50f + 0.40f *
+                    (static_cast<float>(raw_idx) / static_cast<float>(m_rawRecipes.size()));
+                reportProgress("Validating recipes", frac);
+            }
             const RawArrayItem& item = m_rawRecipes[raw_idx];
             seen_resource_params_on_recipe.clear();
             recipe_formula_params.clear();
@@ -9656,9 +9753,25 @@ private:
     std::unordered_set<std::string> m_recipeAttrsUsedInResourceExpr;
     std::unordered_set<std::string> m_portAttrsUsedInResourceExpr;
 
+    bool checkCancelled() {
+        if (m_cancelFlag != nullptr && m_cancelFlag->load(std::memory_order_relaxed)) {
+            m_report.cancelled = true;
+            return true;
+        }
+        return false;
+    }
+
+    void reportProgress(std::string stage, float fraction) const {
+        if (m_progressCb) {
+            m_progressCb(LoadProgress{std::move(stage), fraction});
+        }
+    }
+
     // Compiled expression cache (§2.9 item 2)
     std::unordered_map<ExpressionCacheKey, expr::CompileResult, ExpressionCacheKeyHash> m_exprCache;
     bool m_skipRecipes = false;
+    const std::atomic<bool>* m_cancelFlag = nullptr;
+    std::function<void(const LoadProgress&)> m_progressCb;
 };
 
 } // namespace
@@ -9681,6 +9794,11 @@ bool loadGamePackage(
     outPackage = GamePackage{};
     outReport = LoadReport{};
 
+    if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+        outReport.cancelled = true;
+        return false;
+    }
+
     std::error_code ec;
     std::filesystem::path manifest_path = manifestOrDir;
     std::filesystem::path package_root = manifestOrDir.parent_path();
@@ -9694,7 +9812,7 @@ bool loadGamePackage(
     working_pkg.package_root = package_root;
     working_pkg.manifest_path = manifest_path;
 
-    PackageLoader loader(package_root, nullptr, working_pkg, outReport, options.skip_recipes);
+    PackageLoader loader(package_root, nullptr, working_pkg, outReport, options);
 
     if (!std::filesystem::exists(manifest_path, ec) ||
         !std::filesystem::is_regular_file(manifest_path, ec)) {
@@ -9719,6 +9837,11 @@ bool loadGamePackage(
     const double manifest_io_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - io_start).count();
 
+    if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+        outReport.cancelled = true;
+        return false;
+    }
+
     std::string rel_name = manifest_path.filename().generic_string();
     if (rel_name.empty()) {
         rel_name = "game.json";
@@ -9727,7 +9850,7 @@ bool loadGamePackage(
     const bool stage_ok = loader.loadFromManifestText(manifest_text, rel_name);
     outReport.timing_ms.parse += manifest_io_ms;
     outReport.timing_ms.total += manifest_io_ms;
-    if (!stage_ok) {
+    if (!stage_ok || outReport.cancelled) {
         return false;
     }
 
@@ -9764,14 +9887,19 @@ bool loadGamePackageFromMemory(
     outPackage = GamePackage{};
     outReport = LoadReport{};
 
+    if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+        outReport.cancelled = true;
+        return false;
+    }
+
     GamePackage working_pkg;
     working_pkg.package_root = packageRoot;
     working_pkg.manifest_path = packageRoot.empty()
         ? std::filesystem::path("game.json")
         : (packageRoot / "game.json");
 
-    PackageLoader loader(packageRoot, &virtualShards, working_pkg, outReport, options.skip_recipes);
-    if (!loader.loadFromManifestText(manifestJson, "game.json")) {
+    PackageLoader loader(packageRoot, &virtualShards, working_pkg, outReport, options);
+    if (!loader.loadFromManifestText(manifestJson, "game.json") || outReport.cancelled) {
         return false;
     }
 

@@ -826,8 +826,19 @@ std::string RecipeSearchIndex::toAsciiLower(std::string_view text) {
     return out;
 }
 
-RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
+RecipeSearchIndex RecipeSearchIndex::build(
+    const GamePackage& pkg,
+    const std::atomic<bool>* cancelFlag,
+    const std::function<void(float)>& progressCb) {
+    auto isCancelled = [&]() -> bool {
+        return cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed);
+    };
+
     RecipeSearchIndex index;
+    if (isCancelled()) {
+        return index;
+    }
+
     const size_t numRecipes = pkg.recipes.size();
     const size_t numMachines = pkg.machines.size();
 
@@ -867,7 +878,14 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
 
     if (numRecipes == 0) {
         index.m_recipeMachineOffsets.push_back(0);
+        if (progressCb) {
+            progressCb(1.0f);
+        }
         return index;
+    }
+
+    if (isCancelled()) {
+        return RecipeSearchIndex{};
     }
 
     // Pre-lowercase all resource display names & IDs once to avoid repeated conversions over 50k+ recipes.
@@ -983,6 +1001,14 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
     };
 
     for (size_t i = 0; i < numRecipes; ++i) {
+        if ((i & 2047u) == 0) {
+            if (isCancelled()) {
+                return RecipeSearchIndex{};
+            }
+            if (progressCb) {
+                progressCb(static_cast<float>(i) / static_cast<float>(numRecipes));
+            }
+        }
         const Recipe& recipe = pkg.recipes[i];
         const uint32_t recipeIdx = static_cast<uint32_t>(i);
         RecipeSpans span;
@@ -1077,6 +1103,13 @@ RecipeSearchIndex RecipeSearchIndex::build(const GamePackage& pkg) {
         index.m_spans.push_back(span);
     }
     index.m_recipeMachineOffsets.push_back(static_cast<uint32_t>(index.m_recipeMachineIndices.size()));
+
+    if (isCancelled()) {
+        return RecipeSearchIndex{};
+    }
+    if (progressCb) {
+        progressCb(1.0f);
+    }
 
     return index;
 }
