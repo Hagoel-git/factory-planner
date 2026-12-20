@@ -1253,6 +1253,10 @@ TEST(IconSourceResolverTest, RegisterPackageAndInvalidateReloadUpdatedIconsPak) 
     EXPECT_FALSE(unchangedFlag);
     EXPECT_EQ(resolver.epoch(), epochBefore);
 
+    // Release open pak handles before rewriting icons.pak in place (on Windows,
+    // std::filesystem::rename fails with Access Denied while an ifstream holds the target).
+    streams.clear();
+
     // Repack icons.pak on disk with updated iron PNG and newly added option icon (different size).
     {
         std::string err;
@@ -1279,6 +1283,7 @@ TEST(IconSourceResolverTest, RegisterPackageAndInvalidateReloadUpdatedIconsPak) 
     EXPECT_GT(resolver.pakOpenCount(), pakOpensBefore);
 
     // Explicit invalidatePackage() drops cached reader and forces stream reopen on next resolve.
+    streams.clear();
     const auto pngIronV3 = makeTaggedPng1x1(250, 240, 230);
     {
         std::string err;
@@ -1297,6 +1302,82 @@ TEST(IconSourceResolverTest, RegisterPackageAndInvalidateReloadUpdatedIconsPak) 
     auto iron3 = resolver.resolve({pkgId, IconKind::Resource, "iron", "Iron"}, streams);
     ASSERT_TRUE(iron3.has_value());
     EXPECT_EQ(iron3->bytes, pngIronV3);
+}
+
+TEST(IconSourceResolverTest, WorkerPakStreamsEvictsHandlesOnEpochChange) {
+    TempDirGuard tmp("worker_pak_streams_epoch");
+    const auto pakA = tmp.path() / "a" / "icons.pak";
+    const auto pakB = tmp.path() / "b" / "icons.pak";
+    const auto png = makeTaggedPng1x1(11, 22, 33);
+
+    std::string err;
+    ASSERT_TRUE(gamedata::IconPakWriter::write(
+        pakA, {gamedata::IconPakInput{"resources/iron", "iron", {}, png, 1, 1}}, &err)) << err;
+    ASSERT_TRUE(gamedata::IconPakWriter::write(
+        pakB, {gamedata::IconPakInput{"resources/copper", "copper", {}, png, 1, 1}}, &err)) << err;
+
+    WorkerPakStreams streams;
+    EXPECT_NE(streams.getOrOpen(pakA, 1), nullptr);
+    EXPECT_EQ(streams.epoch, 1u);
+    EXPECT_EQ(streams.streams.size(), 1u);
+
+    // Same epoch caches both streams.
+    EXPECT_NE(streams.getOrOpen(pakB, 1), nullptr);
+    EXPECT_EQ(streams.streams.size(), 2u);
+
+    // Advancing epoch evicts prior handles before opening the requested pak.
+    EXPECT_NE(streams.getOrOpen(pakB, 2), nullptr);
+    EXPECT_EQ(streams.epoch, 2u);
+    EXPECT_EQ(streams.streams.size(), 1u);
+}
+
+TEST(IconLoaderTest, WorkerIdleCallbackReleasesResourcesAfterDrain) {
+    std::atomic<int> decodedCount{0};
+    std::atomic<int> idleCount{0};
+    std::mutex idleMutex;
+    std::condition_variable idleCv;
+
+    IconLoaderConfig cfg;
+    cfg.worker_count = 1;
+    cfg.auto_start_workers = true;
+    cfg.loading_placeholder = 1;
+    cfg.missing_placeholder = 2;
+    cfg.decode_fn = [&](const IconRef&, uint64_t, size_t) {
+        decodedCount.fetch_add(1, std::memory_order_relaxed);
+        DecodedIcon out;
+        out.found = true;
+        out.width = 1;
+        out.height = 1;
+        out.rgba = {255, 255, 255, 255};
+        return out;
+    };
+    cfg.on_worker_idle_fn = [&](size_t workerIndex) {
+        EXPECT_EQ(workerIndex, 0u);
+        {
+            std::lock_guard<std::mutex> lock(idleMutex);
+            idleCount.fetch_add(1, std::memory_order_release);
+        }
+        idleCv.notify_all();
+    };
+    TextureHandle nextHandle = 10;
+    cfg.upload_fn = [&](const uint8_t*, int, int) { return nextHandle++; };
+    cfg.free_fn = [](TextureHandle) {};
+
+    IconLoader loader(std::move(cfg));
+    loader.beginFrame(1);
+    EXPECT_EQ(loader.get(IconRef{"pkg", IconKind::Resource, "iron", "Iron"}), 1u);
+
+    {
+        std::unique_lock<std::mutex> lock(idleMutex);
+        ASSERT_TRUE(idleCv.wait_for(
+            lock,
+            std::chrono::seconds(5),
+            [&]() { return idleCount.load(std::memory_order_acquire) >= 1; }));
+    }
+    EXPECT_EQ(decodedCount.load(std::memory_order_relaxed), 1);
+    EXPECT_GE(idleCount.load(std::memory_order_acquire), 1);
+
+    loader.shutdown();
 }
 
 TEST(IconFallbackSettingsTest, MergeRemovesDeletedPacksAndPreservesInstalledOrder) {

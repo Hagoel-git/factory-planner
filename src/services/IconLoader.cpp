@@ -470,11 +470,18 @@ bool IconLoader::processPoppedRequest(PendingRequest req, size_t workerIndex) {
 }
 
 void IconLoader::workerLoop(size_t workerIndex) {
+    bool workedSinceIdle = false;
     for (;;) {
         PendingRequest req;
         bool hasReq = false;
         {
             std::unique_lock<std::mutex> lock(m_requestMutex);
+            if (!m_stop && m_requestStack.empty() && workedSinceIdle && m_config.on_worker_idle_fn) {
+                workedSinceIdle = false;
+                lock.unlock();
+                m_config.on_worker_idle_fn(workerIndex);
+                lock.lock();
+            }
             m_requestCv.wait(lock, [this]() { return m_stop || !m_requestStack.empty(); });
             if (m_stop) {
                 return;
@@ -502,6 +509,7 @@ void IconLoader::workerLoop(size_t workerIndex) {
             m_inFlightOrReady[req.key] = req.generation;
             ++m_inFlightCount;
             hasReq = true;
+            workedSinceIdle = true;
         }
 
         if (hasReq) {

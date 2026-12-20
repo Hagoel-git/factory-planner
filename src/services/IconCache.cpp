@@ -94,6 +94,12 @@ void IconCache::ensureInitialized() {
         return out;
     };
 
+    // Release open icons.pak handles when a worker drains its queue so external tools
+    // (e.g. gamedata_tool pack-icons on Windows) can replace icons.pak in place.
+    cfg.on_worker_idle_fn = [this](size_t workerIndex) {
+        m_workerStreams[workerIndex % m_workerStreams.size()].clear();
+    };
+
     cfg.upload_fn = [](const uint8_t* rgba, int width, int height) -> TextureHandle {
         if (glfwGetCurrentContext() == nullptr) {
             return 0;
