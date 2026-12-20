@@ -498,6 +498,15 @@ std::vector<Connection*> FactoryGraph::getConnectionsForPort(uint64_t id) {
     return result;
 }
 
+std::vector<const Connection*> FactoryGraph::getConnectionsForPort(uint64_t id) const {
+    std::vector<const Connection*> result;
+    auto range = m_connectionsByPort.equal_range(id);
+    for (auto it = range.first; it != range.second; ++it) {
+        result.push_back(getConnection(it->second));
+    }
+    return result;
+}
+
 bool FactoryGraph::setConnectionWaypoints(uint64_t conn_id, std::vector<Vec2> waypoints) {
     Connection* conn = getConnection(conn_id);
     if (!conn) return false;
@@ -1358,6 +1367,293 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
     evaluateNode(node_id);
     VLOG(3) << "Set recipe '" << recipe_key << "' for node ID: " << node_id;
     return true;
+}
+
+ReplaceRecipeResult FactoryGraph::replaceNodeRecipe(
+    uint64_t node_id, const std::string& recipe_key,
+    const std::unordered_map<std::string, uint64_t>& preassigned_port_ids,
+    std::string preferred_machine_key) {
+    ReplaceRecipeResult result;
+    Node* node = getNode(node_id);
+    if (!node || node->isVirtualTerminal()) {
+        return result;
+    }
+    const std::string resolvedRecipeKey = m_gameData->resolveRecipeId(recipe_key);
+    const std::string effectiveRecipeKey = resolvedRecipeKey.empty() ? recipe_key : resolvedRecipeKey;
+    const gamedata::Recipe* recipe = m_gameData->findRecipe(effectiveRecipeKey);
+    if (!recipe) {
+        return result;
+    }
+
+    const std::string oldRecipeKey = node->selected_recipe_key;
+    const std::string oldMachineKey = node->machine_key;
+    const gamedata::Recipe* oldRecipe = m_gameData->findRecipe(oldRecipeKey);
+
+    const bool shouldAutoRename =
+        node->is_unresolved ||
+        node->name.empty() ||
+        node->name == "Unresolved" ||
+        node->name == oldRecipeKey ||
+        (oldRecipe != nullptr && node->name == oldRecipe->name);
+
+    auto inferEffectiveResource = [&](uint64_t portId) -> std::string {
+        const Port* p = getPort(portId);
+        if (!p) return {};
+        if (!p->resource_key.empty()) {
+            const std::string resolved = m_gameData->resolveResourceId(p->resource_key);
+            return resolved.empty() ? p->resource_key : resolved;
+        }
+        // Unresolved ports often have an empty resource_key; infer from attached peer ports or saved conn resource_key.
+        const auto conns = getConnectionsForPort(portId);
+        for (const Connection* c : conns) {
+            if (!c) continue;
+            const uint64_t peerPortId = (c->from_port == portId) ? c->to_port : c->from_port;
+            if (const Port* peer = getPort(peerPortId); peer && !peer->resource_key.empty()) {
+                const std::string resolved = m_gameData->resolveResourceId(peer->resource_key);
+                return resolved.empty() ? peer->resource_key : resolved;
+            }
+        }
+        for (const Connection* c : conns) {
+            if (!c || c->resource_key.empty()) continue;
+            const std::string resolved = m_gameData->resolveResourceId(c->resource_key);
+            return resolved.empty() ? c->resource_key : resolved;
+        }
+        return {};
+    };
+
+    struct OldPortInfo {
+        uint64_t id = 0;
+        std::string slot_key;
+        std::string effective_res;
+        bool is_input = true;
+    };
+    std::vector<OldPortInfo> oldInputs;
+    oldInputs.reserve(node->input_ports.size());
+    for (uint64_t pid : node->input_ports) {
+        if (const Port* p = getPort(pid)) {
+            oldInputs.push_back({pid, p->slot_key, inferEffectiveResource(pid), true});
+        }
+    }
+    std::vector<OldPortInfo> oldOutputs;
+    oldOutputs.reserve(node->output_ports.size());
+    for (uint64_t pid : node->output_ports) {
+        if (const Port* p = getPort(pid)) {
+            oldOutputs.push_back({pid, p->slot_key, inferEffectiveResource(pid), false});
+        }
+    }
+
+    // Select target machine
+    refreshResolvedGlobals();
+    std::string newMachineKey;
+    if (!recipe->compatible_machine_ids.empty()) {
+        const std::string resolvedPref = preferred_machine_key.empty()
+            ? std::string{}
+            : m_gameData->resolveMachineId(preferred_machine_key);
+        const std::string effPref = resolvedPref.empty() ? preferred_machine_key : resolvedPref;
+        const std::string resolvedOldMach = oldMachineKey.empty()
+            ? std::string{}
+            : m_gameData->resolveMachineId(oldMachineKey);
+        const std::string effOldMach = resolvedOldMach.empty() ? oldMachineKey : resolvedOldMach;
+
+        if (!effPref.empty() && m_gameData->canMachineRunRecipe(effPref, effectiveRecipeKey)) {
+            newMachineKey = effPref;
+        } else if (!effOldMach.empty() && m_gameData->canMachineRunRecipe(effOldMach, effectiveRecipeKey)) {
+            newMachineKey = effOldMach;
+        } else {
+            std::vector<std::string> visibleMachines;
+            visibleMachines.reserve(recipe->compatible_machine_ids.size());
+            for (const auto& mid : recipe->compatible_machine_ids) {
+                if (isMachineVisibleForRecipe(mid, effectiveRecipeKey)) {
+                    visibleMachines.push_back(mid);
+                }
+            }
+            newMachineKey = resolvePreferredMachine(
+                !visibleMachines.empty() ? visibleMachines : recipe->compatible_machine_ids);
+        }
+    }
+
+    node->selected_recipe_key = effectiveRecipeKey;
+    node->machine_key = newMachineKey;
+    node->is_unresolved = false;
+    node->unresolved_json = nlohmann::json::object();
+    if (shouldAutoRename) {
+        node->name = recipe->name.empty() ? effectiveRecipeKey : recipe->name;
+    }
+
+    migrateNodeParams(*node, oldMachineKey, oldRecipeKey, node->machine_key, node->selected_recipe_key);
+
+    // Pre-evaluate to know dynamic res_expr resources when matching ports
+    const gamedata::NodeEval previewEval = gamedata::evaluateNode(
+        *m_gameData, node->machine_key, node->selected_recipe_key, node->params, m_resolvedGlobals, node->name);
+    std::unordered_map<std::string, std::string> evalSlotResource;
+    for (const auto& ep : previewEval.ports) {
+        if (!ep.slot_key.empty() && !ep.resource.empty()) {
+            evalSlotResource[ep.slot_key] = ep.resource;
+        }
+    }
+
+    struct NewSlotSpec {
+        std::string slot_key;
+        std::string resource_key;
+        bool is_input = true;
+    };
+    const gamedata::Machine* machine = m_gameData->findMachine(node->machine_key);
+    const gamedata::MachineProfile* profile =
+        machine ? m_gameData->findProfile(machine->profile) : m_gameData->findProfile("default");
+
+    auto resolveNewSlotRes = [&](const std::string& slotKey, const std::optional<std::string>& staticRes) -> std::string {
+        if (auto it = evalSlotResource.find(slotKey); it != evalSlotResource.end()) {
+            return it->second;
+        }
+        return staticRes.value_or("");
+    };
+
+    std::vector<NewSlotSpec> newInputs;
+    for (size_t i = 0; i < recipe->in.size(); ++i) {
+        std::string sk = recipe->in[i].slot_key.empty() ? ("in:" + std::to_string(i)) : recipe->in[i].slot_key;
+        newInputs.push_back({sk, resolveNewSlotRes(sk, recipe->in[i].res), true});
+    }
+    if (profile) {
+        for (const auto& ep : profile->extra_ports) {
+            if (ep.dir == "in") {
+                std::string sk = ep.slot_key.empty() ? ("xin:" + ep.id) : ep.slot_key;
+                newInputs.push_back({sk, resolveNewSlotRes(sk, ep.resource), true});
+            }
+        }
+    }
+
+    std::vector<NewSlotSpec> newOutputs;
+    for (size_t i = 0; i < recipe->out.size(); ++i) {
+        std::string sk = recipe->out[i].slot_key.empty() ? ("out:" + std::to_string(i)) : recipe->out[i].slot_key;
+        newOutputs.push_back({sk, resolveNewSlotRes(sk, recipe->out[i].res), false});
+    }
+    if (profile) {
+        for (const auto& ep : profile->extra_ports) {
+            if (ep.dir == "out") {
+                std::string sk = ep.slot_key.empty() ? ("xout:" + ep.id) : ep.slot_key;
+                newOutputs.push_back({sk, resolveNewSlotRes(sk, ep.resource), false});
+            }
+        }
+    }
+
+    auto findPreassigned = [&](const std::string& slotKey) -> std::optional<uint64_t> {
+        auto it = preassigned_port_ids.find(slotKey);
+        if (it != preassigned_port_ids.end()) return it->second;
+        return std::nullopt;
+    };
+
+    std::unordered_set<uint64_t> reusedPortIds;
+    auto matchDirection = [&](const std::vector<OldPortInfo>& olds,
+                              const std::vector<NewSlotSpec>& news,
+                              std::vector<uint64_t>& outPortIds) {
+        std::vector<std::optional<size_t>> matchedOldForNew(news.size(), std::nullopt);
+        std::vector<bool> oldUsed(olds.size(), false);
+
+        // Pass 1: Exact (slot_key, resource_key) match
+        for (size_t ni = 0; ni < news.size(); ++ni) {
+            if (news[ni].resource_key.empty()) continue;
+            for (size_t oi = 0; oi < olds.size(); ++oi) {
+                if (oldUsed[oi]) continue;
+                if (olds[oi].slot_key == news[ni].slot_key &&
+                    olds[oi].effective_res == news[ni].resource_key) {
+                    matchedOldForNew[ni] = oi;
+                    oldUsed[oi] = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: First unmatched old port with matching resource_key
+        for (size_t ni = 0; ni < news.size(); ++ni) {
+            if (matchedOldForNew[ni].has_value() || news[ni].resource_key.empty()) continue;
+            for (size_t oi = 0; oi < olds.size(); ++oi) {
+                if (oldUsed[oi]) continue;
+                if (!olds[oi].effective_res.empty() && olds[oi].effective_res == news[ni].resource_key) {
+                    matchedOldForNew[ni] = oi;
+                    oldUsed[oi] = true;
+                    break;
+                }
+            }
+        }
+
+        outPortIds.clear();
+        outPortIds.reserve(news.size());
+        for (size_t ni = 0; ni < news.size(); ++ni) {
+            if (matchedOldForNew[ni].has_value()) {
+                const uint64_t pid = olds[*matchedOldForNew[ni]].id;
+                reusedPortIds.insert(pid);
+                if (Port* p = getPort(pid)) {
+                    p->slot_key = news[ni].slot_key;
+                    p->resource_key = news[ni].resource_key;
+                    p->is_unresolved = false;
+                    p->active = true;
+                }
+                outPortIds.push_back(pid);
+                ++result.preserved_ports;
+
+                // Drop any incompatible wires attached to this reused port; update resource_key on kept wires.
+                std::vector<uint64_t> incompatibleConnIds;
+                for (Connection* c : getConnectionsForPort(pid)) {
+                    if (!c) continue;
+                    const uint64_t peerPortId = (c->from_port == pid) ? c->to_port : c->from_port;
+                    const Port* peer = getPort(peerPortId);
+                    const std::string peerRes = (peer && !peer->resource_key.empty())
+                        ? peer->resource_key
+                        : std::string{};
+                    if (!peerRes.empty() && !news[ni].resource_key.empty() && peerRes != news[ni].resource_key) {
+                        incompatibleConnIds.push_back(c->id);
+                    } else {
+                        if (!news[ni].is_input && !news[ni].resource_key.empty()) {
+                            c->resource_key = news[ni].resource_key;
+                        }
+                        ++result.preserved_connections;
+                    }
+                }
+                for (uint64_t cid : incompatibleConnIds) {
+                    if (removeConnection(cid)) {
+                        ++result.dropped_connections;
+                    }
+                }
+            } else {
+                const uint64_t pid = addPort(news[ni].resource_key, node_id, news[ni].slot_key,
+                                             findPreassigned(news[ni].slot_key));
+                outPortIds.push_back(pid);
+            }
+        }
+    };
+
+    std::vector<uint64_t> finalInputPorts;
+    std::vector<uint64_t> finalOutputPorts;
+    matchDirection(oldInputs, newInputs, finalInputPorts);
+    matchDirection(oldOutputs, newOutputs, finalOutputPorts);
+
+    // Remove unmatched old ports and count their dropped connections
+    auto removeUnusedOldPorts = [&](const std::vector<OldPortInfo>& olds) {
+        for (const auto& op : olds) {
+            if (reusedPortIds.count(op.id) > 0) continue;
+            result.dropped_connections += getConnectionsForPort(op.id).size();
+            removePort(op.id);
+        }
+    };
+    removeUnusedOldPorts(oldInputs);
+    removeUnusedOldPorts(oldOutputs);
+
+    node = getNode(node_id);
+    if (!node) return result;
+    node->input_ports = std::move(finalInputPorts);
+    node->output_ports = std::move(finalOutputPorts);
+
+    evaluateNode(node_id);
+    updateWireStates();
+    pruneOrphanedRoutingData();
+    ++m_topologyGen;
+
+    result.ok = true;
+    VLOG(3) << "Replaced recipe on node ID " << node_id << " -> '" << effectiveRecipeKey
+            << "' (preserved ports=" << result.preserved_ports
+            << ", kept wires=" << result.preserved_connections
+            << ", dropped wires=" << result.dropped_connections << ")";
+    return result;
 }
 
 bool FactoryGraph::changeMachine(uint64_t node_id, const std::string& machine_key,
@@ -2584,11 +2880,13 @@ nlohmann::json FactoryGraph::serialize() const {
             }
             if (node.muted) {
                 node_json["muted"] = true;
+            } else {
+                node_json.erase("muted");
             }
             if (node.local_only) {
                 node_json["local_only"] = true;
             } else {
-                node_json.erase("muted");
+                node_json.erase("local_only");
             }
             node_json["port_constraints"] = serializePortConstraints(node);
             nlohmann::json portModes = serializePortConstraintModes(node);

@@ -7,6 +7,7 @@
 #include "core/data/RecipeSearchIndex.h"
 #include "core/graph/FactorySolver.h"
 #include "core/graph/FactoryGraph.h"
+#include "core/graph/ProjectMigrator.h"
 #include "core/graph/GraphDiagnostics.h"
 #include "core/graph/NodeLayout.h"
 #include "core/graph/ScopedTotals.h"
@@ -92,6 +93,8 @@ public:
 
     bool save();
     bool saveAs(const std::filesystem::path& newFilePath, SaveAsMode mode = SaveAsMode::KeepCurrentFile);
+    bool applyMigration(MigrationResult&& result, bool createBackupBeforeFirstSave = true);
+    void openReplaceRecipePicker(uint64_t nodeId);
 
     void cut(CopyBuffer &copyBuffer);
     void copy(CopyBuffer &copy_buffer);
@@ -168,8 +171,11 @@ public:
     }
     void setDirty(bool dirty) { m_isDirty = dirty; }
 
-    bool isAutosaveSuspended() const { return m_autosaveSuspended; }
+    bool isAutosaveSuspended() const { return m_autosaveSuspended || m_migrationAutosaveSuspended; }
     void setAutosaveSuspended(bool suspended) { m_autosaveSuspended = suspended; }
+    bool isMigrationAutosaveSuspended() const { return m_migrationAutosaveSuspended; }
+    bool hasPendingMigrationBackup() const { return m_pendingMigrationBackup; }
+    std::filesystem::path previewPendingBackupPath() const;
 
     void undo();
     void redo();
@@ -263,6 +269,11 @@ private:
     bool m_isFocused = false;
     bool m_recipePickerOpen = false;
     bool m_autosaveSuspended = false;
+    bool m_migrationAutosaveSuspended = false;
+    bool m_pendingMigrationBackup = false;
+    std::string m_pendingMigrationBackupVersion;
+    std::optional<uint64_t> m_recipePickerReplaceNodeId;
+    bool m_openReplaceRecipePickerDeferred = false;
 
     std::chrono::time_point<std::chrono::steady_clock> m_nextAutosaveTime;
 

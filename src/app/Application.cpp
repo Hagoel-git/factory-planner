@@ -17,10 +17,12 @@
 #include "common/NumberFormat.h"
 #include "core/data/GameDataManager.h"
 #include "core/data/GameDataScanner.h"
+#include "core/graph/ProjectMigrator.h"
 #include "core/graph/ScopedTotals.h"
 #include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include "services/NotificationManager.h"
+#include "services/ProjectIo.h"
 #include "services/SettingsManager.h"
 #include "services/RecentFiles.h"
 #include "services/SessionManager.h"
@@ -89,6 +91,7 @@ Application::Application() {
     m_dirDialogState = std::make_shared<DialogState>();
     m_openDialogState = std::make_shared<DialogState>();
     m_saveDialogState = std::make_shared<DialogState>();
+    m_migrateCopyDialogState = std::make_shared<DialogState>();
     m_appAlive = std::make_shared<std::atomic<bool>>(true);
 
     VLOG(2) << "Application starting up.";
@@ -286,6 +289,8 @@ void Application::draw() {
     drawNewProjectDialog();
     drawOpenProjectDialog();
     drawSaveAsDialog();
+    pollMigrateCopySaveDialog();
+    drawMigratePackModal();
     drawShortcutsModal();
     m_settingsEditor.draw();
 
@@ -782,7 +787,6 @@ float Application::drawStatusBar() {
         const float rightStartX = barSize.x - rightTotalW - 8.0f * m_dpiScale;
 
         // --- Left Cluster: Active Pack · Subgraph Breadcrumb · Solver Status & Time / Problems · Selection Count ---
-        ImGui::SetCursorPosY(textY);
         if (activeEd && activeEd->getGraph()) {
             FactoryGraph& activeGraph = *activeEd->getGraph();
             const auto& gd = activeGraph.getGameData();
@@ -793,7 +797,28 @@ float Application::drawStatusBar() {
             if (packLabel.empty()) {
                 packLabel = "Untitled Pack";
             }
-            ImGui::TextUnformatted(packLabel.c_str());
+            const ImVec2 packTxtSz = ImGui::CalcTextSize(packLabel.c_str());
+            const float packBtnW = packTxtSz.x + padX * 2.0f;
+            ImGui::SetCursorPosY(btnY);
+            const ImVec2 packBtnPos = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##sb_pack_btn", ImVec2(packBtnW, btnH))) {
+                openMigratePackModal();
+            }
+            const bool packHov = ImGui::IsItemHovered();
+            if (dl && packHov) {
+                dl->AddRectFilled(packBtnPos, ImVec2(packBtnPos.x + packBtnW, packBtnPos.y + btnH),
+                                  ImGui::GetColorU32(pal.buttonHover), style.FrameRounding);
+            }
+            if (dl) {
+                dl->AddText(ImVec2(packBtnPos.x + padX, packBtnPos.y + (btnH - packTxtSz.y) * 0.5f),
+                            ImGui::GetColorU32(pal.textPrimary),
+                            packLabel.c_str());
+            }
+            if (packHov) {
+                ImGui::SetTooltip("Active pack: %s\nID: %s\nClick to switch or migrate game data pack",
+                                  packLabel.c_str(),
+                                  gd.game.id.empty() ? "(none)" : gd.game.id.c_str());
+            }
 
             drawVerticalDivider();
 
@@ -1557,6 +1582,11 @@ void Application::drawMenuBar() {
             if (ImGui::MenuItem("Save All", nullptr, false, hasOpenProjects)) {
                 VLOG(1) << "Menu: Save All selected.";
                 saveAll();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Migrate / Switch Game Data...", nullptr, false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Migrate / Switch Game Data selected.";
+                openMigratePackModal();
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Close Active", "Ctrl+W", false, hasOpenProjects)) {
@@ -3141,6 +3171,11 @@ void Application::closeEditor(int index) {
     if (m_editors[index].get() == m_saveAsTargetEditor) {
         m_saveAsTargetEditor = nullptr;
     }
+    if (m_editors[index].get() == m_migrateModal.targetEditor) {
+        m_migrateModal = MigratePackModalState{};
+        m_showMigratePackModal = false;
+        m_openMigratePackPopupNextFrame = false;
+    }
 
     auto &editor = m_editors[index];
     std::string closedPkgId;
@@ -3366,5 +3401,674 @@ bool Application::hasRunningDialog() const {
         std::lock_guard<std::mutex> lock(m_saveDialogState->mutex);
         if (m_saveDialogState->isRunning) return true;
     }
+    if (m_migrateCopyDialogState) {
+        std::lock_guard<std::mutex> lock(m_migrateCopyDialogState->mutex);
+        if (m_migrateCopyDialogState->isRunning) return true;
+    }
     return false;
+}
+
+void Application::openMigratePackModal() {
+    FactoryNodeEditor* activeEd = getActiveEditor();
+    if (!activeEd || !activeEd->getGraph()) return;
+
+    activeEd->commitPendingEdits();
+    syncIconCacheWithSettings(/*forceRescan=*/true);
+
+    m_migrateModal = MigratePackModalState{};
+    m_migrateModal.targetEditor = activeEd;
+    std::error_code ec;
+    m_migrateModal.createBackupBeforeSave =
+        !activeEd->getProjectFilePath().empty() &&
+        std::filesystem::exists(activeEd->getProjectFilePath(), ec) && !ec;
+    m_migrateModal.remapReorderedPorts = true;
+    m_migrateModal.showOtherGames = false;
+
+    m_showMigratePackModal = true;
+    m_openMigratePackPopupNextFrame = true;
+}
+
+bool Application::migrateEditorInPlace(FactoryNodeEditor* editor, MigrationResult&& result,
+                                       bool createBackupBeforeFirstSave) {
+    if (!editor || !editor->getGraph() || !result.ok || !result.migrated_graph) {
+        return false;
+    }
+
+    const std::string oldIconPkgId = editor->getIconPackageId();
+    const MigrationReport report = result.report; // Keep a copy before moving result
+
+    if (!editor->applyMigration(std::move(result), createBackupBeforeFirstSave)) {
+        return false;
+    }
+
+    // Invalidate old icon package if no remaining tab uses it
+    const std::string newIconPkgId = editor->getIconPackageId();
+    if (!oldIconPkgId.empty() && oldIconPkgId != newIconPkgId) {
+        const bool stillInUse = std::any_of(m_editors.begin(), m_editors.end(), [&](const auto& ed) {
+            return ed && ed->getIconPackageId() == oldIconPkgId;
+        });
+        if (!stillInUse) {
+            IconCache::instance().invalidate(oldIconPkgId);
+        }
+    }
+
+    // Reconcile pack-defined panels for the new game data package
+    const auto& newGd = editor->getGraph()->getGameData();
+    for (const auto& panel : newGd.panels) {
+        const std::string key = newGd.game.id + ":" + panel.id;
+        m_packPanelOpen.try_emplace(key, panel.default_open);
+    }
+
+    if (report.hasErrors() || !report.problems.empty()) {
+        m_showProblems = true;
+        m_focusProblemsPanelNextFrame = true;
+    }
+
+    const std::string tgtLabel = report.target_data_version.empty()
+        ? report.target_game_name
+        : (report.target_game_name + " " + report.target_data_version);
+
+    if (report.hasErrors()) {
+        NotificationManager::instance().addNotification(
+            "Migrated with Issues",
+            "Switched to " + tgtLabel + " (" +
+                std::to_string(report.newly_unresolved_nodes) + " newly unresolved node(s), " +
+                std::to_string(report.broken_wires.size()) + " broken/inactive wire(s)). "
+                "Autosave is paused until you save.",
+            NotificationType::Warning,
+            6.0f);
+    } else if (report.hasWarnings()) {
+        NotificationManager::instance().addNotification(
+            "Migration Complete (Warnings)",
+            "Switched to " + tgtLabel + " (" +
+                std::to_string(report.remapped_ports.size()) + " remapped port(s), " +
+                std::to_string(report.machine_fallbacks.size()) + " machine fallback(s)). "
+                "Autosave is paused until you save.",
+            NotificationType::Warning,
+            5.0f);
+    } else {
+        NotificationManager::instance().addNotification(
+            "Migration Complete",
+            "Switched cleanly to " + tgtLabel + ". Autosave is paused until you save.",
+            NotificationType::Info,
+            4.5f);
+    }
+
+    return true;
+}
+
+void Application::pollMigrateCopySaveDialog() {
+    if (!m_migrateModal.waitingForCopyDialog || !m_migrateCopyDialogState) return;
+
+    std::string chosenPath;
+    std::string errMsg;
+    bool cancelled = false;
+    {
+        std::lock_guard<std::mutex> lock(m_migrateCopyDialogState->mutex);
+        if (m_migrateCopyDialogState->isRunning) return;
+        if (!m_migrateCopyDialogState->resultPath.empty()) {
+            chosenPath = m_migrateCopyDialogState->resultPath;
+            m_migrateCopyDialogState->resultPath.clear();
+        } else if (m_migrateCopyDialogState->hasError) {
+            errMsg = m_migrateCopyDialogState->errorMessage;
+            m_migrateCopyDialogState->hasError = false;
+            m_migrateCopyDialogState->errorMessage.clear();
+        } else if (m_migrateCopyDialogState->isCancelled) {
+            cancelled = true;
+            m_migrateCopyDialogState->isCancelled = false;
+        } else {
+            return;
+        }
+    }
+
+    m_migrateModal.waitingForCopyDialog = false;
+
+    if (!errMsg.empty()) {
+        NotificationManager::instance().addNotification("Error", errMsg, NotificationType::Error);
+        return;
+    }
+    if (cancelled || chosenPath.empty()) {
+        return;
+    }
+
+    if (!m_migrateModal.previewResult.has_value() || !m_migrateModal.previewResult->ok ||
+        !m_migrateModal.previewResult->migrated_graph) {
+        NotificationManager::instance().addNotification(
+            "Migration Failed", "Preview result is no longer available.", NotificationType::Error);
+        return;
+    }
+
+    const std::filesystem::path resolvedPath = ensureProjectExtension(std::filesystem::path(chosenPath));
+    std::error_code ec;
+    const auto targetCanon = std::filesystem::weakly_canonical(resolvedPath, ec);
+    const bool alreadyOpen = std::any_of(m_editors.begin(), m_editors.end(), [&](const auto& ed) {
+        if (!ed || ed->getProjectFilePath().empty()) return false;
+        std::error_code edEc;
+        return std::filesystem::weakly_canonical(ed->getProjectFilePath(), edEc) == targetCanon;
+    });
+    if (alreadyOpen) {
+        NotificationManager::instance().addNotification(
+            "Cannot Overwrite Open File",
+            "Cannot save migrated copy to '" + resolvedPath.string() +
+                "' because that project is currently open in a tab.",
+            NotificationType::Error);
+        return;
+    }
+
+    const SubgraphCamera* rootCam = nullptr;
+    SubgraphCamera copiedRootCam;
+    if (m_migrateModal.targetEditor && m_migrateModal.targetEditor->getRootCamera().initialized) {
+        copiedRootCam = m_migrateModal.targetEditor->getRootCamera();
+        rootCam = &copiedRootCam;
+    }
+
+    const FactoryGraph& migratedGraph = *m_migrateModal.previewResult->migrated_graph;
+    if (!ProjectIO::saveProject(resolvedPath, migratedGraph, nullptr, rootCam)) {
+        return;
+    }
+
+    const std::filesystem::path targetManifest = m_migrateModal.pendingCopyTargetManifest;
+    const MigrationReport reportCopy = m_migrateModal.previewResult->report;
+    m_migrateModal = MigratePackModalState{};
+    m_showMigratePackModal = false;
+
+    createNewEditor(targetManifest, resolvedPath, resolvedPath.stem().string(), /*addToRecent=*/true);
+    if (reportCopy.hasErrors() || !reportCopy.problems.empty()) {
+        m_showProblems = true;
+        m_focusProblemsPanelNextFrame = true;
+    }
+}
+
+void Application::drawMigratePackModal() {
+    if (!m_showMigratePackModal) return;
+
+    FactoryNodeEditor* editor = m_migrateModal.targetEditor;
+    if (!editor || !editor->getGraph() || getEditorIndex(editor) == -1) {
+        m_migrateModal = MigratePackModalState{};
+        m_showMigratePackModal = false;
+        m_openMigratePackPopupNextFrame = false;
+        return;
+    }
+
+    if (m_openMigratePackPopupNextFrame) {
+        ImGui::OpenPopup("Migrate / Switch Game Data");
+        m_openMigratePackPopupNextFrame = false;
+    }
+
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(700.0f * m_dpiScale, 580.0f * m_dpiScale), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(520.0f * m_dpiScale, 420.0f * m_dpiScale),
+                                        ImVec2(FLT_MAX, FLT_MAX));
+
+    bool modalOpen = true;
+    if (!ImGui::BeginPopupModal("Migrate / Switch Game Data", &modalOpen)) {
+        if (!modalOpen) {
+            m_migrateModal = MigratePackModalState{};
+            m_showMigratePackModal = false;
+        }
+        return;
+    }
+
+    const theme::ThemePalette& pal = theme::getActiveThemePalette();
+    const GameData& curGd = editor->getGraph()->getGameData();
+    const std::string curGameId = curGd.game.id;
+    const std::string curGameName = curGd.game.name.empty() ? curGameId : curGd.game.name;
+    const std::string curVer = curGd.game.data_version;
+
+    std::error_code curCanonEc;
+    const std::filesystem::path curManifestCanon = curGd.manifest_path.empty()
+        ? std::filesystem::path{}
+        : std::filesystem::weakly_canonical(curGd.manifest_path, curCanonEc);
+
+    auto resolvePkgManifest = [&](const GameDataPackage& pkg) {
+        std::error_code ec;
+        if (pkg.dataFilePath.is_absolute() || (std::filesystem::exists(pkg.dataFilePath, ec) && !ec)) {
+            return pkg.dataFilePath;
+        }
+        return SettingsManager::instance().getSettings().gameDataPath / pkg.dataFilePath;
+    };
+
+    auto isCurrentPackage = [&](const GameDataPackage& pkg) {
+        const std::filesystem::path p = resolvePkgManifest(pkg);
+        if (!curManifestCanon.empty()) {
+            std::error_code ec;
+            const auto pCanon = std::filesystem::weakly_canonical(p, ec);
+            if (!ec && pCanon == curManifestCanon) return true;
+        }
+        return !curGd.manifest_path.empty() && p == curGd.manifest_path;
+    };
+
+    // --- Header: Current project & active pack ---
+    ImGui::TextDisabled("Project:");
+    ImGui::SameLine();
+    ImGui::TextUnformatted(editor->getName().c_str());
+    if (!editor->getProjectFilePath().empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", editor->getProjectFilePath().string().c_str());
+    }
+
+    ImGui::TextDisabled("Current pack:");
+    ImGui::SameLine();
+    if (!curVer.empty()) {
+        ImGui::Text("%s %s", curGameName.c_str(), curVer.c_str());
+    } else {
+        ImGui::TextUnformatted(curGameName.c_str());
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("(id: %s)", curGameId.empty() ? "none" : curGameId.c_str());
+
+    ImGui::Separator();
+
+    // --- Target pack selection ---
+    ImGui::Text("Select Target Game Data Pack:");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Rescan")) {
+        syncIconCacheWithSettings(/*forceRescan=*/true);
+        m_migrateModal.selectedPackageIdx = -1;
+        m_migrateModal.clearPreview();
+    }
+
+    if (ImGui::Checkbox("Show packs from other games (different game ID)", &m_migrateModal.showOtherGames)) {
+        if (!m_migrateModal.showOtherGames &&
+            m_migrateModal.selectedPackageIdx >= 0 &&
+            static_cast<size_t>(m_migrateModal.selectedPackageIdx) < m_cachedGameDataPackages.size()) {
+            if (m_cachedGameDataPackages[static_cast<size_t>(m_migrateModal.selectedPackageIdx)].uuid != curGameId) {
+                m_migrateModal.selectedPackageIdx = -1;
+                m_migrateModal.clearPreview();
+            }
+        }
+    }
+
+    std::vector<int> candidateIndices;
+    for (int i = 0; i < static_cast<int>(m_cachedGameDataPackages.size()); ++i) {
+        const auto& pkg = m_cachedGameDataPackages[static_cast<size_t>(i)];
+        if (isCurrentPackage(pkg)) continue;
+        if (!m_migrateModal.showOtherGames && !curGameId.empty() && pkg.uuid != curGameId) continue;
+        candidateIndices.push_back(i);
+    }
+
+    if (m_migrateModal.selectedPackageIdx >= static_cast<int>(m_cachedGameDataPackages.size()) ||
+        (m_migrateModal.selectedPackageIdx >= 0 &&
+         std::find(candidateIndices.begin(), candidateIndices.end(), m_migrateModal.selectedPackageIdx) == candidateIndices.end())) {
+        m_migrateModal.selectedPackageIdx = -1;
+        m_migrateModal.clearPreview();
+    }
+
+    const float listH = std::max(110.0f, 130.0f * m_dpiScale);
+    if (ImGui::BeginChild("##MigratePackList", ImVec2(0.0f, listH), true)) {
+        if (candidateIndices.empty()) {
+            ImGui::TextDisabled("No other game data packs found for '%s'.",
+                                curGameId.empty() ? "this project" : curGameId.c_str());
+            ImGui::TextWrapped("Place the target pack in %s and click Rescan, or enable 'Show packs from other games'.",
+                               pathToUtf8(m_currentGameDataPath).c_str());
+        } else {
+            for (int idx : candidateIndices) {
+                const auto& pkg = m_cachedGameDataPackages[static_cast<size_t>(idx)];
+                const bool isSelected = (m_migrateModal.selectedPackageIdx == idx);
+                const bool diffGameId = (!curGameId.empty() && pkg.uuid != curGameId);
+                std::string rowLabel = pkg.gameName + "  —  " +
+                    (pkg.dataVersion.empty() ? pkg.dataName : pkg.dataVersion);
+                if (diffGameId) {
+                    rowLabel += "  [different id: " + pkg.uuid + "]";
+                }
+                rowLabel += "##pkg_" + std::to_string(idx);
+                if (ImGui::Selectable(rowLabel.c_str(), isSelected)) {
+                    if (m_migrateModal.selectedPackageIdx != idx) {
+                        m_migrateModal.selectedPackageIdx = idx;
+                        m_migrateModal.clearPreview();
+                    }
+                }
+            }
+        }
+    }
+    ImGui::EndChild();
+
+    const GameDataPackage* selectedPkg =
+        (m_migrateModal.selectedPackageIdx >= 0 &&
+         static_cast<size_t>(m_migrateModal.selectedPackageIdx) < m_cachedGameDataPackages.size())
+            ? &m_cachedGameDataPackages[static_cast<size_t>(m_migrateModal.selectedPackageIdx)]
+            : nullptr;
+    const bool selectedDiffGameId =
+        (selectedPkg != nullptr && !curGameId.empty() && selectedPkg->uuid != curGameId);
+
+    if (selectedDiffGameId) {
+        ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarning);
+        ImGui::TextWrapped("Warning: Target pack has a different game ID ('%s' vs '%s'). "
+                           "Recipes, machines, or resources without matching IDs/aliases will become UNRESOLVED.",
+                           selectedPkg->uuid.c_str(), curGameId.c_str());
+        ImGui::PopStyleColor();
+    }
+
+    // --- Options + explicit Analyze / Preview button (Decision M2 & M7) ---
+    if (ImGui::Checkbox("Remap reordered recipe ports by resource", &m_migrateModal.remapReorderedPorts)) {
+        m_migrateModal.clearPreview();
+    }
+    ImGui::SameLine();
+
+    const std::filesystem::path selectedManifest = selectedPkg ? resolvePkgManifest(*selectedPkg) : std::filesystem::path{};
+    const bool previewMatchesSelection =
+        selectedPkg != nullptr &&
+        !m_migrateModal.analyzedManifestPath.empty() &&
+        m_migrateModal.analyzedManifestPath == selectedManifest &&
+        m_migrateModal.analyzedRemapPorts == m_migrateModal.remapReorderedPorts &&
+        m_migrateModal.analyzedAllowOtherGameId == selectedDiffGameId &&
+        m_migrateModal.previewResult.has_value() &&
+        m_migrateModal.previewResult->ok;
+
+    const float analyzeBtnW = 145.0f * m_dpiScale;
+    const float availForAnalyze = ImGui::GetContentRegionAvail().x;
+    if (availForAnalyze > analyzeBtnW) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + availForAnalyze - analyzeBtnW);
+    }
+    ImGui::BeginDisabled(selectedPkg == nullptr || m_migrateModal.waitingForCopyDialog);
+    if (ImGui::Button("Analyze / Preview", ImVec2(analyzeBtnW, 0.0f))) {
+        m_migrateModal.clearPreview();
+        GameDataManager loader;
+        std::string loadErr;
+        if (!loader.loadFromFile(selectedManifest, loadErr)) {
+            m_migrateModal.loadError = loadErr.empty()
+                ? ("Failed to load target pack: " + selectedManifest.string())
+                : loadErr;
+        } else {
+            MigrationOptions opts;
+            opts.allow_different_game_id = selectedDiffGameId;
+            opts.remap_reordered_ports = m_migrateModal.remapReorderedPorts;
+            MigrationResult res = ProjectMigrator::migrate(*editor->getGraph(), loader.currentShared(), opts);
+            if (!res.ok) {
+                m_migrateModal.loadError = res.error;
+            } else {
+                m_migrateModal.analyzedManifestPath = selectedManifest;
+                m_migrateModal.analyzedRemapPorts = m_migrateModal.remapReorderedPorts;
+                m_migrateModal.analyzedAllowOtherGameId = selectedDiffGameId;
+                m_migrateModal.previewResult = std::move(res);
+            }
+        }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Separator();
+
+    // --- Impact Preview Pane ---
+    const float footerReserveH = (editor->getProjectFilePath().empty() ? 42.0f : 68.0f) * m_dpiScale;
+    const float previewH = std::max(120.0f, ImGui::GetContentRegionAvail().y - footerReserveH);
+    if (ImGui::BeginChild("##MigratePreviewPane", ImVec2(0.0f, previewH), true)) {
+        if (!m_migrateModal.loadError.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, pal.statusError);
+            ImGui::TextUnformatted("Failed to analyze target pack:");
+            ImGui::TextWrapped("%s", m_migrateModal.loadError.c_str());
+            ImGui::PopStyleColor();
+        } else if (!previewMatchesSelection) {
+            ImGui::TextDisabled("Select a target pack above and click 'Analyze / Preview' to inspect migration impact before applying changes.");
+        } else {
+            const MigrationReport& rep = m_migrateModal.previewResult->report;
+            if (rep.hasErrors()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusError);
+                ImGui::TextWrapped("Migration has issues: %zu newly unresolved node(s), %zu broken/inactive wire(s). "
+                                   "All unresolved items are preserved safely so you can repair them with 'Replace Recipe...'.",
+                                   rep.newly_unresolved_nodes, rep.broken_wires.size());
+                ImGui::PopStyleColor();
+            } else if (rep.hasWarnings()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusWarning);
+                ImGui::TextWrapped("Migration ready with warnings (%zu remapped port(s), %zu machine fallback(s), %zu preserved param/global(s)).",
+                                   rep.remapped_ports.size(),
+                                   rep.machine_fallbacks.size(),
+                                   rep.unknown_params_preserved + rep.unknown_globals_preserved);
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Text, pal.statusOk);
+                ImGui::TextWrapped("Clean migration — all %zu node(s) and wires resolved cleanly.", rep.total_nodes);
+                ImGui::PopStyleColor();
+            }
+
+            ImGui::Spacing();
+            if (ImGui::BeginTable("##MigrateSummaryTable", 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg)) {
+                auto addRow = [](const char* label, size_t val) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextDisabled("%s", label);
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%zu", val);
+                };
+                addRow("Total nodes", rep.total_nodes);
+                addRow("Resolved unchanged", rep.resolved_unchanged);
+                if (rep.resolved_via_alias > 0) addRow("Resolved via ID aliases", rep.resolved_via_alias);
+                if (rep.newly_resolved_nodes > 0) addRow("Previously unresolved -> recovered", rep.newly_resolved_nodes);
+                if (rep.newly_unresolved_nodes > 0) addRow("Newly unresolved nodes", rep.newly_unresolved_nodes);
+                if (rep.still_unresolved_nodes > 0) addRow("Pre-existing unresolved nodes", rep.still_unresolved_nodes);
+                if (!rep.remapped_ports.empty()) addRow("Reordered ports remapped", rep.remapped_ports.size());
+                if (!rep.machine_fallbacks.empty()) addRow("Machine fallbacks", rep.machine_fallbacks.size());
+                if (!rep.broken_wires.empty()) addRow("Broken / inactive wires", rep.broken_wires.size());
+                if (rep.removed_port_slots > 0) addRow("Removed port slots (preserved inactive)", rep.removed_port_slots);
+                if (rep.added_port_slots > 0) addRow("Newly added port slots", rep.added_port_slots);
+                if (rep.unknown_params_preserved > 0) addRow("Unknown node params preserved", rep.unknown_params_preserved);
+                if (rep.unknown_globals_preserved > 0) addRow("Unknown project globals preserved", rep.unknown_globals_preserved);
+                if (rep.preferred_machines_aliased > 0) addRow("Preferred machines resolved via alias", rep.preferred_machines_aliased);
+                if (rep.preferred_machines_dropped > 0) addRow("Preferred machines removed", rep.preferred_machines_dropped);
+                ImGui::EndTable();
+            }
+
+            ImGui::Spacing();
+
+            if (!rep.unresolved_nodes.empty()) {
+                const std::string hdr = "Unresolved Nodes (" + std::to_string(rep.unresolved_nodes.size()) + ")###mig_unres";
+                if (ImGui::CollapsingHeader(hdr.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                    if (ImGui::BeginTable("##UnresNodesTbl", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Node", ImGuiTableColumnFlags_WidthStretch, 0.25f);
+                        ImGui::TableSetupColumn("Subgraph", ImGuiTableColumnFlags_WidthStretch, 0.20f);
+                        ImGui::TableSetupColumn("Missing ID(s)", ImGuiTableColumnFlags_WidthStretch, 0.40f);
+                        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch, 0.15f);
+                        ImGui::TableHeadersRow();
+                        for (const auto& u : rep.unresolved_nodes) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(u.node.node_name.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextDisabled("%s", u.node.subgraph_path.c_str());
+                            ImGui::TableNextColumn();
+                            if (u.kind != NodeKind::Recipe) {
+                                ImGui::Text("resource: %s", u.resource_key.c_str());
+                            } else {
+                                std::string detail;
+                                if (!u.recipe_key.empty()) detail += "recipe: " + u.recipe_key;
+                                if (!u.machine_key.empty()) {
+                                    if (!detail.empty()) detail += ", ";
+                                    detail += "machine: " + u.machine_key;
+                                }
+                                ImGui::TextUnformatted(detail.c_str());
+                            }
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(u.was_already_unresolved ? "Existing" : "New");
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+            }
+
+            if (!rep.remapped_ports.empty()) {
+                const std::string hdr = "Remapped Ports (" + std::to_string(rep.remapped_ports.size()) + ")###mig_remap";
+                if (ImGui::CollapsingHeader(hdr.c_str())) {
+                    if (ImGui::BeginTable("##RemapPortsTbl", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Node");
+                        ImGui::TableSetupColumn("Old Slot");
+                        ImGui::TableSetupColumn("New Slot");
+                        ImGui::TableSetupColumn("Resource");
+                        ImGui::TableHeadersRow();
+                        for (const auto& rp : rep.remapped_ports) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rp.node.node_name.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rp.old_slot_key.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rp.new_slot_key.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(rp.resource_key.c_str());
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+            }
+
+            if (!rep.machine_fallbacks.empty()) {
+                const std::string hdr = "Machine Fallbacks (" + std::to_string(rep.machine_fallbacks.size()) + ")###mig_mach";
+                if (ImGui::CollapsingHeader(hdr.c_str())) {
+                    if (ImGui::BeginTable("##MachFallbackTbl", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Node");
+                        ImGui::TableSetupColumn("Old Machine");
+                        ImGui::TableSetupColumn("New Machine");
+                        ImGui::TableHeadersRow();
+                        for (const auto& mf : rep.machine_fallbacks) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(mf.node.node_name.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(mf.old_machine_key.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(mf.new_machine_key.c_str());
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+            }
+
+            if (!rep.broken_wires.empty()) {
+                const std::string hdr = "Broken / Inactive Wires (" + std::to_string(rep.broken_wires.size()) + ")###mig_wires";
+                if (ImGui::CollapsingHeader(hdr.c_str())) {
+                    if (ImGui::BeginTable("##BrokenWiresTbl", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("From");
+                        ImGui::TableSetupColumn("To");
+                        ImGui::TableSetupColumn("Resources");
+                        ImGui::TableSetupColumn("State");
+                        ImGui::TableHeadersRow();
+                        for (const auto& bw : rep.broken_wires) {
+                            ImGui::TableNextRow();
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(bw.from_node_name.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(bw.to_node_name.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::Text("%s -> %s",
+                                        bw.from_resource.empty() ? "?" : bw.from_resource.c_str(),
+                                        bw.to_resource.empty() ? "?" : bw.to_resource.c_str());
+                            ImGui::TableNextColumn();
+                            ImGui::TextUnformatted(bw.state == WireState::INVALID ? "INVALID" : "INACTIVE");
+                        }
+                        ImGui::EndTable();
+                    }
+                }
+            }
+
+            if (!rep.warnings.empty()) {
+                const std::string hdr = "Load Warnings (" + std::to_string(rep.warnings.size()) + ")###mig_warns";
+                if (ImGui::CollapsingHeader(hdr.c_str())) {
+                    for (const auto& w : rep.warnings) {
+                        ImGui::BulletText("%s", w.c_str());
+                    }
+                }
+            }
+        }
+    }
+    ImGui::EndChild();
+
+    // --- Footer: Backup option + Migrate / Migrate & Save Copy... / Cancel ---
+    std::error_code fileExEc;
+    const bool hasFileOnDisk = !editor->getProjectFilePath().empty() &&
+                               std::filesystem::exists(editor->getProjectFilePath(), fileExEc) && !fileExEc;
+    if (hasFileOnDisk) {
+        const std::filesystem::path sampleBak = ProjectMigrator::buildBackupPath(editor->getProjectFilePath(), curVer);
+        const std::string bakLabel = "Create backup (" + sampleBak.filename().string() + ") before first save";
+        ImGui::Checkbox(bakLabel.c_str(), &m_migrateModal.createBackupBeforeSave);
+    }
+
+    const bool canApply = previewMatchesSelection && !m_migrateModal.waitingForCopyDialog;
+    bool triggerInPlaceMigrate = false;
+
+    ImGui::BeginDisabled(!canApply);
+    if (ImGui::Button("Migrate", ImVec2(110.0f * m_dpiScale, 0.0f))) {
+        triggerInPlaceMigrate = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Migrate & Save Copy...", ImVec2(175.0f * m_dpiScale, 0.0f))) {
+        m_migrateModal.pendingCopyTargetManifest = selectedManifest;
+        m_migrateModal.waitingForCopyDialog = true;
+
+        const std::filesystem::path defaultCopyPath = ProjectMigrator::buildCopyDefaultPath(
+            editor->getProjectFilePath(),
+            m_migrateModal.previewResult->report.target_data_version);
+        const std::string defaultDir = defaultCopyPath.parent_path().string();
+        const std::string defaultName = defaultCopyPath.filename().string();
+
+        {
+            std::lock_guard<std::mutex> lock(m_migrateCopyDialogState->mutex);
+            m_migrateCopyDialogState->isRunning = true;
+            m_migrateCopyDialogState->resultPath.clear();
+            m_migrateCopyDialogState->errorMessage.clear();
+            m_migrateCopyDialogState->hasError = false;
+            m_migrateCopyDialogState->isCancelled = false;
+        }
+        auto state = m_migrateCopyDialogState;
+        auto alive = m_appAlive;
+        std::thread([state, alive, defaultDir, defaultName]() {
+            nfdu8char_t* outPath = nullptr;
+            nfdsavedialogu8args_t args = {0};
+            nfdu8filteritem_t filters[1] = { { "Factory Planner Project", "fpp" } };
+            args.filterList = filters;
+            args.filterCount = 1;
+            if (!defaultDir.empty()) {
+                args.defaultPath = defaultDir.c_str();
+            }
+            if (!defaultName.empty()) {
+                args.defaultName = defaultName.c_str();
+            }
+
+            nfdresult_t res = NFD_SaveDialogU8_With(&outPath, &args);
+
+            if (alive && !alive->load()) {
+                if (res == NFD_OKAY && outPath) {
+                    NFD_FreePathU8(outPath);
+                }
+                std::lock_guard<std::mutex> threadLock(state->mutex);
+                state->isRunning = false;
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (res == NFD_OKAY && outPath) {
+                state->resultPath = outPath;
+                NFD_FreePathU8(outPath);
+            } else if (res == NFD_CANCEL) {
+                state->isCancelled = true;
+            } else {
+                state->hasError = true;
+                state->errorMessage = "An error occurred while opening the save dialog.";
+            }
+            state->isRunning = false;
+        }).detach();
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(95.0f * m_dpiScale, 0.0f))) {
+        m_migrateModal = MigratePackModalState{};
+        m_showMigratePackModal = false;
+        ImGui::CloseCurrentPopup();
+    }
+
+    if (!modalOpen && !triggerInPlaceMigrate) {
+        m_migrateModal = MigratePackModalState{};
+        m_showMigratePackModal = false;
+        ImGui::CloseCurrentPopup();
+    }
+
+    ImGui::EndPopup();
+
+    if (triggerInPlaceMigrate && m_migrateModal.previewResult.has_value()) {
+        MigrationResult toApply = std::move(*m_migrateModal.previewResult);
+        const bool wantBackup = hasFileOnDisk && m_migrateModal.createBackupBeforeSave;
+        m_migrateModal = MigratePackModalState{};
+        m_showMigratePackModal = false;
+        migrateEditorInPlace(editor, std::move(toApply), wantBackup);
+    }
 }

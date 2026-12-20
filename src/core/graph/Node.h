@@ -34,6 +34,13 @@ inline NodeKind nodeKindFromString(std::string_view s) {
     return NodeKind::Recipe;
 }
 
+struct ReplaceRecipeResult {
+    bool ok = false;
+    size_t preserved_ports = 0;
+    size_t preserved_connections = 0;
+    size_t dropped_connections = 0;
+};
+
 struct Node {
     std::string name;
 

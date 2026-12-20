@@ -6,12 +6,14 @@
 #include <mutex>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include "common/CopyBuffer.h"
 #include "core/data/GameData.h"
 #include "core/data/GameDataScanner.h"
 #include "core/graph/GridSnap.h"
+#include "core/graph/ProjectMigrator.h"
 #include "editor/settings_editor/SettingsEditor.h"
 #include "services/SettingsManager.h"
 
@@ -69,6 +71,10 @@ public:
     bool isExplorerOpen() const { return m_showExplorer; }
     bool isProblemsOpen() const { return m_showProblems; }
     bool isShortcutsModalOpen() const { return m_showShortcutsModal; }
+    bool isMigratePackModalOpen() const { return m_showMigratePackModal; }
+    void openMigratePackModal();
+    bool migrateEditorInPlace(FactoryNodeEditor* editor, MigrationResult&& result,
+                              bool createBackupBeforeFirstSave = true);
     bool isPackPanelOpen(const std::string& gameId, const gamedata::CustomPanelDef& panel) const;
     void setInspectorOpen(bool open) { m_showInspector = open; }
     void setTotalsOpen(bool open) { m_showTotals = open; }
@@ -89,6 +95,7 @@ private:
     std::shared_ptr<DialogState> m_dirDialogState;
     std::shared_ptr<DialogState> m_openDialogState;
     std::shared_ptr<DialogState> m_saveDialogState;
+    std::shared_ptr<DialogState> m_migrateCopyDialogState;
     std::shared_ptr<std::atomic<bool>> m_appAlive;
     FactoryNodeEditor* m_saveAsTargetEditor = nullptr;
 
@@ -154,6 +161,30 @@ private:
     bool m_showSaveDialog = false;
     bool m_isSaveAsCopy = false;
 
+    struct MigratePackModalState {
+        FactoryNodeEditor* targetEditor = nullptr;
+        bool showOtherGames = false;
+        bool remapReorderedPorts = true;
+        bool createBackupBeforeSave = true;
+        int selectedPackageIdx = -1;
+        std::filesystem::path analyzedManifestPath;
+        bool analyzedRemapPorts = true;
+        bool analyzedAllowOtherGameId = false;
+        std::string loadError;
+        std::optional<MigrationResult> previewResult;
+        std::filesystem::path pendingCopyTargetManifest;
+        bool waitingForCopyDialog = false;
+
+        void clearPreview() {
+            analyzedManifestPath.clear();
+            loadError.clear();
+            previewResult.reset();
+        }
+    };
+    MigratePackModalState m_migrateModal;
+    bool m_showMigratePackModal = false;
+    bool m_openMigratePackPopupNextFrame = false;
+
     bool m_restoringSession = false;
     bool m_firstFrame = true;
 
@@ -162,6 +193,8 @@ private:
     void buildDefaultDockLayout(unsigned int dockspaceId, float width, float height);
     void drawWorkbenchPanels();
     void drawShortcutsModal();
+    void drawMigratePackModal();
+    void pollMigrateCopySaveDialog();
 
     void handleShortcuts();
 

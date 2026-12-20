@@ -231,6 +231,8 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/graph/NodeLayout.cpp
         src/core/graph/FactoryGraph.h
         src/core/graph/FactoryGraph.cpp
+        src/core/graph/ProjectMigrator.h
+        src/core/graph/ProjectMigrator.cpp
         src/core/graph/GraphDiagnostics.h
         src/core/graph/GraphDiagnostics.cpp
         src/core/graph/ScopedTotals.h

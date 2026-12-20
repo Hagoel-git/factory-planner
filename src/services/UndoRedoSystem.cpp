@@ -1321,6 +1321,7 @@ void restoreNodeSnapshot(FactoryGraph& graph, uint64_t nodeId,
     node = graph.getNode(nodeId);
     if (!node) return;
 
+    node->name = beforeNode.name;
     node->machine_key = beforeNode.machine_key;
     node->selected_recipe_key = beforeNode.selected_recipe_key;
     node->params = beforeNode.params;
@@ -1410,34 +1411,51 @@ void ChangeRecipeCommand::execute(FactoryGraph& graph) {
 
         snapshotNodeState(graph, nodeId, m_beforeNode, m_beforePorts, m_beforeConnections);
 
-        if (!graph.setNodeRecipe(nodeId, newRecipe)) {
+        std::unordered_set<uint64_t> beforePortIds;
+        for (const auto& bp : m_beforePorts) {
+            beforePortIds.insert(bp.id);
+        }
+
+        // Snapshot all crossing waypoints so any routing pruned by dropped connections is fully restorable on undo.
+        m_beforeCrossingWaypoints.clear();
+        for (const auto& [key, data] : graph.getAllCrossingWaypoints()) {
+            m_beforeCrossingWaypoints.emplace_back(key, data);
+        }
+
+        m_lastResult = graph.replaceNodeRecipe(nodeId, newRecipe, {}, preferredMachine);
+        if (!m_lastResult.ok) {
             return;
         }
 
         node = graph.getNode(nodeId);
         if (node) {
-            auto recordPorts = [&](const std::vector<uint64_t>& portIds) {
+            auto recordNewPorts = [&](const std::vector<uint64_t>& portIds) {
                 for (uint64_t pid : portIds) {
-                    if (const Port* p = graph.getPort(pid)) {
-                        if (!p->slot_key.empty()) {
-                            m_addedPortIds[p->slot_key] = p->id;
+                    if (beforePortIds.find(pid) == beforePortIds.end()) {
+                        if (const Port* p = graph.getPort(pid)) {
+                            if (!p->slot_key.empty()) {
+                                m_addedPortIds[p->slot_key] = p->id;
+                            }
                         }
                     }
                 }
             };
-            recordPorts(node->input_ports);
-            recordPorts(node->output_ports);
+            recordNewPorts(node->input_ports);
+            recordNewPorts(node->output_ports);
         }
 
         m_executed = true;
     } else {
-        graph.setNodeRecipe(nodeId, newRecipe, m_addedPortIds);
+        m_lastResult = graph.replaceNodeRecipe(nodeId, newRecipe, m_addedPortIds, preferredMachine);
     }
 }
 
 void ChangeRecipeCommand::undo(FactoryGraph& graph) {
     if (!m_executed) return;
     restoreNodeSnapshot(graph, nodeId, m_beforeNode, m_beforePorts, m_beforeConnections);
+    for (const auto& [key, data] : m_beforeCrossingWaypoints) {
+        graph.setCrossingWaypoints(key, data);
+    }
 }
 
 void SetGlobalParamCommand::execute(FactoryGraph& graph) {

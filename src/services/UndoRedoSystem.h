@@ -13,6 +13,7 @@
 #include "common/NumberFormat.h"
 #include "core/data/GameDataV4.h"
 #include "core/graph/GraphMath.h"
+#include "core/graph/Node.h"
 #include "core/graph/Subgraph.h"
 
 class FactoryGraph;
@@ -947,16 +948,25 @@ private:
     uint64_t nodeId;
     std::string oldRecipe;
     std::string newRecipe;
+    std::string preferredMachine;
 
     Node m_beforeNode;
     std::vector<Port> m_beforePorts;
     std::vector<Connection> m_beforeConnections;
+    std::vector<std::pair<CrossingWaypointKey, CrossingWaypointData>> m_beforeCrossingWaypoints;
     std::unordered_map<std::string, uint64_t> m_addedPortIds;
+    ReplaceRecipeResult m_lastResult;
     bool m_executed = false;
 public:
-    ChangeRecipeCommand(uint64_t nodeId, std::string oldRecipe, std::string newRecipe)
-        : nodeId(nodeId), oldRecipe(std::move(oldRecipe)), newRecipe(std::move(newRecipe)) {
+    ChangeRecipeCommand(uint64_t nodeId, std::string oldRecipe, std::string newRecipe,
+                        std::string preferredMachine = {})
+        : nodeId(nodeId),
+          oldRecipe(std::move(oldRecipe)),
+          newRecipe(std::move(newRecipe)),
+          preferredMachine(std::move(preferredMachine)) {
     }
+
+    const ReplaceRecipeResult& getLastResult() const { return m_lastResult; }
 
     void execute(FactoryGraph& graph) override;
     void undo(FactoryGraph& graph) override;
@@ -1185,6 +1195,7 @@ public:
     void executeCommand(std::unique_ptr<Command> command, FactoryGraph& graph);
     bool canUndo() const { return !undoStack.empty(); }
     bool canRedo() const { return !redoStack.empty(); }
+    void clear() { undoStack.clear(); redoStack.clear(); }
 
     void undo(FactoryGraph& graph);
     void redo(FactoryGraph& graph);

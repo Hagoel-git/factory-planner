@@ -21,6 +21,7 @@ add_executable(
         test_node_cards_and_terminals.cpp
         test_snap_and_flow_perf.cpp
         test_subgraphs.cpp
+        test_pack_migration.cpp
 )
 
 target_link_libraries(

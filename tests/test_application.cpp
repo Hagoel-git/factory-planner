@@ -109,6 +109,25 @@ protected:
         app.handleUnsavedChangesSave();
     }
 
+    bool seedMigrateModalPreview(Application& app, const std::string& targetDataVersion, MigrationResult&& mig) {
+        int foundIdx = -1;
+        for (int i = 0; i < static_cast<int>(app.m_cachedGameDataPackages.size()); ++i) {
+            if (app.m_cachedGameDataPackages[static_cast<size_t>(i)].dataVersion == targetDataVersion) {
+                foundIdx = i;
+                break;
+            }
+        }
+        if (foundIdx < 0) return false;
+        app.m_migrateModal.selectedPackageIdx = foundIdx;
+        app.m_migrateModal.analyzedManifestPath =
+            app.m_cachedGameDataPackages[static_cast<size_t>(foundIdx)].dataFilePath;
+        app.m_migrateModal.analyzedRemapPorts = true;
+        app.m_migrateModal.analyzedAllowOtherGameId = false;
+        app.m_migrateModal.createBackupBeforeSave = true;
+        app.m_migrateModal.previewResult = std::move(mig);
+        return true;
+    }
+
     void editorSelectCanvasItems(FactoryNodeEditor& editor,
                                  const std::vector<uint64_t>& nodeIds,
                                  const std::vector<uint64_t>& sgIds,
@@ -9250,6 +9269,156 @@ TEST_F(ApplicationLifecycleTest, RightClickUnfocusedCanvasOpensRecipeMenuAndIgno
 
     EXPECT_FALSE(editor.isRecipePickerOpen());
 }
+
+TEST_F(ApplicationLifecycleTest, PackMigrationSuspendsAutosaveCreatesBackupOnFirstSaveAndClearsUndo) {
+    const fs::path packsDir = tempRoot / "packs";
+    const fs::path v1Dir = packsDir / "demo" / "v1";
+    const fs::path v2Dir = packsDir / "demo" / "v2";
+    fs::create_directories(v1Dir);
+    fs::create_directories(v2Dir);
+
+    const std::string v1Json = R"JSON({
+        "schema_version": 4,
+        "game": { "id": "demo", "name": "Demo Game", "data_version": "1.0" },
+        "units": { "recipe_time": "s", "default_rate": "min" },
+        "profiles": { "std": { "craft_time": "recipe.time / machine.speed" } },
+        "resources": [
+            { "id": "iron",  "name": "Iron",  "kind": "item" },
+            { "id": "plate", "name": "Plate", "kind": "item" }
+        ],
+        "machines": [
+            { "id": "smelter", "name": "Smelter", "speed": 1.0, "profile": "std" }
+        ],
+        "recipes": [
+            { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+              "in": [["iron", 1.0]], "out": [["plate", 1.0]] },
+            { "id": "legacy_rec", "name": "Legacy", "time": 1.0, "machines": ["smelter"],
+              "in": [], "out": [["iron", 1.0]] }
+        ]
+    })JSON";
+    const std::string v2Json = R"JSON({
+        "schema_version": 4,
+        "game": { "id": "demo", "name": "Demo Game", "data_version": "2.0" },
+        "units": { "recipe_time": "s", "default_rate": "min" },
+        "profiles": { "std": { "craft_time": "recipe.time / machine.speed" } },
+        "resources": [
+            { "id": "iron",  "name": "Iron",  "kind": "item" },
+            { "id": "plate", "name": "Plate", "kind": "item" }
+        ],
+        "machines": [
+            { "id": "smelter", "name": "Smelter", "speed": 1.0, "profile": "std" }
+        ],
+        "recipes": [
+            { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["smelter"],
+              "in": [["iron", 1.0]], "out": [["plate", 1.0]] }
+        ]
+    })JSON";
+
+    { std::ofstream ofs(v1Dir / "game.json"); ofs << v1Json; }
+    { std::ofstream ofs(v2Dir / "game.json"); ofs << v2Json; }
+
+    Application app;
+    const fs::path projPath = dirA / "Factory_14.fpp";
+    app.createNewEditor(v1Dir / "game.json", projPath, "Factory_14", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor* ed = app.getEditor(0);
+    ASSERT_NE(ed, nullptr);
+
+    // Add two nodes via commands (so undo stack is non-empty) and save v1 to disk
+    ed->executeCommand(std::make_unique<AddNodeCommand>("Smelt", "smelt", static_cast<uint64_t>(-1), Vec2{0, 0}));
+    ed->executeCommand(std::make_unique<AddNodeCommand>("Legacy", "legacy_rec", static_cast<uint64_t>(-1), Vec2{200, 0}));
+    ASSERT_TRUE(ed->canUndo());
+    ASSERT_TRUE(ed->save());
+    ASSERT_FALSE(ed->isDirty());
+
+    // Capture exact v1 file bytes on disk
+    std::string origBytes;
+    {
+        std::ifstream ifs(projPath, std::ios::binary);
+        origBytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+    ASSERT_FALSE(origBytes.empty());
+
+    // Load v2 pack and run headless dry-run migration
+    GameDataManager v2Loader;
+    std::string loadErr;
+    ASSERT_TRUE(v2Loader.loadFromFile(v2Dir / "game.json", loadErr)) << loadErr;
+    MigrationResult mig = ProjectMigrator::migrate(*ed->getGraph(), v2Loader.currentShared());
+    ASSERT_TRUE(mig.ok);
+    EXPECT_EQ(mig.report.newly_unresolved_nodes, 1u);
+
+    // Open and drive the actual Migrate modal UI (regression test for balanced BeginDisabled/EndDisabled)
+    AppSettings settings = SettingsManager::instance().getSettings();
+    settings.gameDataPath = packsDir;
+    SettingsManager::instance().setSettings(settings);
+
+    app.openMigratePackModal();
+    ASSERT_TRUE(app.isMigratePackModalOpen());
+
+    auto drawAppFrame = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+    drawAppFrame();
+
+    // Seed the v2 preview state in the modal, then click the modal's "Migrate" button via ImGui mouse events.
+    ASSERT_TRUE(seedMigrateModalPreview(app, "2.0", std::move(mig)));
+
+    drawAppFrame();
+
+    // Find the "Migrate" button in the modal window and click it via ImGui mouse events.
+    ImGuiWindow* modalWin = ImGui::FindWindowByName("Migrate / Switch Game Data");
+    ASSERT_NE(modalWin, nullptr);
+    const ImGuiID migrateBtnId = modalWin->GetID("Migrate");
+    ASSERT_NE(migrateBtnId, 0u);
+    // The "Migrate" button sits in the bottom-left of the modal footer:
+    // position cursor over it by scanning its footer row cleanly (or clicking just above bottom padding).
+    const float dpi = app.getDpiScale();
+    const ImVec2 btnClickPos(modalWin->Pos.x + modalWin->WindowPadding.x + 55.0f * dpi,
+                             modalWin->Pos.y + modalWin->Size.y - modalWin->WindowPadding.y - ImGui::GetFrameHeight() * 0.5f);
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(btnClickPos.x, btnClickPos.y);
+    drawAppFrame();
+    io.AddMouseButtonEvent(0, true);
+    drawAppFrame();
+    io.AddMouseButtonEvent(0, false);
+    drawAppFrame();
+    drawAppFrame();
+
+    ASSERT_FALSE(app.isMigratePackModalOpen());
+
+    EXPECT_EQ(ed->getGraph()->getGameData().game.data_version, "2.0");
+    EXPECT_TRUE(ed->isDirty());
+    EXPECT_FALSE(ed->canUndo()); // Decision M4: undo stack cleared
+    EXPECT_TRUE(ed->isAutosaveSuspended()); // Decision M3: autosave paused
+    EXPECT_TRUE(ed->isMigrationAutosaveSuspended());
+    EXPECT_TRUE(ed->hasPendingMigrationBackup());
+    EXPECT_TRUE(app.isProblemsOpen()); // Problems panel auto-opened because legacy_rec is unresolved
+
+    // Even if Application's close-queue clears the close-wait autosave suspension, migration autosave stays suspended!
+    ed->setAutosaveSuspended(false);
+    EXPECT_TRUE(ed->isAutosaveSuspended());
+
+    // Original file on disk must still be untouched prior to explicit save
+    const fs::path expectedBak = dirA / "Factory_14.1.0.fpp.bak";
+    EXPECT_FALSE(fs::exists(expectedBak));
+
+    // Explicit save creates backup of original v1 bytes and resumes autosave
+    ASSERT_TRUE(ed->save());
+    EXPECT_FALSE(ed->isDirty());
+    EXPECT_FALSE(ed->isAutosaveSuspended());
+    EXPECT_FALSE(ed->hasPendingMigrationBackup());
+    ASSERT_TRUE(fs::exists(expectedBak));
+
+    std::string bakBytes;
+    {
+        std::ifstream ifs(expectedBak, std::ios::binary);
+        bakBytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(bakBytes, origBytes);
+}
+
 
 
 

@@ -47,6 +47,9 @@ public:
     bool setNodeRecipe(uint64_t node_id, const std::string& recipe_key,
                        const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {},
                        std::string preferred_machine_key = {});
+    ReplaceRecipeResult replaceNodeRecipe(uint64_t node_id, const std::string& recipe_key,
+                                          const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {},
+                                          std::string preferred_machine_key = {});
     bool changeMachine(uint64_t node_id, const std::string& machine_key,
                        const std::unordered_map<std::string, uint64_t>& preassigned_port_ids = {});
 
@@ -65,6 +68,7 @@ public:
     const std::unordered_map<std::string, gamedata::ParamValue>& getGlobals() const { return m_globals; }
     const std::unordered_map<std::string, std::string>& getGlobalExprs() const { return m_globalExprs; }
     const std::unordered_map<std::string, std::string>& getGlobalExprErrors() const { return m_globalExprErrors; }
+    const nlohmann::json& getUnresolvedGlobals() const { return m_unresolvedGlobals; }
     const gamedata::ResolvedGlobals& getResolvedGlobals() const { return m_resolvedGlobals; }
     uint64_t getGlobalsRevision() const { return m_globalsRevision; }
     uint64_t getTopologyGen() const { return m_topologyGen; }
@@ -145,6 +149,7 @@ public:
     Connection* getConnection(uint64_t from_port, uint64_t to_port);
     const Connection* getConnection(uint64_t from_port, uint64_t to_port) const;
     std::vector<Connection*> getConnectionsForPort(uint64_t id);
+    std::vector<const Connection*> getConnectionsForPort(uint64_t id) const;
     [[nodiscard]] const std::vector<Connection>& getConnections() const;
 
     bool setConnectionWaypoints(uint64_t conn_id, std::vector<Vec2> waypoints);
@@ -228,6 +233,7 @@ public:
 
     void setMachinePreferred(const std::string& machineKey, bool preferred);
     bool isMachinePreferred(const std::string& machineKey) const;
+    const std::vector<std::string>& getPreferredMachines() const { return m_preferredMachines; }
     std::string resolvePreferredMachine(const std::vector<std::string>& allowedMachines) const;
 
     void clear();
