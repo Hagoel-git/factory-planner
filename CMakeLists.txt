@@ -247,7 +247,19 @@ set(FACTORY_PLANNER_LIB_SRC
         src/editor/Theme.h
         src/editor/Theme.cpp
         src/editor/factory_planner/FactoryNodeEditor.h
+        src/editor/factory_planner/FactoryNodeEditorInternal.h
         src/editor/factory_planner/FactoryNodeEditor.cpp
+        src/editor/factory_planner/FactoryNodeEditorHelpers.cpp
+        src/editor/factory_planner/FactoryNodeEditorNavigation.cpp
+        src/editor/factory_planner/FactoryNodeEditorActions.cpp
+        src/editor/factory_planner/FactoryNodeEditorCanvasRender.cpp
+        src/editor/factory_planner/FactoryNodeEditorInteractions.cpp
+        src/editor/factory_planner/FactoryNodeEditorRecipePicker.cpp
+        src/editor/factory_planner/FactoryNodeEditorParameters.cpp
+        src/editor/factory_planner/FactoryNodeEditorTooltips.cpp
+        src/editor/factory_planner/FactoryNodeEditorTotalsPanels.cpp
+        src/editor/factory_planner/FactoryNodeEditorInspector.cpp
+        src/editor/factory_planner/FactoryNodeEditorSidePanels.cpp
         src/editor/widgets/MathInput.h
         src/editor/widgets/MathInput.cpp
         src/editor/widgets/VectorIcons.h
