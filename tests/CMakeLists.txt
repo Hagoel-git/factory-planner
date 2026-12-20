@@ -22,6 +22,7 @@ add_executable(
         test_snap_and_flow_perf.cpp
         test_subgraphs.cpp
         test_pack_migration.cpp
+        test_notifications.cpp
 )
 
 target_link_libraries(

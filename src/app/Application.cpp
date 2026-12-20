@@ -525,7 +525,12 @@ void Application::draw() {
         ImGui::EndPopup();
     }
 
-    NotificationManager::instance().draw(statusBarHeight);
+    NotificationManager::instance().draw(statusBarHeight, m_dpiScale, /*suppressToasts=*/m_showNotificationCenter);
+    NotificationManager::instance().drawCenterPopover(
+        m_showNotificationCenter, statusBarHeight, m_dpiScale, m_notificationCenterOpenedThisFrame,
+        ImVec2(m_notifToggleRectMinX, m_notifToggleRectMinY),
+        ImVec2(m_notifToggleRectMaxX, m_notifToggleRectMaxY));
+    m_notificationCenterOpenedThisFrame = false;
 
     m_firstFrame = false;
     ImGui::End();
@@ -774,10 +779,72 @@ float Application::drawStatusBar() {
 
         const float sp = style.ItemSpacing.x;
         const float divW = 5.0f * m_dpiScale;
+
+        // Pre-compute Notification Center bell & optional background activity indicator widths
+        const NotificationSummary notifSummary = NotificationManager::instance().getSummary();
+        const bool hasActivity = notifSummary.activeProgressCount > 0;
+        const size_t overflowToastCount =
+            (notifSummary.activeToastCount > NotificationManager::kMaxVisibleToasts)
+                ? (notifSummary.activeToastCount - NotificationManager::kMaxVisibleToasts)
+                : 0;
+
+        const float spinnerIconSz = std::max(11.0f, std::round(12.0f * m_dpiScale));
+        const float spinnerGap = std::round(5.0f * m_dpiScale);
+        const float maxActivityBtnW = std::round(220.0f * m_dpiScale);
+        std::string activityFullText;
+        std::string activityDisplayText;
+        float activityBtnW = 0.0f;
+        if (hasActivity) {
+            activityFullText = notifSummary.primaryProgressText.empty()
+                ? "Working..."
+                : notifSummary.primaryProgressText;
+            if (notifSummary.primaryProgressFraction >= 0.0f) {
+                char pctBuf[16];
+                std::snprintf(pctBuf, sizeof(pctBuf), " %.0f%%",
+                              std::round(notifSummary.primaryProgressFraction * 100.0f));
+                activityFullText += pctBuf;
+            }
+            if (notifSummary.activeProgressCount > 1) {
+                activityFullText += " (+" + std::to_string(notifSummary.activeProgressCount - 1) + ")";
+            }
+            const float overhead = padX * 2.0f + spinnerIconSz + spinnerGap;
+            const float maxTextW = std::max(30.0f * m_dpiScale, maxActivityBtnW - overhead);
+            activityDisplayText = activityFullText;
+            if (ImGui::CalcTextSize(activityDisplayText.c_str()).x > maxTextW) {
+                const float ellipsisTxtW = ImGui::CalcTextSize("...").x;
+                while (activityDisplayText.size() > 1 &&
+                       ImGui::CalcTextSize(activityDisplayText.c_str()).x + ellipsisTxtW > maxTextW) {
+                    activityDisplayText.pop_back();
+                }
+                activityDisplayText += "...";
+            }
+            activityBtnW = std::min(maxActivityBtnW,
+                                    overhead + ImGui::CalcTextSize(activityDisplayText.c_str()).x);
+        }
+
+        const float bellIconSz = std::max(13.0f, std::round(14.0f * m_dpiScale));
+        std::string bellBadgeText;
+        bool bellBadgeIsUnread = false;
+        if (notifSummary.unreadCount > 0) {
+            bellBadgeIsUnread = true;
+            bellBadgeText = (notifSummary.unreadCount > 99) ? "99+" : std::to_string(notifSummary.unreadCount);
+        } else if (overflowToastCount > 0) {
+            bellBadgeText = "+" + std::to_string(overflowToastCount);
+        }
+        const float badgePadX = std::round(4.0f * m_dpiScale);
+        const float badgeW = bellBadgeText.empty()
+            ? 0.0f
+            : (ImGui::CalcTextSize(bellBadgeText.c_str()).x + badgePadX * 2.0f);
+        const float badgeGap = bellBadgeText.empty() ? 0.0f : std::round(4.0f * m_dpiScale);
+        const float bellBtnW = padX * 2.0f + bellIconSz + badgeGap + badgeW;
+
+        const float notifClusterW = divW + sp + (hasActivity ? (activityBtnW + sp) : 0.0f) + bellBtnW;
+
         float rightTotalW = measureBtn(densityText, false) + sp +
                             measureBtn(linkStyleText, false) + sp +
                             measureBtn(snapText, false) + sp +
-                            measureBtn(gridText, false);
+                            measureBtn(gridText, false) + sp +
+                            notifClusterW;
         if (activeEd && activeEd->getGraph()) {
             rightTotalW += measureBtn(rateUnitText, true) + sp +
                            measureBtn(precisionText, true) + sp +
@@ -1034,13 +1101,17 @@ float Application::drawStatusBar() {
             ImGui::SetCursorPosY(btnY);
             const ImVec2 sbBtnPos = ImGui::GetCursorScreenPos();
             if (ImGui::InvisibleButton("##sb_problems_btn", ImVec2(statusBtnW, btnH))) {
-                m_showProblems = true;
-                m_focusProblemsPanelNextFrame = true;
+                m_showProblems = !m_showProblems;
+                m_focusProblemsPanelNextFrame = m_showProblems;
             }
             const bool sbHov = ImGui::IsItemHovered();
-            if (dl && sbHov) {
+            if (dl && (sbHov || m_showProblems)) {
+                const ImVec4 bgCol = m_showProblems
+                    ? (sbHov ? pal.frameBgActive : pal.frameBgHover)
+                    : pal.buttonHover;
                 dl->AddRectFilled(sbBtnPos, ImVec2(sbBtnPos.x + statusBtnW, sbBtnPos.y + btnH),
-                                  ImGui::GetColorU32(pal.buttonHover), style.FrameRounding);
+                                  ImGui::GetColorU32(bgCol),
+                                  style.FrameRounding);
             }
             ImVec4 statusCol = pal.statusOk;
             if (!solverOk || counts.errors > 0) statusCol = pal.statusError;
@@ -1062,7 +1133,7 @@ float Application::drawStatusBar() {
                             statusText);
             }
             if (sbHov) {
-                ImGui::SetTooltip("Solver: %s (%.2f ms)\nErrors: %zu | Warnings: %zu | Bottlenecks: %zu\nClick to open Problems panel",
+                ImGui::SetTooltip("Solver: %s (%.2f ms)\nErrors: %zu | Warnings: %zu | Bottlenecks: %zu\nClick to toggle Problems panel",
                                   dbg.lastSolverStatus.c_str(), dbg.lastTotalSolveDurationMs,
                                   counts.errors, counts.warnings, counts.bottlenecks);
             }
@@ -1082,8 +1153,9 @@ float Application::drawStatusBar() {
             ImGui::TextDisabled("No project open");
         }
 
-        // --- Right Cluster: [Project Display: Rate Unit | Precision] | [App View: Density | Links | Snap | Grid | Zoom %] ---
-        if (rightStartX > ImGui::GetCursorPosX() + 8.0f) {
+        // --- Right Cluster: [Project Display: Rate Unit | Precision] | [App View: Density | Links | Snap | Grid | Zoom %] | [Activity | Bell] ---
+        const bool showFullRightCluster = (rightStartX > ImGui::GetCursorPosX() + 8.0f);
+        if (showFullRightCluster) {
             ImGui::SameLine();
             ImGui::SetCursorPos(ImVec2(rightStartX, btnY));
 
@@ -1260,6 +1332,143 @@ float Application::drawStatusBar() {
 
             ImGui::PopStyleColor(3);
             ImGui::PopStyleVar();
+
+            drawVerticalDivider();
+        }
+
+        const float leftRightEdge = std::max(0.0f, ImGui::GetItemRectMax().x - barPos.x);
+        const float compactNotifW = bellBtnW + (hasActivity ? (activityBtnW + sp) : 0.0f);
+        const float compactStartX = std::max(leftRightEdge + 4.0f,
+                                             barSize.x - compactNotifW - 8.0f * m_dpiScale);
+
+        // 3. Background Activity Spinner + Notification Center Bell (right-most status bar controls)
+        bool hasToggleBounds = false;
+        if (hasActivity) {
+            ImGui::SameLine();
+            if (!showFullRightCluster) {
+                ImGui::SetCursorPosX(compactStartX);
+            }
+            ImGui::SetCursorPosY(btnY);
+            const ImVec2 actPos = ImGui::GetCursorScreenPos();
+            m_notifToggleRectMinX = actPos.x;
+            m_notifToggleRectMinY = actPos.y;
+            m_notifToggleRectMaxX = actPos.x + activityBtnW;
+            m_notifToggleRectMaxY = actPos.y + btnH;
+            hasToggleBounds = true;
+            if (ImGui::InvisibleButton("##sb_activity_btn", ImVec2(activityBtnW, btnH))) {
+                m_showNotificationCenter = !m_showNotificationCenter;
+                m_notificationCenterOpenedThisFrame = m_showNotificationCenter;
+            }
+            const bool actHov = ImGui::IsItemHovered();
+            if (dl && (actHov || m_showNotificationCenter)) {
+                const ImVec4 bgCol = m_showNotificationCenter
+                    ? (actHov ? pal.frameBgActive : pal.frameBgHover)
+                    : pal.buttonHover;
+                dl->AddRectFilled(actPos, ImVec2(actPos.x + activityBtnW, actPos.y + btnH),
+                                  ImGui::GetColorU32(bgCol),
+                                  style.FrameRounding);
+            }
+            if (dl) {
+                const float angle = static_cast<float>(std::fmod(ImGui::GetTime() * 4.5, 6.283185307179586));
+                const ImVec2 spinCenter(actPos.x + padX + spinnerIconSz * 0.5f, actPos.y + btnH * 0.5f);
+                ui_icons::drawSpinner(dl, spinCenter, spinnerIconSz * 0.42f,
+                                      ImGui::GetColorU32(pal.accent), angle,
+                                      std::max(1.4f, 1.5f * m_dpiScale));
+                const ImVec2 txtSz = ImGui::CalcTextSize(activityDisplayText.c_str());
+                dl->AddText(ImVec2(actPos.x + padX + spinnerIconSz + spinnerGap,
+                                   actPos.y + (btnH - txtSz.y) * 0.5f),
+                            ImGui::GetColorU32(pal.textPrimary),
+                            activityDisplayText.c_str());
+            }
+            if (actHov) {
+                ImGui::SetTooltip("%zu active background %s\n%s\nClick to open Notification Center",
+                                  notifSummary.activeProgressCount,
+                                  notifSummary.activeProgressCount == 1 ? "task" : "tasks",
+                                  activityFullText.c_str());
+            }
+        }
+
+        ImGui::SameLine();
+        if (!showFullRightCluster && !hasActivity) {
+            ImGui::SetCursorPosX(compactStartX);
+        }
+        ImGui::SetCursorPosY(btnY);
+        const ImVec2 bellPos = ImGui::GetCursorScreenPos();
+        if (hasToggleBounds) {
+            m_notifToggleRectMinX = std::min(m_notifToggleRectMinX, bellPos.x);
+            m_notifToggleRectMinY = std::min(m_notifToggleRectMinY, bellPos.y);
+            m_notifToggleRectMaxX = std::max(m_notifToggleRectMaxX, bellPos.x + bellBtnW);
+            m_notifToggleRectMaxY = std::max(m_notifToggleRectMaxY, bellPos.y + btnH);
+        } else {
+            m_notifToggleRectMinX = bellPos.x;
+            m_notifToggleRectMinY = bellPos.y;
+            m_notifToggleRectMaxX = bellPos.x + bellBtnW;
+            m_notifToggleRectMaxY = bellPos.y + btnH;
+        }
+        if (ImGui::InvisibleButton("##sb_notif_bell_btn", ImVec2(bellBtnW, btnH))) {
+            m_showNotificationCenter = !m_showNotificationCenter;
+            m_notificationCenterOpenedThisFrame = m_showNotificationCenter;
+        }
+        const bool bellHov = ImGui::IsItemHovered();
+        if (dl && (bellHov || m_showNotificationCenter)) {
+            const ImVec4 bgCol = m_showNotificationCenter
+                ? (bellHov ? pal.frameBgActive : pal.frameBgHover)
+                : pal.buttonHover;
+            dl->AddRectFilled(bellPos, ImVec2(bellPos.x + bellBtnW, bellPos.y + btnH),
+                              ImGui::GetColorU32(bgCol),
+                              style.FrameRounding);
+        }
+        if (dl) {
+            ImVec4 bellCol = (m_showNotificationCenter || bellHov || notifSummary.unreadCount > 0)
+                ? pal.textPrimary
+                : pal.textMuted;
+            if (notifSummary.hasUnreadError) {
+                bellCol = pal.statusError;
+            } else if (notifSummary.hasUnreadWarning) {
+                bellCol = pal.statusWarning;
+            }
+            const ImVec2 bellCenter(bellPos.x + padX + bellIconSz * 0.5f, bellPos.y + btnH * 0.5f);
+            ui_icons::drawBell(dl, bellCenter, bellIconSz, ImGui::GetColorU32(bellCol),
+                               /*filled=*/m_showNotificationCenter || notifSummary.unreadCount > 0,
+                               std::max(1.25f, 1.35f * m_dpiScale));
+
+            if (!bellBadgeText.empty()) {
+                const float bx = bellPos.x + padX + bellIconSz + badgeGap;
+                const ImVec2 badgeTxtSz = ImGui::CalcTextSize(bellBadgeText.c_str());
+                if (bellBadgeIsUnread) {
+                    const float pillH = std::max(13.0f * m_dpiScale, badgeTxtSz.y + 1.0f);
+                    const float pillY = bellPos.y + (btnH - pillH) * 0.5f;
+                    ImVec4 pillBg = pal.accent;
+                    if (notifSummary.hasUnreadError) pillBg = pal.statusError;
+                    else if (notifSummary.hasUnreadWarning) pillBg = pal.statusWarning;
+                    const ImVec4 pillFg = ui_icons::contrastingTextColor(pillBg);
+                    dl->AddRectFilled(ImVec2(bx, pillY), ImVec2(bx + badgeW, pillY + pillH),
+                                      ImGui::GetColorU32(pillBg), pillH * 0.5f);
+                    dl->AddText(ImVec2(bx + badgePadX, pillY + (pillH - badgeTxtSz.y) * 0.5f),
+                                ImGui::GetColorU32(pillFg),
+                                bellBadgeText.c_str());
+                } else {
+                    dl->AddText(ImVec2(bx + badgePadX, bellPos.y + (btnH - badgeTxtSz.y) * 0.5f),
+                                ImGui::GetColorU32(pal.textMuted),
+                                bellBadgeText.c_str());
+                }
+            }
+        }
+        if (bellHov) {
+            if (overflowToastCount > 0) {
+                ImGui::SetTooltip("Notifications (%zu unread, +%zu more active %s)\nClick to toggle Notification Center",
+                                  notifSummary.unreadCount,
+                                  overflowToastCount,
+                                  overflowToastCount == 1 ? "toast" : "toasts");
+            } else if (notifSummary.unreadCount > 0) {
+                ImGui::SetTooltip("Notifications (%zu unread)\nClick to toggle Notification Center",
+                                  notifSummary.unreadCount);
+            } else if (notifSummary.historyCount > 0) {
+                ImGui::SetTooltip("Notifications (%zu in history)\nClick to toggle Notification Center",
+                                  notifSummary.historyCount);
+            } else {
+                ImGui::SetTooltip("No notifications\nClick to toggle Notification Center");
+            }
         }
     }
     ImGui::End();
@@ -1479,6 +1688,60 @@ void Application::drawDebugWindow() {
                 NotificationType::Info,
                 10.0f
             );
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Start Progress")) {
+            m_debugProgressValue = 0.0f;
+            m_debugProgressId = NotificationManager::instance().beginProgress(
+                "Loading Demo Pack",
+                "Parsing shards (0/4)...",
+                "debug_progress",
+                [this]() {
+                    if (m_debugProgressId != 0) {
+                        NotificationManager::instance().dismiss(m_debugProgressId);
+                        m_debugProgressId = 0;
+                    }
+                });
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("+25%%") && m_debugProgressId != 0) {
+            m_debugProgressValue = std::min(1.0f, m_debugProgressValue + 0.25f);
+            NotificationManager::instance().updateProgress(
+                m_debugProgressId, m_debugProgressValue, "Validating recipes...");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Complete") && m_debugProgressId != 0) {
+            NotificationManager::instance().completeProgress(
+                m_debugProgressId, "Demo Pack Loaded", "All recipes indexed successfully.",
+                NotificationType::Success, 3.5f);
+            m_debugProgressId = 0;
+        }
+        if (ImGui::Button("Tag Dedup Update")) {
+            NotificationSpec spec;
+            spec.title = "Deduplicated Notice";
+            spec.message = "Updated in place without spawning a duplicate toast.";
+            spec.type = NotificationType::Info;
+            spec.tag = "debug_dedup_tag";
+            spec.source = "Debug Window";
+            NotificationManager::instance().notify(std::move(spec));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Action Toast")) {
+            NotificationSpec spec;
+            spec.title = "Action Required";
+            spec.message = "Click Open Problems to jump to diagnostics.";
+            spec.type = NotificationType::Warning;
+            spec.durationSeconds = 8.0f;
+            spec.actions.push_back(NotificationAction{
+                "Open Problems",
+                [this]() {
+                    m_showProblems = true;
+                    m_focusProblemsPanelNextFrame = true;
+                },
+                /*dismissOnClick=*/true,
+                /*primary=*/true
+            });
+            NotificationManager::instance().notify(std::move(spec));
         }
 
         ImGui::TreePop();

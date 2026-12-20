@@ -9419,6 +9419,144 @@ TEST_F(ApplicationLifecycleTest, PackMigrationSuspendsAutosaveCreatesBackupOnFir
     EXPECT_EQ(bakBytes, origBytes);
 }
 
+TEST_F(ApplicationLifecycleTest, NotificationCenterAndStatusBarRenderSmoke) {
+    Application app;
+    NotificationManager& nm = NotificationManager::instance();
+    nm.clearNotifications();
+
+    const uint64_t pid = nm.beginProgress("Loading Test Pack", "Validating recipes...", "test_prog");
+    nm.updateProgress(pid, 0.65f, "Validating recipes (65%)...");
+    nm.addNotification("Warning Notice", "Sample warning message", NotificationType::Warning);
+    nm.addNotification("Error Notice", "Sample error message", NotificationType::Error);
+
+    auto drawAppFrame = [&]() {
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    // Frame 1: Toasts + Status Bar activity spinner & bell with unread badge
+    EXPECT_FALSE(app.isNotificationCenterOpen());
+    EXPECT_GT(nm.getSummary().unreadCount, 0u);
+    EXPECT_TRUE(app.hasActiveAnimations());
+    EXPECT_NO_FATAL_FAILURE(drawAppFrame());
+
+    auto clickScreenPoint = [&](ImVec2 pos) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(pos.x, pos.y);
+        drawAppFrame();
+        io.AddMouseButtonEvent(0, true);
+        drawAppFrame();
+        io.AddMouseButtonEvent(0, false);
+        drawAppFrame();
+    };
+
+    // Locate the Status Bar bell button via HoveredId and test real mouse-down + mouse-up toggling
+    ImGuiWindow* sbWin = ImGui::FindWindowByName("##WorkbenchStatusBar");
+    ASSERT_NE(sbWin, nullptr);
+    const ImGuiID bellBtnId = sbWin->GetID("##sb_notif_bell_btn");
+    const float midY = sbWin->Pos.y + sbWin->Size.y * 0.5f;
+    ImVec2 bellClickPos(0.0f, 0.0f);
+    bool foundBell = false;
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        for (float x = sbWin->Pos.x + sbWin->Size.x - 6.0f; x > sbWin->Pos.x; x -= 6.0f) {
+            io.AddMousePosEvent(x, midY);
+            drawAppFrame();
+            if (ImGui::GetCurrentContext()->HoveredId == bellBtnId) {
+                bellClickPos = ImVec2(x, midY);
+                foundBell = true;
+                break;
+            }
+        }
+    }
+    ASSERT_TRUE(foundBell) << "Failed to locate Status Bar Notification bell button";
+
+    clickScreenPoint(bellClickPos);
+    EXPECT_TRUE(app.isNotificationCenterOpen());
+    EXPECT_EQ(nm.getSummary().unreadCount, 0u);
+
+    // Clicking the Status Bar bell a second time must cleanly toggle Notification Center CLOSED
+    clickScreenPoint(bellClickPos);
+    EXPECT_FALSE(app.isNotificationCenterOpen());
+
+    // Clicking bell again re-opens it, and clicking outside closes it
+    clickScreenPoint(bellClickPos);
+    EXPECT_TRUE(app.isNotificationCenterOpen());
+    clickScreenPoint(ImVec2(100.0f, 100.0f));
+    EXPECT_FALSE(app.isNotificationCenterOpen());
+
+    // Frame: Complete progress and clear history -> Notification Center renders empty state cleanly
+    app.setNotificationCenterOpen(true);
+    nm.completeProgress(pid, "Loaded", "Ready", NotificationType::Success, 0.0f);
+    nm.clearHistory();
+    EXPECT_NO_FATAL_FAILURE(drawAppFrame());
+    EXPECT_FALSE(nm.hasActiveNotifications());
+
+    app.setNotificationCenterOpen(false);
+    EXPECT_NO_FATAL_FAILURE(drawAppFrame());
+}
+
+TEST_F(ApplicationLifecycleTest, StatusBarProblemsButtonTogglesPanel) {
+    Application app;
+    app.createNewEditor("", dirA / "sb_problems_toggle.fpp", "sb_problems_toggle", false);
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    app.setProblemsOpen(false);
+
+    ImVec2 problemsBtnCenter(0.0f, 0.0f);
+    auto drawAppFrame = [&]() {
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    // Warm up layout
+    drawAppFrame();
+    drawAppFrame();
+
+    ImGuiWindow* sbWin = ImGui::FindWindowByName("##WorkbenchStatusBar");
+    ASSERT_NE(sbWin, nullptr);
+    const ImGuiID problemsBtnId = sbWin->GetID("##sb_problems_btn");
+    const float midY = sbWin->Pos.y + sbWin->Size.y * 0.5f;
+    ImGuiIO& io = ImGui::GetIO();
+    bool found = false;
+    for (float x = sbWin->Pos.x + 8.0f; x < sbWin->Pos.x + sbWin->Size.x * 0.7f; x += 8.0f) {
+        io.AddMousePosEvent(x, midY);
+        drawAppFrame();
+        if (ImGui::GetCurrentContext()->HoveredId == problemsBtnId) {
+            problemsBtnCenter = ImVec2(x, midY);
+            found = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(found) << "Failed to locate Status Bar Problems button";
+
+    // First click opens Problems panel
+    io.AddMousePosEvent(problemsBtnCenter.x, problemsBtnCenter.y);
+    drawAppFrame();
+    io.AddMouseButtonEvent(0, true);
+    drawAppFrame();
+    io.AddMouseButtonEvent(0, false);
+    drawAppFrame();
+    EXPECT_TRUE(app.isProblemsOpen());
+
+    // Second click on the same Problems button toggles it CLOSED
+    io.AddMousePosEvent(problemsBtnCenter.x, problemsBtnCenter.y);
+    drawAppFrame();
+    io.AddMouseButtonEvent(0, true);
+    drawAppFrame();
+    io.AddMouseButtonEvent(0, false);
+    drawAppFrame();
+    EXPECT_FALSE(app.isProblemsOpen());
+}
+
+
 
 
 

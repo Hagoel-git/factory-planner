@@ -72,6 +72,8 @@ public:
     bool isProblemsOpen() const { return m_showProblems; }
     bool isShortcutsModalOpen() const { return m_showShortcutsModal; }
     bool isMigratePackModalOpen() const { return m_showMigratePackModal; }
+    bool isNotificationCenterOpen() const { return m_showNotificationCenter; }
+    void setNotificationCenterOpen(bool open) { m_showNotificationCenter = open; }
     void openMigratePackModal();
     bool migrateEditorInPlace(FactoryNodeEditor* editor, MigrationResult&& result,
                               bool createBackupBeforeFirstSave = true);
@@ -160,6 +162,14 @@ private:
     bool m_showFileAlreadyOpenPopup = false;
     bool m_showSaveDialog = false;
     bool m_isSaveAsCopy = false;
+    bool m_showNotificationCenter = false;
+    bool m_notificationCenterOpenedThisFrame = false;
+    float m_notifToggleRectMinX = 0.0f;
+    float m_notifToggleRectMinY = 0.0f;
+    float m_notifToggleRectMaxX = 0.0f;
+    float m_notifToggleRectMaxY = 0.0f;
+    uint64_t m_debugProgressId = 0;
+    float m_debugProgressValue = 0.0f;
 
     struct MigratePackModalState {
         FactoryNodeEditor* targetEditor = nullptr;

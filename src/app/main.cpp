@@ -9,6 +9,7 @@
 #include "nfd_glfw3.h"
 #include "app/Application.h"
 #include "editor/Theme.h"
+#include "services/NotificationManager.h"
 #include "services/SettingsManager.h"
 #include "common/FramePacer.h"
 
@@ -221,6 +222,11 @@ int main(int argc, char **argv) {
     {
         Application app;
 
+        // Wake idle glfwWaitEventsTimeout immediately when background tasks or notifications update
+        NotificationManager::instance().setWakeupCallback([]() {
+            glfwPostEmptyEvent();
+        });
+
         // Wire HiDPI monitor content scaling (§7.2). ImGui_ImplGlfw_GetContentScaleForWindow uses
         // glfwGetWindowContentScale on X11/Windows and returns 1.0 on Wayland/macOS where
         // DisplayFramebufferScale already provides crisp HiDPI rasterization without double scaling.
@@ -331,6 +337,7 @@ int main(int argc, char **argv) {
         }
 
         SettingsManager::instance().setSettings(newSettings);
+        NotificationManager::instance().setWakeupCallback(nullptr);
         glfwSetWindowContentScaleCallback(window, nullptr);
         glfwSetWindowUserPointer(window, nullptr);
         // Application destructor will run here and call SettingsManager::save()

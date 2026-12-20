@@ -27,11 +27,12 @@ void drawWarningTriangle(ImDrawList* dl, ImVec2 center, float size, ImU32 color,
     const ImVec2 left(center.x - r * 0.90f, center.y + r * 0.75f);
     const ImVec2 right(center.x + r * 0.90f, center.y + r * 0.75f);
     dl->AddTriangle(top, right, left, color, thickness);
-    // Exclamation mark inside triangle
-    const float barThick = std::max(1.2f, thickness * 0.95f);
-    dl->AddLine(ImVec2(center.x, center.y - r * 0.28f),
-                ImVec2(center.x, center.y + r * 0.24f),
-                color, barThick);
+    // Exclamation mark inside triangle (use AddRectFilled so center X matches AddTriangle/AddCircleFilled
+    // without ImDrawList::AddLine's +0.5px offset).
+    const float halfBar = std::max(0.6f, thickness * 0.48f);
+    dl->AddRectFilled(ImVec2(center.x - halfBar, center.y - r * 0.28f),
+                      ImVec2(center.x + halfBar, center.y + r * 0.24f),
+                      color);
     dl->AddCircleFilled(ImVec2(center.x, center.y + r * 0.50f),
                         std::max(0.9f, size * 0.07f), color, 8);
 }
@@ -42,8 +43,78 @@ void drawErrorCircle(ImDrawList* dl, ImVec2 center, float size, ImU32 color) {
     const float stroke = std::max(1.3f, size * 0.11f);
     dl->AddCircle(center, r, color, 16, stroke);
     const float d = r * 0.46f;
-    dl->AddLine(ImVec2(center.x - d, center.y - d), ImVec2(center.x + d, center.y + d), color, stroke);
-    dl->AddLine(ImVec2(center.x + d, center.y - d), ImVec2(center.x - d, center.y + d), color, stroke);
+    // Use AddPolyline (no +0.5px AddLine offset) so the cross is centered cleanly inside AddCircle.
+    const ImVec2 diag1[2] = { ImVec2(center.x - d, center.y - d), ImVec2(center.x + d, center.y + d) };
+    const ImVec2 diag2[2] = { ImVec2(center.x + d, center.y - d), ImVec2(center.x - d, center.y + d) };
+    dl->AddPolyline(diag1, 2, color, ImDrawFlags_None, stroke);
+    dl->AddPolyline(diag2, 2, color, ImDrawFlags_None, stroke);
+}
+
+void drawInfoCircle(ImDrawList* dl, ImVec2 center, float size, ImU32 color) {
+    if (!dl || size <= 0.0f) return;
+    const float r = size * 0.45f;
+    const float stroke = std::max(1.3f, size * 0.11f);
+    dl->AddCircle(center, r, color, 16, stroke);
+    // Top dot of 'i'
+    dl->AddCircleFilled(ImVec2(center.x, center.y - r * 0.40f),
+                        std::max(0.95f, size * 0.075f), color, 8);
+    // Vertical stem of 'i'
+    const float halfStem = std::max(0.6f, stroke * 0.48f);
+    dl->AddRectFilled(ImVec2(center.x - halfStem, center.y - r * 0.10f),
+                      ImVec2(center.x + halfStem, center.y + r * 0.48f), color);
+}
+
+void drawBell(ImDrawList* dl, ImVec2 center, float size, ImU32 color, bool filled, float thickness) {
+    if (!dl || size <= 0.0f) return;
+    const float r = size * 0.46f;
+    const float stroke = std::max(1.2f, thickness);
+
+    // Top handle / loop nub
+    dl->AddCircleFilled(ImVec2(center.x, center.y - r * 0.86f),
+                        std::max(0.9f, size * 0.075f), color, 8);
+
+    // Bell body silhouette (dome + flared skirt)
+    const float topY = center.y - r * 0.72f;
+    const float midY = center.y + r * 0.16f;
+    const float rimY = center.y + r * 0.56f;
+    const float domeW = r * 0.56f;
+    const float rimW = r * 0.82f;
+
+    const ImVec2 bodyPts[9] = {
+        ImVec2(center.x - rimW,           rimY),
+        ImVec2(center.x - domeW * 1.02f,  midY),
+        ImVec2(center.x - domeW,          center.y - r * 0.30f),
+        ImVec2(center.x - domeW * 0.58f,  topY + r * 0.10f),
+        ImVec2(center.x,                  topY),
+        ImVec2(center.x + domeW * 0.58f,  topY + r * 0.10f),
+        ImVec2(center.x + domeW,          center.y - r * 0.30f),
+        ImVec2(center.x + domeW * 1.02f,  midY),
+        ImVec2(center.x + rimW,           rimY)
+    };
+
+    if (filled) {
+        // Split into convex upper dome + lower flared trapezoid for exact fill
+        const ImVec2 upperPts[7] = {
+            bodyPts[1], bodyPts[2], bodyPts[3], bodyPts[4], bodyPts[5], bodyPts[6], bodyPts[7]
+        };
+        dl->AddConvexPolyFilled(upperPts, 7, color);
+        const ImVec2 lowerPts[4] = { bodyPts[0], bodyPts[1], bodyPts[7], bodyPts[8] };
+        dl->AddConvexPolyFilled(lowerPts, 4, color);
+    } else {
+        dl->AddPolyline(bodyPts, 9, color, ImDrawFlags_Closed, stroke);
+    }
+
+    // Clapper beneath the rim
+    const float clapperR = std::max(1.1f, r * 0.24f);
+    dl->AddCircleFilled(ImVec2(center.x, rimY + clapperR * 0.92f), clapperR, color, 10);
+}
+
+void drawSpinner(ImDrawList* dl, ImVec2 center, float radius, ImU32 color, float angleRad, float thickness) {
+    if (!dl || radius <= 0.0f) return;
+    const float stroke = std::max(1.2f, thickness);
+    dl->PathClear();
+    dl->PathArcTo(center, radius, angleRad, angleRad + 1.5f * kPi, 24);
+    dl->PathStroke(color, ImDrawFlags_None, stroke);
 }
 
 void drawBottleneckGlyph(ImDrawList* dl, ImVec2 center, float size, ImU32 color) {

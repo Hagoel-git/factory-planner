@@ -19,6 +19,9 @@ enum class ChevronDir {
 void drawCheckmark(ImDrawList* dl, ImVec2 center, float size, ImU32 color, float thickness = 1.8f);
 void drawWarningTriangle(ImDrawList* dl, ImVec2 center, float size, ImU32 color, float thickness = 1.5f);
 void drawErrorCircle(ImDrawList* dl, ImVec2 center, float size, ImU32 color);
+void drawInfoCircle(ImDrawList* dl, ImVec2 center, float size, ImU32 color);
+void drawBell(ImDrawList* dl, ImVec2 center, float size, ImU32 color, bool filled = false, float thickness = 1.4f);
+void drawSpinner(ImDrawList* dl, ImVec2 center, float radius, ImU32 color, float angleRad, float thickness = 1.8f);
 void drawBottleneckGlyph(ImDrawList* dl, ImVec2 center, float size, ImU32 color);
 void drawStar(ImDrawList* dl, ImVec2 center, float radius, ImU32 color, bool filled, float thickness = 1.4f);
 void drawCloseCross(ImDrawList* dl, ImVec2 center, float size, ImU32 color, float thickness = 1.5f);
