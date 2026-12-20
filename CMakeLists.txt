@@ -120,7 +120,12 @@ set(CORE_GAMEDATA_SRC
         src/core/data/GameData.h
         src/core/data/GameDataV4.h
         src/core/data/GameDataLoader.h
+        src/core/data/GameDataLoaderInternal.h
         src/core/data/GameDataLoader.cpp
+        src/core/data/GameDataLoaderEntities.cpp
+        src/core/data/GameDataLoaderProfiles.cpp
+        src/core/data/GameDataLoaderRecipes.cpp
+        src/core/data/GameDataLoaderUi.cpp
         src/core/data/NodeEvaluator.h
         src/core/data/NodeEvaluator.cpp
         src/core/data/GameDataScanner.h

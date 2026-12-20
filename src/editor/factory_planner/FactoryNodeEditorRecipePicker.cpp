@@ -6,31 +6,16 @@
 #include "imgui_node_editor.h"
 #include "imgui_node_editor_internal.h"
 
-#include <unordered_map>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <string>
 #include <utility>
-#include <cinttypes>
-#include <cmath>
-#include <cfloat>
-#include <algorithm>
-#include <cctype>
-#include <cstdio>
-#include <functional>
-#include <limits>
-#include <unordered_set>
 
-#include "common/IdUtils.h"
-#include "common/CopyBuffer.h"
-#include "common/FilesystemUtils.h"
 #include "common/NumberFormat.h"
-#include "common/StringUtils.h"
-#include "core/graph/NodeLayout.h"
 #include "editor/Theme.h"
-#include "editor/widgets/VectorIcons.h"
-#include "services/FontRegistry.h"
 #include "services/IconCache.h"
 #include "services/NotificationManager.h"
-#include "services/ProjectIo.h"
 #include "services/SettingsManager.h"
 
 namespace ed = ax::NodeEditor;

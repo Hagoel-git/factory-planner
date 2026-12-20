@@ -112,7 +112,7 @@ The codebase is organized into modules under `src/`:
 
 ### `src/core/data/` (Game Data Definitions & Management)
 - `src/core/data/GameData.h` / `GameDataV4.h`: Core GameData v4 data structures for resources, machines, profiles, parameters, metrics, globals, and recipes (headless, no ImGui/GL types, part of `core_gamedata`).
-- `src/core/data/GameDataLoader.h` / `GameDataLoader.cpp`: Loads, merges sharded JSON, compiles expressions, and validates GameData v4 packages (`core_gamedata`).
+- `src/core/data/GameDataLoader.h` / `GameDataLoaderInternal.h` / `GameDataLoader*.cpp`: Loads, merges sharded JSON, compiles expressions, and validates GameData v4 packages (`core_gamedata`), split by pipeline stage (`GameDataLoader.cpp` orchestration/SAX/Stage 0/Stage 9/public API, `GameDataLoaderEntities.cpp` Stages 1–5, `GameDataLoaderProfiles.cpp` Stage 6, `GameDataLoaderRecipes.cpp` Stages 7–8, `GameDataLoaderUi.cpp` Stages 8b–8c).
 - `src/core/data/NodeEvaluator.h` / `NodeEvaluator.cpp`: Evaluates project globals, pre-solve node formulas, and post-solve metrics (`core_gamedata`).
 - `src/core/data/GameDataScanner.h`: Discovers GameData v4 packages (`<game_data>/<game>/<pkg>/game.json`) on disk (`core_gamedata`).
 - `src/core/data/ReportGrouping.*`, `PngInfo.*`, `IconPak.*`, `RecipeSearchIndex.*`: Diagnostic root-cause grouping, PNG IHDR inspection, `icons.pak` v1 container reader/writer, and indexed 50k recipe search (`core_gamedata`).
@@ -129,7 +129,7 @@ The codebase is organized into modules under `src/`:
 - `src/core/graph/FactorySolver.h` / `FactorySolver.cpp`: Translates the graph into an OR-Tools linear program solved lexicographically in 3 phases (target water-filling, per-depth throughput, waste minimization with fair splitting). See `docs/solver.md`.
 
 ### `src/editor/` (User Interface & Canvas)
-- `src/editor/factory_planner/FactoryNodeEditor.h` / `FactoryNodeEditor.cpp`: The node canvas for editing production lines (rendering, wiring, interactions, quadtree culling).
+- `src/editor/factory_planner/FactoryNodeEditor.h` / `FactoryNodeEditorInternal.h` / `FactoryNodeEditor*.cpp`: The node canvas and side-panel UI for editing production lines, split into modular translation units (`FactoryNodeEditor.cpp` core/lifecycle/caches/I/O, `Helpers`, `Navigation`, `Actions`, `CanvasRender`, `Interactions`, `RecipePicker`, `Parameters`, `Tooltips`, `TotalsPanels`, `Inspector`, `SidePanels`).
 - `src/editor/settings_editor/SettingsEditor.h` / `SettingsEditor.cpp`: Settings window for theme, font, grid, and autosave interval.
 
 ### `src/services/` (Cross-Cutting Application Services)
@@ -156,7 +156,7 @@ The codebase is organized into modules under `src/`:
 - `tests/test_golden.cpp`: End-to-end solver and project round-trip regression tests against frozen fixtures in `tests/data/`.
 - `tests/test_expr.cpp`, `tests/test_gamedata_v4.cpp`, `tests/test_gamedata_tool.cpp`, `tests/test_gamedata_icons.cpp`, `tests/test_lazy_icons.cpp`: Expression engine, GameData v4 loader/evaluator, `gamedata_tool` commands, `IconPak`/`PngInfo`, and lazy icon/search tests.
 - `tests/test_undo_redo_system.cpp`, `tests/test_frame_pacer.cpp`, `tests/test_number_format.cpp`: Undo/redo commands, frame pacing, and number formatting.
-- `tests/test_application.cpp`: Application shell and tab/dialog flows. **Creates a GLFW window: needs a display (or `xvfb-run`).**
+- `tests/ApplicationTestFixture.h`, `tests/test_application.cpp`, `tests/test_editor_v4_ui.cpp`, `tests/test_editor_canvas_and_workbench.cpp`, `tests/test_editor_subgraphs_ui.cpp`: Application shell, tab/dialog flows, GameData v4 UI, canvas/workbench, and subgraph UI integration suites sharing `ApplicationLifecycleTest`. **Creates a GLFW window: needs a display (or `xvfb-run`).**
 - `tests/data/`: Frozen, trimmed JSON test fixtures (path injected via `FP_TEST_DATA_DIR`), keeping tests independent of `factory-planner-packs`.
 - `tests/gamedata_tool_smoke.cmake`: CTest end-to-end CLI smoke test (`init` → `validate` → `eval` → `pack-icons` → `validate`).
 

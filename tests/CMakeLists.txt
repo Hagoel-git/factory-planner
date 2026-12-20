@@ -9,7 +9,11 @@ add_executable(
         test_undo_redo_system.cpp
         test_frame_pacer.cpp
         test_number_format.cpp
+        ApplicationTestFixture.h
         test_application.cpp
+        test_editor_v4_ui.cpp
+        test_editor_canvas_and_workbench.cpp
+        test_editor_subgraphs_ui.cpp
         test_golden.cpp
         test_expr.cpp
         test_gamedata_v4.cpp

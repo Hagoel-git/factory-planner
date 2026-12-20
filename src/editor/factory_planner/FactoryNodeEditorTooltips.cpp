@@ -1,39 +1,12 @@
-#define IMGUI_DEFINE_MATH_OPERATORS
 #include "FactoryNodeEditor.h"
 #include "FactoryNodeEditorInternal.h"
-#include "imgui.h"
-#include "imgui_internal.h"
-#include "imgui_node_editor.h"
-#include "imgui_node_editor_internal.h"
 
-#include <unordered_map>
-#include <string>
-#include <utility>
-#include <cinttypes>
 #include <cmath>
-#include <cfloat>
-#include <algorithm>
-#include <cctype>
 #include <cstdio>
-#include <functional>
-#include <limits>
-#include <unordered_set>
+#include <string>
 
-#include "common/IdUtils.h"
-#include "common/CopyBuffer.h"
-#include "common/FilesystemUtils.h"
 #include "common/NumberFormat.h"
-#include "common/StringUtils.h"
-#include "core/graph/NodeLayout.h"
-#include "editor/Theme.h"
-#include "editor/widgets/VectorIcons.h"
-#include "services/FontRegistry.h"
-#include "services/IconCache.h"
-#include "services/NotificationManager.h"
-#include "services/ProjectIo.h"
-#include "services/SettingsManager.h"
 
-namespace ed = ax::NodeEditor;
 using namespace factory_editor_internal;
 
 std::string FactoryNodeEditor::formatMetricValue(
