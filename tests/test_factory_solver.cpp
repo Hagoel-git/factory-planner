@@ -4096,6 +4096,159 @@ TEST_F(FactorySolverTest, Subgraph_INV_SOLVE_4_InnerMutePreservation) {
     EXPECT_NEAR(g.getNode(nBauxB)->machine_count, baselineBMachines, 1e-9);
 }
 
+TEST_F(FactorySolverTest, Stage1ReducedCostZeroFixing_NoPhantomLeakageIntoInefficientBranchUnderPushAndTarget) {
+    // Regression test: PUSH coal supply (5/s) splits into an efficient power chain (Heating Tower ->
+    // Heat Exchanger -> Steam Turbine: 10 MW/coal) and an inefficient power chain (Boiler -> Steam Engine:
+    // 4 MW/coal), both feeding a high-machine-count Steel consumer with a huge bottlenecked TARGET (99999/s).
+    // Stage 1 must zero-fix the strictly suboptimal Boiler branch via reduced costs so Stage 2b cannot spend
+    // Stage 1's lock-tolerance slack (3.36e-8 steel/s) to divert ~8.3e-9/s coal into Boilers to shave Steel
+    // furnaces.
+    defResource("coal", "Coal");
+    defResource("water", "Water");
+    defResource("heat", "Heat");
+    defResource("steam500", "Steam 500C");
+    defResource("steam165", "Steam 165C");
+    defResource("elec", "Electricity");
+    defResource("steel", "Steel");
+
+    defRecipe("mine_coal", "Mine Coal", 2.0, {"miner"}, {}, {{"coal", 1.0}});
+    defRecipe("heating_tower", "Heating Tower", 0.25, {"smelter"}, {{"coal", 1.0}}, {{"heat", 10.0e6}});
+    defRecipe("heat_exchanger", "Heat Exchanger", 1.0, {"smelter"},
+              {{"water", 10.309}, {"heat", 10.0e6}}, {{"steam500", 103.09}});
+    defRecipe("steam_turbine", "Steam Turbine", 1.718, {"constructor"},
+              {{"steam500", 103.09}}, {{"elec", 10.0e6}});
+    defRecipe("boil_water", "Boil Water", 2.224, {"smelter"},
+              {{"water", 13.33}, {"coal", 1.0}}, {{"steam165", 133.33}});
+    defRecipe("steam_engine", "Steam Engine", 1.776, {"constructor"},
+              {{"steam165", 133.33}}, {{"elec", 4.0e6}});
+    defRecipe("make_steel", "Steel Plate", 8.0, {"assembler"},
+              {{"iron_plate", 5.0}, {"elec", 1.488e6}}, {{"steel", 1.0}});
+
+    FactoryGraph g(testGameData);
+    const uint64_t nMine = g.addNode("Mine Coal", "mine_coal");
+    const uint64_t nTower = g.addNode("Heating Tower", "heating_tower");
+    const uint64_t nExch = g.addNode("Heat Exchanger", "heat_exchanger");
+    const uint64_t nTurb = g.addNode("Steam Turbine", "steam_turbine");
+    const uint64_t nBoil = g.addNode("Boil Water", "boil_water");
+    const uint64_t nEng = g.addNode("Steam Engine", "steam_engine");
+    const uint64_t nSteel = g.addNode("Steel Plate", "make_steel");
+
+    const uint64_t cCoalTop = g.addConnection(
+        g.getPortBySlot(nMine, "out:0")->id, g.getPortBySlot(nTower, "in:0")->id);
+    const uint64_t cCoalBot = g.addConnection(
+        g.getPortBySlot(nMine, "out:0")->id, g.getPortBySlot(nBoil, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nTower, "out:0")->id, g.getPortBySlot(nExch, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nExch, "out:0")->id, g.getPortBySlot(nTurb, "in:0")->id);
+    const uint64_t cElecTop = g.addConnection(
+        g.getPortBySlot(nTurb, "out:0")->id, g.getPortBySlot(nSteel, "in:1")->id);
+    const uint64_t cSteamBot = g.addConnection(
+        g.getPortBySlot(nBoil, "out:0")->id, g.getPortBySlot(nEng, "in:0")->id);
+    const uint64_t cElecBot = g.addConnection(
+        g.getPortBySlot(nEng, "out:0")->id, g.getPortBySlot(nSteel, "in:1")->id);
+
+    const uint64_t pCoalOut = g.getPortBySlot(nMine, "out:0")->id;
+    const uint64_t pSteelOut = g.getPortBySlot(nSteel, "out:0")->id;
+    g.setPortConstraint(pCoalOut, 5.0, ConstraintMode::PUSH);
+    g.setPortConstraint(pSteelOut, 99999.0, ConstraintMode::TARGET);
+
+    const auto res = solver->solve(g);
+    ASSERT_EQ(res.status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    const double expectedSteel = 50.0e6 / 1.488e6;
+    EXPECT_NEAR(g.getConnection(cCoalTop)->rate, 5.0, 1e-6);
+    EXPECT_NEAR(g.getConnection(cElecTop)->rate, 50.0e6, 1.0);
+    EXPECT_NEAR(g.getPort(pSteelOut)->rate, expectedSteel, 1e-5);
+
+    // Suboptimal boiler branch must be identically 0 (no ~8.3e-9/s coal or ~0.03 W phantom leakage).
+    EXPECT_DOUBLE_EQ(g.getConnection(cCoalBot)->rate, 0.0);
+    EXPECT_DOUBLE_EQ(g.getConnection(cSteamBot)->rate, 0.0);
+    EXPECT_DOUBLE_EQ(g.getConnection(cElecBot)->rate, 0.0);
+    EXPECT_DOUBLE_EQ(g.getPortBySlot(nBoil, "in:0")->rate, 0.0);
+    EXPECT_DOUBLE_EQ(g.getNode(nBoil)->machine_count, 0.0);
+    EXPECT_DOUBLE_EQ(g.getNode(nEng)->machine_count, 0.0);
+
+    // Bottleneck cause on Steel must still attribute Mine Coal's PUSH cap.
+    EXPECT_TRUE(solver->isGoalBottlenecked(pSteelOut));
+    EXPECT_TRUE(solver->isPortBindingCap(pCoalOut));
+}
+
+TEST_F(FactorySolverTest, Stage1ReducedCostZeroFixing_PreservesEqualEfficiencyParallelBalance) {
+    // Two identical high-efficiency branches plus one strictly worse branch under PUSH + bottlenecked TARGET:
+    // Stage 1 zero-fixing must pin ONLY the worse branch to 0 while leaving the two equal-efficiency branches
+    // (reduced cost == 0) free for Stage 4 to balance 50/50.
+    defResource("coal", "Coal");
+    defResource("elec", "Electricity");
+    defResource("steel", "Steel");
+
+    defRecipe("mine_coal", "Mine Coal", 2.0, {"miner"}, {}, {{"coal", 1.0}});
+    defRecipe("fast_gen", "Fast Gen", 1.0, {"smelter"}, {{"coal", 1.0}}, {{"elec", 10.0e6}});
+    defRecipe("slow_gen", "Slow Gen", 1.0, {"smelter"}, {{"coal", 1.0}}, {{"elec", 4.0e6}});
+    defRecipe("make_steel", "Steel Plate", 8.0, {"assembler"},
+              {{"iron_plate", 5.0}, {"elec", 1.0e6}}, {{"steel", 1.0}});
+
+    FactoryGraph g(testGameData);
+    const uint64_t nMine = g.addNode("Mine Coal", "mine_coal");
+    const uint64_t nFastA = g.addNode("Fast A", "fast_gen");
+    const uint64_t nFastB = g.addNode("Fast B", "fast_gen");
+    const uint64_t nSlow = g.addNode("Slow", "slow_gen");
+    const uint64_t nSteel = g.addNode("Steel", "make_steel");
+
+    const uint64_t cA = g.addConnection(g.getPortBySlot(nMine, "out:0")->id, g.getPortBySlot(nFastA, "in:0")->id);
+    const uint64_t cB = g.addConnection(g.getPortBySlot(nMine, "out:0")->id, g.getPortBySlot(nFastB, "in:0")->id);
+    const uint64_t cSlow = g.addConnection(g.getPortBySlot(nMine, "out:0")->id, g.getPortBySlot(nSlow, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nFastA, "out:0")->id, g.getPortBySlot(nSteel, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nFastB, "out:0")->id, g.getPortBySlot(nSteel, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nSlow, "out:0")->id, g.getPortBySlot(nSteel, "in:1")->id);
+
+    g.setPortConstraint(g.getPortBySlot(nMine, "out:0")->id, 5.0, ConstraintMode::PUSH);
+    g.setPortConstraint(g.getPortBySlot(nSteel, "out:0")->id, 99999.0, ConstraintMode::TARGET);
+
+    const auto res = solver->solve(g);
+    ASSERT_EQ(res.status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    EXPECT_NEAR(g.getPortBySlot(nSteel, "out:0")->rate, 50.0, 1e-5);
+    EXPECT_NEAR(g.getConnection(cA)->rate, 2.5, 1e-5);
+    EXPECT_NEAR(g.getConnection(cB)->rate, 2.5, 1e-5);
+    EXPECT_DOUBLE_EQ(g.getConnection(cSlow)->rate, 0.0);
+    EXPECT_DOUBLE_EQ(g.getNode(nSlow)->machine_count, 0.0);
+}
+
+TEST_F(FactorySolverTest, Stage1ReducedCostZeroFixing_SingleBottleneckedTargetWithLimitCap) {
+    // Exercises the active_goal_indices.size() == 1 Stage 1 path (LIMIT supply + bottlenecked TARGET)
+    // with an inefficient parallel branch and a high-machine-count downstream consumer.
+    defResource("coal", "Coal");
+    defResource("elec", "Electricity");
+    defResource("steel", "Steel");
+
+    defRecipe("mine_coal", "Mine Coal", 2.0, {"miner"}, {}, {{"coal", 1.0}});
+    defRecipe("fast_gen", "Fast Gen", 1.0, {"smelter"}, {{"coal", 1.0}}, {{"elec", 10.0e6}});
+    defRecipe("slow_gen", "Slow Gen", 1.0, {"smelter"}, {{"coal", 1.0}}, {{"elec", 4.0e6}});
+    defRecipe("make_steel", "Steel Plate", 8.0, {"assembler"},
+              {{"iron_plate", 5.0}, {"elec", 1.0e6}}, {{"steel", 1.0}});
+
+    FactoryGraph g(testGameData);
+    const uint64_t nMine = g.addNode("Mine Coal", "mine_coal");
+    const uint64_t nFast = g.addNode("Fast", "fast_gen");
+    const uint64_t nSlow = g.addNode("Slow", "slow_gen");
+    const uint64_t nSteel = g.addNode("Steel", "make_steel");
+
+    const uint64_t cFast = g.addConnection(g.getPortBySlot(nMine, "out:0")->id, g.getPortBySlot(nFast, "in:0")->id);
+    const uint64_t cSlow = g.addConnection(g.getPortBySlot(nMine, "out:0")->id, g.getPortBySlot(nSlow, "in:0")->id);
+    g.addConnection(g.getPortBySlot(nFast, "out:0")->id, g.getPortBySlot(nSteel, "in:1")->id);
+    g.addConnection(g.getPortBySlot(nSlow, "out:0")->id, g.getPortBySlot(nSteel, "in:1")->id);
+
+    g.setPortConstraint(g.getPortBySlot(nMine, "out:0")->id, 5.0, ConstraintMode::LIMIT);
+    g.setPortConstraint(g.getPortBySlot(nSteel, "out:0")->id, 99999.0, ConstraintMode::TARGET);
+
+    const auto res = solver->solve(g);
+    ASSERT_EQ(res.status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    EXPECT_NEAR(g.getPortBySlot(nSteel, "out:0")->rate, 50.0, 1e-5);
+    EXPECT_NEAR(g.getConnection(cFast)->rate, 5.0, 1e-5);
+    EXPECT_DOUBLE_EQ(g.getConnection(cSlow)->rate, 0.0);
+    EXPECT_DOUBLE_EQ(g.getNode(nSlow)->machine_count, 0.0);
+}
+
 
 
 

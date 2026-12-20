@@ -269,6 +269,7 @@ private:
         const FactoryGraph& factory_graph, const ComponentData& comp);
     operations_research::MPSolver::ResultStatus solveStage(const Terms& terms, bool maximize, double& objective_value);
     void lockStage(const Terms& terms, bool maximize, double objective_value, int stage_step = 1);
+    void fixStage1OptimalFaceZeros(double obj_scale);
     void recordGoalBottleneckCauses(const FactoryGraph& factory_graph,
                                     const ComponentData& comp,
                                     const ActiveGoal& goal);

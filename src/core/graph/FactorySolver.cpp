@@ -1577,7 +1577,11 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                     recordGoalBottleneckCauses(factory_graph, comp, g);
                 }
                 if (auto var_it = m_portVariables.find(g.var_port_id); var_it != m_portVariables.end()) {
-                    const double target_val = (g.goal_rate / m_rateScale) * s_val;
+                    const double goal = g.goal_rate / m_rateScale;
+                    if (goal > 0.0) {
+                        fixStage1OptimalFaceZeros(s_scale / goal);
+                    }
+                    const double target_val = goal * s_val;
                     const double locked_val = target_val - stage1LockTolerance(target_val);
                     var_it->second->SetLB(std::max(var_it->second->lb(), std::max(0.0, locked_val)));
                 }
@@ -1648,6 +1652,9 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 if (!can_grow) {
                     if (s_val < 1.0 - 1e-6) {
                         recordGoalBottleneckCauses(factory_graph, comp, g);
+                    }
+                    if (test_status == MPSolver::OPTIMAL) {
+                        fixStage1OptimalFaceZeros(1.0);
                     }
                     const double locked_val = goal * s_val;
                     R_i->SetLB(std::max(R_i->lb(), std::max(0.0, locked_val - stage1LockTolerance(locked_val))));
@@ -1931,6 +1938,55 @@ void FactorySolver::lockStage(const Terms& terms, const bool maximize, const dou
         constraint->SetCoefficient(var, constraint->GetCoefficient(var) + coefficient / row_scale);
     }
     m_constraints.push_back(constraint);
+}
+
+void FactorySolver::fixStage1OptimalFaceZeros(const double obj_scale) {
+    if (!std::isfinite(obj_scale) || obj_scale <= 0.0) {
+        return;
+    }
+
+    // Exact optimal-face zero fixing for Stage 1 maximization solves (maximize S on a single remaining
+    // bottlenecked goal, or maximize R_i during individual suspect verification):
+    // Under maximization, a non-basic variable at lb == 0 with strictly negative reduced cost cannot become
+    // positive without strictly decreasing the bottlenecked goal. Pinning it to 0 prevents Stage 2b/3/4 from
+    // spending Stage 1's lock-tolerance slack to leak phantom flow into strictly suboptimal branches (e.g.,
+    // diverting PUSH supply into a less-efficient parallel branch to shave downstream machines), while leaving
+    // zero-reduced-cost alternative optima (equal-efficiency parallel branches) completely free.
+    double max_abs_rc = 0.0;
+    auto scanMaxRc = [&](const MPVariable* var) {
+        if (!var || var->basis_status() == MPSolver::BASIC) return;
+        const double rc = var->reduced_cost();
+        if (std::isfinite(rc)) {
+            max_abs_rc = std::max(max_abs_rc, std::abs(rc));
+        }
+    };
+    for (const auto& [pid, var] : m_portVariables) scanMaxRc(var);
+    for (const auto& [cid, var] : m_connectionVariables) scanMaxRc(var);
+    for (const auto& [pid, var] : m_excessVariables) scanMaxRc(var);
+
+    if (max_abs_rc <= 1e-12 * obj_scale) {
+        return;
+    }
+
+    const double rc_tol = std::max(1e-12 * obj_scale, 1e-7 * max_abs_rc);
+    std::vector<MPVariable*> vars_to_fix;
+    auto collectZeroByReducedCost = [&](MPVariable* var) {
+        if (!var || var->lb() != 0.0 || var->ub() <= 0.0) return;
+        if (var->basis_status() == MPSolver::AT_LOWER_BOUND &&
+            std::abs(var->solution_value()) <= kScaledZeroEpsilon) {
+            const double rc = var->reduced_cost();
+            if (std::isfinite(rc) && rc < -rc_tol) {
+                vars_to_fix.push_back(var);
+            }
+        }
+    };
+    for (const auto& [pid, var] : m_portVariables) collectZeroByReducedCost(var);
+    for (const auto& [cid, var] : m_connectionVariables) collectZeroByReducedCost(var);
+    for (const auto& [pid, var] : m_excessVariables) collectZeroByReducedCost(var);
+
+    for (MPVariable* var : vars_to_fix) {
+        var->SetUB(0.0);
+    }
 }
 
 void FactorySolver::recordGoalBottleneckCauses(
