@@ -145,6 +145,23 @@ uint64_t NotificationManager::addNotification(const std::string& title, const st
     return notify(std::move(spec));
 }
 
+uint64_t NotificationManager::addToast(const std::string& title, const std::string& message,
+                                       NotificationType type) {
+    return addToast(title, message, type, defaultDurationSeconds(type));
+}
+
+uint64_t NotificationManager::addToast(const std::string& title, const std::string& message,
+                                       NotificationType type, float durationSeconds) {
+    NotificationSpec spec;
+    spec.title = title;
+    spec.message = message;
+    spec.type = type;
+    spec.durationSeconds = durationSeconds;
+    spec.showToast = true;
+    spec.recordInHistory = false;
+    return notify(std::move(spec));
+}
+
 uint64_t NotificationManager::notify(NotificationSpec spec) {
     std::function<void()> wakeupCb;
     uint64_t id = 0;
@@ -290,7 +307,8 @@ bool NotificationManager::completeProgress(uint64_t id,
                                            const std::string& title,
                                            const std::string& message,
                                            NotificationType finalType,
-                                           float lingerSeconds) {
+                                           float lingerSeconds,
+                                           bool recordInHistory) {
     std::function<void()> wakeupCb;
     bool updated = false;
 
@@ -314,6 +332,7 @@ bool NotificationManager::completeProgress(uint64_t id,
             n.toastStartTime = now;
             n.elapsedActiveMs = 0.0f;
             n.hovered = false;
+            n.recordInHistory = recordInHistory;
             n.read = false;
 
             if (lingerSeconds > 0.0f) {
@@ -476,7 +495,7 @@ NotificationSummary NotificationManager::getSummary() const {
             ++summary.historyCount;
         }
 
-        if (!n.read && (n.recordInHistory || n.visibleAsToast || n.type == NotificationType::Progress)) {
+        if (!n.read && (n.recordInHistory || n.type == NotificationType::Progress)) {
             ++summary.unreadCount;
             if (n.type == NotificationType::Error) {
                 summary.hasUnreadError = true;
@@ -975,7 +994,7 @@ void NotificationManager::drawCenterPopover(bool& isOpen, float bottomOffset, fl
             if (it->dismiss) continue;
             if (it->type == NotificationType::Progress) {
                 activeProgress.push_back(*it);
-            } else if (it->recordInHistory || it->visibleAsToast) {
+            } else if (it->recordInHistory) {
                 historyItems.push_back(*it);
             }
         }

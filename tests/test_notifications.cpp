@@ -442,3 +442,40 @@ TEST_F(NotificationManagerUnitTest, ThreadSafetyStressTest) {
     EXPECT_LE(summary.historyCount, NotificationManager::kMaxHistoryEntries);
     EXPECT_GT(wakeups.load(), kNumThreads * kOpsPerThread);
 }
+
+TEST_F(NotificationManagerUnitTest, ToastOnlyNotificationsExcludedFromHistoryAndUnread) {
+    auto& nm = NotificationManager::instance();
+
+    const uint64_t toastId = nm.addToast("Project Saved", "Saved cleanly", NotificationType::Info, 1.0f);
+    {
+        const auto summary = nm.getSummary();
+        EXPECT_EQ(summary.activeToastCount, 1u);
+        EXPECT_EQ(summary.historyCount, 0u);
+        EXPECT_EQ(summary.unreadCount, 0u);
+        EXPECT_TRUE(nm.hasActiveNotifications());
+    }
+
+    // Expires completely without entering history
+    nm.advanceTimers(1100.0f);
+    EXPECT_EQ(findById(nm.getNotificationsSnapshot(), toastId), nullptr);
+    EXPECT_EQ(nm.getSummary().historyCount, 0u);
+
+    // Progress completed with recordInHistory = false lingers as toast then vanishes cleanly
+    const uint64_t pid = nm.beginProgress("Loading Project", "Reading...");
+    EXPECT_EQ(nm.getSummary().activeProgressCount, 1u);
+    EXPECT_EQ(nm.getSummary().unreadCount, 1u);
+
+    EXPECT_TRUE(nm.completeProgress(pid, "Project Loaded", "Ready.", NotificationType::Success, 1.0f, false));
+    {
+        const auto summary = nm.getSummary();
+        EXPECT_EQ(summary.activeProgressCount, 0u);
+        EXPECT_EQ(summary.activeToastCount, 1u);
+        EXPECT_EQ(summary.historyCount, 0u);
+        EXPECT_EQ(summary.unreadCount, 0u);
+    }
+
+    nm.advanceTimers(1100.0f);
+    EXPECT_EQ(findById(nm.getNotificationsSnapshot(), pid), nullptr);
+    EXPECT_EQ(nm.getSummary().historyCount, 0u);
+    EXPECT_FALSE(nm.hasActiveNotifications());
+}

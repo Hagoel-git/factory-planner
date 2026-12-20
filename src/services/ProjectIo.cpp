@@ -221,7 +221,7 @@ bool ProjectIO::saveProject(const std::filesystem::path &path, const FactoryGrap
             std::filesystem::remove(tmp, rmEc); // Clean up temp file
             return false;
         }
-        NotificationManager::instance().addNotification(
+        NotificationManager::instance().addToast(
             "Project Saved",
             "Project saved successfully",
             NotificationType::Info,

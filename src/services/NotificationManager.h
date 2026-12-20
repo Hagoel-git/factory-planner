@@ -95,6 +95,12 @@ public:
     uint64_t addNotification(const std::string& title, const std::string& message,
                              NotificationType type, float durationSeconds);
 
+    // Transient toast-only entry points (shown as floating toast, never saved in Notification Center history)
+    uint64_t addToast(const std::string& title, const std::string& message,
+                      NotificationType type = NotificationType::Info);
+    uint64_t addToast(const std::string& title, const std::string& message,
+                      NotificationType type, float durationSeconds);
+
     // Rich notification API (all thread-safe)
     uint64_t notify(NotificationSpec spec);
     uint64_t beginProgress(const std::string& title, const std::string& message,
@@ -109,7 +115,8 @@ public:
                           const std::string& title,
                           const std::string& message,
                           NotificationType finalType = NotificationType::Success,
-                          float lingerSeconds = 3.5f);
+                          float lingerSeconds = 3.5f,
+                          bool recordInHistory = true);
 
     void dismissToast(uint64_t id);     // Hides toast, keeps entry in history if recordInHistory
     void dismiss(uint64_t id);          // Removes from both toasts and history

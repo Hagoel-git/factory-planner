@@ -1517,7 +1517,7 @@ bool FactoryNodeEditor::save() {
         m_nextAutosaveTime = std::chrono::steady_clock::now() +
             std::chrono::minutes(std::max(1, SettingsManager::instance().getSettings().autoSaveIntervalMinutes));
         if (!createdBackupPath.empty()) {
-            NotificationManager::instance().addNotification(
+            NotificationManager::instance().addToast(
                 "Backup Created",
                 "Saved backup of pre-migration project to " + createdBackupPath.filename().string(),
                 NotificationType::Info,
@@ -1591,7 +1591,7 @@ bool FactoryNodeEditor::saveAs(const std::filesystem::path &newFilePath, SaveAsM
             m_pendingMigrationBackupVersion.clear();
         }
         if (!createdBackupPath.empty()) {
-            NotificationManager::instance().addNotification(
+            NotificationManager::instance().addToast(
                 "Backup Created",
                 "Saved backup of pre-migration project to " + createdBackupPath.filename().string(),
                 NotificationType::Info,

@@ -1964,7 +1964,7 @@ void Application::drawMenuBar() {
                                 VLOG(1) << "Menu: Open Recent selected: " << file.string();
                                 createNewEditor("", file, file.stem().string());
                             } else {
-                                NotificationManager::instance().addNotification(
+                                NotificationManager::instance().addToast(
                                    "File Not Found",
                                    "The file at " + file.string() + " no longer exists.",
                                    NotificationType::Warning);
@@ -2560,7 +2560,7 @@ void Application::drawNewProjectDialog() {
 
                 lock.unlock();
 
-                NotificationManager::instance().addNotification("Error", msg, NotificationType::Error, 5.0f);
+                NotificationManager::instance().addToast("Error", msg, NotificationType::Error, 5.0f);
             }
 
             // 3. Handle Cancellation (reset flag)
@@ -2826,7 +2826,7 @@ void Application::drawOpenProjectDialog() {
                 m_openDialogState->errorMessage.clear();
 
                 lock.unlock();
-                NotificationManager::instance().addNotification("Error", msg, NotificationType::Error);
+                NotificationManager::instance().addToast("Error", msg, NotificationType::Error);
                 m_showOpenProjectDialog = false;
                 return;
             }
@@ -2994,7 +2994,7 @@ void Application::drawSaveAsDialog() {
                 m_saveDialogState->errorMessage.clear();
 
                 lock.unlock();
-                NotificationManager::instance().addNotification("Error", msg, NotificationType::Error);
+                NotificationManager::instance().addToast("Error", msg, NotificationType::Error);
 
                 m_showSaveDialog = false;
                 m_isSaveAsCopy = false;
@@ -3085,7 +3085,7 @@ void Application::requestCloseEditor(int index) {
 
 void Application::requestQuit() {
     if (hasRunningDialog()) {
-        NotificationManager::instance().addNotification(
+        NotificationManager::instance().addToast(
             "Dialog Open",
             "Please finish or cancel the active file dialog before quitting.",
             NotificationType::Warning);
@@ -3259,7 +3259,7 @@ void Application::reopenLastClosedEditor() {
         VLOG(1) << "Reopened last closed editor: " << lastClosedPath;
     } else {
         LOG(WARNING) << "Cannot reopen last closed editor, file does not exist: " << lastClosedPath;
-        NotificationManager::instance().addNotification("Reopen Failed",
+        NotificationManager::instance().addToast("Reopen Failed",
             "The last closed project file does not exist: " + lastClosedPath.string(),
             NotificationType::Warning);
     }
@@ -3372,7 +3372,7 @@ bool Application::validateNewEditor(const std::string &name, const std::filesyst
     (void)name;
     if (location.empty() || (!location.parent_path().empty() && !std::filesystem::exists(location.parent_path()))) {
         LOG(ERROR) << "Invalid location: " << location;
-        NotificationManager::instance().addNotification("Invalid Project Location",
+        NotificationManager::instance().addToast("Invalid Project Location",
             "The specified project location is invalid or does not exist.",
             NotificationType::Error);
         return false;
@@ -4060,7 +4060,8 @@ void Application::pumpAsyncTasks() {
                 "Project Loaded",
                 load->displayName + " is ready.",
                 NotificationType::Success,
-                2.5f);
+                2.5f,
+                /*recordInHistory=*/false);
         }
 
         if (addToRecent && !projPath.empty()) {
@@ -4129,14 +4130,16 @@ void Application::pumpAsyncTasks() {
                         "Migration Analysis Failed",
                         errMsg,
                         NotificationType::Error,
-                        NotificationManager::defaultDurationSeconds(NotificationType::Error));
+                        NotificationManager::defaultDurationSeconds(NotificationType::Error),
+                        /*recordInHistory=*/false);
                 } else {
                     NotificationManager::instance().completeProgress(
                         job->notificationId,
                         "Migration Preview Ready",
                         "Review migration impact in the dialog.",
                         NotificationType::Success,
-                        2.5f);
+                        2.5f,
+                        /*recordInHistory=*/false);
                 }
             }
 
@@ -5140,7 +5143,7 @@ bool Application::migrateEditorInPlace(FactoryNodeEditor* editor, MigrationResul
             NotificationType::Warning,
             5.0f);
     } else {
-        NotificationManager::instance().addNotification(
+        NotificationManager::instance().addToast(
             "Migration Complete",
             "Switched cleanly to " + tgtLabel + ". Autosave is paused until you save.",
             NotificationType::Info,
@@ -5177,7 +5180,7 @@ void Application::pollMigrateCopySaveDialog() {
     m_migrateModal.waitingForCopyDialog = false;
 
     if (!errMsg.empty()) {
-        NotificationManager::instance().addNotification("Error", errMsg, NotificationType::Error);
+        NotificationManager::instance().addToast("Error", errMsg, NotificationType::Error);
         return;
     }
     if (cancelled || chosenPath.empty()) {
@@ -5186,7 +5189,7 @@ void Application::pollMigrateCopySaveDialog() {
 
     if (!m_migrateModal.previewResult.has_value() || !m_migrateModal.previewResult->ok ||
         !m_migrateModal.previewResult->migrated_graph) {
-        NotificationManager::instance().addNotification(
+        NotificationManager::instance().addToast(
             "Migration Failed", "Preview result is no longer available.", NotificationType::Error);
         return;
     }

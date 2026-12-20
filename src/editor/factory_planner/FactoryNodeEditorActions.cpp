@@ -190,7 +190,7 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
     const bool gameNameMismatch = copy_buffer.gameId.empty() &&
                                   copy_buffer.gameName != m_graph->getGameData().game.name;
     if (gameIdMismatch || gameNameMismatch) {
-        NotificationManager::instance().addNotification(
+        NotificationManager::instance().addToast(
             "Paste Failed",
             "Cannot paste: Game mismatch ('" + copy_buffer.gameName + "' vs '" + m_graph->getGameData().game.name + "')",
             NotificationType::Warning
@@ -278,7 +278,7 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
 
     if (filteredBuffer.nodes.empty() && filteredBuffer.subgraphs.empty()) {
         if (skippedNodes > 0) {
-            NotificationManager::instance().addNotification("Paste Failed", "All " + std::to_string(skippedNodes) + " copied nodes contained invalid recipes/machines for this game version.", NotificationType::Warning);
+            NotificationManager::instance().addToast("Paste Failed", "All " + std::to_string(skippedNodes) + " copied nodes contained invalid recipes/machines for this game version.", NotificationType::Warning);
         }
         return;
     }
@@ -317,7 +317,7 @@ void FactoryNodeEditor::paste(const CopyBuffer &copy_buffer, bool mapExternalCon
     }
 
     if (skippedNodes > 0) {
-        NotificationManager::instance().addNotification("Partial Paste", std::to_string(skippedNodes) + " node(s) were skipped because their recipes or machines don't exist in this game data.", NotificationType::Warning);
+        NotificationManager::instance().addToast("Partial Paste", std::to_string(skippedNodes) + " node(s) were skipped because their recipes or machines don't exist in this game data.", NotificationType::Warning);
     }
 
     executeCommand(std::make_unique<PasteCommand>(
