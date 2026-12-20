@@ -108,7 +108,9 @@ public:
 
     bool save();
     bool saveAs(const std::filesystem::path& newFilePath, SaveAsMode mode = SaveAsMode::KeepCurrentFile);
-    bool applyMigration(MigrationResult&& result, bool createBackupBeforeFirstSave = true);
+    bool applyMigration(MigrationResult&& result,
+                        bool createBackupBeforeFirstSave = true,
+                        std::shared_ptr<const LoadedPack> targetPack = nullptr);
     void openReplaceRecipePicker(uint64_t nodeId);
 
     void cut(CopyBuffer &copyBuffer);

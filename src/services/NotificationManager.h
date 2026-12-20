@@ -118,6 +118,7 @@ public:
     void clearNotifications();          // Full reset (used by tests)
 
     void setWakeupCallback(std::function<void()> cb);
+    void triggerWakeup() const;
 
     NotificationSummary getSummary() const;
     bool hasActiveNotifications() const; // True if any visible toast or active progress task exists

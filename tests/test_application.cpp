@@ -66,7 +66,8 @@ protected:
         int width = 0, height = 0;
         io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
 
-        // Prevent session restoration from previous runs
+        // Prevent session restoration from previous runs and keep existing lifecycle tests synchronous
+        Application::setDefaultAsyncLoadingEnabled(false);
         AppSettings s = SettingsManager::instance().getSettings();
         s.restorePreviousSession = false;
         SettingsManager::instance().setSettings(s);
@@ -75,6 +76,7 @@ protected:
     }
 
     void TearDown() override {
+        Application::setDefaultAsyncLoadingEnabled(true);
         NotificationManager::instance().clearNotifications();
         if (m_imguiContext) {
             ImGui::DestroyContext(m_imguiContext);

@@ -445,6 +445,17 @@ void NotificationManager::setWakeupCallback(std::function<void()> cb) {
     m_wakeupCallback = std::move(cb);
 }
 
+void NotificationManager::triggerWakeup() const {
+    std::function<void()> wakeupCb;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        wakeupCb = copyWakeupLocked();
+    }
+    if (wakeupCb) {
+        wakeupCb();
+    }
+}
+
 NotificationSummary NotificationManager::getSummary() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     NotificationSummary summary;

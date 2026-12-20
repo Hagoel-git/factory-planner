@@ -24,6 +24,7 @@ add_executable(
         test_pack_migration.cpp
         test_notifications.cpp
         test_gamedata_cache.cpp
+        test_async_load.cpp
 )
 
 target_link_libraries(

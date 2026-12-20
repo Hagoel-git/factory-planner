@@ -15,9 +15,11 @@
 #include "core/graph/GridSnap.h"
 #include "core/graph/ProjectMigrator.h"
 #include "editor/settings_editor/SettingsEditor.h"
+#include "services/GameDataCache.h"
 #include "services/SettingsManager.h"
 
 class FactoryNodeEditor;
+struct PreparedProject;
 enum class SaveAsMode;
 
 struct DialogState {
@@ -76,7 +78,8 @@ public:
     void setNotificationCenterOpen(bool open) { m_showNotificationCenter = open; }
     void openMigratePackModal();
     bool migrateEditorInPlace(FactoryNodeEditor* editor, MigrationResult&& result,
-                              bool createBackupBeforeFirstSave = true);
+                              bool createBackupBeforeFirstSave = true,
+                              std::shared_ptr<const LoadedPack> targetPack = nullptr);
     bool isPackPanelOpen(const std::string& gameId, const gamedata::CustomPanelDef& panel) const;
     void setInspectorOpen(bool open) { m_showInspector = open; }
     void setTotalsOpen(bool open) { m_showTotals = open; }
@@ -86,14 +89,39 @@ public:
     void setShortcutsModalOpen(bool open) { m_showShortcutsModal = open; }
     void setPackPanelOpen(const std::string& gameId, const std::string& panelId, bool open);
     bool hasGameDataPackages() const { return !m_cachedGameDataPackages.empty(); }
-    bool shouldShowNoGameDataNotice() const { return m_editors.empty() && m_cachedGameDataPackages.empty(); }
+    bool shouldShowNoGameDataNotice() const {
+        return m_editors.empty() && m_pendingLoads.empty() && m_cachedGameDataPackages.empty();
+    }
     bool hasActiveAnimations() const;
     bool hasRunningDialog() const;
     bool saveActiveEditor();
     void handleUnsavedChangesSave();
 
+    // Asynchronous project loading & migration analysis APIs
+    static void setDefaultAsyncLoadingEnabled(bool enabled);
+    static bool isDefaultAsyncLoadingEnabled();
+    void setAsyncLoadingEnabled(bool enabled) { m_asyncLoadingEnabled = enabled; }
+    bool isAsyncLoadingEnabled() const { return m_asyncLoadingEnabled; }
+
+    size_t getPendingLoadCount() const { return m_pendingLoads.size(); }
+    bool hasPendingLoads() const { return !m_pendingLoads.empty(); }
+    std::vector<uint64_t> getPendingLoadIds() const;
+    bool cancelPendingLoad(uint64_t loadId);
+    void cancelAllPendingLoads();
+    void pumpAsyncTasks();
+    void waitForPendingLoads();
+
+    bool isMigrationAnalyzing() const { return m_migrateAnalyzeJob != nullptr; }
+    void cancelMigrationAnalyze();
+    void waitForMigrationAnalyze();
+
     friend class ApplicationLifecycleTest;
+    friend class AsyncLoadTest;
 private:
+    struct PendingLoadSharedState;
+    struct PendingProjectLoad;
+    struct MigrateAnalyzeSharedState;
+    struct MigrateAnalyzeJob;
     std::shared_ptr<DialogState> m_dirDialogState;
     std::shared_ptr<DialogState> m_openDialogState;
     std::shared_ptr<DialogState> m_saveDialogState;
@@ -102,7 +130,15 @@ private:
     FactoryNodeEditor* m_saveAsTargetEditor = nullptr;
 
     std::vector<std::unique_ptr<FactoryNodeEditor>> m_editors;
+    std::unordered_map<const FactoryNodeEditor*, uint64_t> m_editorTabOrder;
+    std::vector<std::unique_ptr<PendingProjectLoad>> m_pendingLoads;
+    std::vector<std::unique_ptr<PendingProjectLoad>> m_cancellingLoads;
     std::vector<std::filesystem::path> m_closedEditorHistory;
+    uint64_t m_nextPendingLoadId = 1;
+    uint64_t m_nextTabOrderSeq = 1;
+    uint64_t m_focusPendingLoadId = 0;
+    uint64_t m_lastFocusedPendingLoadId = 0;
+    bool m_asyncLoadingEnabled = true;
     SettingsEditor m_settingsEditor;
     std::string m_currentTheme;
     bool m_currentShowGrid = false;
@@ -181,6 +217,7 @@ private:
         bool analyzedRemapPorts = true;
         bool analyzedAllowOtherGameId = false;
         std::string loadError;
+        std::shared_ptr<const LoadedPack> analyzedTargetPack;
         std::optional<MigrationResult> previewResult;
         std::filesystem::path pendingCopyTargetManifest;
         bool waitingForCopyDialog = false;
@@ -188,10 +225,14 @@ private:
         void clearPreview() {
             analyzedManifestPath.clear();
             loadError.clear();
+            analyzedTargetPack.reset();
             previewResult.reset();
         }
     };
     MigratePackModalState m_migrateModal;
+    std::unique_ptr<MigrateAnalyzeJob> m_migrateAnalyzeJob;
+    std::vector<std::unique_ptr<MigrateAnalyzeJob>> m_cancellingMigrateJobs;
+    uint64_t m_nextMigrateJobId = 1;
     bool m_showMigratePackModal = false;
     bool m_openMigratePackPopupNextFrame = false;
 
@@ -220,6 +261,26 @@ private:
     void restoreSession();
     void saveSession();
     void reopenLastClosedEditor();
+
+    void startProjectLoad(const std::filesystem::path& gameDataFilePath,
+                          const std::filesystem::path& location,
+                          const std::string& name,
+                          bool addToRecent,
+                          bool fromSessionRestore,
+                          bool focusOnReady,
+                          std::shared_ptr<const LoadedPack> preloadedPack = nullptr);
+    void startMigrationAnalyze(FactoryNodeEditor* editor,
+                               const std::filesystem::path& targetManifestPath,
+                               bool remapReorderedPorts,
+                               bool allowDifferentGameId);
+    void drawPendingLoadTab(PendingProjectLoad& load, unsigned int projectDockId, bool dockingEnabled,
+                            std::vector<uint64_t>& loadsToCancel);
+    void applyThemeToEditor(FactoryNodeEditor* editor);
+    std::string disambiguateTabTitle(const std::string& name, const std::filesystem::path& path,
+                                     const void* selfIdentity) const;
+    bool isCanonicalPathOpenOrLoading(const std::filesystem::path& path,
+                                      uint64_t* matchingPendingLoadIdOut = nullptr) const;
+    void shutdownAllAsyncWorkers();
 
     std::shared_ptr<const GameData> loadGameDataForNewEditor(const std::filesystem::path& path);
 

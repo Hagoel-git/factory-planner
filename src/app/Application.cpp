@@ -1,6 +1,8 @@
 #include "Application.h"
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
+#include <condition_variable>
 #include <fstream>
 #include <thread>
 #include <atomic>
@@ -86,9 +88,113 @@ std::string getDisambiguatedPathSuffix(const std::filesystem::path& target,
     return result;
 }
 
+std::atomic<bool> g_defaultAsyncLoadingEnabled{true};
+
+std::string computeEditorWindowId(const std::filesystem::path& path,
+                                  const std::string& fallbackName,
+                                  uint64_t fallbackUniqueId) {
+    if (!path.empty()) {
+        std::error_code ec;
+        auto canonicalPath = std::filesystem::weakly_canonical(path, ec);
+        if (!ec && !canonicalPath.empty()) {
+            return canonicalPath.string();
+        }
+        return path.lexically_normal().string();
+    }
+    return fallbackName + "_" + std::to_string(fallbackUniqueId);
+}
+
+void drawThemedProgressBar(ImDrawList* dl, ImVec2 minPos, float width, float height,
+                           float progress, double timeSeconds, const theme::ThemePalette& pal) {
+    if (!dl || width <= 1.0f || height <= 0.0f) return;
+    const float rounding = height * 0.5f;
+    const ImVec2 maxPos(minPos.x + width, minPos.y + height);
+    dl->AddRectFilled(minPos, maxPos, ImGui::GetColorU32(pal.frameBg), rounding);
+
+    const ImU32 accentCol = ImGui::GetColorU32(pal.accent);
+    if (progress >= 0.0f) {
+        const float clamped = std::clamp(progress, 0.0f, 1.0f);
+        if (clamped > 0.0f) {
+            const float fillW = std::max(height, width * clamped);
+            dl->AddRectFilled(minPos, ImVec2(minPos.x + std::min(width, fillW), maxPos.y), accentCol, rounding);
+        }
+    } else {
+        const float segW = std::max(height * 2.5f, width * 0.28f);
+        const float cycle = static_cast<float>(std::fmod(timeSeconds * 0.85, 1.0));
+        const float startX = minPos.x - segW + cycle * (width + segW);
+        dl->PushClipRect(minPos, maxPos, true);
+        dl->AddRectFilled(ImVec2(startX, minPos.y), ImVec2(startX + segW, maxPos.y), accentCol, rounding);
+        dl->PopClipRect();
+    }
+}
+
 } // namespace
 
+struct Application::PendingLoadSharedState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::string stage = "Preparing...";
+    float fraction = -1.0f;
+    bool done = false;
+    bool cancelled = false;
+    std::string error;
+    std::unique_ptr<PreparedProject> prepared;
+};
+
+struct Application::PendingProjectLoad {
+    uint64_t id = 0;
+    uint64_t tabOrderSeq = 0;
+    std::filesystem::path projectPath;
+    std::string displayName;
+    std::string windowId;
+    bool isNewProject = false;
+    bool addToRecent = true;
+    bool fromSessionRestore = false;
+    bool focusOnReady = true;
+    bool userCancelled = false;
+    bool cancelledForShutdown = false;
+    uint64_t notificationId = 0;
+
+    std::shared_ptr<std::atomic<bool>> cancelFlag;
+    std::shared_ptr<PendingLoadSharedState> shared;
+    std::thread worker;
+};
+
+struct Application::MigrateAnalyzeSharedState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::string stage = "Preparing snapshot...";
+    float fraction = -1.0f;
+    bool done = false;
+    bool cancelled = false;
+    std::string error;
+    std::shared_ptr<const LoadedPack> targetPack;
+    std::optional<MigrationResult> result;
+};
+
+struct Application::MigrateAnalyzeJob {
+    uint64_t id = 0;
+    FactoryNodeEditor* targetEditor = nullptr;
+    std::filesystem::path targetManifestPath;
+    bool remapReorderedPorts = true;
+    bool allowDifferentGameId = false;
+    uint64_t notificationId = 0;
+
+    std::shared_ptr<std::atomic<bool>> cancelFlag;
+    std::shared_ptr<MigrateAnalyzeSharedState> shared;
+    std::thread worker;
+};
+
+void Application::setDefaultAsyncLoadingEnabled(bool enabled) {
+    g_defaultAsyncLoadingEnabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool Application::isDefaultAsyncLoadingEnabled() {
+    return g_defaultAsyncLoadingEnabled.load(std::memory_order_relaxed);
+}
+
 Application::Application() {
+    m_asyncLoadingEnabled = g_defaultAsyncLoadingEnabled.load(std::memory_order_relaxed);
     m_dirDialogState = std::make_shared<DialogState>();
     m_openDialogState = std::make_shared<DialogState>();
     m_saveDialogState = std::make_shared<DialogState>();
@@ -133,7 +239,9 @@ Application::~Application() {
     SettingsManager::instance().save();
     RecentFiles::instance().save();
     saveSession();
+    shutdownAllAsyncWorkers();
     m_editors.clear();
+    m_editorTabOrder.clear();
     IconCache::instance().shutdown();
     FontRegistry::instance().reset();
 }
@@ -245,6 +353,7 @@ void Application::setPackPanelOpen(
 
 void Application::draw() {
     syncIconCacheWithSettings(/*forceRescan=*/false);
+    pumpAsyncTasks();
     IconCache::instance().beginFrame(++m_frameIndex);
 
     const AppSettings& curSettings = SettingsManager::instance().getSettings();
@@ -373,9 +482,42 @@ void Application::draw() {
         ImGui::End();
     }
 
+    struct OrderedTab {
+        uint64_t orderSeq = 0;
+        bool isEditor = true;
+        size_t index = 0;
+    };
+    std::vector<OrderedTab> orderedTabs;
+    orderedTabs.reserve(m_editors.size() + m_pendingLoads.size());
+    for (size_t i = 0; i < m_editors.size(); ++i) {
+        if (!m_editors[i]) continue;
+        uint64_t seq = 0;
+        if (auto it = m_editorTabOrder.find(m_editors[i].get()); it != m_editorTabOrder.end()) {
+            seq = it->second;
+        } else {
+            seq = m_nextTabOrderSeq++;
+            m_editorTabOrder[m_editors[i].get()] = seq;
+        }
+        orderedTabs.push_back(OrderedTab{seq, true, i});
+    }
+    for (size_t i = 0; i < m_pendingLoads.size(); ++i) {
+        if (!m_pendingLoads[i] || m_pendingLoads[i]->userCancelled || m_pendingLoads[i]->cancelledForShutdown) {
+            continue;
+        }
+        orderedTabs.push_back(OrderedTab{m_pendingLoads[i]->tabOrderSeq, false, i});
+    }
+    std::stable_sort(orderedTabs.begin(), orderedTabs.end(),
+                     [](const OrderedTab& a, const OrderedTab& b) { return a.orderSeq < b.orderSeq; });
+
     std::vector<int> editorsToClose;
-    for (int i = 0; i < static_cast<int>(m_editors.size()); ++i) {
-        auto &editor = m_editors[i];
+    std::vector<uint64_t> pendingLoadsToCancel;
+    for (const auto& tab : orderedTabs) {
+        if (!tab.isEditor) {
+            drawPendingLoadTab(*m_pendingLoads[tab.index], projectDockId, dockingEnabled, pendingLoadsToCancel);
+            continue;
+        }
+        const int i = static_cast<int>(tab.index);
+        auto &editor = m_editors[tab.index];
         if (editor) {
             bool isAwaitingClose = std::find(m_editorsToClose.begin(), m_editorsToClose.end(), editor.get()) != m_editorsToClose.end();
             editor->setAutosaveSuspended(isAwaitingClose);
@@ -397,29 +539,23 @@ void Application::draw() {
             if (editor->isDirty()) {
                 editorWindowFlags |= ImGuiWindowFlags_UnsavedDocument;
             }
-            
+
             std::string displayName = getTabTitle(i);
             std::string windowTitle = displayName;
             if (editor->isDirty()) {
                 windowTitle += " *";
             }
-            std::string windowId;
-            if (!editor->getProjectFilePath().empty()) {
-                std::error_code ec;
-                auto canonicalPath = std::filesystem::weakly_canonical(editor->getProjectFilePath(), ec);
-                if (!ec && !canonicalPath.empty()) {
-                    windowId = canonicalPath.string();
-                }
-            }
-            if (windowId.empty()) {
-                windowId = editor->getName() + "_" + std::to_string(reinterpret_cast<uintptr_t>(editor.get()));
-            }
+            const std::string windowId = computeEditorWindowId(
+                editor->getProjectFilePath(),
+                editor->getName(),
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(editor.get())));
             windowTitle += "###" + windowId;
-            
+
             const bool tabVisible = ImGui::Begin(windowTitle.c_str(), &is_open, editorWindowFlags);
             ImGui::PopStyleVar(2);
             if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
                 setActiveEditor(i);
+                m_lastFocusedPendingLoadId = 0;
             }
             if (tabVisible) {
                 editor->draw();
@@ -437,6 +573,11 @@ void Application::draw() {
 
     if (!m_firstFrame) {
         m_focusRequested = -1;
+        m_focusPendingLoadId = 0;
+    }
+
+    for (uint64_t cancelId : pendingLoadsToCancel) {
+        cancelPendingLoad(cancelId);
     }
 
     if (!editorsToClose.empty()) {
@@ -1151,7 +1292,15 @@ float Application::drawStatusBar() {
                 ScopedFont mf(FontRegistry::resolveMathFont());
                 ImGui::TextDisabled("%zu selected", selCount);
             }
+        } else if (!m_pendingLoads.empty()) {
+            ImGui::SetCursorPosY(textY);
+            if (m_pendingLoads.size() == 1) {
+                ImGui::TextDisabled("Loading project...");
+            } else {
+                ImGui::TextDisabled("Loading %zu projects...", m_pendingLoads.size());
+            }
         } else {
+            ImGui::SetCursorPosY(textY);
             ImGui::TextDisabled("No project open");
         }
 
@@ -1586,24 +1735,30 @@ void Application::drawShortcutsModal() {
     m_showShortcutsModal = open;
 }
 
+void Application::applyThemeToEditor(FactoryNodeEditor* editor) {
+    if (!editor) return;
+    const AppSettings& settings = SettingsManager::instance().getSettings();
+    const theme::ThemePalette& palette = theme::getThemePalette(settings.themeName);
+    ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+    ed::SetCurrentEditor(editor->getContext());
+    theme::applyNodeEditorTheme(palette);
+    auto& config = const_cast<ed::Config&>(ed::GetConfig());
+    config.ShowGrid = settings.showGrid;
+    config.SnapToGrid = settings.snapToGrid;
+    config.GridSnapSize = grid_snap::clampGridSnapSize(settings.gridSnapSize);
+    config.SnapModifierMode = settings.snapModifierMode;
+    config.NavigateButtonIndex = settings.navigationButtonIndex;
+    config.LinkStyle = settings.linkStyle;
+    ed::SetCurrentEditor(prevCtx);
+}
+
 void Application::applyThemeToAllEditors() {
     const AppSettings& settings = SettingsManager::instance().getSettings();
     const theme::ThemePalette& palette = theme::getThemePalette(settings.themeName);
     theme::applyImGuiTheme(palette, m_dpiScale, settings.fontSize);
 
     for (auto &editor : m_editors) {
-        if (editor) {
-            ed::SetCurrentEditor(editor->getContext());
-            theme::applyNodeEditorTheme(palette);
-            auto& config = const_cast<ed::Config&>(ed::GetConfig());
-            config.ShowGrid = settings.showGrid;
-            config.SnapToGrid = settings.snapToGrid;
-            config.GridSnapSize = grid_snap::clampGridSnapSize(settings.gridSnapSize);
-            config.SnapModifierMode = settings.snapModifierMode;
-            config.NavigateButtonIndex = settings.navigationButtonIndex;
-            config.LinkStyle = settings.linkStyle;
-            ed::SetCurrentEditor(nullptr);
-        }
+        applyThemeToEditor(editor.get());
     }
 }
 
@@ -2582,16 +2737,7 @@ void Application::drawNewProjectDialog() {
 
     // Validation
     bool nameEmpty = projectNameStr.empty();
-    bool fileAlreadyOpen = false;
-    if (!fullPath.empty()) {
-        std::error_code ec;
-        auto targetPath = std::filesystem::weakly_canonical(fullPath, ec);
-        fileAlreadyOpen = std::any_of(m_editors.begin(), m_editors.end(), [&](const auto &editor) {
-            if (!editor || editor->getProjectFilePath().empty()) return false;
-            std::error_code edEc;
-            return std::filesystem::weakly_canonical(editor->getProjectFilePath(), edEc) == targetPath;
-        });
-    }
+    bool fileAlreadyOpen = !fullPath.empty() && isCanonicalPathOpenOrLoading(fullPath);
 
     bool projectExists = false;
     if (!fullPath.empty()) {
@@ -2785,8 +2931,9 @@ void Application::drawSaveAsDialog() {
                 std::error_code ec;
                 auto targetPath = std::filesystem::weakly_canonical(targetFilePath, ec);
 
-                // Check for collisions with other open tabs
+                // Check for collisions with other open or loading tabs
                 bool hasDirtyCollision = false;
+                bool hasLoadingCollision = false;
                 int cleanCollidingIndex = -1;
                 for (int i = 0; i < static_cast<int>(m_editors.size()); ++i) {
                     if (m_editors[i] && m_editors[i].get() != targetEditor && !m_editors[i]->getProjectFilePath().empty()) {
@@ -2801,11 +2948,21 @@ void Application::drawSaveAsDialog() {
                         }
                     }
                 }
+                for (const auto& pending : m_pendingLoads) {
+                    if (!pending || pending->userCancelled || pending->projectPath.empty()) continue;
+                    std::error_code pEc;
+                    if (std::filesystem::weakly_canonical(pending->projectPath, pEc) == targetPath) {
+                        hasLoadingCollision = true;
+                        break;
+                    }
+                }
 
-                if (hasDirtyCollision) {
+                if (hasDirtyCollision || hasLoadingCollision) {
                     NotificationManager::instance().addNotification(
                         "Cannot Overwrite Open File",
-                        "Cannot overwrite '" + path + "' because it is currently open with unsaved changes in another tab.",
+                        hasLoadingCollision
+                            ? ("Cannot overwrite '" + path + "' because it is currently loading in another tab.")
+                            : ("Cannot overwrite '" + path + "' because it is currently open with unsaved changes in another tab."),
                         NotificationType::Error);
                     m_showSaveDialog = false;
                     m_isSaveAsCopy = false;
@@ -2942,6 +3099,21 @@ void Application::requestQuit() {
     m_activeEditorIndexBeforeQuit = m_activeEditor;
     if (m_editorsToClose.empty()) {
         m_quitConfirmed = true; // No unsaved changes, safe to quit
+        // Cancel all in-flight loading tabs (preserving their paths for saveSession on shutdown).
+        bool signalledAny = false;
+        for (auto& load : m_pendingLoads) {
+            if (load && !load->userCancelled) {
+                load->cancelledForShutdown = true;
+                if (load->cancelFlag) {
+                    load->cancelFlag->store(true, std::memory_order_relaxed);
+                    signalledAny = true;
+                }
+            }
+        }
+        if (signalledAny) {
+            GameDataCache::instance().notifyCancellation();
+        }
+        cancelMigrationAnalyze();
     } else {
         m_isQuitting = true;
         m_applyToAllEditors = false;
@@ -3011,6 +3183,20 @@ void Application::processUnsavedChangesQueue() {
 
         if (m_isQuitting) {
             m_quitConfirmed = true;
+            bool signalledAny = false;
+            for (auto& load : m_pendingLoads) {
+                if (load && !load->userCancelled) {
+                    load->cancelledForShutdown = true;
+                    if (load->cancelFlag) {
+                        load->cancelFlag->store(true, std::memory_order_relaxed);
+                        signalledAny = true;
+                    }
+                }
+            }
+            if (signalledAny) {
+                GameDataCache::instance().notifyCancellation();
+            }
+            cancelMigrationAnalyze();
         }
     } else {
         // Move to next
@@ -3036,14 +3222,23 @@ void Application::restoreSession() {
     m_showExplorer = session.showExplorer;
     m_showProblems = session.showProblems;
     m_packPanelOpen = session.packPanels;
+
+    int restoredIndex = 0;
     for (const auto& path : session.openProjectPaths) {
         if (std::filesystem::exists(path)) {
-            createNewEditor("", path, path.stem().string(), false);
+            const bool isActiveRestored = (restoredIndex == session.activeProjectIndex);
+            startProjectLoad("", path, path.stem().string(),
+                             /*addToRecent=*/false,
+                             /*fromSessionRestore=*/true,
+                             /*focusOnReady=*/isActiveRestored);
+            ++restoredIndex;
         } else {
             LOG(WARNING) << "Project file from previous session does not exist: " << path;
         }
     }
-    if (session.activeProjectIndex >= 0 && session.activeProjectIndex < static_cast<int>(m_editors.size())) {
+    if (!m_asyncLoadingEnabled &&
+        session.activeProjectIndex >= 0 &&
+        session.activeProjectIndex < static_cast<int>(m_editors.size())) {
         m_focusRequested = session.activeProjectIndex;
     }
     m_restoringSession = false;
@@ -3070,13 +3265,53 @@ void Application::reopenLastClosedEditor() {
 void Application::saveSession() {
     if (m_restoringSession) return; // Don't save while restoring
 
+    struct SessionTabEntry {
+        uint64_t orderSeq = 0;
+        std::filesystem::path path;
+        bool isActive = false;
+    };
+
+    const int activeEditorIdx = m_isQuitting ? m_activeEditorIndexBeforeQuit : m_activeEditor;
+    std::vector<SessionTabEntry> entries;
+    entries.reserve(m_editors.size() + m_pendingLoads.size());
+
+    bool hasActiveEditor = false;
+    for (size_t i = 0; i < m_editors.size(); ++i) {
+        if (!m_editors[i]) continue;
+        uint64_t seq = 0;
+        if (auto it = m_editorTabOrder.find(m_editors[i].get()); it != m_editorTabOrder.end()) {
+            seq = it->second;
+        } else {
+            seq = m_nextTabOrderSeq++;
+            m_editorTabOrder[m_editors[i].get()] = seq;
+        }
+        const bool active = (static_cast<int>(i) == activeEditorIdx);
+        if (active) hasActiveEditor = true;
+        entries.push_back(SessionTabEntry{seq, m_editors[i]->getProjectFilePath(), active});
+    }
+
+    for (const auto& load : m_pendingLoads) {
+        if (!load || load->userCancelled) continue;
+        const bool active = !hasActiveEditor &&
+                            ((m_lastFocusedPendingLoadId != 0 && load->id == m_lastFocusedPendingLoadId) ||
+                             (m_lastFocusedPendingLoadId == 0 && load->focusOnReady));
+        entries.push_back(SessionTabEntry{load->tabOrderSeq, load->projectPath, active});
+    }
+
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const SessionTabEntry& a, const SessionTabEntry& b) {
+                         return a.orderSeq < b.orderSeq;
+                     });
+
     SessionState state;
-    for (auto &editor : m_editors) {
-        if (editor) {
-            state.openProjectPaths.push_back(editor->getProjectFilePath());
+    state.openProjectPaths.reserve(entries.size());
+    state.activeProjectIndex = -1;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        state.openProjectPaths.push_back(entries[i].path);
+        if (entries[i].isActive && state.activeProjectIndex == -1) {
+            state.activeProjectIndex = static_cast<int>(i);
         }
     }
-    state.activeProjectIndex = m_isQuitting ? m_activeEditorIndexBeforeQuit : m_activeEditor;
     state.showInspector = m_showInspector;
     state.showTotals = m_showTotals;
     state.showGlobals = m_showGlobals;
@@ -3087,7 +3322,51 @@ void Application::saveSession() {
     SessionManager::instance().save();
 }
 
+bool Application::isCanonicalPathOpenOrLoading(const std::filesystem::path& path,
+                                               uint64_t* matchingPendingLoadIdOut) const {
+    if (matchingPendingLoadIdOut) {
+        *matchingPendingLoadIdOut = 0;
+    }
+    if (path.empty()) return false;
+
+    std::error_code ec;
+    auto targetPath = std::filesystem::weakly_canonical(path, ec);
+    if (ec || targetPath.empty()) {
+        targetPath = path.lexically_normal();
+    }
+
+    for (const auto& editor : m_editors) {
+        if (!editor || editor->getProjectFilePath().empty()) continue;
+        std::error_code edEc;
+        auto edPath = std::filesystem::weakly_canonical(editor->getProjectFilePath(), edEc);
+        if (edEc || edPath.empty()) {
+            edPath = editor->getProjectFilePath().lexically_normal();
+        }
+        if (edPath == targetPath) {
+            return true;
+        }
+    }
+
+    for (const auto& load : m_pendingLoads) {
+        if (!load || load->userCancelled || load->cancelledForShutdown || load->projectPath.empty()) continue;
+        std::error_code pEc;
+        auto pPath = std::filesystem::weakly_canonical(load->projectPath, pEc);
+        if (pEc || pPath.empty()) {
+            pPath = load->projectPath.lexically_normal();
+        }
+        if (pPath == targetPath) {
+            if (matchingPendingLoadIdOut) {
+                *matchingPendingLoadIdOut = load->id;
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool Application::validateNewEditor(const std::string &name, const std::filesystem::path &location) {
+    (void)name;
     if (location.empty() || (!location.parent_path().empty() && !std::filesystem::exists(location.parent_path()))) {
         LOG(ERROR) << "Invalid location: " << location;
         NotificationManager::instance().addNotification("Invalid Project Location",
@@ -3096,16 +3375,12 @@ bool Application::validateNewEditor(const std::string &name, const std::filesyst
         return false;
     }
 
-    std::error_code ec;
-    auto targetPath = std::filesystem::weakly_canonical(location, ec);
-    bool fileAlreadyOpen = std::any_of(m_editors.begin(), m_editors.end(), [&](const auto &editor) {
-        if (!editor || editor->getProjectFilePath().empty()) return false;
-        std::error_code edEc;
-        return std::filesystem::weakly_canonical(editor->getProjectFilePath(), edEc) == targetPath;
-    });
-
-    if (fileAlreadyOpen) {
-        VLOG(1) << "Editor for file '" << location << "' already exists.";
+    uint64_t matchingPendingId = 0;
+    if (isCanonicalPathOpenOrLoading(location, &matchingPendingId)) {
+        VLOG(1) << "Editor for file '" << location << "' already exists or is currently loading.";
+        if (matchingPendingId != 0) {
+            m_focusPendingLoadId = matchingPendingId;
+        }
         m_showFileAlreadyOpenPopup = true;
         return false;
     }
@@ -3137,36 +3412,933 @@ std::shared_ptr<const GameData> Application::loadGameDataForNewEditor(const std:
 
 void Application::createNewEditor(const std::filesystem::path &gameDataFilePath, const std::filesystem::path &location,
                                   const std::string &name, bool addToRecent) {
+    startProjectLoad(gameDataFilePath, location, name, addToRecent,
+                     /*fromSessionRestore=*/false,
+                     /*focusOnReady=*/true,
+                     /*preloadedPack=*/nullptr);
+}
+
+void Application::startProjectLoad(const std::filesystem::path& gameDataFilePath,
+                                   const std::filesystem::path& location,
+                                   const std::string& name,
+                                   bool addToRecent,
+                                   bool fromSessionRestore,
+                                   bool focusOnReady,
+                                   std::shared_ptr<const LoadedPack> preloadedPack) {
     if (!validateNewEditor(name, location)) {
         return;
     }
 
-    auto gameData = loadGameDataForNewEditor(gameDataFilePath);
-    if (!gameData) {
+    if (!m_asyncLoadingEnabled) {
+        auto gameData = loadGameDataForNewEditor(gameDataFilePath);
+        if (!gameData) {
+            return;
+        }
+
+        LOG(INFO) << "Creating new editor '" << name << "'";
+
+        auto newEditor = std::make_unique<FactoryNodeEditor>(std::move(gameData), location, name);
+        if (!newEditor->isLoadedSuccessfully()) {
+            return;
+        }
+
+        if (!std::filesystem::exists(location) && location.has_filename()) {
+            newEditor->save();
+            VLOG(1) << "Initialized new project file on disk: " << location;
+        }
+
+        const uint64_t tabOrder = m_nextTabOrderSeq++;
+        m_editorTabOrder[newEditor.get()] = tabOrder;
+        m_editors.push_back(std::move(newEditor));
+
+        applyThemeToAllEditors();
+        setActiveEditor(static_cast<int>(m_editors.size()) - 1);
+        m_focusRequested = m_activeEditor;
+        saveSession();
+
+        if (addToRecent) {
+            RecentFiles::instance().addFile(location);
+        }
         return;
     }
 
-    LOG(INFO) << "Creating new editor '" << name << "'";
+    std::error_code existsEc;
+    const bool fileExists = std::filesystem::exists(location, existsEc) && !existsEc;
+    const bool isNewProject = !fileExists;
 
-    auto newEditor = std::make_unique<FactoryNodeEditor>(std::move(gameData), location, name);
-    if (!newEditor->isLoadedSuccessfully()) {
-        return;
+    auto load = std::make_unique<PendingProjectLoad>();
+    load->id = m_nextPendingLoadId++;
+    load->tabOrderSeq = m_nextTabOrderSeq++;
+    load->projectPath = location;
+    load->displayName = name;
+    load->windowId = computeEditorWindowId(location, name, load->id);
+    load->isNewProject = isNewProject;
+    load->addToRecent = addToRecent;
+    load->fromSessionRestore = fromSessionRestore;
+    load->focusOnReady = focusOnReady;
+    load->cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    load->shared = std::make_shared<PendingLoadSharedState>();
+    load->shared->stage = isNewProject ? "Loading game data..." : "Reading project...";
+    load->shared->fraction = -1.0f;
+
+    const uint64_t loadId = load->id;
+    const std::string notifTitle = (isNewProject ? "Creating " : "Loading ") + name;
+    const std::string notifTag = "project_load:" + load->windowId;
+    auto cancelFlag = load->cancelFlag;
+    auto alive = m_appAlive;
+    load->notificationId = NotificationManager::instance().beginProgress(
+        notifTitle,
+        load->shared->stage,
+        notifTag,
+        [this, alive, loadId, cancelFlag]() {
+            if (cancelFlag) {
+                cancelFlag->store(true, std::memory_order_relaxed);
+            }
+            GameDataCache::instance().notifyCancellation();
+            if (alive && alive->load(std::memory_order_relaxed)) {
+                this->cancelPendingLoad(loadId);
+            }
+        });
+
+    const uint64_t notificationId = load->notificationId;
+    const std::filesystem::path gameDataRoot = SettingsManager::instance().getSettings().gameDataPath;
+    auto shared = load->shared;
+
+    load->worker = std::thread(
+        [gameDataFilePath, location, name, isNewProject, addToRecent, gameDataRoot,
+         notificationId, cancelFlag, shared, preloadedPack = std::move(preloadedPack)]() mutable {
+            auto isCancelled = [&]() -> bool {
+                return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+            };
+            auto reportProgress = [&](float frac, const std::string& stage) {
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->fraction = frac;
+                    shared->stage = stage;
+                }
+                if (notificationId != 0 && !isCancelled()) {
+                    NotificationManager::instance().updateProgress(notificationId, frac, stage);
+                } else {
+                    NotificationManager::instance().triggerWakeup();
+                }
+            };
+            auto finishCancelled = [&]() {
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->cancelled = true;
+                    shared->done = true;
+                }
+                shared->cv.notify_all();
+                NotificationManager::instance().triggerWakeup();
+            };
+            auto finishError = [&](std::string err) {
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->error = std::move(err);
+                    shared->done = true;
+                }
+                shared->cv.notify_all();
+                NotificationManager::instance().triggerWakeup();
+            };
+            auto finishSuccess = [&](std::unique_ptr<PreparedProject> prep) {
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->prepared = std::move(prep);
+                    shared->fraction = 1.0f;
+                    shared->stage = "Ready";
+                    shared->done = true;
+                }
+                shared->cv.notify_all();
+                NotificationManager::instance().triggerWakeup();
+            };
+
+            try {
+                if (isCancelled()) {
+                    finishCancelled();
+                    return;
+                }
+
+                if (!isNewProject) {
+                    // Stage 1 (0.00 -> 0.05): Read & validate project header + resolve pack manifest
+                    reportProgress(0.02f, "Reading project...");
+                    ProjectLoadHeader header;
+                    std::string headerErr;
+                    if (!ProjectIO::readAndValidateProjectHeader(location, header, headerErr)) {
+                        finishError(headerErr.empty() ? "Failed to read project file." : headerErr);
+                        return;
+                    }
+                    if (isCancelled()) {
+                        finishCancelled();
+                        return;
+                    }
+
+                    std::filesystem::path manifestPath = gameDataFilePath;
+                    if (manifestPath.empty()) {
+                        manifestPath = ProjectIO::resolvePackageManifestForProject(
+                            header.game_id, header.data_version, gameDataRoot);
+                    }
+
+                    std::shared_ptr<const LoadedPack> acquiredPack;
+                    if (manifestPath.empty()) {
+                        if (header.game_id.empty()) {
+                            // Empty-game project created without a game pack (e.g. minimal fixture)
+                            auto emptyPack = std::make_shared<LoadedPack>();
+                            emptyPack->game_data = FactoryGraph::defaultEmptyGameData();
+                            emptyPack->recipe_search_index = std::make_shared<const gamedata::RecipeSearchIndex>(
+                                gamedata::RecipeSearchIndex::build(*emptyPack->game_data));
+                            acquiredPack = std::move(emptyPack);
+                        } else {
+                            finishError("Game data package not found for project: " + pathToUtf8(location) +
+                                        " (game.id: " + header.game_id + ")");
+                            return;
+                        }
+                    } else {
+                        // Stage 2 (0.05 -> 0.85): Acquire shared LoadedPack from GameDataCache
+                        std::string packLabel = header.game_id;
+                        if (!header.data_version.empty()) {
+                            if (!packLabel.empty()) packLabel += " ";
+                            packLabel += header.data_version;
+                        }
+                        if (packLabel.empty()) {
+                            packLabel = manifestPath.parent_path().filename().string();
+                        }
+                        if (packLabel.empty()) {
+                            packLabel = "game data";
+                        }
+
+                        reportProgress(0.05f, "Loading " + packLabel + "...");
+                        PackAcquireResult acq = GameDataCache::instance().acquire(
+                            manifestPath,
+                            cancelFlag.get(),
+                            [&](const gamedata::LoadProgress& lp) {
+                                const float mapped = (lp.fraction >= 0.0f)
+                                    ? (0.05f + 0.80f * std::clamp(lp.fraction, 0.0f, 1.0f))
+                                    : -1.0f;
+                                std::string stageMsg = lp.stage.empty()
+                                    ? ("Loading " + packLabel + "...")
+                                    : ("Loading " + packLabel + " — " + lp.stage);
+                                reportProgress(mapped, stageMsg);
+                            });
+                        if (acq.cancelled || isCancelled()) {
+                            finishCancelled();
+                            return;
+                        }
+                        if (!acq.ok || !acq.pack) {
+                            finishError(acq.error.empty() ? "Failed to load game data package." : acq.error);
+                            return;
+                        }
+                        acquiredPack = std::move(acq.pack);
+                    }
+
+                    if (isCancelled()) {
+                        finishCancelled();
+                        return;
+                    }
+
+                    // Stage 3 (0.85 -> 0.92): Deserialize FactoryGraph off-thread
+                    reportProgress(0.85f, "Deserializing factory graph...");
+                    ProjectLoadResult loadRes;
+                    if (!ProjectIO::deserializeProjectFromHeader(header, std::move(acquiredPack), loadRes)) {
+                        finishError(loadRes.error.empty() ? "Failed to deserialize project." : loadRes.error);
+                        return;
+                    }
+                    if (isCancelled()) {
+                        finishCancelled();
+                        return;
+                    }
+
+                    // Stage 4 (0.92 -> 1.00): Initial LP solve off-thread
+                    reportProgress(0.92f, "Solving factory...");
+                    auto solver = std::make_unique<FactorySolver>();
+                    const FactorySolver::SolverResult solveRes = solver->solve(*loadRes.graph);
+                    if (isCancelled()) {
+                        finishCancelled();
+                        return;
+                    }
+
+                    auto prep = std::make_unique<PreparedProject>();
+                    prep->project_file_path = location;
+                    prep->title = name;
+                    prep->is_new_project = false;
+                    prep->add_to_recent = addToRecent;
+                    prep->pack = std::move(loadRes.pack);
+                    prep->graph = std::move(loadRes.graph);
+                    prep->solver = std::move(solver);
+                    prep->initial_solve_result = solveRes;
+                    prep->root_camera = loadRes.root_camera;
+                    prep->load_warnings = std::move(loadRes.warnings);
+                    finishSuccess(std::move(prep));
+                } else {
+                    // Brand-new project
+                    std::shared_ptr<const LoadedPack> acquiredPack;
+                    if (gameDataFilePath.empty()) {
+                        auto emptyPack = std::make_shared<LoadedPack>();
+                        emptyPack->game_data = FactoryGraph::defaultEmptyGameData();
+                        emptyPack->recipe_search_index = std::make_shared<const gamedata::RecipeSearchIndex>(
+                            gamedata::RecipeSearchIndex::build(*emptyPack->game_data));
+                        acquiredPack = std::move(emptyPack);
+                    } else {
+                        std::string packLabel = gameDataFilePath.parent_path().filename().string();
+                        if (packLabel.empty()) packLabel = "game data";
+                        reportProgress(0.05f, "Loading " + packLabel + "...");
+                        PackAcquireResult acq = GameDataCache::instance().acquire(
+                            gameDataFilePath,
+                            cancelFlag.get(),
+                            [&](const gamedata::LoadProgress& lp) {
+                                const float mapped = (lp.fraction >= 0.0f)
+                                    ? (0.05f + 0.85f * std::clamp(lp.fraction, 0.0f, 1.0f))
+                                    : -1.0f;
+                                std::string stageMsg = lp.stage.empty()
+                                    ? ("Loading " + packLabel + "...")
+                                    : ("Loading " + packLabel + " — " + lp.stage);
+                                reportProgress(mapped, stageMsg);
+                            });
+                        if (acq.cancelled || isCancelled()) {
+                            finishCancelled();
+                            return;
+                        }
+                        if (!acq.ok || !acq.pack) {
+                            finishError(acq.error.empty() ? "Failed to load game data package." : acq.error);
+                            return;
+                        }
+                        acquiredPack = std::move(acq.pack);
+                    }
+
+                    if (isCancelled()) {
+                        finishCancelled();
+                        return;
+                    }
+
+                    reportProgress(0.92f, "Initializing project...");
+                    auto graph = std::make_unique<FactoryGraph>(acquiredPack->game_data);
+                    auto solver = std::make_unique<FactorySolver>();
+                    const FactorySolver::SolverResult solveRes = solver->solve(*graph);
+                    if (isCancelled()) {
+                        finishCancelled();
+                        return;
+                    }
+
+                    auto prep = std::make_unique<PreparedProject>();
+                    prep->project_file_path = location;
+                    prep->title = name;
+                    prep->is_new_project = true;
+                    prep->add_to_recent = addToRecent;
+                    prep->pack = std::move(acquiredPack);
+                    prep->graph = std::move(graph);
+                    prep->solver = std::move(solver);
+                    prep->initial_solve_result = solveRes;
+                    prep->root_camera = SubgraphCamera{Vec2{0.0f, 0.0f}, 1.0f, /*initialized=*/true};
+                    finishSuccess(std::move(prep));
+                }
+            } catch (const std::exception& e) {
+                finishError(std::string("Exception loading project: ") + e.what());
+            } catch (...) {
+                finishError("Unknown exception loading project.");
+            }
+        });
+
+    if (focusOnReady) {
+        m_focusPendingLoadId = load->id;
     }
-
-    if (!std::filesystem::exists(location) && location.has_filename()) {
-        newEditor->save();
-        VLOG(1) << "Initialized new project file on disk: " << location;
-    }
-
-    m_editors.push_back(std::move(newEditor));
-
-    applyThemeToAllEditors();
-    setActiveEditor(static_cast<int>(m_editors.size()) - 1);
-    m_focusRequested = m_activeEditor;
+    m_pendingLoads.push_back(std::move(load));
     saveSession();
+}
 
-    if (addToRecent) {
-        RecentFiles::instance().addFile(location);
+std::vector<uint64_t> Application::getPendingLoadIds() const {
+    std::vector<uint64_t> ids;
+    ids.reserve(m_pendingLoads.size());
+    for (const auto& load : m_pendingLoads) {
+        if (load && !load->userCancelled && !load->cancelledForShutdown) {
+            ids.push_back(load->id);
+        }
+    }
+    return ids;
+}
+
+bool Application::cancelPendingLoad(uint64_t loadId) {
+    auto it = std::find_if(m_pendingLoads.begin(), m_pendingLoads.end(),
+                           [loadId](const std::unique_ptr<PendingProjectLoad>& l) {
+                               return l && l->id == loadId;
+                           });
+    if (it == m_pendingLoads.end()) {
+        return false;
+    }
+
+    auto load = std::move(*it);
+    m_pendingLoads.erase(it);
+
+    load->userCancelled = true;
+    if (load->cancelFlag) {
+        load->cancelFlag->store(true, std::memory_order_relaxed);
+    }
+    GameDataCache::instance().notifyCancellation();
+
+    if (load->notificationId != 0) {
+        NotificationManager::instance().dismiss(load->notificationId);
+        load->notificationId = 0;
+    }
+    if (m_focusPendingLoadId == loadId) {
+        m_focusPendingLoadId = 0;
+    }
+    if (m_lastFocusedPendingLoadId == loadId) {
+        m_lastFocusedPendingLoadId = 0;
+    }
+
+    m_cancellingLoads.push_back(std::move(load));
+    saveSession();
+    return true;
+}
+
+void Application::cancelAllPendingLoads() {
+    bool changed = false;
+    for (auto& load : m_pendingLoads) {
+        if (!load) continue;
+        load->userCancelled = true;
+        if (load->cancelFlag) {
+            load->cancelFlag->store(true, std::memory_order_relaxed);
+        }
+        if (load->notificationId != 0) {
+            NotificationManager::instance().dismiss(load->notificationId);
+            load->notificationId = 0;
+        }
+        m_cancellingLoads.push_back(std::move(load));
+        changed = true;
+    }
+    m_pendingLoads.clear();
+    m_focusPendingLoadId = 0;
+    m_lastFocusedPendingLoadId = 0;
+    if (changed) {
+        GameDataCache::instance().notifyCancellation();
+        saveSession();
+    }
+}
+
+void Application::cancelMigrationAnalyze() {
+    if (!m_migrateAnalyzeJob) return;
+
+    auto job = std::move(m_migrateAnalyzeJob);
+    if (job->cancelFlag) {
+        job->cancelFlag->store(true, std::memory_order_relaxed);
+    }
+    GameDataCache::instance().notifyCancellation();
+    if (job->notificationId != 0) {
+        NotificationManager::instance().dismiss(job->notificationId);
+        job->notificationId = 0;
+    }
+    m_cancellingMigrateJobs.push_back(std::move(job));
+}
+
+void Application::shutdownAllAsyncWorkers() {
+    bool signalledAny = false;
+    for (auto& load : m_pendingLoads) {
+        if (!load) continue;
+        if (load->cancelFlag) {
+            load->cancelFlag->store(true, std::memory_order_relaxed);
+            signalledAny = true;
+        }
+        if (load->notificationId != 0) {
+            NotificationManager::instance().dismiss(load->notificationId);
+            load->notificationId = 0;
+        }
+    }
+    for (auto& load : m_cancellingLoads) {
+        if (load && load->cancelFlag) {
+            load->cancelFlag->store(true, std::memory_order_relaxed);
+            signalledAny = true;
+        }
+    }
+    if (m_migrateAnalyzeJob) {
+        if (m_migrateAnalyzeJob->cancelFlag) {
+            m_migrateAnalyzeJob->cancelFlag->store(true, std::memory_order_relaxed);
+            signalledAny = true;
+        }
+        if (m_migrateAnalyzeJob->notificationId != 0) {
+            NotificationManager::instance().dismiss(m_migrateAnalyzeJob->notificationId);
+            m_migrateAnalyzeJob->notificationId = 0;
+        }
+    }
+    for (auto& job : m_cancellingMigrateJobs) {
+        if (job && job->cancelFlag) {
+            job->cancelFlag->store(true, std::memory_order_relaxed);
+            signalledAny = true;
+        }
+    }
+
+    if (signalledAny) {
+        GameDataCache::instance().notifyCancellation();
+    }
+
+    for (auto& load : m_pendingLoads) {
+        if (load && load->worker.joinable()) {
+            load->worker.join();
+        }
+    }
+    m_pendingLoads.clear();
+
+    for (auto& load : m_cancellingLoads) {
+        if (load && load->worker.joinable()) {
+            load->worker.join();
+        }
+    }
+    m_cancellingLoads.clear();
+
+    if (m_migrateAnalyzeJob) {
+        if (m_migrateAnalyzeJob->worker.joinable()) {
+            m_migrateAnalyzeJob->worker.join();
+        }
+        m_migrateAnalyzeJob.reset();
+    }
+
+    for (auto& job : m_cancellingMigrateJobs) {
+        if (job && job->worker.joinable()) {
+            job->worker.join();
+        }
+    }
+    m_cancellingMigrateJobs.clear();
+}
+
+void Application::pumpAsyncTasks() {
+    // 1. Reap finished cancelled project loads without blocking.
+    for (auto it = m_cancellingLoads.begin(); it != m_cancellingLoads.end();) {
+        bool isDone = true;
+        if (*it && (*it)->shared) {
+            std::lock_guard<std::mutex> lock((*it)->shared->mutex);
+            isDone = (*it)->shared->done;
+        }
+        if (isDone) {
+            if (*it && (*it)->worker.joinable()) {
+                (*it)->worker.join();
+            }
+            it = m_cancellingLoads.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 2. Reap finished active project loads and hand them off in-place to FactoryNodeEditor.
+    bool sessionChanged = false;
+    for (size_t i = 0; i < m_pendingLoads.size();) {
+        auto& loadPtr = m_pendingLoads[i];
+        if (!loadPtr || !loadPtr->shared) {
+            m_pendingLoads.erase(m_pendingLoads.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        if (loadPtr->cancelledForShutdown) {
+            // Keep entry in m_pendingLoads until ~Application() saves session & joins it.
+            ++i;
+            continue;
+        }
+
+        bool isDone = false;
+        {
+            std::lock_guard<std::mutex> lock(loadPtr->shared->mutex);
+            isDone = loadPtr->shared->done;
+        }
+        if (!isDone) {
+            ++i;
+            continue;
+        }
+
+        auto load = std::move(loadPtr);
+        m_pendingLoads.erase(m_pendingLoads.begin() + static_cast<std::ptrdiff_t>(i));
+
+        if (load->worker.joinable()) {
+            load->worker.join();
+        }
+
+        bool cancelled = load->userCancelled;
+        std::string error;
+        std::unique_ptr<PreparedProject> prepared;
+        {
+            std::lock_guard<std::mutex> lock(load->shared->mutex);
+            cancelled = cancelled || load->shared->cancelled;
+            error = std::move(load->shared->error);
+            prepared = std::move(load->shared->prepared);
+        }
+
+        if (m_focusPendingLoadId == load->id) {
+            m_focusPendingLoadId = 0;
+        }
+
+        if (cancelled) {
+            if (load->notificationId != 0) {
+                NotificationManager::instance().dismiss(load->notificationId);
+            }
+            if (m_lastFocusedPendingLoadId == load->id) {
+                m_lastFocusedPendingLoadId = 0;
+            }
+            sessionChanged = true;
+            continue;
+        }
+
+        if (!error.empty() || !prepared) {
+            const std::string errMsg = error.empty() ? "Failed to load project." : error;
+            LOG(ERROR) << "Async project load failed for '" << load->projectPath << "': " << errMsg;
+            if (load->notificationId != 0) {
+                NotificationManager::instance().completeProgress(
+                    load->notificationId,
+                    "Error Loading Project",
+                    errMsg,
+                    NotificationType::Error,
+                    NotificationManager::defaultDurationSeconds(NotificationType::Error));
+            } else {
+                NotificationManager::instance().addNotification(
+                    "Error Loading Project", errMsg, NotificationType::Error);
+            }
+            if (m_lastFocusedPendingLoadId == load->id) {
+                m_lastFocusedPendingLoadId = 0;
+            }
+            sessionChanged = true;
+            continue;
+        }
+
+        const bool isNewProject = prepared->is_new_project;
+        const bool addToRecent = prepared->add_to_recent;
+        const std::filesystem::path projPath = prepared->project_file_path;
+
+        auto newEditor = std::make_unique<FactoryNodeEditor>(std::move(*prepared));
+        if (!newEditor->isLoadedSuccessfully()) {
+            if (load->notificationId != 0) {
+                NotificationManager::instance().completeProgress(
+                    load->notificationId,
+                    "Error Loading Project",
+                    "Failed to initialize editor for " + load->displayName + ".",
+                    NotificationType::Error,
+                    NotificationManager::defaultDurationSeconds(NotificationType::Error));
+            }
+            sessionChanged = true;
+            continue;
+        }
+
+        if (isNewProject && !std::filesystem::exists(projPath) && projPath.has_filename()) {
+            newEditor->save();
+            VLOG(1) << "Initialized new project file on disk: " << projPath;
+        }
+
+        // Insert into m_editors preserving original tabOrderSeq order.
+        size_t insertIdx = m_editors.size();
+        for (size_t j = 0; j < m_editors.size(); ++j) {
+            auto seqIt = m_editorTabOrder.find(m_editors[j].get());
+            const uint64_t existingSeq = (seqIt != m_editorTabOrder.end()) ? seqIt->second : 0;
+            if (load->tabOrderSeq < existingSeq) {
+                insertIdx = j;
+                break;
+            }
+        }
+
+        FactoryNodeEditor* editorRaw = newEditor.get();
+        m_editorTabOrder[editorRaw] = load->tabOrderSeq;
+        m_editors.insert(m_editors.begin() + static_cast<std::ptrdiff_t>(insertIdx), std::move(newEditor));
+
+        const int insertedInt = static_cast<int>(insertIdx);
+        if (m_activeEditor >= insertedInt) {
+            ++m_activeEditor;
+        }
+        if (m_focusRequested >= insertedInt) {
+            ++m_focusRequested;
+        }
+
+        applyThemeToEditor(editorRaw);
+
+        const bool shouldFocus = load->focusOnReady && !m_showUnsavedChangesDialog;
+        if (shouldFocus) {
+            setActiveEditor(insertedInt);
+            m_focusRequested = insertedInt;
+        } else if (m_activeEditor == -1) {
+            setActiveEditor(insertedInt);
+        }
+        if (m_lastFocusedPendingLoadId == load->id) {
+            m_lastFocusedPendingLoadId = 0;
+        }
+
+        if (load->notificationId != 0) {
+            NotificationManager::instance().completeProgress(
+                load->notificationId,
+                "Project Loaded",
+                load->displayName + " is ready.",
+                NotificationType::Success,
+                2.5f);
+        }
+
+        if (addToRecent && !projPath.empty()) {
+            RecentFiles::instance().addFile(projPath);
+        }
+        sessionChanged = true;
+    }
+
+    if (sessionChanged) {
+        saveSession();
+    }
+
+    // 3. Reap finished cancelled migration jobs without blocking.
+    for (auto it = m_cancellingMigrateJobs.begin(); it != m_cancellingMigrateJobs.end();) {
+        bool isDone = true;
+        if (*it && (*it)->shared) {
+            std::lock_guard<std::mutex> lock((*it)->shared->mutex);
+            isDone = (*it)->shared->done;
+        }
+        if (isDone) {
+            if (*it && (*it)->worker.joinable()) {
+                (*it)->worker.join();
+            }
+            it = m_cancellingMigrateJobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 4. Reap active migration analysis job when complete.
+    if (m_migrateAnalyzeJob && m_migrateAnalyzeJob->shared) {
+        bool isDone = false;
+        {
+            std::lock_guard<std::mutex> lock(m_migrateAnalyzeJob->shared->mutex);
+            isDone = m_migrateAnalyzeJob->shared->done;
+        }
+        if (isDone) {
+            auto job = std::move(m_migrateAnalyzeJob);
+            if (job->worker.joinable()) {
+                job->worker.join();
+            }
+
+            bool cancelled = false;
+            std::string error;
+            std::shared_ptr<const LoadedPack> targetPack;
+            std::optional<MigrationResult> result;
+            {
+                std::lock_guard<std::mutex> lock(job->shared->mutex);
+                cancelled = job->shared->cancelled;
+                error = std::move(job->shared->error);
+                targetPack = std::move(job->shared->targetPack);
+                result = std::move(job->shared->result);
+            }
+
+            if (job->notificationId != 0) {
+                if (cancelled) {
+                    NotificationManager::instance().dismiss(job->notificationId);
+                } else if (!error.empty() || !result.has_value() || !result->ok) {
+                    const std::string errMsg = !error.empty()
+                        ? error
+                        : (result.has_value() && !result->error.empty()
+                               ? result->error
+                               : "Migration analysis failed.");
+                    NotificationManager::instance().completeProgress(
+                        job->notificationId,
+                        "Migration Analysis Failed",
+                        errMsg,
+                        NotificationType::Error,
+                        NotificationManager::defaultDurationSeconds(NotificationType::Error));
+                } else {
+                    NotificationManager::instance().completeProgress(
+                        job->notificationId,
+                        "Migration Preview Ready",
+                        "Review migration impact in the dialog.",
+                        NotificationType::Success,
+                        2.5f);
+                }
+            }
+
+            if (!cancelled && m_showMigratePackModal && m_migrateModal.targetEditor == job->targetEditor) {
+                if (!error.empty()) {
+                    m_migrateModal.loadError = error;
+                } else if (result.has_value() && result->ok) {
+                    m_migrateModal.loadError.clear();
+                    m_migrateModal.analyzedManifestPath = job->targetManifestPath;
+                    m_migrateModal.analyzedRemapPorts = job->remapReorderedPorts;
+                    m_migrateModal.analyzedAllowOtherGameId = job->allowDifferentGameId;
+                    m_migrateModal.analyzedTargetPack = std::move(targetPack);
+                    m_migrateModal.previewResult = std::move(*result);
+                } else {
+                    m_migrateModal.loadError = (result.has_value() && !result->error.empty())
+                        ? result->error
+                        : "Failed to analyze target pack.";
+                }
+            }
+        }
+    }
+}
+
+void Application::waitForPendingLoads() {
+    while (true) {
+        std::shared_ptr<PendingLoadSharedState> nextShared;
+        for (const auto& load : m_pendingLoads) {
+            if (load && !load->cancelledForShutdown && load->shared) {
+                nextShared = load->shared;
+                break;
+            }
+        }
+        if (!nextShared) {
+            for (const auto& load : m_cancellingLoads) {
+                if (load && load->shared) {
+                    nextShared = load->shared;
+                    break;
+                }
+            }
+        }
+        if (!nextShared) {
+            break;
+        }
+        {
+            std::unique_lock<std::mutex> lock(nextShared->mutex);
+            nextShared->cv.wait(lock, [&]() { return nextShared->done; });
+        }
+        pumpAsyncTasks();
+    }
+    pumpAsyncTasks();
+}
+
+void Application::waitForMigrationAnalyze() {
+    while (true) {
+        std::shared_ptr<MigrateAnalyzeSharedState> nextShared;
+        if (m_migrateAnalyzeJob && m_migrateAnalyzeJob->shared) {
+            nextShared = m_migrateAnalyzeJob->shared;
+        } else if (!m_cancellingMigrateJobs.empty() && m_cancellingMigrateJobs.front() &&
+                   m_cancellingMigrateJobs.front()->shared) {
+            nextShared = m_cancellingMigrateJobs.front()->shared;
+        }
+        if (!nextShared) {
+            break;
+        }
+        {
+            std::unique_lock<std::mutex> lock(nextShared->mutex);
+            nextShared->cv.wait(lock, [&]() { return nextShared->done; });
+        }
+        pumpAsyncTasks();
+    }
+    pumpAsyncTasks();
+}
+
+void Application::drawPendingLoadTab(PendingProjectLoad& load,
+                                     unsigned int projectDockId,
+                                     bool dockingEnabled,
+                                     std::vector<uint64_t>& loadsToCancel) {
+    if (dockingEnabled) {
+        ImGuiCond dockCond = m_dockResetThisFrame ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+        ImGui::SetNextWindowDockID(projectDockId, dockCond);
+    }
+
+    if (m_focusPendingLoadId == load.id &&
+        !m_showUnsavedChangesDialog &&
+        !m_showFileAlreadyOpenPopup &&
+        !ImGui::IsPopupOpen("Unsaved Changes", ImGuiPopupFlags_AnyPopupId)) {
+        ImGui::SetNextWindowFocus();
+    }
+
+    const std::string tabLabel = disambiguateTabTitle(load.displayName, load.projectPath, &load);
+    const std::string windowTitle = tabLabel + " (Loading...)###" + load.windowId;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(320, 240));
+    bool isOpen = true;
+    ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    if (load.fromSessionRestore && !load.focusOnReady) {
+        flags |= ImGuiWindowFlags_NoFocusOnAppearing;
+    }
+    const bool visible = ImGui::Begin(windowTitle.c_str(), &isOpen, flags);
+    ImGui::PopStyleVar();
+
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        m_lastFocusedPendingLoadId = load.id;
+    }
+
+    if (visible) {
+        std::string stageText;
+        float progress = -1.0f;
+        if (load.shared) {
+            std::lock_guard<std::mutex> lock(load.shared->mutex);
+            stageText = load.shared->stage;
+            progress = load.shared->fraction;
+        }
+
+        const theme::ThemePalette& pal = theme::getActiveThemePalette();
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        const float cardW = std::clamp(avail.x - 48.0f * m_dpiScale, 200.0f * m_dpiScale, 420.0f * m_dpiScale);
+        const float spinnerR = 16.0f * m_dpiScale;
+        const float barH = std::max(5.0f, std::round(6.0f * m_dpiScale));
+        const float estCardH = spinnerR * 2.0f + ImGui::GetTextLineHeightWithSpacing() * 4.5f +
+                               barH + ImGui::GetFrameHeight() + 36.0f * m_dpiScale;
+        const float startX = std::max(0.0f, (avail.x - cardW) * 0.5f);
+        const float startY = std::max(0.0f, (avail.y - estCardH) * 0.45f);
+
+        ImGui::SetCursorPos(ImVec2(startX, startY));
+        ImGui::BeginGroup();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + cardW);
+
+        // Centered animated spinner
+        const float spinSlotH = spinnerR * 2.0f + 8.0f * m_dpiScale;
+        const ImVec2 spinOrigin = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(cardW, spinSlotH));
+        if (ImDrawList* dl = ImGui::GetWindowDrawList()) {
+            const float angle = static_cast<float>(std::fmod(ImGui::GetTime() * 4.5, 6.283185307179586));
+            ui_icons::drawSpinner(
+                dl,
+                ImVec2(spinOrigin.x + cardW * 0.5f, spinOrigin.y + spinSlotH * 0.5f),
+                spinnerR,
+                ImGui::GetColorU32(pal.accent),
+                angle,
+                std::max(2.0f, 2.5f * m_dpiScale));
+        }
+
+        ImGui::Spacing();
+
+        // Centered project title
+        const ImVec2 titleSz = ImGui::CalcTextSize(tabLabel.c_str());
+        if (titleSz.x < cardW) {
+            ImGui::SetCursorPosX(startX + (cardW - titleSz.x) * 0.5f);
+        }
+        ImGui::TextColored(pal.textPrimary, "%s", tabLabel.c_str());
+
+        // Muted file path
+        if (!load.projectPath.empty()) {
+            const std::string pathStr = pathToUtf8(load.projectPath);
+            const ImVec2 pathSz = ImGui::CalcTextSize(pathStr.c_str());
+            if (pathSz.x < cardW) {
+                ImGui::SetCursorPosX(startX + (cardW - pathSz.x) * 0.5f);
+            }
+            ImGui::TextColored(pal.textMuted, "%s", pathStr.c_str());
+        }
+
+        ImGui::Spacing();
+
+        // Stage text + optional percentage
+        std::string stageLine = stageText.empty() ? "Loading..." : stageText;
+        if (progress >= 0.0f) {
+            char pctBuf[16];
+            std::snprintf(pctBuf, sizeof(pctBuf), " (%.0f%%)", std::round(std::clamp(progress, 0.0f, 1.0f) * 100.0f));
+            stageLine += pctBuf;
+        }
+        const ImVec2 stageSz = ImGui::CalcTextSize(stageLine.c_str());
+        if (stageSz.x < cardW) {
+            ImGui::SetCursorPosX(startX + (cardW - stageSz.x) * 0.5f);
+        }
+        ImGui::TextColored(pal.textMuted, "%s", stageLine.c_str());
+
+        ImGui::Spacing();
+
+        // Themed progress bar
+        const ImVec2 barPos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(cardW, barH));
+        drawThemedProgressBar(ImGui::GetWindowDrawList(), barPos, cardW, barH, progress, ImGui::GetTime(), pal);
+
+        ImGui::Spacing();
+        ImGui::Spacing();
+
+        // Centered Cancel button
+        const float cancelBtnW = 104.0f * m_dpiScale;
+        ImGui::SetCursorPosX(startX + std::max(0.0f, (cardW - cancelBtnW) * 0.5f));
+        if (ImGui::Button("Cancel", ImVec2(cancelBtnW, 0.0f))) {
+            loadsToCancel.push_back(load.id);
+        }
+
+        ImGui::PopTextWrapPos();
+        ImGui::EndGroup();
+    }
+
+    ImGui::End();
+
+    if (!isOpen) {
+        if (std::find(loadsToCancel.begin(), loadsToCancel.end(), load.id) == loadsToCancel.end()) {
+            loadsToCancel.push_back(load.id);
+        }
     }
 }
 
@@ -3437,6 +4609,7 @@ void Application::closeEditor(int index) {
         m_saveAsTargetEditor = nullptr;
     }
     if (m_editors[index].get() == m_migrateModal.targetEditor) {
+        cancelMigrationAnalyze();
         m_migrateModal = MigratePackModalState{};
         m_showMigratePackModal = false;
         m_openMigratePackPopupNextFrame = false;
@@ -3445,6 +4618,7 @@ void Application::closeEditor(int index) {
     auto &editor = m_editors[index];
     std::string closedPkgId;
     if (editor) {
+        m_editorTabOrder.erase(editor.get());
         closedPkgId = editor->getIconPackageId();
         std::filesystem::path projectPath = editor->getProjectFilePath();
         if (!projectPath.empty() && std::filesystem::exists(projectPath)) {
@@ -3481,31 +4655,46 @@ void Application::closeEditor(int index) {
 
 
 
-std::string Application::getTabTitle(size_t index) const {
-    if (index >= m_editors.size() || !m_editors[index]) return "";
-
-    const auto& editor = m_editors[index];
-    std::string displayName = editor->getName();
+std::string Application::disambiguateTabTitle(const std::string& name,
+                                              const std::filesystem::path& path,
+                                              const void* selfIdentity) const {
+    std::string displayName = name;
 
     int count = 0;
     std::vector<std::filesystem::path> collidingPaths;
-    for (size_t j = 0; j < m_editors.size(); ++j) {
-        if (m_editors[j] && m_editors[j]->getName() == editor->getName()) {
-            count++;
-            if (j != index && !m_editors[j]->getProjectFilePath().empty()) {
-                collidingPaths.push_back(m_editors[j]->getProjectFilePath());
+    for (const auto& ed : m_editors) {
+        if (ed && ed->getName() == name) {
+            ++count;
+            if (static_cast<const void*>(ed.get()) != selfIdentity && !ed->getProjectFilePath().empty()) {
+                collidingPaths.push_back(ed->getProjectFilePath());
+            }
+        }
+    }
+    for (const auto& load : m_pendingLoads) {
+        if (!load || load->userCancelled || load->cancelledForShutdown) continue;
+        if (load->displayName == name) {
+            ++count;
+            if (static_cast<const void*>(load.get()) != selfIdentity && !load->projectPath.empty()) {
+                collidingPaths.push_back(load->projectPath);
             }
         }
     }
 
-    if (count > 1 && !editor->getProjectFilePath().empty()) {
-        std::string suffix = getDisambiguatedPathSuffix(editor->getProjectFilePath(), collidingPaths);
+    if (count > 1 && !path.empty()) {
+        std::string suffix = getDisambiguatedPathSuffix(path, collidingPaths);
         if (!suffix.empty()) {
             displayName += " (" + suffix + ")";
         }
     }
 
     return displayName;
+}
+
+std::string Application::getTabTitle(size_t index) const {
+    if (index >= m_editors.size() || !m_editors[index]) return "";
+
+    const auto& editor = m_editors[index];
+    return disambiguateTabTitle(editor->getName(), editor->getProjectFilePath(), editor.get());
 }
 
 void Application::handleCloseEditors(const std::vector<int>& editorsToClose) {
@@ -3614,7 +4803,14 @@ std::string Application::generateDefaultEditorName() {
     };
 
     for (const auto &editor: m_editors) {
-        extractNumber(editor->getName());
+        if (editor) {
+            extractNumber(editor->getName());
+        }
+    }
+    for (const auto& load : m_pendingLoads) {
+        if (load && !load->userCancelled) {
+            extractNumber(load->displayName);
+        }
     }
 
     try {
@@ -3639,6 +4835,9 @@ std::string Application::generateDefaultEditorName() {
 }
 
 bool Application::hasActiveAnimations() const {
+    if (!m_pendingLoads.empty() || m_migrateAnalyzeJob != nullptr) {
+        return true;
+    }
     if (IconCache::instance().busy()) {
         return true;
     }
@@ -3678,6 +4877,7 @@ void Application::openMigratePackModal() {
     if (!activeEd || !activeEd->getGraph()) return;
 
     activeEd->commitPendingEdits();
+    cancelMigrationAnalyze();
     syncIconCacheWithSettings(/*forceRescan=*/true);
 
     m_migrateModal = MigratePackModalState{};
@@ -3693,8 +4893,193 @@ void Application::openMigratePackModal() {
     m_openMigratePackPopupNextFrame = true;
 }
 
+void Application::startMigrationAnalyze(FactoryNodeEditor* editor,
+                                        const std::filesystem::path& targetManifestPath,
+                                        bool remapReorderedPorts,
+                                        bool allowDifferentGameId) {
+    if (!editor || !editor->getGraph()) return;
+
+    cancelMigrationAnalyze();
+    m_migrateModal.clearPreview();
+
+    if (!m_asyncLoadingEnabled) {
+        PackAcquireResult acq = GameDataCache::instance().acquire(targetManifestPath);
+        if (!acq.ok || !acq.pack || !acq.pack->game_data) {
+            m_migrateModal.loadError = acq.error.empty()
+                ? ("Failed to load target pack: " + targetManifestPath.string())
+                : acq.error;
+            return;
+        }
+        MigrationOptions opts;
+        opts.allow_different_game_id = allowDifferentGameId;
+        opts.remap_reordered_ports = remapReorderedPorts;
+        MigrationResult res = ProjectMigrator::migrate(*editor->getGraph(), acq.pack->game_data, opts);
+        if (!res.ok) {
+            m_migrateModal.loadError = res.error;
+        } else {
+            m_migrateModal.analyzedManifestPath = targetManifestPath;
+            m_migrateModal.analyzedRemapPorts = remapReorderedPorts;
+            m_migrateModal.analyzedAllowOtherGameId = allowDifferentGameId;
+            m_migrateModal.analyzedTargetPack = std::move(acq.pack);
+            m_migrateModal.previewResult = std::move(res);
+        }
+        return;
+    }
+
+    // Snapshot graph on the UI thread (< 1 ms) so the worker is fully isolated from live UI state.
+    nlohmann::json graphSnapshotJson = editor->getGraph()->serialize();
+    std::shared_ptr<const GameData> sourceGameData = editor->getGraph()->getGameDataShared();
+
+    auto job = std::make_unique<MigrateAnalyzeJob>();
+    job->id = m_nextMigrateJobId++;
+    job->targetEditor = editor;
+    job->targetManifestPath = targetManifestPath;
+    job->remapReorderedPorts = remapReorderedPorts;
+    job->allowDifferentGameId = allowDifferentGameId;
+    job->cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    job->shared = std::make_shared<MigrateAnalyzeSharedState>();
+    job->shared->stage = "Loading target pack...";
+    job->shared->fraction = 0.0f;
+
+    auto cancelFlag = job->cancelFlag;
+    auto alive = m_appAlive;
+    job->notificationId = NotificationManager::instance().beginProgress(
+        "Analyzing Migration",
+        "Loading target pack...",
+        "migrate_analyze",
+        [this, alive, cancelFlag]() {
+            if (cancelFlag) {
+                cancelFlag->store(true, std::memory_order_relaxed);
+            }
+            GameDataCache::instance().notifyCancellation();
+            if (alive && alive->load(std::memory_order_relaxed)) {
+                this->cancelMigrationAnalyze();
+            }
+        });
+
+    const uint64_t notificationId = job->notificationId;
+    auto shared = job->shared;
+    job->worker = std::thread(
+        [targetManifestPath, remapReorderedPorts, allowDifferentGameId,
+         graphSnapshotJson = std::move(graphSnapshotJson),
+         sourceGameData = std::move(sourceGameData),
+         notificationId, cancelFlag, shared]() mutable {
+            auto isCancelled = [&]() -> bool {
+                return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+            };
+            auto reportProgress = [&](float frac, const std::string& stage) {
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->fraction = frac;
+                    shared->stage = stage;
+                }
+                if (notificationId != 0 && !isCancelled()) {
+                    NotificationManager::instance().updateProgress(notificationId, frac, stage);
+                } else {
+                    NotificationManager::instance().triggerWakeup();
+                }
+            };
+            auto finishCancelled = [&]() {
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->cancelled = true;
+                    shared->done = true;
+                }
+                shared->cv.notify_all();
+                NotificationManager::instance().triggerWakeup();
+            };
+            auto finishError = [&](std::string err) {
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->error = std::move(err);
+                    shared->done = true;
+                }
+                shared->cv.notify_all();
+                NotificationManager::instance().triggerWakeup();
+            };
+
+            try {
+                if (isCancelled()) {
+                    finishCancelled();
+                    return;
+                }
+
+                std::string packLabel = targetManifestPath.parent_path().filename().string();
+                if (packLabel.empty()) packLabel = "target pack";
+
+                // Stage 1 (0.00 -> 0.80): Acquire target pack via GameDataCache
+                reportProgress(0.02f, "Loading " + packLabel + "...");
+                PackAcquireResult acq = GameDataCache::instance().acquire(
+                    targetManifestPath,
+                    cancelFlag.get(),
+                    [&](const gamedata::LoadProgress& lp) {
+                        const float mapped = (lp.fraction >= 0.0f)
+                            ? (0.80f * std::clamp(lp.fraction, 0.0f, 1.0f))
+                            : -1.0f;
+                        const std::string stageMsg = lp.stage.empty()
+                            ? ("Loading " + packLabel + "...")
+                            : ("Loading " + packLabel + " — " + lp.stage);
+                        reportProgress(mapped, stageMsg);
+                    });
+
+                if (acq.cancelled || isCancelled()) {
+                    finishCancelled();
+                    return;
+                }
+                if (!acq.ok || !acq.pack || !acq.pack->game_data) {
+                    finishError(acq.error.empty()
+                        ? ("Failed to load target pack: " + targetManifestPath.string())
+                        : acq.error);
+                    return;
+                }
+
+                // Stage 2 (0.80 -> 0.90): Reconstruct isolated snapshot graph
+                reportProgress(0.82f, "Preparing graph snapshot...");
+                auto snapshotGraph = std::make_unique<FactoryGraph>(sourceGameData);
+                if (!snapshotGraph->deserialize(graphSnapshotJson, sourceGameData)) {
+                    const std::string err = snapshotGraph->getLastLoadError();
+                    finishError(err.empty() ? "Failed to prepare graph snapshot for migration." : err);
+                    return;
+                }
+                if (isCancelled()) {
+                    finishCancelled();
+                    return;
+                }
+
+                // Stage 3 (0.90 -> 1.00): Run ProjectMigrator::migrate()
+                reportProgress(0.90f, "Computing migration diff...");
+                MigrationOptions opts;
+                opts.allow_different_game_id = allowDifferentGameId;
+                opts.remap_reordered_ports = remapReorderedPorts;
+                MigrationResult res = ProjectMigrator::migrate(*snapshotGraph, acq.pack->game_data, opts);
+                if (isCancelled()) {
+                    finishCancelled();
+                    return;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    shared->fraction = 1.0f;
+                    shared->stage = "Ready";
+                    shared->targetPack = std::move(acq.pack);
+                    shared->result = std::move(res);
+                    shared->done = true;
+                }
+                shared->cv.notify_all();
+                NotificationManager::instance().triggerWakeup();
+            } catch (const std::exception& e) {
+                finishError(std::string("Exception analyzing migration: ") + e.what());
+            } catch (...) {
+                finishError("Unknown exception analyzing migration.");
+            }
+        });
+
+    m_migrateAnalyzeJob = std::move(job);
+}
+
 bool Application::migrateEditorInPlace(FactoryNodeEditor* editor, MigrationResult&& result,
-                                       bool createBackupBeforeFirstSave) {
+                                       bool createBackupBeforeFirstSave,
+                                       std::shared_ptr<const LoadedPack> targetPack) {
     if (!editor || !editor->getGraph() || !result.ok || !result.migrated_graph) {
         return false;
     }
@@ -3702,7 +5087,7 @@ bool Application::migrateEditorInPlace(FactoryNodeEditor* editor, MigrationResul
     const std::string oldIconPkgId = editor->getIconPackageId();
     const MigrationReport report = result.report; // Keep a copy before moving result
 
-    if (!editor->applyMigration(std::move(result), createBackupBeforeFirstSave)) {
+    if (!editor->applyMigration(std::move(result), createBackupBeforeFirstSave, std::move(targetPack))) {
         return false;
     }
 
@@ -3804,18 +5189,11 @@ void Application::pollMigrateCopySaveDialog() {
     }
 
     const std::filesystem::path resolvedPath = ensureProjectExtension(std::filesystem::path(chosenPath));
-    std::error_code ec;
-    const auto targetCanon = std::filesystem::weakly_canonical(resolvedPath, ec);
-    const bool alreadyOpen = std::any_of(m_editors.begin(), m_editors.end(), [&](const auto& ed) {
-        if (!ed || ed->getProjectFilePath().empty()) return false;
-        std::error_code edEc;
-        return std::filesystem::weakly_canonical(ed->getProjectFilePath(), edEc) == targetCanon;
-    });
-    if (alreadyOpen) {
+    if (isCanonicalPathOpenOrLoading(resolvedPath)) {
         NotificationManager::instance().addNotification(
             "Cannot Overwrite Open File",
             "Cannot save migrated copy to '" + resolvedPath.string() +
-                "' because that project is currently open in a tab.",
+                "' because that project is currently open or loading in a tab.",
             NotificationType::Error);
         return;
     }
@@ -3834,10 +5212,16 @@ void Application::pollMigrateCopySaveDialog() {
 
     const std::filesystem::path targetManifest = m_migrateModal.pendingCopyTargetManifest;
     const MigrationReport reportCopy = m_migrateModal.previewResult->report;
+    std::shared_ptr<const LoadedPack> keepAlivePack = m_migrateModal.analyzedTargetPack;
+    cancelMigrationAnalyze();
     m_migrateModal = MigratePackModalState{};
     m_showMigratePackModal = false;
 
-    createNewEditor(targetManifest, resolvedPath, resolvedPath.stem().string(), /*addToRecent=*/true);
+    startProjectLoad(targetManifest, resolvedPath, resolvedPath.stem().string(),
+                     /*addToRecent=*/true,
+                     /*fromSessionRestore=*/false,
+                     /*focusOnReady=*/true,
+                     std::move(keepAlivePack));
     if (reportCopy.hasErrors() || !reportCopy.problems.empty()) {
         m_showProblems = true;
         m_focusProblemsPanelNextFrame = true;
@@ -3849,6 +5233,7 @@ void Application::drawMigratePackModal() {
 
     FactoryNodeEditor* editor = m_migrateModal.targetEditor;
     if (!editor || !editor->getGraph() || getEditorIndex(editor) == -1) {
+        cancelMigrationAnalyze();
         m_migrateModal = MigratePackModalState{};
         m_showMigratePackModal = false;
         m_openMigratePackPopupNextFrame = false;
@@ -3869,11 +5254,14 @@ void Application::drawMigratePackModal() {
     bool modalOpen = true;
     if (!ImGui::BeginPopupModal("Migrate / Switch Game Data", &modalOpen)) {
         if (!modalOpen) {
+            cancelMigrationAnalyze();
             m_migrateModal = MigratePackModalState{};
             m_showMigratePackModal = false;
         }
         return;
     }
+
+    const bool isAnalyzing = (m_migrateAnalyzeJob != nullptr);
 
     const theme::ThemePalette& pal = theme::getActiveThemePalette();
     const GameData& curGd = editor->getGraph()->getGameData();
@@ -3928,7 +5316,9 @@ void Application::drawMigratePackModal() {
     // --- Target pack selection ---
     ImGui::Text("Select Target Game Data Pack:");
     ImGui::SameLine();
+    ImGui::BeginDisabled(isAnalyzing || m_migrateModal.waitingForCopyDialog);
     if (ImGui::SmallButton("Rescan")) {
+        cancelMigrationAnalyze();
         syncIconCacheWithSettings(/*forceRescan=*/true);
         m_migrateModal.selectedPackageIdx = -1;
         m_migrateModal.clearPreview();
@@ -3939,6 +5329,7 @@ void Application::drawMigratePackModal() {
             m_migrateModal.selectedPackageIdx >= 0 &&
             static_cast<size_t>(m_migrateModal.selectedPackageIdx) < m_cachedGameDataPackages.size()) {
             if (m_cachedGameDataPackages[static_cast<size_t>(m_migrateModal.selectedPackageIdx)].uuid != curGameId) {
+                cancelMigrationAnalyze();
                 m_migrateModal.selectedPackageIdx = -1;
                 m_migrateModal.clearPreview();
             }
@@ -3980,6 +5371,7 @@ void Application::drawMigratePackModal() {
                 rowLabel += "##pkg_" + std::to_string(idx);
                 if (ImGui::Selectable(rowLabel.c_str(), isSelected)) {
                     if (m_migrateModal.selectedPackageIdx != idx) {
+                        cancelMigrationAnalyze();
                         m_migrateModal.selectedPackageIdx = idx;
                         m_migrateModal.clearPreview();
                     }
@@ -3988,6 +5380,7 @@ void Application::drawMigratePackModal() {
         }
     }
     ImGui::EndChild();
+    ImGui::EndDisabled();
 
     const GameDataPackage* selectedPkg =
         (m_migrateModal.selectedPackageIdx >= 0 &&
@@ -4006,13 +5399,17 @@ void Application::drawMigratePackModal() {
     }
 
     // --- Options + explicit Analyze / Preview button (Decision M2 & M7) ---
+    ImGui::BeginDisabled(isAnalyzing || m_migrateModal.waitingForCopyDialog);
     if (ImGui::Checkbox("Remap reordered recipe ports by resource", &m_migrateModal.remapReorderedPorts)) {
+        cancelMigrationAnalyze();
         m_migrateModal.clearPreview();
     }
+    ImGui::EndDisabled();
     ImGui::SameLine();
 
     const std::filesystem::path selectedManifest = selectedPkg ? resolvePkgManifest(*selectedPkg) : std::filesystem::path{};
     const bool previewMatchesSelection =
+        !isAnalyzing &&
         selectedPkg != nullptr &&
         !m_migrateModal.analyzedManifestPath.empty() &&
         m_migrateModal.analyzedManifestPath == selectedManifest &&
@@ -4026,29 +5423,9 @@ void Application::drawMigratePackModal() {
     if (availForAnalyze > analyzeBtnW) {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + availForAnalyze - analyzeBtnW);
     }
-    ImGui::BeginDisabled(selectedPkg == nullptr || m_migrateModal.waitingForCopyDialog);
+    ImGui::BeginDisabled(isAnalyzing || selectedPkg == nullptr || m_migrateModal.waitingForCopyDialog);
     if (ImGui::Button("Analyze / Preview", ImVec2(analyzeBtnW, 0.0f))) {
-        m_migrateModal.clearPreview();
-        GameDataManager loader;
-        std::string loadErr;
-        if (!loader.loadFromFile(selectedManifest, loadErr)) {
-            m_migrateModal.loadError = loadErr.empty()
-                ? ("Failed to load target pack: " + selectedManifest.string())
-                : loadErr;
-        } else {
-            MigrationOptions opts;
-            opts.allow_different_game_id = selectedDiffGameId;
-            opts.remap_reordered_ports = m_migrateModal.remapReorderedPorts;
-            MigrationResult res = ProjectMigrator::migrate(*editor->getGraph(), loader.currentShared(), opts);
-            if (!res.ok) {
-                m_migrateModal.loadError = res.error;
-            } else {
-                m_migrateModal.analyzedManifestPath = selectedManifest;
-                m_migrateModal.analyzedRemapPorts = m_migrateModal.remapReorderedPorts;
-                m_migrateModal.analyzedAllowOtherGameId = selectedDiffGameId;
-                m_migrateModal.previewResult = std::move(res);
-            }
-        }
+        startMigrationAnalyze(editor, selectedManifest, m_migrateModal.remapReorderedPorts, selectedDiffGameId);
     }
     ImGui::EndDisabled();
 
@@ -4057,8 +5434,71 @@ void Application::drawMigratePackModal() {
     // --- Impact Preview Pane ---
     const float footerReserveH = (editor->getProjectFilePath().empty() ? 42.0f : 68.0f) * m_dpiScale;
     const float previewH = std::max(120.0f, ImGui::GetContentRegionAvail().y - footerReserveH);
+    bool cancelAnalysisClicked = false;
     if (ImGui::BeginChild("##MigratePreviewPane", ImVec2(0.0f, previewH), true)) {
-        if (!m_migrateModal.loadError.empty()) {
+        if (isAnalyzing) {
+            std::string stageText;
+            float progress = -1.0f;
+            if (m_migrateAnalyzeJob && m_migrateAnalyzeJob->shared) {
+                std::lock_guard<std::mutex> lock(m_migrateAnalyzeJob->shared->mutex);
+                stageText = m_migrateAnalyzeJob->shared->stage;
+                progress = m_migrateAnalyzeJob->shared->fraction;
+            }
+            const ImVec2 paneAvail = ImGui::GetContentRegionAvail();
+            const float blockW = std::clamp(paneAvail.x - 40.0f * m_dpiScale, 180.0f * m_dpiScale, 380.0f * m_dpiScale);
+            const float spinR = 13.0f * m_dpiScale;
+            const float barH = std::max(5.0f, std::round(6.0f * m_dpiScale));
+            const float estH = spinR * 2.0f + ImGui::GetTextLineHeightWithSpacing() * 2.5f +
+                               barH + ImGui::GetFrameHeight() + 28.0f * m_dpiScale;
+            const float sx = std::max(0.0f, (paneAvail.x - blockW) * 0.5f);
+            const float sy = std::max(0.0f, (paneAvail.y - estH) * 0.45f);
+
+            ImGui::SetCursorPos(ImVec2(sx, sy));
+            ImGui::BeginGroup();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + blockW);
+
+            const float spinSlotH = spinR * 2.0f + 6.0f * m_dpiScale;
+            const ImVec2 spinOrigin = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(blockW, spinSlotH));
+            if (ImDrawList* dl = ImGui::GetWindowDrawList()) {
+                const float angle = static_cast<float>(std::fmod(ImGui::GetTime() * 4.5, 6.283185307179586));
+                ui_icons::drawSpinner(
+                    dl,
+                    ImVec2(spinOrigin.x + blockW * 0.5f, spinOrigin.y + spinSlotH * 0.5f),
+                    spinR,
+                    ImGui::GetColorU32(pal.accent),
+                    angle,
+                    std::max(1.8f, 2.2f * m_dpiScale));
+            }
+
+            std::string stageLine = stageText.empty() ? "Analyzing target pack..." : stageText;
+            if (progress >= 0.0f) {
+                char pctBuf[16];
+                std::snprintf(pctBuf, sizeof(pctBuf), " (%.0f%%)", std::round(std::clamp(progress, 0.0f, 1.0f) * 100.0f));
+                stageLine += pctBuf;
+            }
+            const ImVec2 stageSz = ImGui::CalcTextSize(stageLine.c_str());
+            if (stageSz.x < blockW) {
+                ImGui::SetCursorPosX(sx + (blockW - stageSz.x) * 0.5f);
+            }
+            ImGui::TextColored(pal.textPrimary, "%s", stageLine.c_str());
+            ImGui::Spacing();
+
+            const ImVec2 barPos = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(blockW, barH));
+            drawThemedProgressBar(ImGui::GetWindowDrawList(), barPos, blockW, barH, progress, ImGui::GetTime(), pal);
+            ImGui::Spacing();
+            ImGui::Spacing();
+
+            const float cancelW = 130.0f * m_dpiScale;
+            ImGui::SetCursorPosX(sx + std::max(0.0f, (blockW - cancelW) * 0.5f));
+            if (ImGui::Button("Cancel Analysis", ImVec2(cancelW, 0.0f))) {
+                cancelAnalysisClicked = true;
+            }
+
+            ImGui::PopTextWrapPos();
+            ImGui::EndGroup();
+        } else if (!m_migrateModal.loadError.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, pal.statusError);
             ImGui::TextUnformatted("Failed to analyze target pack:");
             ImGui::TextWrapped("%s", m_migrateModal.loadError.c_str());
@@ -4235,6 +5675,9 @@ void Application::drawMigratePackModal() {
         }
     }
     ImGui::EndChild();
+    if (cancelAnalysisClicked) {
+        cancelMigrationAnalyze();
+    }
 
     // --- Footer: Backup option + Migrate / Migrate & Save Copy... / Cancel ---
     std::error_code fileExEc;
@@ -4246,7 +5689,7 @@ void Application::drawMigratePackModal() {
         ImGui::Checkbox(bakLabel.c_str(), &m_migrateModal.createBackupBeforeSave);
     }
 
-    const bool canApply = previewMatchesSelection && !m_migrateModal.waitingForCopyDialog;
+    const bool canApply = previewMatchesSelection && !isAnalyzing && !m_migrateModal.waitingForCopyDialog;
     bool triggerInPlaceMigrate = false;
 
     ImGui::BeginDisabled(!canApply);
@@ -4316,12 +5759,14 @@ void Application::drawMigratePackModal() {
 
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(95.0f * m_dpiScale, 0.0f))) {
+        cancelMigrationAnalyze();
         m_migrateModal = MigratePackModalState{};
         m_showMigratePackModal = false;
         ImGui::CloseCurrentPopup();
     }
 
     if (!modalOpen && !triggerInPlaceMigrate) {
+        cancelMigrationAnalyze();
         m_migrateModal = MigratePackModalState{};
         m_showMigratePackModal = false;
         ImGui::CloseCurrentPopup();
@@ -4331,9 +5776,11 @@ void Application::drawMigratePackModal() {
 
     if (triggerInPlaceMigrate && m_migrateModal.previewResult.has_value()) {
         MigrationResult toApply = std::move(*m_migrateModal.previewResult);
+        std::shared_ptr<const LoadedPack> targetPack = std::move(m_migrateModal.analyzedTargetPack);
         const bool wantBackup = hasFileOnDisk && m_migrateModal.createBackupBeforeSave;
+        cancelMigrationAnalyze();
         m_migrateModal = MigratePackModalState{};
         m_showMigratePackModal = false;
-        migrateEditorInPlace(editor, std::move(toApply), wantBackup);
+        migrateEditorInPlace(editor, std::move(toApply), wantBackup, std::move(targetPack));
     }
 }

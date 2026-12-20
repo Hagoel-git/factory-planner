@@ -2509,7 +2509,9 @@ bool FactoryNodeEditor::saveAs(const std::filesystem::path &newFilePath, SaveAsM
     return false;
 }
 
-bool FactoryNodeEditor::applyMigration(MigrationResult&& result, bool createBackupBeforeFirstSave) {
+bool FactoryNodeEditor::applyMigration(MigrationResult&& result,
+                                       bool createBackupBeforeFirstSave,
+                                       std::shared_ptr<const LoadedPack> targetPack) {
     if (!result.ok || !result.migrated_graph) {
         LOG(ERROR) << "applyMigration called with invalid MigrationResult: " << result.error;
         return false;
@@ -2597,9 +2599,14 @@ bool FactoryNodeEditor::applyMigration(MigrationResult&& result, bool createBack
     m_recipePicker.customSortIndex = -1;
     m_recipePicker.sortDescending = false;
     m_recipeSearchState.reset();
-    m_loadedPack.reset();
-    m_recipeSearchIndex = std::make_shared<const gamedata::RecipeSearchIndex>(
-        gamedata::RecipeSearchIndex::build(m_graph->getGameData()));
+    if (targetPack && targetPack->recipe_search_index) {
+        m_loadedPack = std::move(targetPack);
+        m_recipeSearchIndex = m_loadedPack->recipe_search_index;
+    } else {
+        m_loadedPack.reset();
+        m_recipeSearchIndex = std::make_shared<const gamedata::RecipeSearchIndex>(
+            gamedata::RecipeSearchIndex::build(m_graph->getGameData()));
+    }
 
     // Invalidate all generation caches
     m_canvasViewValid = false;
@@ -10466,11 +10473,95 @@ void FactoryNodeEditor::drawRecipePickerPopup() {
                 if (ImGui::IsItemHovered()) {
                     hoveredTooltip = fdef.label + " filter (click to cycle Any / Yes / No, right-click to reset)";
                 }
-            } else if (fdef.type == gamedata::RecipePickerFilterType::Range) {
-                auto& bufs = m_recipePicker.rangeTextBufs[fdef.id];
-                auto& rng = m_recipePicker.rangeFilters[fdef.id];
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s:", fdef.label.c_str());
+                ImGui::SameLine(0.0f, 3.0f);
+
+                char minBuf[32] = {};
+                std::snprintf(minBuf, sizeof(minBuf), "%s", bufs.first.c_str());
+                ImGui::SetNextItemWidth(52.0f);
+                if (ImGui::InputTextWithHint("##rmin", "Min", minBuf, sizeof(minBuf))) {
+                    bufs.first = minBuf;
+                    rng.min_val = parseOptionalFiniteDouble(bufs.first);
+                }
+                if (ImGui::IsItemActive()) {
+                    rangeInputActive = true;
+                }
+
+                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::TextDisabled("-");
+                ImGui::SameLine(0.0f, 2.0f);
+
+                char maxBuf[32] = {};
+                std::snprintf(maxBuf, sizeof(maxBuf), "%s", bufs.second.c_str());
+                ImGui::SetNextItemWidth(52.0f);
+                if (ImGui::InputTextWithHint("##rmax", "Max", maxBuf, sizeof(maxBuf))) {
+                    bufs.second = maxBuf;
+                    rng.max_val = parseOptionalFiniteDouble(bufs.second);
+                }
+                if (ImGui::IsItemActive()) {
+                    rangeInputActive = true;
+                }
+
+                if (!fdef.unit.empty()) {
+                    ImGui::SameLine(0.0f, 3.0f);
+                    ImGui::TextDisabled("%s", fdef.unit.c_str());
+                }
+            }
+            ImGui::PopID();
+        }
+
+        // Determine if any non-default filter/scope/tab is active
+        bool anyFilterActive = (m_recipePicker.quickScope != gamedata::RecipeSearchScope::Any) ||
+                               (m_recipePicker.activeTabIndex >= 0);
+        if (!anyFilterActive) {
+            for (const auto& [_, v] : m_recipePicker.enumFilters) {
+                if (!v.empty()) { anyFilterActive = true; break; }
+            }
+        }
+        if (!anyFilterActive) {
+            for (const auto& [_, v] : m_recipePicker.tristateFilters) {
+                if (v != gamedata::RecipePickerTristate::Any) { anyFilterActive = true; break; }
+            }
+        }
+        if (!anyFilterActive) {
+            for (const auto& [_, v] : m_recipePicker.rangeFilters) {
+                if (v.active()) { anyFilterActive = true; break; }
+            }
+        }
+
+        if (anyFilterActive) {
+            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+            if (ImGui::SmallButton("Reset##reset_picker_filters")) {
+                m_recipePicker.quickScope = gamedata::RecipeSearchScope::Any;
+                m_recipePicker.activeTabIndex = -1;
+                m_recipePicker.enumFilters.clear();
+                m_recipePicker.tristateFilters.clear();
+                m_recipePicker.rangeFilters.clear();
+                m_recipePicker.rangeTextBufs.clear();
+                m_recipePicker.focusSearchNextFrame = true;
+            }
+            ImGui::PopItemFlag();
+        }
+
+        // Right-aligned Sort selector + Asc/Desc button
+        std::string sortLabel = "Relevance";
+        switch (m_recipePicker.sortKind) {
+            case gamedata::RecipePickerSortKind::Relevance: sortLabel = "Relevance"; break;
+            case gamedata::RecipePickerSortKind::Quantity:  sortLabel = "Quantity"; break;
+            case gamedata::RecipePickerSortKind::Name:      sortLabel = "Name"; break;
+            case gamedata::RecipePickerSortKind::CraftTime: sortLabel = "Craft Time"; break;
+            case gamedata::RecipePickerSortKind::Inputs:    sortLabel = "Inputs"; break;
+            case gamedata::RecipePickerSortKind::Custom:
+                if (m_recipePicker.customSortIndex >= 0 &&
+                    static_cast<size_t>(m_recipePicker.customSortIndex) < gameData.recipe_picker.sorts.size()) {
+                    sortLabel = gameData.recipe_picker.sorts[static_cast<size_t>(m_recipePicker.customSortIndex)].label;
+                }
+                break;
+        }
+
+        const bool showDirToggle = (m_recipePicker.sortKind != gamedata::RecipePickerSortKind::Relevance);
+        const float sortComboW = 112.0f;
+        const float sortBlockW = ImGui::CalcTextSize("Sort:").x + 6.0f + sortComboW +
                                  (showDirToggle ? (frameH + 4.0f) : 0.0f);
         const float availForSort = ImGui::GetContentRegionAvail().x;
         if (availForSort > sortBlockW + 10.0f) {
