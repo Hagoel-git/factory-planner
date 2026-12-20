@@ -1,5 +1,6 @@
 #include "SettingsEditor.h"
 #include "services/FontRegistry.h"
+#include "services/GameDataCache.h"
 #include "services/IconCache.h"
 #include "services/SettingsManager.h"
 #include "imgui.h"
@@ -367,6 +368,7 @@ void SettingsEditor::drawRightPanel() {
         if (ImGui::SmallButton("Rescan")) {
             rescanGameDataForFallback();
             IconCache::instance().refreshScannedPackages(m_scannedPackages);
+            GameDataCache::instance().invalidateAll();
             if (m_displayFallbackOrder != m_savedSettings.iconFallback.order) {
                 m_editSettings.iconFallback.order = m_displayFallbackOrder;
                 m_isDirty = true;

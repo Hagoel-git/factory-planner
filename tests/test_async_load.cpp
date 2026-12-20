@@ -149,6 +149,8 @@ protected:
     }
 
     // Friend helpers for inspecting private migration modal state in tests
+    void openNewProjectDialog(Application& app) { app.m_showNewProjectDialog = true; }
+    void closeNewProjectDialog(Application& app) { app.m_showNewProjectDialog = false; }
     void openMigrateModal(Application& app) { app.openMigratePackModal(); }
 
     void startMigrationAnalyze(Application& app,
@@ -758,4 +760,47 @@ TEST_F(AsyncLoadTest, AsyncMigrationAnalyzeSupportsCancelAndReusesCachedPackOnAp
     EXPECT_EQ(editor->getRecipeSearchIndex().get(), expectedIdxPtr);
     ASSERT_EQ(editor->getGraph()->getNodes().size(), 1u);
     EXPECT_EQ(editor->getGraph()->getNodes().front().selected_recipe_key, "smelt_v2");
+}
+
+TEST_F(AsyncLoadTest, NewProjectDialogAndMigrateModalPreserveResidentPackCache) {
+    const fs::path existingPath = tempRoot / "already_open.fpp";
+    ASSERT_TRUE(saveMinimalSatisfactoryProject(existingPath));
+
+    GameDataCache::instance().invalidateAll();
+    GameDataCache::instance().resetStats();
+
+    Application app;
+    app.createNewEditor("", existingPath, "AlreadyOpen", false);
+    app.waitForPendingLoads();
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    EXPECT_EQ(GameDataCache::instance().residentCount(), 1u);
+    EXPECT_EQ(GameDataCache::instance().stats().loads_started, 1u);
+    EXPECT_EQ(GameDataCache::instance().stats().cache_hits, 0u);
+    const uint64_t epochAfterFirstOpen = GameDataCache::instance().epoch();
+
+    // Open New Project dialog (triggers IsWindowAppearing -> pack directory rescan)
+    openNewProjectDialog(app);
+    drawFrame(app);
+    closeNewProjectDialog(app);
+
+    // Open Migrate Pack modal (also refreshes pack list)
+    openMigrateModal(app);
+    drawFrame(app);
+    clearMigrateModalState(app);
+
+    // Neither dialog should have invalidated the resident GameDataCache!
+    EXPECT_EQ(GameDataCache::instance().epoch(), epochAfterFirstOpen);
+    EXPECT_EQ(GameDataCache::instance().residentCount(), 1u);
+
+    // Creating a new project with the already-open pack MUST be an instant cache hit (no reload)
+    const fs::path newProjPath = tempRoot / "second_project.fpp";
+    app.createNewEditor(satisfactoryTestManifest(), newProjPath, "SecondProject", false);
+    app.waitForPendingLoads();
+    ASSERT_EQ(app.getEditorCount(), 2u);
+
+    const auto stats = GameDataCache::instance().stats();
+    EXPECT_EQ(stats.loads_started, 1u);
+    EXPECT_EQ(stats.cache_hits, 1u);
+    EXPECT_EQ(app.getEditor(0)->getRecipeSearchIndex().get(),
+              app.getEditor(1)->getRecipeSearchIndex().get());
 }

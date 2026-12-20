@@ -317,6 +317,6 @@ private:
 
     // Utility
     std::string generateDefaultEditorName();
-    void syncIconCacheWithSettings(bool forceRescan);
+    void syncIconCacheWithSettings(bool forceRescan, bool invalidatePackCache = false);
 };
 #endif

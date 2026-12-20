@@ -206,7 +206,7 @@ Application::Application() {
     RecentFiles::instance().load();
 
     // Configure IconCache before restoring session tabs (and before font-loading early returns).
-    syncIconCacheWithSettings(/*forceRescan=*/true);
+    syncIconCacheWithSettings(/*forceRescan=*/true, /*invalidatePackCache=*/true);
 
     if (SettingsManager::instance().getSettings().restorePreviousSession) {
         restoreSession();
@@ -246,12 +246,15 @@ Application::~Application() {
     FontRegistry::instance().reset();
 }
 
-void Application::syncIconCacheWithSettings(bool forceRescan) {
+void Application::syncIconCacheWithSettings(bool forceRescan, bool invalidatePackCache) {
     AppSettings settings = SettingsManager::instance().getSettings();
-    const bool pathChanged = forceRescan || (settings.gameDataPath != m_currentGameDataPath);
+    const bool gameDataDirChanged = (settings.gameDataPath != m_currentGameDataPath);
+    const bool shouldRescan = forceRescan || gameDataDirChanged;
 
-    if (pathChanged) {
-        GameDataCache::instance().invalidateAll();
+    if (shouldRescan) {
+        if (invalidatePackCache || gameDataDirChanged) {
+            GameDataCache::instance().invalidateAll();
+        }
         m_currentGameDataPath = settings.gameDataPath;
         m_cachedGameDataPackages = scanForGameData(m_currentGameDataPath);
 
@@ -476,7 +479,7 @@ void Application::draw() {
             }
             ImGui::SameLine();
             if (ImGui::Button("Rescan")) {
-                syncIconCacheWithSettings(/*forceRescan=*/true);
+                syncIconCacheWithSettings(/*forceRescan=*/true, /*invalidatePackCache=*/true);
             }
         }
         ImGui::End();
@@ -2516,7 +2519,7 @@ void Application::drawNewProjectDialog() {
     }
 
     if (ImGui::IsWindowAppearing()) {
-        syncIconCacheWithSettings(/*forceRescan=*/true);
+        syncIconCacheWithSettings(/*forceRescan=*/true, /*invalidatePackCache=*/false);
 
         selectedGameDataFile = m_cachedGameDataPackages.empty() ? -1 : 0;
 
@@ -4878,7 +4881,7 @@ void Application::openMigratePackModal() {
 
     activeEd->commitPendingEdits();
     cancelMigrationAnalyze();
-    syncIconCacheWithSettings(/*forceRescan=*/true);
+    syncIconCacheWithSettings(/*forceRescan=*/true, /*invalidatePackCache=*/false);
 
     m_migrateModal = MigratePackModalState{};
     m_migrateModal.targetEditor = activeEd;
@@ -5319,7 +5322,7 @@ void Application::drawMigratePackModal() {
     ImGui::BeginDisabled(isAnalyzing || m_migrateModal.waitingForCopyDialog);
     if (ImGui::SmallButton("Rescan")) {
         cancelMigrationAnalyze();
-        syncIconCacheWithSettings(/*forceRescan=*/true);
+        syncIconCacheWithSettings(/*forceRescan=*/true, /*invalidatePackCache=*/true);
         m_migrateModal.selectedPackageIdx = -1;
         m_migrateModal.clearPreview();
     }
