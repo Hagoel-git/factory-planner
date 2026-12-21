@@ -519,6 +519,13 @@ Suggested split (ordered by daily usability impact; the Step 5 audit may refine 
 
 **7b. Auto-arrange · Orchestrator (Neon)** (or Opus) (`feat/auto-layout`). **7c. Generate · Orchestrator (Neon)** (or Opus) (`feat/generate`). Both use `/plan` and the template: *"Implement part X of docs/design/auto-layout-and-generate.md."*
 
+**7d. Generator hardening, CLI harness & Simplicity MILP** → `docs/design/generator-hardening-and-simplicity.md`
+Follow-up stabilization after real-pack testing (Mindustry → Satisfactory → Factorio → GTNH):
+1. **7d.1 (`chore/generator-cli-and-logging`):** Lower default `VLOG` to `0`, add concise `ProductionGenerator` summary logs, and add a headless C++ `generate` CLI tool for rapid real-pack experimentation/debugging.
+2. **7d.2 (`perf/generator-stage-f-and-scaling`):** Eliminate redundant per-param `evaluateNode` calls in Stage F (~550 ms GTNH stall) and add Stage D column scaling (`1e11` conditioning fix).
+3. **7d.3 (`feat/generator-simplicity-milp`):** Write G11 addendum in `docs/design/auto-layout-and-generate.md`, then implement discrete node-count / built-machine MILP (`HIGHS`/`SCIP`/`CBC` + LP fallback), Simplicity tolerance slider, and honest built/eff machine readout; validate on Mindustry → Satisfactory → Factorio.
+4. **7d.4 (`fix/generator-large-cone`):** Use CLI traces to fix GTNH `largeConeMode` OreDict forward-BFS and non-monotonic fanout eviction (Strict Oil Berry / Oil Berry + Nitrogen → High Octane Gasoline).
+
 **→ Release v0.14-alpha.**
 
 ---
