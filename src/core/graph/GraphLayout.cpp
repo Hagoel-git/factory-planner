@@ -2203,10 +2203,16 @@ void generateComponentWaypoints(
         return 0.0f;
     };
 
-    // Track allocated feedback lane Ys (interior + overhead + underneath) so parallel loops stay distinct
+    // Track allocated horizontal feedback lanes by (y, xMin, xMax) so parallel overlapping loops
+    // stay cleanly separated without blocking unrelated columns.
+    struct UsedHorizontalLane {
+        float y = 0.0f;
+        float xMin = 0.0f;
+        float xMax = 0.0f;
+    };
     uint32_t overheadLoopCount = 0;
     uint32_t underneathLoopCount = 0;
-    std::vector<float> usedInteriorLaneYs;
+    std::vector<UsedHorizontalLane> usedHorizontalLanes;
 
     auto routeClearOverheadOrUnderneath = [&](uint32_t uIdx, uint32_t vIdx,
                                               Vec2 fromPos, Vec2 toPos,
@@ -2231,6 +2237,8 @@ void generateComponentWaypoints(
         }
 
         const float midPinY = 0.5f * (fromPos.y + toPos.y);
+        const float laneXMin = std::min(xOut, xIn);
+        const float laneXMax = std::max(xOut, xIn);
         const Rect uBox = makeNodeRect(comp.node_pos[uIdx], allNodes[comp.global_nodes[uIdx]].size, 3.0f);
         const Rect vBox = makeNodeRect(comp.node_pos[vIdx], allNodes[comp.global_nodes[vIdx]].size, 3.0f);
 
@@ -2244,9 +2252,33 @@ void generateComponentWaypoints(
                    !wirePathClipsAnyNode(fromPos, toPos, trial, LinkStyle::RightAngle, paddedNodeRects, uIdx, vIdx);
         };
 
-        // 1. Scan open interior horizontal gaps between node rows across [minL .. maxL] first!
-        //    This routes feedback wires through open middle corridors instead of flying all the way over the top.
-        std::vector<float> interiorCandidates;
+        auto overlapsUsedLane = [&](float candY) -> bool {
+            for (const UsedHorizontalLane& u : usedHorizontalLanes) {
+                if (laneXMax >= u.xMin - 8.0f && laneXMin <= u.xMax + 8.0f &&
+                    std::abs(u.y - candY) < kLoopLaneStrideY - 1.0f) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // 1. Collect candidate horizontal lanes from:
+        //    (a) open interior gaps between node rows across [minL .. maxL], sampling near the
+        //        gap edges (gapTop / gapBot) as well as gapMid so wide vertical gaps hug the
+        //        adjacent nodes instead of arching hundreds of pixels into empty space, AND
+        //    (b) close overhead / underneath lanes outside [spanMinTop .. spanMaxBottom],
+        //    so whichever clear lane is actually closest to midPinY wins.
+        std::vector<float> candidates;
+        auto pushCandidate = [&](float candY) {
+            if (!std::isfinite(candY)) return;
+            if (std::abs(candY - fromPos.y) < kLoopClearanceY ||
+                std::abs(candY - toPos.y) < kLoopClearanceY) {
+                return;
+            }
+            if (overlapsUsedLane(candY)) return;
+            candidates.push_back(candY);
+        };
+
         if (!blockedBands.empty()) {
             std::sort(blockedBands.begin(), blockedBands.end());
             std::vector<std::pair<float, float>> merged;
@@ -2262,42 +2294,54 @@ void generateComponentWaypoints(
                 const float gapBot = merged[g + 1].first;
                 if (gapBot < gapTop) continue;
                 const float gapMid = 0.5f * (gapTop + gapBot);
-                for (float off : {0.0f, -kLoopLaneStrideY, kLoopLaneStrideY, -2.0f * kLoopLaneStrideY, 2.0f * kLoopLaneStrideY}) {
-                    const float candY = gapMid + off;
-                    if (candY < gapTop || candY > gapBot) continue;
-                    if (std::abs(candY - fromPos.y) < kLoopClearanceY ||
-                        std::abs(candY - toPos.y) < kLoopClearanceY) {
-                        continue;
+                const float nearestY = std::clamp(midPinY, gapTop, gapBot);
+                for (int k = 0; k <= 5; ++k) {
+                    const float step = static_cast<float>(k) * kLoopLaneStrideY;
+                    if (gapTop + step <= gapBot) pushCandidate(gapTop + step);
+                    if (gapBot - step >= gapTop) pushCandidate(gapBot - step);
+                }
+                for (int k = -2; k <= 2; ++k) {
+                    const float off = static_cast<float>(k) * kLoopLaneStrideY;
+                    if (nearestY + off >= gapTop && nearestY + off <= gapBot) {
+                        pushCandidate(nearestY + off);
                     }
-                    bool tooCloseToUsed = false;
-                    for (float uy : usedInteriorLaneYs) {
-                        if (std::abs(uy - candY) < kLoopLaneStrideY - 1.0f) {
-                            tooCloseToUsed = true;
-                            break;
-                        }
-                    }
-                    if (!tooCloseToUsed) {
-                        interiorCandidates.push_back(candY);
+                    if (gapMid + off >= gapTop && gapMid + off <= gapBot) {
+                        pushCandidate(gapMid + off);
                     }
                 }
             }
         }
 
-        // Sort interior candidates by proximity to midPinY
-        std::sort(interiorCandidates.begin(), interiorCandidates.end(), [&](float a, float b) {
-            return std::abs(a - midPinY) < std::abs(b - midPinY);
+        const float baseAbove = std::min({spanMinTop - kLoopClearanceY,
+                                          fromPos.y - kLoopClearanceY,
+                                          toPos.y - kLoopClearanceY});
+        const float baseBelow = std::max({spanMaxBottom + kLoopClearanceY,
+                                          fromPos.y + kLoopClearanceY,
+                                          toPos.y + kLoopClearanceY});
+        for (int k = 0; k <= 6; ++k) {
+            const float step = static_cast<float>(k) * kLoopLaneStrideY;
+            pushCandidate(baseAbove - step);
+            pushCandidate(baseBelow + step);
+        }
+
+        // Sort candidates deterministically by proximity to midPinY
+        std::sort(candidates.begin(), candidates.end(), [&](float a, float b) {
+            const int64_t da = quantizeKey(std::abs(a - midPinY));
+            const int64_t db = quantizeKey(std::abs(b - midPinY));
+            if (da != db) return da < db;
+            return a < b;
         });
-        for (float candY : interiorCandidates) {
+        for (float candY : candidates) {
             std::vector<Vec2> trial = {Vec2{xOut, candY}, Vec2{xIn, candY}};
             if (trialIsClear(trial)) {
-                usedInteriorLaneYs.push_back(candY);
+                usedHorizontalLanes.push_back(UsedHorizontalLane{candY, laneXMin, laneXMax});
                 return trial;
             }
         }
 
-        // 2. Fallback: route cleanly overhead or underneath the spanned columns
-        const float candAbove = spanMinTop - kLoopClearanceY - static_cast<float>(overheadLoopCount) * kLoopLaneStrideY;
-        const float candBelow = spanMaxBottom + kLoopClearanceY + static_cast<float>(underneathLoopCount) * kLoopLaneStrideY;
+        // 2. Overflow fallback when >6 stacked loops saturate the local corridor
+        const float candAbove = baseAbove - static_cast<float>(overheadLoopCount) * kLoopLaneStrideY;
+        const float candBelow = baseBelow + static_cast<float>(underneathLoopCount) * kLoopLaneStrideY;
         const bool preferAbove = (std::abs(candAbove - midPinY) <= std::abs(candBelow - midPinY));
 
         float laneY = preferAbove ? candAbove : candBelow;
@@ -2305,13 +2349,6 @@ void generateComponentWaypoints(
             ++overheadLoopCount;
         } else {
             ++underneathLoopCount;
-        }
-
-        // Ensure strict |laneY - pinY| >= 28px clearance for hairpin-free Bezier
-        if (preferAbove) {
-            laneY = std::min({laneY, fromPos.y - kLoopClearanceY, toPos.y - kLoopClearanceY});
-        } else {
-            laneY = std::max({laneY, fromPos.y + kLoopClearanceY, toPos.y + kLoopClearanceY});
         }
 
         std::vector<Vec2> wps = {Vec2{xOut, laneY}, Vec2{xIn, laneY}};
@@ -2323,6 +2360,7 @@ void generateComponentWaypoints(
             wps[0].y = laneY;
             wps[1].y = laneY;
         }
+        usedHorizontalLanes.push_back(UsedHorizontalLane{laneY, laneXMin, laneXMax});
         return wps;
     };
 
@@ -2384,7 +2422,8 @@ void generateComponentWaypoints(
                             wire_geom::segmentIntersectsRect(trial[0], trial[1], vBox);
                         if (!clips && !clipsEndpoints) {
                             wps = std::move(trial);
-                            usedInteriorLaneYs.push_back(candY);
+                            usedHorizontalLanes.push_back(
+                                UsedHorizontalLane{candY, std::min(xOut, xIn), std::max(xOut, xIn)});
                             usedCorridor = true;
                         }
                     }

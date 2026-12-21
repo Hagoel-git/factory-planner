@@ -741,6 +741,63 @@ TEST(GraphLayoutTest, Waypoints_LongSpanFeedbackRightAngleTracksAndAllStyleWireC
         const float tallGap = tallPos.at(tallNodes[1].key).x - (tallPos.at(tallNodes[0].key).x + 176.0f);
         EXPECT_GT(tallGap, shortGap + 40.0f);
     }
+
+    // 5. Local feedback loop below a wide empty vertical gap must hug tightly near its endpoint
+    //    nodes rather than arching hundreds of pixels into the midpoint of the empty gap.
+    {
+        std::vector<LayoutNode> nodes;
+        // 0: tall left hub, 1..5: stack of tall nodes in column 1 creating a wide vertical span,
+        // 6: top row in column 2, 7 & 8: bottom 2-cycle (BotA <-> BotB) in columns 2 & 3 with
+        // hundreds of pixels of open vertical space above them.
+        nodes.push_back(LayoutNode{0, {LayoutItemKind::RealNode, 1}, {0, 0}, {176, 96}});
+        nodes[0].is_source_affinity = true;
+        nodes[0].is_constrained_source = true;
+        for (uint32_t i = 1; i <= 5; ++i) {
+            nodes.push_back(LayoutNode{i, {LayoutItemKind::RealNode, 1 + i}, {0, 0}, {176, 120}});
+        }
+        nodes.push_back(LayoutNode{6, {LayoutItemKind::RealNode, 7}, {0, 0}, {176, 96}}); // TopRight
+        nodes.push_back(LayoutNode{7, {LayoutItemKind::RealNode, 8}, {0, 0}, {176, 96}}); // BotA
+        nodes.push_back(LayoutNode{8, {LayoutItemKind::RealNode, 9}, {0, 0}, {176, 96}}); // BotB
+        nodes.push_back(LayoutNode{9, {LayoutItemKind::RealNode, 10}, {0, 0}, {176, 96}}); // TopRight2 (col 3)
+
+        std::vector<LayoutEdge> edges;
+        auto addE = [&](uint32_t u, uint32_t v, float fy, float ty, double flow) {
+            const uint32_t id = static_cast<uint32_t>(edges.size());
+            edges.push_back(LayoutEdge{id, {false, 500 + id, {}}, u, v, fy, ty, 0, 0, 1, 1, flow, true});
+        };
+        for (uint32_t i = 1; i <= 5; ++i) {
+            addE(0, i, 48.0f, 60.0f, 10.0);
+        }
+        addE(1, 6, 60.0f, 48.0f, 10.0);
+        addE(6, 9, 48.0f, 48.0f, 10.0);
+        addE(5, 7, 60.0f, 48.0f, 10.0);
+        addE(7, 8, 48.0f, 48.0f, 20.0); // Forward BotA -> BotB
+        const uint32_t ret1 = static_cast<uint32_t>(edges.size());
+        addE(8, 7, 66.0f, 66.0f, 2.0);  // Feedback 1 BotB -> BotA (lower pins)
+        const uint32_t ret2 = static_cast<uint32_t>(edges.size());
+        addE(8, 7, 78.0f, 78.0f, 2.0);  // Feedback 2 BotB -> BotA (lower pins)
+
+        AutoLayoutOptions opts;
+        opts.preserve_centroid = false;
+        const AutoLayoutResult res = computeAbstractAutoLayout(nodes, edges, opts);
+        const auto pos = toPosMap(res);
+        const auto wps = toConnWpMap(res);
+
+        const float botTopY = std::min(pos.at(nodes[7].key).y, pos.at(nodes[8].key).y);
+        const float botMaxY = std::max(pos.at(nodes[7].key).y, pos.at(nodes[8].key).y) + 96.0f;
+        for (uint32_t eid : {ret1, ret2}) {
+            const uint64_t cid = 500 + eid;
+            ASSERT_EQ(wps.at(cid).size(), 2u);
+            for (const Vec2& p : wps.at(cid)) {
+                // Must stay tightly hugged near BotA/BotB (within 110px of card bounds, never 300px+ away!)
+                EXPECT_GE(p.y, botTopY - 110.0f);
+                EXPECT_LE(p.y, botMaxY + 110.0f);
+            }
+        }
+        for (LinkStyle st : {LinkStyle::Bezier, LinkStyle::Straight, LinkStyle::RightAngle}) {
+            assertNoWireClipsNonEndpointNodes(nodes, edges, res, st);
+        }
+    }
 }
 
 TEST(GraphLayoutTest, SelectionMode_PreservesUnselectedItemsGuidesBoundaryAndAvoidsCollision) {
