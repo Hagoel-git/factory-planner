@@ -1609,3 +1609,269 @@ TEST(ProductionGeneratorTest, EdgeCasesStrictModeTier3CycleExprParsingRawTargetA
         }
     }
 }
+
+TEST(ProductionGeneratorTest, AutomatedExtractableRawsBeatBiomassAndConvertersWithZeroDust) {
+    // Models Satisfactory-style pack structure:
+    // - Automated extractable raw resources (coal, ore-copper, ore-iron, sam, sulfur, water)
+    // - Non-extractable hand-gathered leaf resource (alien-remains) with 120x amplification into coal
+    // - SAM converter raw-transmutation recipes (coal -> ore-copper, iron -> coal)
+    // - Net-negative self-loop recipe (uranium-cell: 8 sulfuric-acid -> 2 sulfuric-acid)
+    // - Competing faster-machine alternate to verify reduced-cost zero-fixing prevents ~1e-7 dust nodes
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sat_integrity", "name": "Satisfactory Integrity Test" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "resources": [
+        { "id": "coal",          "name": "Coal" },
+        { "id": "ore-copper",    "name": "Copper Ore" },
+        { "id": "ore-iron",      "name": "Iron Ore" },
+        { "id": "sam",           "name": "SAM" },
+        { "id": "sulfur",        "name": "Sulfur" },
+        { "id": "water",         "name": "Water" },
+        { "id": "alien-remains", "name": "Hatcher Remains" },
+        { "id": "biomass",       "name": "Biomass" },
+        { "id": "sam-ingot",     "name": "Reanimated SAM" },
+        { "id": "sulfuric-acid", "name": "Sulfuric Acid" },
+        { "id": "uranium-cell",  "name": "Uranium Cell" },
+        { "id": "copper-ingot",  "name": "Copper Ingot" },
+        { "id": "steel-ingot",   "name": "Steel Ingot" },
+        { "id": "alien-dna",     "name": "Alien DNA" }
+      ],
+      "machines": [
+        { "id": "miner",       "name": "Miner" },
+        { "id": "constructor", "name": "Constructor" },
+        { "id": "smelter",     "name": "Smelter" },
+        { "id": "foundry",     "name": "Foundry" },
+        { "id": "refinery",    "name": "Refinery" },
+        { "id": "converter",   "name": "Converter" }
+      ],
+      "recipes": [
+        { "id": "ext-coal",    "name": "Extract Coal",       "time": 1, "machines": ["miner"], "in": [], "out": [["coal", 1]] },
+        { "id": "ext-copper",  "name": "Extract Copper Ore", "time": 1, "machines": ["miner"], "in": [], "out": [["ore-copper", 1]] },
+        { "id": "ext-iron",    "name": "Extract Iron Ore",   "time": 1, "machines": ["miner"], "in": [], "out": [["ore-iron", 1]] },
+        { "id": "ext-sam",     "name": "Extract SAM",        "time": 1, "machines": ["miner"], "in": [], "out": [["sam", 1]] },
+        { "id": "ext-sulfur",  "name": "Extract Sulfur",     "time": 1, "machines": ["miner"], "in": [], "out": [["sulfur", 1]] },
+        { "id": "ext-water",   "name": "Extract Water",      "time": 1, "machines": ["miner"], "in": [], "out": [["water", 1]] },
+
+        { "id": "make-biomass", "name": "Biomass (Alien)", "time": 4, "machines": ["constructor"],
+          "in": [["alien-remains", 1]], "out": [["biomass", 100]] },
+        { "id": "make-biocoal", "name": "Alternate: Biocoal", "time": 8, "machines": ["constructor"],
+          "in": [["biomass", 5]], "out": [["coal", 6]] },
+        { "id": "make-sam-ingot", "name": "Reanimated SAM", "time": 2, "machines": ["constructor"],
+          "in": [["sam", 4]], "out": [["sam-ingot", 1]] },
+        { "id": "convert-copper-coal", "name": "Copper Ore (Coal)", "time": 6, "machines": ["converter"],
+          "in": [["sam-ingot", 1], ["coal", 12]], "out": [["ore-copper", 12]] },
+        { "id": "convert-coal-iron", "name": "Coal (Iron)", "time": 6, "machines": ["converter"],
+          "in": [["sam-ingot", 1], ["ore-iron", 18]], "out": [["coal", 12]] },
+
+        { "id": "make-acid", "name": "Sulfuric Acid", "time": 6, "machines": ["refinery"],
+          "in": [["sulfur", 5], ["water", 5]], "out": [["sulfuric-acid", 5]] },
+        { "id": "make-uranium-cell", "name": "Uranium Cell", "time": 12, "machines": ["refinery"],
+          "in": [["sam-ingot", 1], ["biomass", 1], ["sulfuric-acid", 8]],
+          "out": [["uranium-cell", 5], ["sulfuric-acid", 2]] },
+
+        { "id": "copper-smelt", "name": "Copper Ingot", "time": 2, "machines": ["smelter"],
+          "in": [["ore-copper", 1]], "out": [["copper-ingot", 1]] },
+        { "id": "copper-leached", "name": "Alternate: Leached Copper", "time": 12, "machines": ["refinery"],
+          "in": [["ore-copper", 9], ["sulfuric-acid", 5]], "out": [["copper-ingot", 22]] },
+        { "id": "copper-fast-expensive", "name": "Fast Copper", "time": 0.5, "machines": ["foundry"],
+          "in": [["ore-copper", 2]], "out": [["copper-ingot", 1]] },
+
+        { "id": "steel-basic", "name": "Steel Ingot", "time": 4, "machines": ["foundry"],
+          "in": [["ore-iron", 3], ["coal", 3]], "out": [["steel-ingot", 3]] },
+        { "id": "make-dna", "name": "Alien DNA", "time": 6, "machines": ["constructor"],
+          "in": [["alien-remains", 1]], "out": [["alien-dna", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+    EXPECT_TRUE(index.packHasExtractors());
+
+    // Net-negative self-loop make-uranium-cell must NOT be indexed as a producer of sulfuric-acid
+    const uint32_t acidIdx = static_cast<uint32_t>(pkg->resource_index.at("sulfuric-acid"));
+    const uint32_t ucellRecIdx = static_cast<uint32_t>(pkg->recipe_index.at("make-uranium-cell"));
+    const auto& acidProds = index.producersOf(acidIdx);
+    EXPECT_EQ(std::find(acidProds.begin(), acidProds.end(), ucellRecIdx), acidProds.end());
+
+    // 1. Copper Ingot must mine Copper Ore directly (no biocoal, no converter, no phantom fast-copper dust)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"copper-ingot", "60", gamedata::RateUnit::PerMinute, 1.0});
+        req.include_extractor_nodes = true;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+
+        EXPECT_NE(findActiveRecipe(res, "ext-copper"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "convert-copper-coal"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "make-biocoal"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "make-biomass"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "make-uranium-cell"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "copper-fast-expensive"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "alien-remains"), 0.0, 1e-9);
+    }
+
+    // 2. Steel Ingot must extract Coal directly instead of using Alien Remains -> Biocoal
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"steel-ingot", "60", gamedata::RateUnit::PerMinute, 1.0});
+        req.include_extractor_nodes = true;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+
+        EXPECT_NE(findActiveRecipe(res, "ext-coal"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "ext-iron"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "make-biocoal"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "alien-remains"), 0.0, 1e-9);
+    }
+
+    // 3. Even when Coal is disabled, automated Coal (Iron) conversion beats non-extractable Alien Remains
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"steel-ingot", "60", gamedata::RateUnit::PerMinute, 1.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "coal", "Coal");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+
+        EXPECT_NE(findActiveRecipe(res, "convert-coal-iron"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "make-biocoal"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "alien-remains"), 0.0, 1e-9);
+    }
+
+    // 4. Targeting Alien DNA (which only comes from non-extractable alien-remains) still succeeds
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"alien-dna", "10", gamedata::RateUnit::PerMinute, 10.0 / 60.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "make-dna"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "alien-remains"), 10.0 / 60.0, 1e-5);
+    }
+}
+
+TEST(ProductionGeneratorTest, WideDynamicRangeStage3WithPowerExtraPortsAndSpoilageSucceeds) {
+    // Models Factorio power_mode=resource with small power extra_ports (0.005 MW), long passive
+    // spoilage craft_time_s (7200 s), and unavoidable byproducts under AllowWithPenalty.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "fac_stage3", "name": "Factorio Stage 3 Conditioning Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",   "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "",   "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "MW", "display_scale": 1, "rate_invariant": true }
+      },
+      "attributes": {
+        "machine": { "power": { "type": "number", "default": 0 } }
+      },
+      "profiles": {
+        "elec": {
+          "craft_time": "recipe.time / machine.speed",
+          "extra_ports": [
+            { "id": "power_in", "dir": "in", "resource": "power", "amount": "machine.power * craft_time" }
+          ]
+        },
+        "passive": {
+          "craft_time": "recipe.time"
+        }
+      },
+      "resources": [
+        { "id": "power",    "name": "Power",    "kind": "power" },
+        { "id": "seed",     "name": "Seed",     "kind": "item" },
+        { "id": "fruit",    "name": "Fruit",    "kind": "item" },
+        { "id": "mash",     "name": "Mash",     "kind": "item" },
+        { "id": "bacteria", "name": "Bacteria", "kind": "item" },
+        { "id": "ore",      "name": "Ore",      "kind": "item" },
+        { "id": "spoilage", "name": "Spoilage", "kind": "item" },
+        { "id": "pack",     "name": "Science",  "kind": "item" }
+      ],
+      "machines": [
+        { "id": "solar",     "name": "Solar",     "profile": "passive", "speed": 1.0, "attrs": { "power": 0 } },
+        { "id": "tower",     "name": "Tower",     "profile": "elec",    "speed": 1.0, "attrs": { "power": 0.005 } },
+        { "id": "bio",       "name": "Bio",       "profile": "passive", "speed": 2.0, "attrs": { "power": 0 } },
+        { "id": "assembler", "name": "Assembler", "profile": "elec",    "speed": 1.25,"attrs": { "power": 0.375 } },
+        { "id": "spoil",     "name": "Spoiling",  "profile": "passive", "speed": 1.0, "attrs": { "power": 0 } }
+      ],
+      "recipes": [
+        { "id": "solar-power", "name": "Solar", "time": 1, "machines": ["solar"], "in": [], "out": [["power", 1]] },
+        { "id": "grow-fruit",  "name": "Grow",  "time": 10, "machines": ["tower"], "in": [["seed", 1]], "out": [["fruit", 50]] },
+        { "id": "proc-fruit",  "name": "Proc",  "time": 1,  "machines": ["bio"], "in": [["fruit", 1]], "out": [["seed", 0.05], ["mash", 2]] },
+        { "id": "make-bact",   "name": "Bact",  "time": 1,  "machines": ["bio"], "in": [["mash", 1]], "out": [["bacteria", 1], ["spoilage", 1]] },
+        { "id": "spoil-bact",  "name": "Spoil", "time": 7200, "machines": ["spoil"], "in": [["bacteria", 1]], "out": [["ore", 1]] },
+        { "id": "make-pack",   "name": "Pack",  "time": 24, "machines": ["assembler"], "in": [["ore", 4]], "out": [["pack", 2]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    GeneratorRequest req;
+    req.targets.push_back({"pack", "1", gamedata::RateUnit::PerSecond, 1.0});
+    req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+
+    const auto res = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_NE(findActiveRecipe(res, "make-pack"), nullptr);
+    EXPECT_GT(findUsedInputRate(res, "power"), 0.0);
+}
+
+TEST(ProductionGeneratorTest, LargeCatalogHubExplosionTriggersGuidedBoundedCone) {
+    // Models GTNH-style mega-hub explosion (> 2500 recipes reachable via an Empty Cell uncanning hub)
+    // alongside a clean 3-hop fluid production chain for High Octane Gasoline.
+    std::ostringstream os;
+    os << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "gtnh_hub_test", "name": "GTNH Mega-Hub Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "oil",        "name": "Oil" },
+        { "id": "naphtha",    "name": "Naphtha" },
+        { "id": "gasoline",   "name": "Gasoline" },
+        { "id": "hog",        "name": "High Octane Gasoline" },
+        { "id": "tin-ore",    "name": "Tin Ore" },
+        { "id": "empty-cell", "name": "Empty Cell" },
+        { "id": "gas-cell",   "name": "Gasoline Cell" })JSON";
+    constexpr int kHubFluids = 3000;
+    for (int i = 0; i < kHubFluids; ++i) {
+        os << ",{\"id\":\"rf_" << i << "\",\"name\":\"Random Fluid " << i << "\"}"
+           << ",{\"id\":\"rc_" << i << "\",\"name\":\"Random Cell " << i << "\"}";
+    }
+    os << R"JSON(
+      ],
+      "machines": [
+        { "id": "rig",     "name": "Fluid Rig" },
+        { "id": "ref",     "name": "Refinery" },
+        { "id": "canner",  "name": "Canner" }
+      ],
+      "recipes": [
+        { "id": "drill-oil", "name": "Drill Oil", "time": 1, "machines": ["rig"], "in": [], "out": [["oil", 10]] },
+        { "id": "drill-tin", "name": "Mine Tin",  "time": 1, "machines": ["rig"], "in": [], "out": [["tin-ore", 1]] },
+        { "id": "make-naphtha",  "name": "Naphtha",  "time": 1, "machines": ["ref"], "in": [["oil", 2]], "out": [["naphtha", 2]] },
+        { "id": "make-gasoline", "name": "Gasoline", "time": 1, "machines": ["ref"], "in": [["naphtha", 2]], "out": [["gasoline", 2]] },
+        { "id": "make-hog-fluid","name": "HOG",      "time": 1, "machines": ["ref"], "in": [["gasoline", 2]], "out": [["hog", 2]] },
+        { "id": "make-empty-cell","name": "Empty Cell", "time": 1, "machines": ["ref"], "in": [["tin-ore", 2]], "out": [["empty-cell", 1]] },
+        { "id": "can-gasoline",  "name": "Can Gas",  "time": 1, "machines": ["canner"], "in": [["empty-cell", 1], ["gasoline", 2]], "out": [["gas-cell", 1]] },
+        { "id": "make-hog-cell", "name": "HOG Cell", "time": 1, "machines": ["ref"], "in": [["gas-cell", 1]], "out": [["hog", 2], ["empty-cell", 1]] })JSON";
+    for (int i = 0; i < kHubFluids; ++i) {
+        os << ",{\"id\":\"uncan_" << i << "\",\"name\":\"Uncan " << i << "\",\"time\":1,\"machines\":[\"canner\"],"
+           << "\"in\":[[\"rc_" << i << "\",1]],\"out\":[[\"empty-cell\",1],[\"rf_" << i << "\",10]]}";
+    }
+    os << "\n      ]\n    }";
+
+    auto pkg = loadPackageFromJson(os.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.targets.push_back({"hog", "10", gamedata::RateUnit::PerSecond, 10.0});
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+
+    // Guided cone must stay tightly bounded (far below the 3000-recipe uncanning mega-hub!)
+    EXPECT_LT(res.stats.backward_cone_recipes, 500u);
+    EXPECT_NE(findActiveRecipe(res, "make-hog-fluid"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "make-gasoline"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "make-naphtha"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "make-hog-cell"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "oil"), 10.0, 1e-5);
+}

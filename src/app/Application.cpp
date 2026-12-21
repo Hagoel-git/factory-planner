@@ -326,8 +326,8 @@ void Application::buildDefaultDockLayout(unsigned int dockspaceId, float width, 
     ImGui::DockBuilderDockWindow("Totals & Balance###panel_totals", m_dockRightBottomId);
     ImGui::DockBuilderDockWindow("Project Globals###panel_globals", m_dockRightBottomId);
     ImGui::DockBuilderDockWindow("Graph Explorer###panel_explorer", m_dockLeftId);
+    ImGui::DockBuilderDockWindow("Generator###panel_generator", m_dockLeftId);
     ImGui::DockBuilderDockWindow("Problems###panel_problems", m_dockBottomId);
-    ImGui::DockBuilderDockWindow("Generator###panel_generator", m_dockBottomId);
 
     if (FactoryNodeEditor* activeEd = getActiveEditor(); activeEd && activeEd->getGraph()) {
         const auto& gd = activeEd->getGraph()->getGameData();
@@ -807,10 +807,10 @@ void Application::drawWorkbenchPanels() {
 
     // 6. Production Generator
     if (m_showGenerator) {
-        if (dockingEnabled && m_dockBottomId != 0) {
-            ImGui::SetNextWindowDockID(m_dockBottomId, dockCond);
+        if (dockingEnabled && m_dockLeftId != 0) {
+            ImGui::SetNextWindowDockID(m_dockLeftId, dockCond);
         }
-        ImGui::SetNextWindowSize(ImVec2(880.0f * m_dpiScale, 480.0f * m_dpiScale), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(420.0f * m_dpiScale, 680.0f * m_dpiScale), ImGuiCond_FirstUseEver);
         if (m_focusGeneratorPanelNextFrame) {
             ImGui::SetNextWindowFocus();
             m_focusGeneratorPanelNextFrame = false;

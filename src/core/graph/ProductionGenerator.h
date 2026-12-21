@@ -289,6 +289,7 @@ public:
         return resIdx < m_isNaturalRaw.size() && m_isNaturalRaw[resIdx] != 0;
     }
     bool isNaturalRaw(std::string_view resId) const;
+    bool packHasExtractors() const { return m_packHasExtractors; }
 
     bool isExtractorRecipe(uint32_t recipeIdx) const {
         return recipeIdx < m_isExtractorRecipe.size() && m_isExtractorRecipe[recipeIdx] != 0;
@@ -327,6 +328,7 @@ private:
     };
 
     bool m_cancelled = false;
+    bool m_packHasExtractors = false;
     uint64_t m_globalsRevision = 0;
     size_t m_resourceCount = 0;
     size_t m_recipeCount = 0;

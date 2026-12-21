@@ -243,6 +243,8 @@ struct FactoryNodeEditor::GeneratorPanelState {
     bool preview_lmb_panning = false;
     bool preview_rmb_dragged = false;
     float config_pane_width = 308.0f;
+    float stacked_config_ratio = 0.48f;
+    bool open_res_picker_popup = false;
 
     struct PreviewPinCache {
         uint64_t port_id = 0;
@@ -1104,8 +1106,22 @@ bool FactoryNodeEditor::blacklistFromGenerator(
         if (label.empty()) label = id;
     }
 
+    const bool wasInInputs = std::any_of(
+        st.req.inputs.begin(), st.req.inputs.end(),
+        [&](const GeneratorInputSpec& inp) { return inp.resource_id == id; });
+
     if (!addBlacklistEntry(st.req, kind, id, label)) {
         return false;
+    }
+
+    if (kind == GeneratorBlacklistKind::ResourceInput && !wasInInputs) {
+        const bool isNatRaw = st.cached_index && st.cached_index->isNaturalRaw(id);
+        for (auto& inp : st.req.inputs) {
+            if (inp.resource_id == id) {
+                inp.auto_added_raw = isNatRaw;
+                break;
+            }
+        }
     }
 
     st.undo_banner.visible = true;
@@ -1132,9 +1148,24 @@ bool FactoryNodeEditor::restoreFromGeneratorBlacklist(
     GeneratorBlacklistKind kind,
     const std::string& id) {
     auto& st = ensureGeneratorState();
+    auto pruneRedundantAutoRawInputs = [&]() {
+        if (!st.req.auto_raw_inputs) return;
+        st.req.inputs.erase(
+            std::remove_if(st.req.inputs.begin(), st.req.inputs.end(),
+                           [&](const GeneratorInputSpec& inp) {
+                               const bool isNatRaw = st.cached_index
+                                   ? st.cached_index->isNaturalRaw(inp.resource_id)
+                                   : inp.auto_added_raw;
+                               return isNatRaw && inp.auto_added_raw && inp.enabled &&
+                                      inp.unlimited && !inp.custom_cost_weight.has_value();
+                           }),
+            st.req.inputs.end());
+    };
+
     if (!removeBlacklistEntry(st.req, kind, id)) {
         return false;
     }
+    pruneRedundantAutoRawInputs();
     if (st.undo_banner.visible && st.undo_banner.entry.kind == kind && st.undo_banner.entry.id == id) {
         st.undo_banner.visible = false;
     }
@@ -1153,6 +1184,19 @@ bool FactoryNodeEditor::undoLastGeneratorBlacklist() {
     auto removed = undoLastBlacklistEntry(st.req);
     if (!removed.has_value()) {
         return false;
+    }
+    if (st.req.auto_raw_inputs && removed->kind == GeneratorBlacklistKind::ResourceInput) {
+        st.req.inputs.erase(
+            std::remove_if(st.req.inputs.begin(), st.req.inputs.end(),
+                           [&](const GeneratorInputSpec& inp) {
+                               const bool isNatRaw = st.cached_index
+                                   ? st.cached_index->isNaturalRaw(inp.resource_id)
+                                   : inp.auto_added_raw;
+                               return inp.resource_id == removed->id && isNatRaw &&
+                                      inp.auto_added_raw && inp.enabled && inp.unlimited &&
+                                      !inp.custom_cost_weight.has_value();
+                           }),
+            st.req.inputs.end());
     }
     if (st.undo_banner.visible &&
         st.undo_banner.entry.kind == removed->kind &&
@@ -1173,6 +1217,18 @@ void FactoryNodeEditor::clearGeneratorBlacklist() {
     auto& st = ensureGeneratorState();
     const bool hadAny = !st.req.blacklist.empty();
     clearBlacklist(st.req);
+    if (st.req.auto_raw_inputs) {
+        st.req.inputs.erase(
+            std::remove_if(st.req.inputs.begin(), st.req.inputs.end(),
+                           [&](const GeneratorInputSpec& inp) {
+                               const bool isNatRaw = st.cached_index
+                                   ? st.cached_index->isNaturalRaw(inp.resource_id)
+                                   : inp.auto_added_raw;
+                               return isNatRaw && inp.auto_added_raw && inp.enabled &&
+                                      inp.unlimited && !inp.custom_cost_weight.has_value();
+                           }),
+            st.req.inputs.end());
+    }
     st.undo_banner.visible = false;
     if (hadAny && st.auto_regenerate && !st.req.targets.empty()) {
         if (st.in_panel_draw) {
@@ -1188,6 +1244,18 @@ bool FactoryNodeEditor::applyGeneratorFix(const GeneratorFixAction& fix) {
     auto& st = ensureGeneratorState();
     if (!applyGeneratorFixAction(st.req, fix, m_graph->getGameData())) {
         return false;
+    }
+    if (st.req.auto_raw_inputs && fix.kind == GeneratorFixKind::EnableInputResource) {
+        st.req.inputs.erase(
+            std::remove_if(st.req.inputs.begin(), st.req.inputs.end(),
+                           [&](const GeneratorInputSpec& inp) {
+                               const bool isNatRaw = st.cached_index
+                                   ? st.cached_index->isNaturalRaw(inp.resource_id)
+                                   : inp.auto_added_raw;
+                               return inp.resource_id == fix.target_id && isNatRaw &&
+                                      inp.enabled && inp.unlimited && !inp.custom_cost_weight.has_value();
+                           }),
+            st.req.inputs.end());
     }
     if (st.undo_banner.visible) {
         if ((fix.kind == GeneratorFixKind::ReenableRecipe &&
@@ -1508,7 +1576,13 @@ void FactoryNodeEditor::drawGeneratorPanel() {
     // Searchable 50k-ready Resource Picker Popup (shared by Targets & Inputs)
     // ------------------------------------------------------------------------
     auto drawResourcePickerPopup = [&]() {
-        ImGui::SetNextWindowSize(ImVec2(360.0f, 400.0f), ImGuiCond_Appearing);
+        if (st.open_res_picker_popup) {
+            ImGui::OpenPopup("##gen_resource_picker_popup");
+            st.open_res_picker_popup = false;
+        }
+        constexpr float kPickerWidth = 360.0f;
+        constexpr float kPickerListHeight = 300.0f;
+        ImGui::SetNextWindowSizeConstraints(ImVec2(kPickerWidth, 120.0f), ImVec2(560.0f, 640.0f));
         if (!ImGui::BeginPopup("##gen_resource_picker_popup")) {
             return;
         }
@@ -1517,7 +1591,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             ImGui::SetKeyboardFocusHere();
             st.res_picker_focus_search = false;
         }
-        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SetNextItemWidth(kPickerWidth - 16.0f);
         ImGui::InputTextWithHint("##gen_res_search", "Search resources...", st.res_picker_search, sizeof(st.res_picker_search));
 
         if (!st.res_picker_for_target) {
@@ -1616,7 +1690,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
         }
 
         const float rowH = std::max(24.0f, fontSize + 8.0f);
-        if (ImGui::BeginChild("##gen_res_picker_list", ImVec2(0.0f, -1.0f), ImGuiChildFlags_None)) {
+        if (ImGui::BeginChild("##gen_res_picker_list", ImVec2(kPickerWidth - 16.0f, kPickerListHeight), ImGuiChildFlags_None)) {
             ImGuiListClipper clipper;
             clipper.Begin(totalMatches, rowH);
             while (clipper.Step()) {
@@ -1697,7 +1771,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     st.res_picker_search[0] = '\0';
                     st.res_picker_highlight = 0;
                     st.res_picker_focus_search = true;
-                    ImGui::OpenPopup("##gen_resource_picker_popup");
+                    st.open_res_picker_popup = true;
                 }
             }
             ImGui::Separator();
@@ -1810,7 +1884,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     st.res_picker_filter_mode = 0;
                     st.res_picker_highlight = 0;
                     st.res_picker_focus_search = true;
-                    ImGui::OpenPopup("##gen_resource_picker_popup");
+                    st.open_res_picker_popup = true;
                 }
             }
             ImGui::Separator();
@@ -1836,12 +1910,18 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
 
             int removeInputIdx = -1;
+            size_t visibleExplicitInputs = 0;
             for (size_t ii = 0; ii < st.req.inputs.size(); ++ii) {
                 auto& inp = st.req.inputs[ii];
+                const bool isNatRaw = st.cached_index ? st.cached_index->isNaturalRaw(inp.resource_id) : inp.auto_added_raw;
+                // Disabled natural raw resources live in the Blacklist tab only; do not clutter Available Inputs.
+                if (!inp.enabled && isNatRaw) {
+                    continue;
+                }
+                ++visibleExplicitInputs;
                 ImGui::PushID(static_cast<int>(ii) + 10000);
                 const Resource* res = pkg.findResource(inp.resource_id);
                 const std::string resName = res && !res->name.empty() ? res->name : inp.resource_id;
-                const bool isNatRaw = st.cached_index ? st.cached_index->isNaturalRaw(inp.resource_id) : inp.auto_added_raw;
 
                 bool en = inp.enabled;
                 if (ImGui::Checkbox("##inp_en", &en)) {
@@ -1852,7 +1932,8 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     }
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip(en ? "Disable input (set limit to 0 & add to Blacklist)"
+                    ImGui::SetTooltip(en ? (isNatRaw ? "Disable raw resource (move to Blacklist)"
+                                                     : "Disable input (set limit to 0 & add to Blacklist)")
                                          : "Re-enable input (remove from Blacklist)");
                 }
 
@@ -1974,6 +2055,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
 
             // Auto-used raw resources from the latest feasible result (G2)
+            size_t visibleAutoUsedInputs = 0;
             if (st.req.auto_raw_inputs && st.last_result && st.last_result->status == GeneratorStatus::Success) {
                 std::vector<GeneratorResourceRate> autoUsedToShow;
                 for (const auto& ui : st.last_result->used_inputs) {
@@ -1981,6 +2063,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         autoUsedToShow.push_back(ui);
                     }
                 }
+                visibleAutoUsedInputs = autoUsedToShow.size();
                 for (size_t ai = 0; ai < autoUsedToShow.size(); ++ai) {
                     const auto& ui = autoUsedToShow[ai];
                     ImGui::PushID(static_cast<int>(ai) + 20000);
@@ -2056,8 +2139,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 }
             }
 
-            if (st.req.inputs.empty() &&
-                (!st.req.auto_raw_inputs || !st.last_result || st.last_result->used_inputs.empty())) {
+            if (visibleExplicitInputs == 0 && visibleAutoUsedInputs == 0) {
                 ImGui::TextDisabled(st.req.auto_raw_inputs
                     ? "Natural raw inputs appear automatically after generating."
                     : "Strict mode: click + Add to allow specific inputs.");
@@ -2515,9 +2597,23 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 }
                 weightDrag("Byproducts##w_byp", st.req.weights.byproduct_weight);
 
-                if (!st.req.inputs.empty() && ImGui::TreeNode("Per-Input Cost Overrides###gen_inp_costs")) {
+                const bool hasCostEditableInputs = std::any_of(
+                    st.req.inputs.begin(), st.req.inputs.end(),
+                    [&](const GeneratorInputSpec& inp) {
+                        const bool isNatRaw = st.cached_index
+                            ? st.cached_index->isNaturalRaw(inp.resource_id)
+                            : inp.auto_added_raw;
+                        return inp.enabled || !isNatRaw;
+                    });
+                if (hasCostEditableInputs && ImGui::TreeNode("Per-Input Cost Overrides###gen_inp_costs")) {
                     for (size_t ii = 0; ii < st.req.inputs.size(); ++ii) {
                         auto& inp = st.req.inputs[ii];
+                        const bool isNatRaw = st.cached_index
+                            ? st.cached_index->isNaturalRaw(inp.resource_id)
+                            : inp.auto_added_raw;
+                        if (!inp.enabled && isNatRaw) {
+                            continue;
+                        }
                         ImGui::PushID(static_cast<int>(ii));
                         bool hasCustom = inp.custom_cost_weight.has_value();
                         const std::string rName = getResourceDisplayName(pkg, inp.resource_id);
@@ -2547,8 +2643,6 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
                 ImGui::TreePop();
             }
-
-            drawResourcePickerPopup();
         }
         ImGui::EndChild();
 
@@ -2693,29 +2787,33 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 const ImVec2 avail = ImGui::GetContentRegionAvail();
                 const char* msg = busy
                     ? "Generating production line..."
-                    : "Add one or more Desired Outputs on the left to generate a production line.";
-                const ImVec2 tSz = ImGui::CalcTextSize(msg);
-                ImGui::SetCursorPos(ImVec2(std::max(12.0f, (avail.x - tSz.x) * 0.5f),
-                                           std::max(24.0f, avail.y * 0.42f)));
+                    : "Add one or more Desired Outputs to generate a production line.";
+                ImGui::SetCursorPosY(std::max(16.0f, avail.y * 0.34f));
                 if (busy) {
+                    const ImVec2 tSz = ImGui::CalcTextSize(msg);
+                    ImGui::SetCursorPosX(std::max(28.0f, (avail.x - tSz.x) * 0.5f));
                     const ImVec2 spPos = ImGui::GetCursorScreenPos();
                     const float angle = static_cast<float>(std::fmod(ImGui::GetTime() * 4.5, 6.283185307179586));
                     ui_icons::drawSpinner(ImGui::GetWindowDrawList(),
                                           ImVec2(spPos.x - 14.0f, spPos.y + tSz.y * 0.5f),
                                           7.0f, toU32Alpha(pal.accent), angle, 1.8f);
-                }
-                ImGui::TextDisabled("%s", msg);
-                if (!busy && st.req.targets.empty()) {
-                    const float bW = 164.0f;
-                    ImGui::SetCursorPosX(std::max(12.0f, (avail.x - bW) * 0.5f));
-                    if (ImGui::Button("+ Add Desired Output##gen_empty_add", ImVec2(bW, 0.0f))) {
-                        st.res_picker_for_target = true;
-                        st.res_picker_search[0] = '\0';
-                        st.res_picker_highlight = 0;
-                        st.res_picker_focus_search = true;
-                        ImGui::OpenPopup("##gen_resource_picker_popup");
+                    ImGui::TextDisabled("%s", msg);
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Text, pal.textMuted);
+                    ImGui::TextWrapped("%s", msg);
+                    ImGui::PopStyleColor();
+                    if (st.req.targets.empty()) {
+                        ImGui::Spacing();
+                        const float bW = std::min(180.0f, std::max(120.0f, avail.x - 16.0f));
+                        ImGui::SetCursorPosX(std::max(8.0f, (avail.x - bW) * 0.5f));
+                        if (ImGui::Button("+ Add Desired Output##gen_empty_add", ImVec2(bW, 0.0f))) {
+                            st.res_picker_for_target = true;
+                            st.res_picker_search[0] = '\0';
+                            st.res_picker_highlight = 0;
+                            st.res_picker_focus_search = true;
+                            st.open_res_picker_popup = true;
+                        }
                     }
-                    drawResourcePickerPopup();
                 }
             }
             ImGui::EndChild();
@@ -3134,7 +3232,9 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
         // Bottom-left hint bar
         {
-            const char* hint = "Pan: RMB/MMB drag · Zoom: Wheel · Click node: Actions · Shift+Click: Blacklist Recipe";
+            const char* hint = (canvasSize.x >= 440.0f)
+                ? "Pan: RMB/MMB drag · Zoom: Wheel · Click node: Actions · Shift+Click: Blacklist Recipe"
+                : "RMB/MMB: Pan · Wheel: Zoom · Click: Node · Shift+Click: Blacklist";
             const ImVec2 hSz = calcFontTextSize(uiFont, std::max(10.0f, fontSize * 0.82f), hint);
             const ImVec2 hPos(canvasMin.x + 8.0f, canvasMax.y - hSz.y - 6.0f);
             dl->AddRectFilled(ImVec2(hPos.x - 4.0f, hPos.y - 2.0f),
@@ -3237,8 +3337,10 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 if (const Connection* hc = pGraph.getConnection(hoveredConnId)) {
                     ImGui::BeginTooltip();
                     ImGui::Text("%s", getResourceDisplayName(pkg, hc->resource_key).c_str());
-                    ScopedFont mf(mathFont);
-                    ImGui::Text("Flow: %s", formatResourceDisplayRateWithUnit(pGraph, hc->resource_key, hc->rate).c_str());
+                    {
+                        ScopedFont mf(mathFont);
+                        ImGui::Text("Flow: %s", formatResourceDisplayRateWithUnit(pGraph, hc->resource_key, hc->rate).c_str());
+                    }
                     ImGui::EndTooltip();
                 }
             }
@@ -3742,7 +3844,11 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             return;
         }
 
-        const float footerH = frameH + ImGui::GetTextLineHeight() + 18.0f;
+        const float paneAvailW = ImGui::GetContentRegionAvail().x;
+        const bool compactFooter = (paneAvailW < 410.0f);
+        const float footerH = compactFooter
+            ? (frameH * 2.0f + ImGui::GetTextLineHeight() + 24.0f)
+            : (frameH + ImGui::GetTextLineHeight() + 18.0f);
         if (ImGui::BeginChild("##gen_tabs_area", ImVec2(0.0f, -footerH), ImGuiChildFlags_None)) {
             if (ImGui::BeginTabBar("##gen_right_tabs")) {
                 const bool showFit = st.last_result.has_value() &&
@@ -3823,7 +3929,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             ImGui::SetTooltip("Wrap generated line into a smart-named Subgraph Card with replaceable proxy pins.");
         }
         ImGui::SameLine();
-        ImGui::Checkbox("Stamp with Cursor##gen_stamp_cur", &st.stamp_with_cursor);
+        ImGui::Checkbox(compactFooter ? "Stamp##gen_stamp_cur" : "Stamp with Cursor##gen_stamp_cur", &st.stamp_with_cursor);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Show a translucent ghost on the canvas cursor; click to stamp (Shift+Click for multiple, Esc/RMB to cancel).");
         }
@@ -3834,11 +3940,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             st.last_result->preview_graph != nullptr &&
             !st.last_result->preview_graph->getNodes().empty();
 
-        ImGui::SameLine();
-        const float placeBtnW = st.stamp_active ? 116.0f : 104.0f;
-        const float rem = ImGui::GetContentRegionAvail().x;
-        if (rem > placeBtnW) {
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - placeBtnW);
+        float placeBtnW = st.stamp_active ? 116.0f : 104.0f;
+        if (compactFooter) {
+            placeBtnW = -1.0f;
+        } else {
+            ImGui::SameLine();
+            const float rem = ImGui::GetContentRegionAvail().x;
+            if (rem > placeBtnW) {
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - placeBtnW);
+            }
         }
 
         if (st.stamp_active) {
@@ -3880,8 +3990,17 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
         ImGui::SameLine(0.0f, 0.0f);
         ImGui::InvisibleButton("##gen_splitter", ImVec2(6.0f, avail.y));
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+        const bool vSplitHov = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (vSplitHov) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        }
+        if (ImDrawList* dl = ImGui::GetWindowDrawList()) {
+            const ImVec2 sMin = ImGui::GetItemRectMin();
+            const ImVec2 sMax = ImGui::GetItemRectMax();
+            const float midX = (sMin.x + sMax.x) * 0.5f;
+            dl->AddLine(ImVec2(midX, sMin.y + 8.0f), ImVec2(midX, sMax.y - 8.0f),
+                        toU32Alpha(vSplitHov ? pal.accent : pal.border, vSplitHov ? 0.9f : 0.6f),
+                        vSplitHov ? 2.0f : 1.0f);
         }
         if (ImGui::IsItemActive()) {
             st.config_pane_width = std::clamp(st.config_pane_width + ImGui::GetIO().MouseDelta.x, minLeft, maxLeft);
@@ -3890,10 +4009,35 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
         drawRightPane(avail.y);
     } else {
-        const float topH = std::max(180.0f, avail.y * 0.48f);
+        const float splitterH = 6.0f;
+        const float usableH = std::max(320.0f, avail.y - splitterH);
+        const float minTop = 160.0f;
+        const float maxTop = std::max(minTop, usableH - 160.0f);
+        float topH = std::clamp(usableH * st.stacked_config_ratio, minTop, maxTop);
         drawConfigPane(0.0f, topH);
-        drawRightPane(std::max(160.0f, avail.y - topH - 4.0f));
+
+        ImGui::InvisibleButton("##gen_hsplitter", ImVec2(-1.0f, splitterH));
+        const bool hSplitHov = ImGui::IsItemHovered() || ImGui::IsItemActive();
+        if (hSplitHov) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        }
+        if (ImDrawList* dl = ImGui::GetWindowDrawList()) {
+            const ImVec2 sMin = ImGui::GetItemRectMin();
+            const ImVec2 sMax = ImGui::GetItemRectMax();
+            const float midY = (sMin.y + sMax.y) * 0.5f;
+            dl->AddLine(ImVec2(sMin.x + 8.0f, midY), ImVec2(sMax.x - 8.0f, midY),
+                        toU32Alpha(hSplitHov ? pal.accent : pal.border, hSplitHov ? 0.9f : 0.6f),
+                        hSplitHov ? 2.0f : 1.0f);
+        }
+        if (ImGui::IsItemActive() && usableH > 1.0f) {
+            topH = std::clamp(topH + ImGui::GetIO().MouseDelta.y, minTop, maxTop);
+            st.stacked_config_ratio = std::clamp(topH / usableH, 0.2f, 0.8f);
+        }
+
+        drawRightPane(std::max(140.0f, avail.y - topH - splitterH));
     }
+
+    drawResourcePickerPopup();
 
     st.in_panel_draw = false;
     const bool wantRegen = st.pending_draw_regen || (requestMutated && st.auto_regenerate);

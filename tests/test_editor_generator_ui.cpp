@@ -649,3 +649,180 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_NestedSubgraphPlacementScopeSwit
     EXPECT_FALSE(edPtr->isGeneratorStampActive());
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_LeftDockDefaultStablePickerPopupAndWireHoverTooltipNoFontLeak) {
+    const SessionState savedPrevSession = SessionManager::instance().getSessionState();
+    {
+        SessionState cleanSession;
+        SessionManager::instance().setSessionState(cleanSession);
+        SessionManager::instance().save();
+    }
+
+    Application app;
+    const auto pkg = makeGeneratorUiTestPackage();
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_regressions.fpp", "GenRegressions");
+    FactoryNodeEditor* edPtr = ed.get();
+    edPtr->setGeneratorAsyncEnabled(false);
+    addEditorDirectly(app, std::move(ed));
+
+    auto runFrame = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+    };
+
+    // 1. Default docking places Generator in the exact same left dock node as Graph Explorer
+    app.resetWindowLayout();
+    app.setExplorerOpen(true);
+    app.setGeneratorOpen(true);
+    runFrame();
+    runFrame();
+
+    ImGuiWindow* explorerWin = findEditorWindowContaining("###panel_explorer");
+    ImGuiWindow* generatorWin = findEditorWindowContaining("###panel_generator");
+    ASSERT_NE(explorerWin, nullptr);
+    ASSERT_NE(generatorWin, nullptr);
+    EXPECT_NE(explorerWin->DockId, 0u);
+    EXPECT_EQ(generatorWin->DockId, explorerWin->DockId);
+
+    // 2. Resource Picker popup does NOT shrink across 20 consecutive frames
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(400, 720));
+    if (ImGui::Begin("PickerTestHost")) {
+        ImGui::OpenPopup("##gen_resource_picker_popup");
+        edPtr->drawGeneratorPanel();
+    }
+    ImGui::End();
+    ImGui::Render();
+
+    float settledHeight = 0.0f;
+    for (int f = 0; f < 20; ++f) {
+        bool popupOpenInHost = false;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(400, 720));
+        if (ImGui::Begin("PickerTestHost")) {
+            popupOpenInHost = ImGui::IsPopupOpen("##gen_resource_picker_popup");
+            edPtr->drawGeneratorPanel();
+        }
+        ImGui::End();
+        ImGui::Render();
+
+        ASSERT_TRUE(popupOpenInHost) << "Resource picker popup closed unexpectedly on frame " << f;
+        ImGuiWindow* popupWin = findOpenPopupWindow(nullptr);
+        ASSERT_NE(popupWin, nullptr) << "Resource picker popup window missing on frame " << f;
+        if (f == 2) {
+            settledHeight = popupWin->Size.y;
+            EXPECT_GT(settledHeight, 250.0f);
+        } else if (f > 2) {
+            EXPECT_NEAR(popupWin->Size.y, settledHeight, 0.5f)
+                << "Resource picker popup shrank on frame " << f;
+        }
+    }
+
+    // 3. Sweeping mouse across preview canvas (covering nodes AND wires) must never trigger Missing PopFont()
+    addPlateTarget(*edPtr, 60.0);
+    edPtr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+    ASSERT_FALSE(edPtr->generatorLastResult()->preview_graph->getConnections().empty());
+
+    // Render in a dedicated wide host so Preview Graph canvas occupies a known screen rect
+    auto runPreviewHost = [&](ImVec2 mousePos) {
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(mousePos.x, mousePos.y);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(960, 560), ImGuiCond_Always);
+        if (ImGui::Begin("WidePreviewHost", nullptr, ImGuiWindowFlags_NoDecoration)) {
+            edPtr->drawGeneratorPanel();
+        }
+        ImGui::End();
+        ImGui::Render();
+    };
+
+    runPreviewHost(ImVec2(10, 10)); // settle layout & tab bar
+    runPreviewHost(ImVec2(10, 10)); // settle preview canvas child & fit camera
+    ImGuiWindow* previewCanvasWin = findEditorWindowContaining("gen_preview_canvas");
+    ASSERT_NE(previewCanvasWin, nullptr);
+    const ImVec2 pMin = previewCanvasWin->Pos;
+    const ImVec2 pSize = previewCanvasWin->Size;
+
+    // Sweep a dense grid across the entire preview canvas (guaranteed to hit wires & nodes)
+    for (int gy = 1; gy <= 8; ++gy) {
+        for (int gx = 1; gx <= 12; ++gx) {
+            const float mx = pMin.x + pSize.x * (static_cast<float>(gx) / 13.0f);
+            const float my = pMin.y + pSize.y * (static_cast<float>(gy) / 9.0f);
+            runPreviewHost(ImVec2(mx, my));
+        }
+    }
+
+    SessionManager::instance().setSessionState(savedPrevSession);
+    SessionManager::instance().save();
+}
+
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_DisabledRawResourcesRemovedFromInputsAndOnlyInBlacklist) {
+    Application app;
+    const auto pkg = makeGeneratorUiTestPackage();
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_raw_disable.fpp", "GenRawDisable");
+    FactoryNodeEditor* edPtr = ed.get();
+    edPtr->setGeneratorAsyncEnabled(false);
+    addEditorDirectly(app, std::move(ed));
+
+    // Generate a plan so cached_index is populated and auto raw inputs are discovered
+    addPlateTarget(*edPtr, 60.0);
+    edPtr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+
+    // 1. Disable an auto raw resource ("coal"): must move to blacklist only, and restoring must
+    //    NOT leave behind a sticky unlimited auto_added_raw entry in req.inputs.
+    ASSERT_TRUE(edPtr->blacklistFromGenerator(GeneratorBlacklistKind::ResourceInput, "coal", "Coal"));
+    EXPECT_EQ(edPtr->generatorRequest().blacklist.size(), 1u);
+    EXPECT_EQ(edPtr->generatorRequest().blacklist[0].kind, GeneratorBlacklistKind::ResourceInput);
+    EXPECT_EQ(edPtr->generatorRequest().blacklist[0].id, "coal");
+
+    // Render Generator panel cleanly while disabled raw resource is hidden from Available Inputs
+    auto drawPanel = [&]() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(900, 600), ImGuiCond_Always);
+        if (ImGui::Begin("RawDisableHost")) {
+            edPtr->drawGeneratorPanel();
+        }
+        ImGui::End();
+        ImGui::Render();
+    };
+    drawPanel();
+    drawPanel();
+
+    // Restore from blacklist -> redundant auto_added_raw entry is pruned from req.inputs
+    ASSERT_TRUE(edPtr->restoreFromGeneratorBlacklist(GeneratorBlacklistKind::ResourceInput, "coal"));
+    EXPECT_TRUE(edPtr->generatorRequest().blacklist.empty());
+    EXPECT_TRUE(edPtr->generatorRequest().inputs.empty());
+
+    // 2. Cap a raw resource ("iron_ore" <= 120/min), disable it, then restore it -> cap is preserved!
+    GeneratorInputSpec cappedOre;
+    cappedOre.resource_id = "iron_ore";
+    cappedOre.enabled = true;
+    cappedOre.unlimited = false;
+    cappedOre.limit_unit = gamedata::RateUnit::PerMinute;
+    cappedOre.limit_expr = "120";
+    cappedOre.canonical_limit_per_s = 2.0;
+    cappedOre.auto_added_raw = true;
+    edPtr->generatorRequest().inputs.push_back(cappedOre);
+
+    ASSERT_TRUE(edPtr->blacklistFromGenerator(GeneratorBlacklistKind::ResourceInput, "iron_ore", "Iron Ore"));
+    EXPECT_EQ(edPtr->generatorRequest().blacklist.size(), 1u);
+    drawPanel();
+
+    ASSERT_TRUE(edPtr->restoreFromGeneratorBlacklist(GeneratorBlacklistKind::ResourceInput, "iron_ore"));
+    EXPECT_TRUE(edPtr->generatorRequest().blacklist.empty());
+    ASSERT_EQ(edPtr->generatorRequest().inputs.size(), 1u);
+    EXPECT_EQ(edPtr->generatorRequest().inputs[0].resource_id, "iron_ore");
+    EXPECT_TRUE(edPtr->generatorRequest().inputs[0].enabled);
+    EXPECT_FALSE(edPtr->generatorRequest().inputs[0].unlimited);
+    EXPECT_NEAR(edPtr->generatorRequest().inputs[0].canonical_limit_per_s, 2.0, 1e-6);
+}
+
+
