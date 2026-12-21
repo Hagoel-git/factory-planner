@@ -882,6 +882,12 @@ void FactoryNodeEditor::handlePopups() {
                         drawMoveToSubgraphMenuItems(actNodes, actSgs);
                         node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
                     }
+                    if (node && (m_selectedNodeIds.size() + m_selectedSubgraphIds.size() + m_selectedPortalIds.size() >= 2)) {
+                        if (ImGui::MenuItem("Auto-Arrange Selection", "Ctrl+L")) {
+                            autoArrange(/*wholeCanvasOnly=*/false);
+                            node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
+                        }
+                    }
                 }
                 if (showDebug && node) {
                     ImGui::Separator();
@@ -983,6 +989,11 @@ void FactoryNodeEditor::handlePopups() {
                 if (node) {
                     drawMoveToSubgraphMenuItems(actNodes, actSgs);
                 }
+                if (m_selectedNodeIds.size() + m_selectedSubgraphIds.size() + m_selectedPortalIds.size() >= 2) {
+                    if (ImGui::MenuItem("Auto-Arrange Selection", "Ctrl+L")) {
+                        autoArrange(/*wholeCanvasOnly=*/false);
+                    }
+                }
             }
 
             node = m_graph->getNode(IdUtils::fromNodeId(m_contextNodeId));
@@ -1060,6 +1071,12 @@ void FactoryNodeEditor::handlePopups() {
                 if (sg) {
                     drawMoveToSubgraphMenuItems(actNodes, actSgs);
                     sg = m_graph->getSubgraph(sgId);
+                }
+                if (sg && (m_selectedNodeIds.size() + m_selectedSubgraphIds.size() + m_selectedPortalIds.size() >= 2)) {
+                    if (ImGui::MenuItem("Auto-Arrange Selection", "Ctrl+L")) {
+                        autoArrange(/*wholeCanvasOnly=*/false);
+                        sg = m_graph->getSubgraph(sgId);
+                    }
                 }
             }
             if (sg) {
@@ -1156,6 +1173,12 @@ void FactoryNodeEditor::handlePopups() {
             if (ImGui::MenuItem(portal->is_incoming ? "Detach to Local Import" : "Detach to Local Export")) {
                 ImGui::CloseCurrentPopup();
                 detachPortalToVirtualTerminal(peerPortId);
+            }
+            if (m_selectedNodeIds.size() + m_selectedSubgraphIds.size() + m_selectedPortalIds.size() >= 2) {
+                if (ImGui::MenuItem("Auto-Arrange Selection", "Ctrl+L")) {
+                    ImGui::CloseCurrentPopup();
+                    autoArrange(/*wholeCanvasOnly=*/false);
+                }
             }
             char discLbl[96];
             std::snprintf(discLbl, sizeof(discLbl), "Disconnect Portal (%zu %s)",

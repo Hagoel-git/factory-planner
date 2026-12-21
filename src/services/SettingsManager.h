@@ -7,6 +7,7 @@
 
 #include "common/FilesystemUtils.h"
 #include "core/data/GameDataScanner.h"
+#include "core/graph/GraphLayout.h"
 #include "core/graph/GridSnap.h"
 #include "core/graph/NodeLayout.h"
 #include "core/graph/WireGeometry.h"
@@ -131,6 +132,7 @@ struct AppSettings {
     SnapModifierMode snapModifierMode = SnapModifierMode::TapToggle;
     NodeDensity nodeDensity = NodeDensity::Default;
     LinkStyle linkStyle = LinkStyle::Bezier;
+    AutoLayoutSpacing autoLayoutSpacing = AutoLayoutSpacing::Standard;
     bool showDebugInfo = false;
     bool autoSaveEnabled = true;
     int autoSaveIntervalMinutes = 5;

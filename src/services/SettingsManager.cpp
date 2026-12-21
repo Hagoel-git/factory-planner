@@ -163,6 +163,9 @@ void SettingsManager::loadAppSettings() {
         if (j.contains("linkStyle") && j["linkStyle"].is_string()) {
             m_settings.linkStyle = linkStyleFromString(j["linkStyle"].get<std::string>());
         }
+        if (j.contains("autoLayoutSpacing") && j["autoLayoutSpacing"].is_string()) {
+            m_settings.autoLayoutSpacing = autoLayoutSpacingFromString(j["autoLayoutSpacing"].get<std::string>());
+        }
         if (j.contains("showDebug") && j["showDebug"].is_boolean()) {
             m_settings.showDebugInfo = j["showDebug"].get<bool>();
         }
@@ -242,6 +245,7 @@ void SettingsManager::saveAppSettings() const {
     j["snapModifierMode"] = snapModifierModeToString(m_settings.snapModifierMode);
     j["nodeDensity"] = nodeDensityToString(m_settings.nodeDensity);
     j["linkStyle"] = linkStyleToString(m_settings.linkStyle);
+    j["autoLayoutSpacing"] = autoLayoutSpacingToString(m_settings.autoLayoutSpacing);
     j["showDebug"] = m_settings.showDebugInfo;
     j["autoSaveEnabled"] = m_settings.autoSaveEnabled;
     j["autoSaveIntervalMinutes"] = m_settings.autoSaveIntervalMinutes;

@@ -1686,6 +1686,8 @@ void Application::drawShortcutsModal() {
             {"Ctrl+A", "Select All Nodes"},
             {"Delete", "Delete Selected Nodes, Subgraphs, Portals, Links, or Waypoint"},
             {"M", "Mute / Unmute Selected Node(s) or Subgraph(s)"},
+            {"Ctrl+L", "Auto-Arrange Selection (or Whole Canvas)"},
+            {"Ctrl+Shift+L", "Auto-Arrange Whole Canvas"},
             {"F2", "Rename Selected Subgraph"}
         });
         drawCategory("Subgraphs & Scope Navigation", {
@@ -2075,6 +2077,15 @@ void Application::drawMenuBar() {
                 toggleMuteActiveEditor();
             }
             ImGui::Separator();
+            if (ImGui::MenuItem("Auto-Arrange", "Ctrl+L", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Auto-Arrange selected.";
+                autoArrangeActiveEditor(/*wholeCanvasOnly=*/false);
+            }
+            if (ImGui::MenuItem("Auto-Arrange Whole Canvas", "Ctrl+Shift+L", false, hasOpenProjects)) {
+                VLOG(1) << "Menu: Auto-Arrange Whole Canvas selected.";
+                autoArrangeActiveEditor(/*wholeCanvasOnly=*/true);
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("New Subgraph", nullptr, false, hasOpenProjects)) {
                 VLOG(1) << "Menu: New Subgraph selected.";
                 createNewSubgraphActiveEditor();
@@ -2437,6 +2448,16 @@ void Application::handleShortcuts() {
                 } else {
                     VLOG(1) << "Shortcut: Ctrl+G pressed, grouping selection into subgraph.";
                     groupSelectedActiveEditor();
+                }
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_L) &&
+                !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+                if (io.KeyShift) {
+                    VLOG(1) << "Shortcut: Ctrl+Shift+L pressed, auto-arranging whole canvas.";
+                    autoArrangeActiveEditor(/*wholeCanvasOnly=*/true);
+                } else {
+                    VLOG(1) << "Shortcut: Ctrl+L pressed, auto-arranging selection or canvas.";
+                    autoArrangeActiveEditor(/*wholeCanvasOnly=*/false);
                 }
             }
             if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
@@ -4494,6 +4515,18 @@ void Application::groupSelectedActiveEditor() {
     if (editor) {
         ed::SetCurrentEditor(editor->getContext());
         editor->groupSelectedIntoSubgraph();
+        ed::SetCurrentEditor(nullptr);
+    }
+}
+
+void Application::autoArrangeActiveEditor(bool wholeCanvasOnly) {
+    if (m_activeEditor < 0 || static_cast<size_t>(m_activeEditor) >= m_editors.size()) {
+        return;
+    }
+    auto &editor = m_editors[m_activeEditor];
+    if (editor) {
+        ed::SetCurrentEditor(editor->getContext());
+        editor->autoArrange(wholeCanvasOnly);
         ed::SetCurrentEditor(nullptr);
     }
 }

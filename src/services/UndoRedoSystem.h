@@ -533,6 +533,33 @@ public:
     }
 };
 
+class SetConnectionWaypointsCommand : public Command {
+private:
+    uint64_t connId;
+    std::vector<Vec2> oldWaypoints;
+    std::optional<size_t> oldLabelWaypointIndex;
+    std::vector<Vec2> newWaypoints;
+    std::optional<size_t> newLabelWaypointIndex;
+public:
+    SetConnectionWaypointsCommand(uint64_t connId,
+                                  std::vector<Vec2> oldWaypoints,
+                                  std::optional<size_t> oldLabelWaypointIndex,
+                                  std::vector<Vec2> newWaypoints,
+                                  std::optional<size_t> newLabelWaypointIndex = std::nullopt)
+        : connId(connId),
+          oldWaypoints(std::move(oldWaypoints)),
+          oldLabelWaypointIndex(oldLabelWaypointIndex),
+          newWaypoints(std::move(newWaypoints)),
+          newLabelWaypointIndex(newLabelWaypointIndex) {
+    }
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{false, false}; }
+    std::string getDescription() const override {
+        return "Update Waypoints on Link ID " + std::to_string(connId);
+    }
+};
+
 struct NodeMoveSpec {
     uint64_t nodeId = 0;
     Vec2 oldPosition{};

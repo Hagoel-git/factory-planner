@@ -9,6 +9,7 @@
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/ProjectMigrator.h"
 #include "core/graph/GraphDiagnostics.h"
+#include "core/graph/GraphLayout.h"
 #include "core/graph/NodeLayout.h"
 #include "core/graph/ScopedTotals.h"
 #include "core/graph/SubgraphView.h"
@@ -121,6 +122,8 @@ public:
     void selectAll();
 
     void toggleMuteSelectedNodes();
+
+    bool autoArrange(bool wholeCanvasOnly = false);
 
     uint64_t groupSelectedIntoSubgraph();
     bool ungroupSelectedSubgraphs();

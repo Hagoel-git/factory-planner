@@ -264,6 +264,24 @@ void SettingsEditor::drawRightPanel() {
         }
 
         ImGui::Spacing();
+        ImGui::SeparatorText("Auto-Layout");
+
+        const char* layoutSpacings[] = { "Compact", "Standard", "Spacious" };
+        int layoutSpacingIdx = static_cast<int>(m_editSettings.autoLayoutSpacing);
+        if (layoutSpacingIdx < 0 || layoutSpacingIdx >= IM_ARRAYSIZE(layoutSpacings)) {
+            layoutSpacingIdx = 1;
+        }
+        ImGui::PushItemWidth(180);
+        if (ImGui::Combo("Spacing Preset", &layoutSpacingIdx, layoutSpacings, IM_ARRAYSIZE(layoutSpacings))) {
+            m_editSettings.autoLayoutSpacing = static_cast<AutoLayoutSpacing>(layoutSpacingIdx);
+            m_isDirty = true;
+        }
+        ImGui::PopItemWidth();
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Controls horizontal layer gap and vertical node spacing used by Auto-Arrange (Ctrl+L).");
+        }
+
+        ImGui::Spacing();
 
         if (ImGui::Checkbox("Show Debug Info", &m_editSettings.showDebugInfo)) {
             m_isDirty = true;

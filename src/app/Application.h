@@ -299,6 +299,7 @@ private:
     void selectAllActiveEditor();
 
     void toggleMuteActiveEditor();
+    void autoArrangeActiveEditor(bool wholeCanvasOnly = false);
     void groupSelectedActiveEditor();
     void ungroupSelectedActiveEditor();
     void createNewSubgraphActiveEditor();

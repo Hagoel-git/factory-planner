@@ -2,6 +2,11 @@
 
 This document holds the user-facing changelog that is also used in release notes.
 
+## Unreleased
+
+### Added
+- **Auto-Arrange Layout (`Ctrl+L` / `Ctrl+Shift+L`):** Added deterministic, layered Sugiyama-style auto-layout via **Edit → Auto-Arrange** (`Ctrl+L`, arranges the current selection when 2+ items are selected or the entire active canvas otherwise), **Edit → Auto-Arrange Whole Canvas** (`Ctrl+Shift+L`), and selection context menus. Handles production cycles and self-loops (preserving main forward flow direction), minimizes edge span via Network Simplex while pinning Subgraph Boundary Portals to left/right borders and keeping virtual Import/Export terminals adjacent to their connected nodes, reduces port-level wire crossings, aligns straight single-wire chains pin-to-pin using real density-aware card sizes and outside label gutters, generates clean style-agnostic waypoints (for long-span corridors, feedback return loops, self-loops, and crowded Right-Angle channels), respects Snap to Grid, offers a configurable **Settings → Editor → Auto-Layout → Spacing Preset** (`Compact` / `Standard` / `Spacious`), and commits every move and waypoint update as a single undoable action.
+
 ## v0.13-alpha 2026-Dec-20
 
 ### Added

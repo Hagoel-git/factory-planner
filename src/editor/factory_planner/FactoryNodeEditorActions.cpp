@@ -946,3 +946,156 @@ void FactoryNodeEditor::openRenameSubgraphPopup(uint64_t subgraphId) {
     m_renameSubgraphPopupFocusNext = true;
 }
 
+bool FactoryNodeEditor::autoArrange(bool wholeCanvasOnly) {
+    if (!m_graph) return false;
+    commitPendingEdits();
+
+    if (m_context) {
+        ed::EditorContext* prevCtx = ed::GetCurrentEditor();
+        ed::SetCurrentEditor(m_context);
+        syncSelectionCache();
+        ed::SetCurrentEditor(prevCtx);
+    }
+    ensureCanvasViewFresh();
+
+    const AppSettings& settings = SettingsManager::instance().getSettings();
+    AutoLayoutOptions opts;
+    opts.density = settings.nodeDensity;
+    opts.link_style = settings.linkStyle;
+    opts.snap_to_grid = settings.snapToGrid;
+    opts.grid_snap_size = settings.gridSnapSize;
+    applyAutoLayoutSpacingPreset(opts, settings.autoLayoutSpacing);
+    opts.preserve_centroid = true;
+
+    std::vector<LayoutItemKey> selectedItems;
+    if (!wholeCanvasOnly) {
+        selectedItems.reserve(m_selectedNodeIds.size() + m_selectedSubgraphIds.size() + m_selectedPortalIds.size());
+        for (uint64_t nid : m_selectedNodeIds) {
+            selectedItems.push_back(LayoutItemKey{LayoutItemKind::RealNode, nid});
+        }
+        for (uint64_t sgId : m_selectedSubgraphIds) {
+            selectedItems.push_back(LayoutItemKey{LayoutItemKind::SubgraphCard, sgId});
+        }
+        for (uint64_t pid : m_selectedPortalIds) {
+            selectedItems.push_back(LayoutItemKey{LayoutItemKind::BoundaryPortal, pid});
+        }
+    }
+
+    const AutoLayoutResult layout = computeCanvasAutoLayout(
+        *m_graph, m_solver.get(), m_activeSubgraphId, selectedItems, opts);
+
+    auto vecNear = [](Vec2 a, Vec2 b) -> bool {
+        return std::abs(a.x - b.x) <= 1e-3f && std::abs(a.y - b.y) <= 1e-3f;
+    };
+    auto vecListNear = [&](const std::vector<Vec2>& a, const std::vector<Vec2>& b) -> bool {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!vecNear(a[i], b[i])) return false;
+        }
+        return true;
+    };
+
+    const bool isSelectionArrange = !wholeCanvasOnly && selectedItems.size() >= 2;
+    auto cmd = std::make_unique<CompositeCommand>(
+        isSelectionArrange ? "Auto-Arrange Selection" : "Auto-Arrange Layout",
+        CommandFlags{/*needsSolve=*/false, /*needsRebuild=*/true});
+
+    const Subgraph* activeSg = (m_activeSubgraphId != kRootSubgraphId)
+        ? m_graph->getSubgraph(m_activeSubgraphId)
+        : nullptr;
+
+    for (const auto& [key, newPos] : layout.item_positions) {
+        if (!newPos.isFinite()) continue;
+        switch (key.kind) {
+            case LayoutItemKind::RealNode: {
+                if (const Node* n = m_graph->getNode(key.id)) {
+                    const Vec2 oldPos = n->position.isFinite() ? n->position : Vec2{0.0f, 0.0f};
+                    if (!vecNear(oldPos, newPos)) {
+                        cmd->addCommand(std::make_unique<MoveNodeCommand>(key.id, oldPos, newPos));
+                    }
+                }
+                break;
+            }
+            case LayoutItemKind::SubgraphCard: {
+                if (const Subgraph* sg = m_graph->getSubgraph(key.id)) {
+                    const Vec2 oldPos = sg->position.isFinite() ? sg->position : Vec2{0.0f, 0.0f};
+                    if (!vecNear(oldPos, newPos)) {
+                        cmd->addCommand(std::make_unique<MoveSubgraphCommand>(key.id, oldPos, newPos));
+                    }
+                }
+                break;
+            }
+            case LayoutItemKind::BoundaryPortal: {
+                if (activeSg) {
+                    std::optional<Vec2> oldSaved;
+                    if (auto it = activeSg->portal_positions.find(key.id); it != activeSg->portal_positions.end()) {
+                        oldSaved = it->second;
+                    }
+                    const BoundaryPortalView* pv = findCachedPortalView(key.id);
+                    const Vec2 curEffective = pv ? pv->position : (oldSaved.value_or(Vec2{0.0f, 0.0f}));
+                    if (!oldSaved.has_value() || !vecNear(curEffective, newPos)) {
+                        cmd->addCommand(std::make_unique<MovePortalCommand>(
+                            m_activeSubgraphId, key.id, oldSaved, newPos));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    for (const auto& [edgeKey, newWaypoints] : layout.edge_waypoints) {
+        if (!edgeKey.is_crossing) {
+            if (const Connection* conn = m_graph->getConnection(edgeKey.connection_id)) {
+                const bool wpSame = vecListNear(conn->waypoints, newWaypoints);
+                const bool labelSame = !conn->label_waypoint_index.has_value();
+                if (!wpSame || !labelSame) {
+                    cmd->addCommand(std::make_unique<SetConnectionWaypointsCommand>(
+                        conn->id,
+                        conn->waypoints,
+                        conn->label_waypoint_index,
+                        newWaypoints,
+                        std::nullopt));
+                }
+            }
+        } else {
+            const CrossingWaypointData* existing = m_graph->getCrossingWaypoints(edgeKey.crossing_key);
+            std::optional<CrossingWaypointData> oldData;
+            if (existing) {
+                oldData = *existing;
+            }
+            std::optional<CrossingWaypointData> newData;
+            if (!newWaypoints.empty()) {
+                CrossingWaypointData d;
+                d.waypoints = newWaypoints;
+                d.label_waypoint_index = std::nullopt;
+                newData = std::move(d);
+            }
+            const bool same =
+                (!oldData.has_value() && !newData.has_value()) ||
+                (oldData.has_value() && newData.has_value() &&
+                 vecListNear(oldData->waypoints, newData->waypoints) &&
+                 oldData->label_waypoint_index == newData->label_waypoint_index);
+            if (!same) {
+                cmd->addCommand(std::make_unique<SetCrossingWaypointsCommand>(
+                    edgeKey.crossing_key, std::move(oldData), std::move(newData)));
+            }
+        }
+    }
+
+    if (cmd->isEmpty()) {
+        return false;
+    }
+
+    executeCommand(std::move(cmd));
+    m_quadtreeNeedsRebuild = true;
+    m_connectionBoundsDirty = true;
+    m_staggerDirty = true;
+    VLOG(1) << (isSelectionArrange ? "Auto-arranged selection" : "Auto-arranged canvas")
+            << " (" << layout.item_positions.size() << " items, "
+            << layout.layer_count << " layers, "
+            << layout.final_crossing_count << " crossings, "
+            << layout.reversed_edge_count << " reversed) in editor: " << m_editorName;
+    return true;
+}
+
+

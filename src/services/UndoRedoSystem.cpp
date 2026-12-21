@@ -454,6 +454,16 @@ void ClearWaypointsCommand::undo(FactoryGraph& graph) {
     graph.setConnectionLabelWaypoint(connId, oldLabelWaypointIndex);
 }
 
+void SetConnectionWaypointsCommand::execute(FactoryGraph& graph) {
+    graph.setConnectionWaypoints(connId, newWaypoints);
+    graph.setConnectionLabelWaypoint(connId, newLabelWaypointIndex);
+}
+
+void SetConnectionWaypointsCommand::undo(FactoryGraph& graph) {
+    graph.setConnectionWaypoints(connId, oldWaypoints);
+    graph.setConnectionLabelWaypoint(connId, oldLabelWaypointIndex);
+}
+
 std::unique_ptr<Command> buildMoveNodesWithWaypointsCommand(
     const FactoryGraph& graph,
     const std::vector<NodeMoveSpec>& moves,
