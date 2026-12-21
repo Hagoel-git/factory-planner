@@ -142,6 +142,9 @@ struct GeneratorRequest {
     // Display formatting preferences mirrored onto the preview graph and diagnostic messages
     std::optional<gamedata::RateUnit> display_rate_unit;
     numfmt::DisplayPrecision display_precision = numfmt::DisplayPrecision::Auto;
+
+    // Optional diagnostic capture for CLI / debugging (--trace-cone). Zero overhead when false.
+    bool capture_cone_trace = false;
 };
 
 enum class GeneratorStatus : uint8_t {
@@ -212,6 +215,38 @@ struct GeneratorResourceRate {
     bool is_natural_raw = false;
 };
 
+struct GeneratorConeTraceRecipe {
+    uint32_t recipe_idx = 0;
+    std::string recipe_id;
+    uint32_t dist = 0;
+    size_t mandatory_input_count = 0;
+    size_t param_input_group_count = 0;
+    size_t static_input_count = 0;
+    bool is_extractor = false;
+    bool is_disposal = false;
+};
+
+struct GeneratorConeTraceTargetDist {
+    std::string resource_id;
+    uint32_t dist = 0;
+    bool reachable = false;
+};
+
+struct GeneratorConeTrace {
+    bool large_cone_mode = false;
+    uint32_t max_target_dist = 0;
+    size_t unreached_targets_in_fwd_bfs = 0;
+    size_t zero_dist_recipe_count = 0;
+    size_t zero_dist_param_only_recipe_count = 0;
+    std::vector<GeneratorConeTraceTargetDist> target_dists;
+    std::vector<GeneratorConeTraceRecipe> zero_dist_recipes_sample;
+    std::vector<GeneratorConeTraceRecipe> final_cone_recipes;
+    size_t lp_row_count = 0;
+    size_t lp_col_count = 0;
+    double lp_min_row_scale = 0.0;
+    double lp_max_row_scale = 0.0;
+};
+
 struct GeneratorStats {
     size_t total_pack_recipes = 0;
     size_t backward_cone_recipes = 0;
@@ -221,6 +256,7 @@ struct GeneratorStats {
     size_t active_recipes = 0;
     size_t wysiwyg_pin_iterations = 0;
     size_t wysiwyg_pins_added = 0;
+    bool large_cone_mode = false;
 
     double index_time_ms = 0.0;
     double prune_time_ms = 0.0;
@@ -245,12 +281,14 @@ struct GeneratorResult {
     std::vector<GeneratorResourceRate> excess_byproducts;
 
     double total_machines = 0.0;
+    double total_built_machines = 0.0;
     double lp_primary_objective = 0.0;
     bool wysiwyg_verified = false;
     double wysiwyg_max_rel_error = 0.0;
 
     GeneratorInfeasibilityReport infeasibility;
     GeneratorStats stats;
+    std::optional<GeneratorConeTrace> cone_trace;
 
     GeneratorResult() = default;
     GeneratorResult(GeneratorResult&&) noexcept = default;

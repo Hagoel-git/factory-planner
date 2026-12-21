@@ -1,0 +1,175 @@
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "core/data/GameDataLoader.h"
+#include "core/graph/FactoryGraph.h"
+#include "core/graph/ProductionGenerator.h"
+#include "services/ProjectIo.h"
+#include "tools/generate_tool/GenerateCli.h"
+
+namespace {
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+
+    explicit TempDirGuard(const std::string& prefix) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = std::filesystem::temp_directory_path() /
+              ("fp_gen_cli_test_" + prefix + "_" + std::to_string(stamp));
+        std::filesystem::create_directories(dir);
+    }
+
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::filesystem::path satisfactoryFixturePath() {
+    return std::filesystem::path(FP_TEST_DATA_DIR) / "satisfactory" / "game.json";
+}
+
+} // namespace
+
+TEST(GenerateToolTest, HelpAndVersionReturnZero) {
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({"--help"}, out, err);
+        EXPECT_EQ(rc, 0);
+        EXPECT_NE(out.str().find("--pack"), std::string::npos);
+        EXPECT_NE(out.str().find("--trace-cone"), std::string::npos);
+        EXPECT_TRUE(err.str().empty());
+    }
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({"--version"}, out, err);
+        EXPECT_EQ(rc, 0);
+        EXPECT_NE(out.str().find("generate_tool"), std::string::npos);
+        EXPECT_TRUE(err.str().empty());
+    }
+}
+
+TEST(GenerateToolTest, MissingRequiredArgsReturnsTwo) {
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({"--target", "iron_plate=60/min"}, out, err);
+        EXPECT_EQ(rc, 2);
+        EXPECT_NE(err.str().find("--pack"), std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({"--pack", satisfactoryFixturePath().string()}, out, err);
+        EXPECT_EQ(rc, 2);
+        EXPECT_NE(err.str().find("--target"), std::string::npos);
+    }
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({"--unknown-flag"}, out, err);
+        EXPECT_EQ(rc, 2);
+        EXPECT_NE(err.str().find("unknown option"), std::string::npos);
+    }
+}
+
+TEST(GenerateToolTest, SatisfactoryJsonTraceAndSaveRoundTrip) {
+    TempDirGuard tmp("save_rt");
+    const std::filesystem::path outFpp = tmp.dir / "iron_plate.fpp";
+
+    std::ostringstream out, err;
+    const int rc = generate_tool::runGenerateCli({
+        "--pack", satisfactoryFixturePath().string(),
+        "--target", "iron-plate=60/min",
+        "--objective", "machines",
+        "--trace-cone",
+        "--json",
+        "--save", outFpp.string()
+    }, out, err);
+
+    ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_EQ(j.at("status").get<std::string>(), "SUCCESS");
+    EXPECT_TRUE(j.at("wysiwyg_verified").get<bool>());
+    EXPECT_GT(j.at("total_machines").get<double>(), 0.0);
+    EXPECT_GE(j.at("total_built_machines").get<double>(), j.at("total_machines").get<double>() - 1e-6);
+    EXPECT_FALSE(j.at("active_recipes").empty());
+    EXPECT_TRUE(j.contains("cone_trace"));
+    EXPECT_FALSE(j.at("cone_trace").at("large_cone_mode").get<bool>());
+    EXPECT_GT(j.at("cone_trace").at("lp_row_count").get<size_t>(), 0u);
+    EXPECT_GT(j.at("cone_trace").at("lp_col_count").get<size_t>(), 0u);
+    EXPECT_EQ(j.at("saved_path").get<std::string>(), outFpp.string());
+
+    // Verify the saved .fpp file is valid ProjectIO v2 format and deserializes cleanly.
+    ASSERT_TRUE(std::filesystem::exists(outFpp));
+    ProjectLoadHeader header;
+    std::string hdrErr;
+    ASSERT_TRUE(ProjectIO::readAndValidateProjectHeader(outFpp, header, hdrErr)) << hdrErr;
+    EXPECT_EQ(header.game_id, "satisfactory");
+
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport loadRep;
+    ASSERT_TRUE(gamedata::loadGamePackage(satisfactoryFixturePath(), *pkg, loadRep));
+    FactoryGraph loadedGraph(pkg);
+    ASSERT_TRUE(loadedGraph.deserialize(header.project_json.at("graph_data"), pkg))
+        << loadedGraph.getLastLoadError();
+    EXPECT_GT(loadedGraph.getNodes().size(), 0u);
+}
+
+TEST(GenerateToolTest, StrictInfeasibleReturnsOneAndHumanOutput) {
+    std::ostringstream out, err;
+    const int rc = generate_tool::runGenerateCli({
+        "--pack", satisfactoryFixturePath().string(),
+        "--target", "iron-plate=60/min",
+        "--strict",
+        "--trace-cone"
+    }, out, err);
+
+    EXPECT_EQ(rc, 1);
+    EXPECT_NE(out.str().find("Status: INFEASIBLE"), std::string::npos);
+    EXPECT_NE(out.str().find("Infeasible (Tier"), std::string::npos);
+    EXPECT_NE(out.str().find("Cone Trace:"), std::string::npos);
+}
+
+TEST(GenerateToolTest, StrictWithRequiredInputAndMetricObjectiveSucceeds) {
+    std::ostringstream out, err;
+    const int rc = generate_tool::runGenerateCli({
+        "--pack", satisfactoryFixturePath().string(),
+        "--target=iron-plate=60/min",
+        "--input=iron-ore",
+        "--strict",
+        "--objective=metric:power",
+        "--byproduct=forbid",
+        "--json"
+    }, out, err);
+
+    ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_EQ(j.at("status").get<std::string>(), "SUCCESS");
+    EXPECT_EQ(j.at("mode").get<std::string>(), "strict");
+    EXPECT_EQ(j.at("objective").get<std::string>(), "metric:power");
+    EXPECT_EQ(j.at("byproduct_policy").get<std::string>(), "forbid");
+    EXPECT_FALSE(j.at("used_inputs").empty());
+    EXPECT_EQ(j.at("used_inputs")[0].at("resource_id").get<std::string>(), "iron-ore");
+}
+
+TEST(GenerateToolTest, BlacklistInputTriggersInfeasible) {
+    std::ostringstream out, err;
+    const int rc = generate_tool::runGenerateCli({
+        "--pack", satisfactoryFixturePath().string(),
+        "--target", "iron-plate=60/min",
+        "--blacklist-input", "iron-ore",
+        "--json"
+    }, out, err);
+
+    EXPECT_EQ(rc, 1);
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_EQ(j.at("status").get<std::string>(), "INFEASIBLE");
+    EXPECT_TRUE(j.contains("infeasibility"));
+    EXPECT_GE(j.at("infeasibility").at("tier").get<int>(), 1);
+}

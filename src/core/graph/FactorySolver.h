@@ -1,6 +1,7 @@
 #ifndef FACTORYSOLVER_H
 #define FACTORYSOLVER_H
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -96,6 +97,9 @@ public:
 
     FactorySolver(FactorySolver&&) = default;
     FactorySolver& operator=(FactorySolver&&) = default;
+
+    using ErrorCallback = std::function<void(const std::string& title, const std::string& message)>;
+    static void setErrorCallback(ErrorCallback cb);
 
     [[nodiscard]] SolverResult solve(FactoryGraph& factory_graph);
 

@@ -218,12 +218,8 @@ target_link_libraries(gamedata_tool
         absl::log_globals
 )
 
-set(FACTORY_PLANNER_LIB_SRC
-        src/app/Application.h
-        src/app/Application.cpp
-
-        src/common/CopyBuffer.h
-        src/common/IdUtils.h
+# ---- Headless core_graph static lib (graph, solver, layout, generator — no ImGui/GLFW/GL/NFD) ----
+set(CORE_GRAPH_SRC
         src/common/NumberFormat.h
 
         src/core/graph/Connection.h
@@ -246,9 +242,44 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/graph/GraphDiagnostics.cpp
         src/core/graph/ScopedTotals.h
         src/core/graph/ScopedTotals.cpp
-
         src/core/graph/FactorySolver.h
         src/core/graph/FactorySolver.cpp
+)
+
+add_library(core_graph STATIC ${CORE_GRAPH_SRC})
+target_link_libraries(core_graph
+        PUBLIC
+        core_gamedata
+        graph_geometry
+        absl::log
+        ortools::ortools
+)
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${CORE_GRAPH_SRC})
+
+# ---- generate_tool headless CLI library + executable ----
+set(GENERATE_TOOL_LIB_SRC
+        src/tools/generate_tool/GenerateCli.h
+        src/tools/generate_tool/GenerateCli.cpp
+)
+add_library(generate_tool_lib STATIC ${GENERATE_TOOL_LIB_SRC})
+target_link_libraries(generate_tool_lib PUBLIC core_graph)
+target_compile_definitions(generate_tool_lib PRIVATE GENERATE_TOOL_VERSION="${PROJECT_VERSION}")
+source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${GENERATE_TOOL_LIB_SRC})
+
+add_executable(generate_tool src/tools/generate_tool/main.cpp)
+target_link_libraries(generate_tool
+        PRIVATE
+        generate_tool_lib
+        absl::log_initialize
+        absl::log_globals
+)
+
+set(FACTORY_PLANNER_LIB_SRC
+        src/app/Application.h
+        src/app/Application.cpp
+
+        src/common/CopyBuffer.h
+        src/common/IdUtils.h
 
         src/core/data/GameDataManager.h
         src/core/data/GameDataManager.cpp
@@ -332,18 +363,15 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${FACTORY_PLANNER_LIB_SRC})
 # Link libraries using modern target_link_libraries
 target_link_libraries(factory_planner_lib
         PUBLIC
-        core_gamedata
-        graph_geometry
+        core_graph
         imgui
         imgui_node_editor
         nfd
         glfw
         OpenGL::GL
-        absl::log
         absl::flags
         absl::log_sink
         absl::failure_signal_handler
-        ortools::ortools
 )
 
 if (UNIX AND NOT APPLE)
@@ -357,7 +385,7 @@ target_link_libraries(factory_planner
 
 # Set runtime output dir
 set(_BinDir ${CMAKE_BINARY_DIR}/bin)
-set_target_properties(factory_planner gamedata_tool PROPERTIES
+set_target_properties(factory_planner gamedata_tool generate_tool PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${_BinDir}"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG "${_BinDir}"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${_BinDir}"
@@ -365,14 +393,14 @@ set_target_properties(factory_planner gamedata_tool PROPERTIES
 )
 
 if (UNIX AND NOT APPLE)
-    set_target_properties(factory_planner gamedata_tool PROPERTIES
+    set_target_properties(factory_planner gamedata_tool generate_tool PROPERTIES
             BUILD_RPATH "$ORIGIN/lib;${CMAKE_SOURCE_DIR}/external/or-tools/lib"
             INSTALL_RPATH "$ORIGIN/lib"
     )
 endif()
 
 # Install rules (optional)
-install(TARGETS factory_planner gamedata_tool RUNTIME DESTINATION bin)
+install(TARGETS factory_planner gamedata_tool generate_tool RUNTIME DESTINATION bin)
 
 enable_testing()
 add_subdirectory(tests)

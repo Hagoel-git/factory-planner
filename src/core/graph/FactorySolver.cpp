@@ -3,9 +3,18 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <queue>
 
-#include "services/NotificationManager.h"
+namespace {
+    std::mutex g_errorCallbackMutex;
+    FactorySolver::ErrorCallback g_errorCallback;
+}
+
+void FactorySolver::setErrorCallback(ErrorCallback cb) {
+    std::lock_guard<std::mutex> lock(g_errorCallbackMutex);
+    g_errorCallback = std::move(cb);
+}
 
 namespace {
     using operations_research::MPConstraint;
@@ -1215,11 +1224,16 @@ FactorySolver::SolverResult FactorySolver::solve(FactoryGraph& factory_graph) {
         };
     } catch (const std::exception& e) {
         LOG(ERROR) << "Exception during solving: " << e.what();
-        NotificationManager::instance().addNotification(
-            "Solver Error",
-            "An error occurred during solving: " + std::string(e.what()),
-            NotificationType::Error
-        );
+        {
+            FactorySolver::ErrorCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(g_errorCallbackMutex);
+                cb = g_errorCallback;
+            }
+            if (cb) {
+                cb("Solver Error", "An error occurred during solving: " + std::string(e.what()));
+            }
+        }
         for (const auto& port : factory_graph.getPorts()) {
             if (Port* graph_port = factory_graph.getPort(port.id)) {
                 graph_port->rate = 0.0;

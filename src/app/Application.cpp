@@ -209,6 +209,9 @@ Application::Application() {
     m_saveDialogState = std::make_shared<DialogState>();
     m_migrateCopyDialogState = std::make_shared<DialogState>();
     m_appAlive = std::make_shared<std::atomic<bool>>(true);
+    FactorySolver::setErrorCallback([](const std::string& title, const std::string& message) {
+        NotificationManager::instance().addNotification(title, message, NotificationType::Error);
+    });
 
     VLOG(2) << "Application starting up.";
     SettingsManager::instance().load();
@@ -242,6 +245,7 @@ Application::Application() {
 }
 
 Application::~Application() {
+    FactorySolver::setErrorCallback(nullptr);
     if (m_appAlive) {
         *m_appAlive = false;
     }

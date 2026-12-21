@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <queue>
@@ -1026,9 +1027,93 @@ GeneratorResult ProductionGenerator::generate(
     const absl::Time tTotalStart = absl::Now();
     GeneratorResult result;
     result.stats.index_time_ms = index.buildTimeMs();
+    if (req.capture_cone_trace) {
+        result.cone_trace.emplace();
+    }
+
+    auto objectiveLabel = [&]() -> std::string {
+        switch (req.objective) {
+            case GeneratorObjectiveKind::MinimizeRawInputs:  return "raw";
+            case GeneratorObjectiveKind::MinimizeMachines:   return "machines";
+            case GeneratorObjectiveKind::MinimizeMetric:     return "metric:" + req.objective_metric_id;
+            case GeneratorObjectiveKind::MinimizeByproducts: return "byproducts";
+            case GeneratorObjectiveKind::CustomWeighted:     return "custom";
+        }
+        return "unknown";
+    };
+
+    auto byproductLabel = [&]() -> const char* {
+        switch (req.byproduct_policy) {
+            case GeneratorByproductPolicy::AllowWithPenalty: return "allow";
+            case GeneratorByproductPolicy::MinimizeStrict:   return "strict";
+            case GeneratorByproductPolicy::ForbidExcess:     return "forbid";
+        }
+        return "unknown";
+    };
 
     auto finalizeTiming = [&]() {
         result.stats.total_time_ms = absl::ToDoubleMilliseconds(absl::Now() - tTotalStart);
+
+        std::ostringstream targetsOss;
+        targetsOss << "[";
+        const gamedata::RateUnit logUnit =
+            pkg ? req.display_rate_unit.value_or(pkg->units.default_rate) : gamedata::RateUnit::PerMinute;
+        const size_t maxShown = 4;
+        for (size_t i = 0; i < req.targets.size() && i < maxShown; ++i) {
+            if (i > 0) targetsOss << ", ";
+            const auto& t = req.targets[i];
+            targetsOss << t.resource_id << "=";
+            if (!t.rate_expr.empty()) {
+                targetsOss << t.rate_expr << gamedata::rateUnitSuffix(t.rate_unit);
+            } else if (pkg) {
+                const double disp = pkg->isResourceRateInvariant(t.resource_id)
+                    ? t.canonical_rate_per_s * pkg->resourceDisplayScale(t.resource_id)
+                    : pkg->toDisplayRate(t.canonical_rate_per_s, logUnit) * pkg->resourceDisplayScale(t.resource_id);
+                targetsOss << std::fixed << std::setprecision(2) << disp
+                           << (pkg->isResourceRateInvariant(t.resource_id) ? "" : gamedata::rateUnitSuffix(logUnit));
+            } else {
+                targetsOss << t.canonical_rate_per_s << "/s";
+            }
+        }
+        if (req.targets.size() > maxShown) {
+            targetsOss << ", +" << (req.targets.size() - maxShown) << " more";
+        }
+        targetsOss << "]";
+
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2);
+        oss << "ProductionGenerator: status=" << generatorStatusToString(result.status)
+            << " pack=" << (pkg ? (pkg->game.id + "@" + pkg->game.data_version) : "<null>")
+            << " mode=" << (req.auto_raw_inputs ? "auto_raw" : "strict")
+            << " obj=" << objectiveLabel()
+            << " byp=" << byproductLabel()
+            << " targets=" << targetsOss.str()
+            << " cone=" << result.stats.backward_cone_recipes
+            << "/" << result.stats.forward_cone_recipes
+            << "/" << result.stats.final_cone_recipes
+            << " cand=" << result.stats.evaluated_candidates
+            << " large_cone=" << (result.stats.large_cone_mode ? 1 : 0)
+            << " active=" << result.stats.active_recipes
+            << " machines=" << result.total_machines
+            << " (built=" << static_cast<int64_t>(std::llround(result.total_built_machines)) << ")"
+            << " ms[idx=" << result.stats.index_time_ms
+            << " prune=" << result.stats.prune_time_ms
+            << " eval=" << result.stats.eval_time_ms
+            << " lp=" << result.stats.lp_time_ms
+            << " synth=" << result.stats.synthesize_time_ms
+            << " layout=" << result.stats.layout_time_ms
+            << " total=" << result.stats.total_time_ms << "]";
+
+        if (result.status == GeneratorStatus::Infeasible) {
+            oss << " infeas_tier=" << result.infeasibility.tier;
+            if (!result.infeasibility.diagnostics.empty()) {
+                oss << " summary=\"" << result.infeasibility.diagnostics.front().summary << "\"";
+            }
+        } else if (!result.error_message.empty()) {
+            oss << " error=\"" << result.error_message << "\"";
+        }
+
+        LOG(INFO) << oss.str();
     };
 
     if (!pkg) {
@@ -1422,6 +1507,11 @@ GeneratorResult ProductionGenerator::generate(
         }
     }
 
+    result.stats.large_cone_mode = largeConeMode;
+    if (result.cone_trace.has_value()) {
+        result.cone_trace->large_cone_mode = largeConeMode;
+    }
+
     if (largeConeMode) {
         // Forward shortest-path distance from available inputs over dense CatalogIncidenceIndex tables
         constexpr uint32_t kInfDist = std::numeric_limits<uint32_t>::max();
@@ -1480,6 +1570,25 @@ GeneratorResult ProductionGenerator::generate(
             if (unmet == 0 && !index.m_recipeStaticInputs[rIdx].empty() && isRecipeAllowed(rIdx)) {
                 recReachable[rIdx] = 1;
                 recMaxInDist[rIdx] = 0;
+                if (result.cone_trace.has_value()) {
+                    ++result.cone_trace->zero_dist_recipe_count;
+                    if (index.m_recipeMandatoryInputs[rIdx].empty() &&
+                        !index.m_recipeParamInputGroups[rIdx].empty()) {
+                        ++result.cone_trace->zero_dist_param_only_recipe_count;
+                    }
+                    if (result.cone_trace->zero_dist_recipes_sample.size() < 64) {
+                        result.cone_trace->zero_dist_recipes_sample.push_back(GeneratorConeTraceRecipe{
+                            rIdx,
+                            pkg->recipes[rIdx].id,
+                            0,
+                            index.m_recipeMandatoryInputs[rIdx].size(),
+                            index.m_recipeParamInputGroups[rIdx].size(),
+                            index.m_recipeStaticInputs[rIdx].size(),
+                            index.m_isExtractorRecipe[rIdx] != 0,
+                            index.m_isDisposalRecipe[rIdx] != 0
+                        });
+                    }
+                }
                 for (uint32_t outR : index.m_recipeStaticOutputs[rIdx]) {
                     recordResourceDist(outR, 1);
                 }
@@ -1512,6 +1621,19 @@ GeneratorResult ProductionGenerator::generate(
                         recordResourceDist(outR, outD);
                     }
                 }
+            }
+        }
+
+        if (result.cone_trace.has_value()) {
+            result.cone_trace->max_target_dist = maxTargetDist;
+            result.cone_trace->unreached_targets_in_fwd_bfs = unreachedTargets;
+            for (const auto& t : targets) {
+                const bool reached = (resDist[t.res_idx] != kInfDist);
+                result.cone_trace->target_dists.push_back(GeneratorConeTraceTargetDist{
+                    t.res_id,
+                    reached ? resDist[t.res_idx] : 0u,
+                    reached
+                });
             }
         }
 
@@ -2330,6 +2452,25 @@ GeneratorResult ProductionGenerator::generate(
     result.stats.final_cone_recipes = finalConeRecipes.size();
     result.stats.prune_time_ms = absl::ToDoubleMilliseconds(absl::Now() - tPruneStart);
 
+    if (result.cone_trace.has_value()) {
+        constexpr size_t kMaxTracedFinalRecipes = 512;
+        const size_t nTrace = std::min(finalConeRecipes.size(), kMaxTracedFinalRecipes);
+        result.cone_trace->final_cone_recipes.reserve(nTrace);
+        for (size_t i = 0; i < nTrace; ++i) {
+            const uint32_t rIdx = finalConeRecipes[i];
+            result.cone_trace->final_cone_recipes.push_back(GeneratorConeTraceRecipe{
+                rIdx,
+                pkg->recipes[rIdx].id,
+                0,
+                index.m_recipeMandatoryInputs[rIdx].size(),
+                index.m_recipeParamInputGroups[rIdx].size(),
+                index.m_recipeStaticInputs[rIdx].size(),
+                index.m_isExtractorRecipe[rIdx] != 0,
+                index.m_isDisposalRecipe[rIdx] != 0
+            });
+        }
+    }
+
     // ------------------------------------------------------------------------
     // 2. Stage C — Candidate (recipe, machine, params) Pre-Solve Evaluation
     // ------------------------------------------------------------------------
@@ -2830,6 +2971,21 @@ GeneratorResult ProductionGenerator::generate(
             const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
             rowNetTerms[c].emplace_back(k, coeff);
             rowScale[c] = std::max(rowScale[c], std::abs(coeff));
+        }
+    }
+
+    if (result.cone_trace.has_value()) {
+        result.cone_trace->lp_row_count = numConeRes;
+        result.cone_trace->lp_col_count = numCands;
+        if (!rowScale.empty()) {
+            double minS = rowScale[0];
+            double maxS = rowScale[0];
+            for (double s : rowScale) {
+                minS = std::min(minS, s);
+                maxS = std::max(maxS, s);
+            }
+            result.cone_trace->lp_min_row_scale = minS;
+            result.cone_trace->lp_max_row_scale = maxS;
         }
     }
 
@@ -3928,12 +4084,16 @@ GeneratorResult ProductionGenerator::generate(
     // 4.7 Populate Summary Vectors
     result.active_recipes.reserve(activeNodes.size());
     double totalMachines = 0.0;
+    double totalBuiltMachines = 0.0;
     for (const auto& an : activeNodes) {
         const auto& cand = candidates[an.cand_idx];
         const Node* n = previewGraph->getNode(an.node_id);
         const double solvedM = n ? n->machine_count : an.lp_machines;
         const double solvedC = n ? n->crafts : an.lp_crafts;
         totalMachines += solvedM;
+        if (solvedM > kZeroEps) {
+            totalBuiltMachines += std::ceil(std::max(0.0, solvedM - 1e-9));
+        }
         result.active_recipes.push_back(GeneratorActiveRecipeSummary{
             cand.recipe_idx,
             pkg->recipes[cand.recipe_idx].id,
@@ -3944,6 +4104,7 @@ GeneratorResult ProductionGenerator::generate(
         });
     }
     result.total_machines = totalMachines;
+    result.total_built_machines = totalBuiltMachines;
     result.stats.active_recipes = result.active_recipes.size();
 
     // Used external inputs + extractor outputs

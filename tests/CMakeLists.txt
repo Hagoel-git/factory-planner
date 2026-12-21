@@ -22,6 +22,7 @@ add_executable(
         test_expr.cpp
         test_gamedata_v4.cpp
         test_gamedata_tool.cpp
+        test_generate_tool.cpp
         test_gamedata_icons.cpp
         test_lazy_icons.cpp
         test_workbench_helpers.cpp
@@ -41,6 +42,7 @@ target_link_libraries(
         gtest_main
         factory_planner_lib
         gamedata_tool_lib
+        generate_tool_lib
 )
 
 target_compile_definitions(

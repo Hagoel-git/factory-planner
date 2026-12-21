@@ -92,7 +92,7 @@ static bool checkUserInteraction() {
 int main(int argc, char **argv) {
     absl::InitializeSymbolizer(argv[0]);
     absl::InitializeLog();
-    absl::SetGlobalVLogLevel(2);
+    absl::SetGlobalVLogLevel(0);
     absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
 
     const std::string latest_log_name = "factory_planner.log";
