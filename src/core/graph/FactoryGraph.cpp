@@ -132,7 +132,9 @@ uint64_t FactoryGraph::addNode(const std::string& name, std::string recipe_key, 
     size_t index = m_nodes.size();
     m_nodes.emplace_back(name, id);
     addNodeToIndex(id, index);
-    setNodeRecipe(id, std::move(recipe_key), {}, std::move(machine_key));
+    if (!setNodeRecipe(id, std::move(recipe_key), {}, std::move(machine_key))) {
+        markNodeDirty(id);
+    }
     ++m_topologyGen;
     VLOG(3) << "Added node: " << name << " (ID: " << id << ")";
     return id;
@@ -226,6 +228,7 @@ bool FactoryGraph::removeNode(uint64_t node_id) {
 
     removeNodeFromIndex(node_id);
     m_nodeEvals.erase(node_id);
+    m_dirtyNodes.erase(node_id);
     m_nodes.pop_back();
     ++m_evalGen;
     ++m_topologyGen;
@@ -274,6 +277,7 @@ uint64_t FactoryGraph::addPort(const std::string& resource_key, uint64_t node_id
     size_t index = m_ports.size();
     m_ports.emplace_back(port_id, node_id, resource_key, slot_key);
     addPortToIndex(port_id, index);
+    markNodeDirty(node_id);
     ++m_topologyGen;
     VLOG(3) << "Added port ID: " << port_id << " (slot: " << slot_key
             << ") to node ID: " << node_id << " with resource: " << resource_key;
@@ -322,6 +326,7 @@ bool FactoryGraph::removePort(uint64_t port_id) {
 
     removePortFromIndex(port_id);
     m_ports.pop_back();
+    markNodeDirty(node_id);
     ++m_topologyGen;
 
     VLOG(3) << "Removed port ID: " << port_id;
@@ -376,6 +381,7 @@ uint64_t FactoryGraph::addConnection(uint64_t from_port, uint64_t to_port) {
     addConnectionToIndex(id, index);
     m_connectionsByPort.insert({from_port, id});
     m_connectionsByPort.insert({to_port, id});
+    updateWireState(m_connections[index]);
     ++m_topologyGen;
     VLOG(3) << "Added connection ID: " << id << " from port ID: " << from_port << " to port ID: " << to_port;
     return id;
@@ -390,7 +396,7 @@ void FactoryGraph::restoreConnection(const Connection& connection) {
     addConnectionToIndex(connection.id, index);
     m_connectionsByPort.insert({connection.from_port, connection.id});
     m_connectionsByPort.insert({connection.to_port, connection.id});
-    updateWireStates();
+    updateWireState(m_connections[index]);
     ++m_topologyGen;
     VLOG(3) << "Restored connection ID: " << connection.id
             << " from port ID: " << connection.from_port
@@ -603,11 +609,14 @@ void FactoryGraph::clear() {
     m_globalExprErrors.clear();
     m_unresolvedGlobals = nlohmann::json::object();
     m_invalidGlobalRaw = nlohmann::json::object();
+    m_resolvedGlobalsDirty = true;
     refreshResolvedGlobals();
     m_visibilityDirty = true;
     ++m_globalsRevision;
     ++m_evalGen;
     m_nodeEvals.clear();
+    m_dirtyNodes.clear();
+    m_allNodesDirty = false;
     m_lastLoadError.clear();
     m_loadWarnings.clear();
     m_warnedUnresolvedParam = false;
@@ -621,23 +630,49 @@ void FactoryGraph::clear() {
     VLOG(3) << "Cleared FactoryGraph.";
 }
 
-void FactoryGraph::evaluateNode(uint64_t node_id) {
-    Node* node = getNode(node_id);
-    if (!node) return;
-    ++m_evalGen;
+void FactoryGraph::markNodeDirty(uint64_t node_id) {
+    if (m_nodeIdToIndex.find(node_id) != m_nodeIdToIndex.end()) {
+        m_dirtyNodes.insert(node_id);
+    }
+}
 
-    if (node->isVirtualTerminal()) {
-        const Resource* res = m_gameData->findResource(node->virtual_resource_key);
-        if (node->is_unresolved || res == nullptr) {
-            node->is_unresolved = true;
+bool FactoryGraph::hasDirtyNodes() const {
+    return m_allNodesDirty || m_resolvedGlobalsDirty || !m_dirtyNodes.empty();
+}
+
+void FactoryGraph::evaluateNodeImpl(Node& node, bool updateIncidentWires) {
+    const uint64_t node_id = node.id;
+
+    auto commitEval = [&](gamedata::NodeEval eval) {
+        NodeEvalEntry& entry = m_nodeEvals[node_id];
+        entry.eval = std::move(eval);
+        entry.globals_revision = m_globalsRevision;
+        entry.kind = node.kind;
+        entry.is_unresolved = node.is_unresolved;
+        entry.recipe_key = node.selected_recipe_key;
+        entry.machine_key = node.machine_key;
+        entry.virtual_resource_key = node.virtual_resource_key;
+        node.size = computeNodeLayout(node, *m_gameData, NodeDensity::Default, &entry.eval).size;
+        if (!m_dirtyNodes.empty()) {
+            m_dirtyNodes.erase(node_id);
+        }
+        if (updateIncidentWires) {
+            updateWireStatesForNode(node_id);
+        }
+    };
+
+    if (node.isVirtualTerminal()) {
+        const Resource* res = m_gameData->findResource(node.virtual_resource_key);
+        if (node.is_unresolved || res == nullptr) {
+            node.is_unresolved = true;
             gamedata::NodeEval unresolvedEval;
             unresolvedEval.status = gamedata::EvalStatus::ERROR;
             unresolvedEval.messages.push_back(gamedata::EvalMessage{
                 gamedata::EvalStatus::ERROR,
-                "Unresolved resource '" + node->virtual_resource_key + "' on virtual terminal.",
+                "Unresolved resource '" + node.virtual_resource_key + "' on virtual terminal.",
                 "resource"
             });
-            for (uint64_t pid : node->input_ports) {
+            for (uint64_t pid : node.input_ports) {
                 if (Port* p = getPort(pid)) {
                     p->active = false;
                     p->amount_per_craft = 0.0;
@@ -646,7 +681,7 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
                     }
                 }
             }
-            for (uint64_t pid : node->output_ports) {
+            for (uint64_t pid : node.output_ports) {
                 if (Port* p = getPort(pid)) {
                     p->active = false;
                     p->amount_per_craft = 0.0;
@@ -655,9 +690,7 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
                     }
                 }
             }
-            m_nodeEvals[node_id] = std::move(unresolvedEval);
-            node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
-            updateWireStates();
+            commitEval(std::move(unresolvedEval));
             return;
         }
 
@@ -665,7 +698,7 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
         eval.status = gamedata::EvalStatus::OK;
         eval.craft_time_s = 1.0;
 
-        const bool isSource = (node->kind == NodeKind::ResourceSource);
+        const bool isSource = (node.kind == NodeKind::ResourceSource);
         const std::string expectedSlot = isSource ? "out:0" : "in:0";
         const std::string expectedDir = isSource ? "out" : "in";
         auto processTerminalPorts = [&](const std::vector<uint64_t>& portIds, bool isExpectedDir) {
@@ -674,14 +707,14 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
                 if (!p) continue;
                 if (isExpectedDir && !p->is_unresolved && (p->slot_key == expectedSlot || p->slot_key.empty())) {
                     p->slot_key = expectedSlot;
-                    p->resource_key = node->virtual_resource_key;
+                    p->resource_key = node.virtual_resource_key;
                     p->amount_per_craft = 1.0;
                     p->active = true;
 
                     gamedata::EvaluatedPort ep;
                     ep.slot_key = expectedSlot;
                     ep.dir = expectedDir;
-                    ep.resource = node->virtual_resource_key;
+                    ep.resource = node.virtual_resource_key;
                     ep.amount_per_craft = 1.0;
                     ep.active = true;
                     eval.ports.push_back(std::move(ep));
@@ -705,16 +738,14 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
                 }
             }
         };
-        processTerminalPorts(node->input_ports, !isSource);
-        processTerminalPorts(node->output_ports, isSource);
+        processTerminalPorts(node.input_ports, !isSource);
+        processTerminalPorts(node.output_ports, isSource);
 
-        m_nodeEvals[node_id] = std::move(eval);
-        node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
-        updateWireStates();
+        commitEval(std::move(eval));
         return;
     }
 
-    if (node->is_unresolved) {
+    if (node.is_unresolved) {
         gamedata::NodeEval unresolvedEval;
         unresolvedEval.status = gamedata::EvalStatus::ERROR;
         unresolvedEval.messages.push_back(gamedata::EvalMessage{
@@ -722,38 +753,35 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
             "Unresolved recipe or machine on node.",
             "node"
         });
-        for (uint64_t pid : node->input_ports) {
+        for (uint64_t pid : node.input_ports) {
             if (Port* p = getPort(pid)) {
                 p->active = false;
                 p->amount_per_craft = 0.0;
             }
         }
-        for (uint64_t pid : node->output_ports) {
+        for (uint64_t pid : node.output_ports) {
             if (Port* p = getPort(pid)) {
                 p->active = false;
                 p->amount_per_craft = 0.0;
             }
         }
-        m_nodeEvals[node_id] = std::move(unresolvedEval);
-        node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
-        updateWireStates();
+        commitEval(std::move(unresolvedEval));
         return;
     }
 
-    refreshResolvedGlobals();
     gamedata::NodeEval eval = gamedata::evaluateNode(
-        *m_gameData, node->machine_key, node->selected_recipe_key,
-        node->params, m_resolvedGlobals, node->name);
+        *m_gameData, node.machine_key, node.selected_recipe_key,
+        node.params, m_resolvedGlobals, node.name);
 
-    if (!node->machine_constraint_expr.empty()) {
-        recomputeNodeMachineConstraintCache(*node);
+    if (!node.machine_constraint_expr.empty()) {
+        recomputeNodeMachineConstraintCache(node);
     }
 
-    if (!node->invalid_param_raw.empty()) {
+    if (!node.invalid_param_raw.empty()) {
         if (eval.status == gamedata::EvalStatus::OK) {
             eval.status = gamedata::EvalStatus::WARNING;
         }
-        for (auto it = node->invalid_param_raw.begin(); it != node->invalid_param_raw.end(); ++it) {
+        for (auto it = node.invalid_param_raw.begin(); it != node.invalid_param_raw.end(); ++it) {
             eval.messages.push_back(gamedata::EvalMessage{
                 gamedata::EvalStatus::WARNING,
                 "Node parameter '" + it.key() + "' failed validation; using schema default.",
@@ -762,32 +790,32 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
         }
     }
 
-    if (!node->param_expr_errors.empty()) {
+    if (!node.param_expr_errors.empty()) {
         if (eval.status == gamedata::EvalStatus::OK) {
             eval.status = gamedata::EvalStatus::WARNING;
         }
         std::vector<std::string> errKeys;
-        errKeys.reserve(node->param_expr_errors.size());
-        for (const auto& [k, _] : node->param_expr_errors) errKeys.push_back(k);
+        errKeys.reserve(node.param_expr_errors.size());
+        for (const auto& [k, _] : node.param_expr_errors) errKeys.push_back(k);
         std::sort(errKeys.begin(), errKeys.end());
         for (const std::string& k : errKeys) {
-            const std::string exprStr = node->param_exprs.contains(k) ? node->param_exprs.at(k) : "";
+            const std::string exprStr = node.param_exprs.contains(k) ? node.param_exprs.at(k) : "";
             eval.messages.push_back(gamedata::EvalMessage{
                 gamedata::EvalStatus::WARNING,
-                "INVALID FORMULA on parameter '" + k + "' ('" + exprStr + "'): " + node->param_expr_errors.at(k),
+                "INVALID FORMULA on parameter '" + k + "' ('" + exprStr + "'): " + node.param_expr_errors.at(k),
                 "parameters/" + k
             });
         }
     }
 
-    if (!node->machine_constraint_error.empty()) {
+    if (!node.machine_constraint_error.empty()) {
         if (eval.status == gamedata::EvalStatus::OK) {
             eval.status = gamedata::EvalStatus::WARNING;
         }
         eval.messages.push_back(gamedata::EvalMessage{
             gamedata::EvalStatus::WARNING,
-            "INVALID FORMULA on machine constraint ('" + node->machine_constraint_expr + "'): " +
-                node->machine_constraint_error,
+            "INVALID FORMULA on machine constraint ('" + node.machine_constraint_expr + "'): " +
+                node.machine_constraint_error,
             "machine_constraint"
         });
     }
@@ -839,23 +867,149 @@ void FactoryGraph::evaluateNode(uint64_t node_id) {
         }
     };
 
-    updatePortList(node->input_ports);
-    updatePortList(node->output_ports);
+    updatePortList(node.input_ports);
+    updatePortList(node.output_ports);
 
-    m_nodeEvals[node_id] = std::move(eval);
-    node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, &m_nodeEvals[node_id]).size;
-    updateWireStates();
+    commitEval(std::move(eval));
+}
+
+void FactoryGraph::evaluateNode(uint64_t node_id) {
+    Node* node = getNode(node_id);
+    if (!node) return;
+    if (m_resolvedGlobalsDirty) {
+        refreshResolvedGlobals();
+    }
+    ++m_evalGen;
+    evaluateNodeImpl(*node, /*updateIncidentWires=*/true);
+}
+
+void FactoryGraph::evaluateDirtyNodes() {
+    if (m_resolvedGlobalsDirty) {
+        refreshResolvedGlobals();
+        m_allNodesDirty = true;
+    }
+    if (m_allNodesDirty) {
+        evaluateAllNodes();
+        return;
+    }
+
+    std::vector<size_t> dirtyIndices;
+    if (!m_dirtyNodes.empty()) {
+        dirtyIndices.reserve(m_dirtyNodes.size());
+    }
+
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+        const Node& node = m_nodes[i];
+        bool needsEval = (!m_dirtyNodes.empty() && m_dirtyNodes.count(node.id) > 0);
+        if (!needsEval) {
+            auto it = m_nodeEvals.find(node.id);
+            if (it == m_nodeEvals.end()) {
+                needsEval = true;
+            } else {
+                const NodeEvalEntry& entry = it->second;
+                if (entry.globals_revision != m_globalsRevision ||
+                    entry.kind != node.kind ||
+                    entry.is_unresolved != node.is_unresolved ||
+                    entry.recipe_key != node.selected_recipe_key ||
+                    entry.machine_key != node.machine_key ||
+                    entry.virtual_resource_key != node.virtual_resource_key) {
+                    needsEval = true;
+                }
+            }
+        }
+        if (needsEval) {
+            dirtyIndices.push_back(i);
+        }
+    }
+
+    m_dirtyNodes.clear();
+    if (dirtyIndices.empty()) {
+        return;
+    }
+
+    ++m_evalGen;
+    const bool bulkWirePass = (dirtyIndices.size() * 4 >= m_nodes.size()) && (dirtyIndices.size() > 16);
+    for (size_t idx : dirtyIndices) {
+        evaluateNodeImpl(m_nodes[idx], /*updateIncidentWires=*/!bulkWirePass);
+    }
+    if (bulkWirePass) {
+        updateWireStates();
+    }
 }
 
 void FactoryGraph::evaluateAllNodes() {
-    refreshResolvedGlobals();
-    for (const auto& node : m_nodes) {
-        evaluateNode(node.id);
+    if (m_resolvedGlobalsDirty) {
+        refreshResolvedGlobals();
     }
+    ++m_evalGen;
+    for (Node& node : m_nodes) {
+        evaluateNodeImpl(node, /*updateIncidentWires=*/false);
+    }
+    m_dirtyNodes.clear();
+    m_allNodesDirty = false;
     updateWireStates();
 }
 
+void FactoryGraph::updateWireState(Connection& conn) {
+    const Port* fromPort = getPort(conn.from_port);
+    const Port* toPort = getPort(conn.to_port);
+    if (!fromPort || !toPort) {
+        conn.state = WireState::INVALID;
+        return;
+    }
+    const Node* fromNode = getNode(fromPort->node_id);
+    const Node* toNode = getNode(toPort->node_id);
+    if (!fromNode || !toNode) {
+        conn.state = WireState::INVALID;
+        return;
+    }
+    const bool fromMuted = fromNode->muted ||
+        (fromNode->subgraph_id != kRootSubgraphId && isSubgraphEffectivelyMuted(fromNode->subgraph_id));
+    const bool toMuted = toNode->muted ||
+        (toNode->subgraph_id != kRootSubgraphId && isSubgraphEffectivelyMuted(toNode->subgraph_id));
+    if (fromMuted || toMuted || !fromPort->active || !toPort->active) {
+        conn.state = WireState::INACTIVE;
+        return;
+    }
+    if (fromPort->resource_key.empty() || toPort->resource_key.empty() ||
+        fromPort->resource_key != toPort->resource_key) {
+        conn.state = WireState::INVALID;
+        return;
+    }
+    conn.state = WireState::OK;
+    conn.resource_key = fromPort->resource_key;
+}
+
+void FactoryGraph::updateWireStatesForNode(uint64_t node_id) {
+    const Node* node = getNode(node_id);
+    if (!node) return;
+    auto updateForPort = [&](uint64_t port_id) {
+        auto range = m_connectionsByPort.equal_range(port_id);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (Connection* conn = getConnection(it->second)) {
+                updateWireState(*conn);
+            }
+        }
+    };
+    for (uint64_t pid : node->input_ports) updateForPort(pid);
+    for (uint64_t pid : node->output_ports) updateForPort(pid);
+}
+
 void FactoryGraph::updateWireStates() {
+    if (m_subgraphs.empty()) {
+        for (auto& conn : m_connections) {
+            updateWireState(conn);
+        }
+        return;
+    }
+
+    std::unordered_set<uint64_t> mutedSubgraphs;
+    for (const Subgraph& sg : m_subgraphs) {
+        if (isSubgraphEffectivelyMuted(sg.id)) {
+            mutedSubgraphs.insert(sg.id);
+        }
+    }
+
     for (auto& conn : m_connections) {
         const Port* fromPort = getPort(conn.from_port);
         const Port* toPort = getPort(conn.to_port);
@@ -869,8 +1023,11 @@ void FactoryGraph::updateWireStates() {
             conn.state = WireState::INVALID;
             continue;
         }
-        if (isNodeEffectivelyMuted(fromNode->id) || isNodeEffectivelyMuted(toNode->id) ||
-            !fromPort->active || !toPort->active) {
+        const bool fromMuted = fromNode->muted ||
+            (fromNode->subgraph_id != kRootSubgraphId && mutedSubgraphs.count(fromNode->subgraph_id) > 0);
+        const bool toMuted = toNode->muted ||
+            (toNode->subgraph_id != kRootSubgraphId && mutedSubgraphs.count(toNode->subgraph_id) > 0);
+        if (fromMuted || toMuted || !fromPort->active || !toPort->active) {
             conn.state = WireState::INACTIVE;
             continue;
         }
@@ -886,7 +1043,7 @@ void FactoryGraph::updateWireStates() {
 
 const gamedata::NodeEval* FactoryGraph::getNodeEval(uint64_t node_id) const {
     auto it = m_nodeEvals.find(node_id);
-    return (it != m_nodeEvals.end()) ? &it->second : nullptr;
+    return (it != m_nodeEvals.end()) ? &it->second.eval : nullptr;
 }
 
 bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, const gamedata::ParamValue& value) {
@@ -1023,7 +1180,9 @@ bool FactoryGraph::setGlobalParam(const std::string& id, const gamedata::ParamVa
         m_invalidGlobalRaw.erase(id);
     }
     m_visibilityDirty = true;
+    m_resolvedGlobalsDirty = true;
     ++m_globalsRevision;
+    refreshResolvedGlobals();
     evaluateAllNodes();
     return true;
 }
@@ -1057,7 +1216,9 @@ bool FactoryGraph::setGlobalParamExpr(const std::string& id, const std::optional
     }
 
     m_visibilityDirty = true;
+    m_resolvedGlobalsDirty = true;
     ++m_globalsRevision;
+    refreshResolvedGlobals();
     evaluateAllNodes();
     return true;
 }
@@ -1079,7 +1240,9 @@ bool FactoryGraph::clearGlobalParam(const std::string& id) {
     }
     if (changed) {
         m_visibilityDirty = true;
+        m_resolvedGlobalsDirty = true;
         ++m_globalsRevision;
+        refreshResolvedGlobals();
         evaluateAllNodes();
     }
     return true;
@@ -1138,6 +1301,7 @@ void FactoryGraph::refreshResolvedGlobals() {
             m_resolvedGlobals.status_by_global[gid] = gamedata::EvalStatus::WARNING;
         }
     }
+    m_resolvedGlobalsDirty = false;
 }
 
 void FactoryGraph::recomputePortConstraintCache(Port& port) const {
@@ -1282,7 +1446,9 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
     node->unresolved_json = nlohmann::json::object();
     ++m_topologyGen;
 
-    refreshResolvedGlobals();
+    if (m_resolvedGlobalsDirty) {
+        refreshResolvedGlobals();
+    }
 
     if (!recipe->compatible_machine_ids.empty()) {
         const bool useExplicitMachine =
@@ -1446,7 +1612,9 @@ ReplaceRecipeResult FactoryGraph::replaceNodeRecipe(
     }
 
     // Select target machine
-    refreshResolvedGlobals();
+    if (m_resolvedGlobalsDirty) {
+        refreshResolvedGlobals();
+    }
     std::string newMachineKey;
     if (!recipe->compatible_machine_ids.empty()) {
         const std::string resolvedPref = preferred_machine_key.empty()
@@ -1647,7 +1815,6 @@ ReplaceRecipeResult FactoryGraph::replaceNodeRecipe(
     node->output_ports = std::move(finalOutputPorts);
 
     evaluateNode(node_id);
-    updateWireStates();
     pruneOrphanedRoutingData();
     ++m_topologyGen;
 
@@ -1676,7 +1843,9 @@ bool FactoryGraph::changeMachine(uint64_t node_id, const std::string& machine_ke
     }
 
     std::string oldMachineKey = node->machine_key;
-    refreshResolvedGlobals();
+    if (m_resolvedGlobalsDirty) {
+        refreshResolvedGlobals();
+    }
     migrateNodeParams(*node, oldMachineKey, node->selected_recipe_key, machine_key, node->selected_recipe_key);
     node->machine_key = machine_key;
     ++m_topologyGen;
@@ -1838,11 +2007,16 @@ bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand) {
     if (!port) {
         return false;
     }
+    const bool hadError = !port->constraint_expr_error.empty();
+    const uint64_t ownerNodeId = port->node_id;
     if (!std::isfinite(demand)) {
         port->constraint_expr.clear();
         port->constraint_expr_error.clear();
         port->user_constraint = demand;
         ++m_evalGen;
+        if (hadError) {
+            evaluateNode(ownerNodeId);
+        }
         return true;
     }
     if (demand < 0.0) {
@@ -1850,6 +2024,9 @@ bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand) {
         port->constraint_expr_error.clear();
         port->user_constraint = -1.0;
         ++m_evalGen;
+        if (hadError) {
+            evaluateNode(ownerNodeId);
+        }
         return true;
     }
     const double displayInSec =
@@ -1859,6 +2036,9 @@ bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand) {
     port->constraint_expr_error.clear();
     port->user_constraint = demand;
     ++m_evalGen;
+    if (hadError) {
+        evaluateNode(ownerNodeId);
+    }
     return true;
 }
 
@@ -1940,11 +2120,15 @@ bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines) {
     if (!node || node->isVirtualTerminal()) {
         return false;
     }
+    const bool hadError = !node->machine_constraint_error.empty();
     if (!std::isfinite(machines)) {
         node->machine_constraint_expr.clear();
         node->machine_constraint_error.clear();
         node->machine_constraint = machines;
         ++m_evalGen;
+        if (hadError) {
+            evaluateNode(node_id);
+        }
         return true;
     }
     if (machines < 0.0) {
@@ -1952,12 +2136,18 @@ bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines) {
         node->machine_constraint_error.clear();
         node->machine_constraint = -1.0;
         ++m_evalGen;
+        if (hadError) {
+            evaluateNode(node_id);
+        }
         return true;
     }
     node->machine_constraint_expr = expr::formatNumberAsFormula(machines);
     node->machine_constraint_error.clear();
     node->machine_constraint = machines;
     ++m_evalGen;
+    if (hadError) {
+        evaluateNode(node_id);
+    }
     return true;
 }
 
@@ -1977,21 +2167,24 @@ bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string ex
     if (!node || node->isVirtualTerminal()) {
         return false;
     }
+    const bool hadError = !node->machine_constraint_error.empty();
     node->machine_constraint_expr = expr::trimMathExpr(exprStr);
     recomputeNodeMachineConstraintCache(*node);
-    evaluateNode(node_id);
+    ++m_evalGen;
+    if (hadError || !node->machine_constraint_error.empty()) {
+        evaluateNode(node_id);
+    }
     return true;
 }
 
 bool FactoryGraph::setNodeMachineConstraintExpr(uint64_t node_id, std::string exprStr, ConstraintMode mode) {
-    Node* node = getNode(node_id);
-    if (!node || node->isVirtualTerminal()) {
+    if (!setNodeMachineConstraintExpr(node_id, std::move(exprStr))) {
         return false;
     }
-    node->machine_constraint_expr = expr::trimMathExpr(exprStr);
-    node->machine_constraint_mode = mode;
-    recomputeNodeMachineConstraintCache(*node);
-    evaluateNode(node_id);
+    if (Node* node = getNode(node_id)) {
+        node->machine_constraint_mode = mode;
+        ++m_evalGen;
+    }
     return true;
 }
 
@@ -2014,7 +2207,7 @@ bool FactoryGraph::setNodeMuted(uint64_t node_id, bool muted) {
         node->muted = muted;
         const gamedata::NodeEval* eval = getNodeEval(node_id);
         node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, eval).size;
-        updateWireStates();
+        updateWireStatesForNode(node_id);
         ++m_evalGen;
     }
     return true;
@@ -2098,16 +2291,22 @@ void FactoryGraph::restoreSubgraph(const Subgraph& subgraph) {
         m_nextSubgraphId = copy.id + 1;
     }
 
-    auto it = m_subgraphIdToIndex.find(copy.id);
+    const uint64_t restoredId = copy.id;
+    auto it = m_subgraphIdToIndex.find(restoredId);
+    const bool wasEffectivelyMuted =
+        (it != m_subgraphIdToIndex.end()) ? isSubgraphEffectivelyMuted(restoredId) : false;
     if (it != m_subgraphIdToIndex.end()) {
         m_subgraphs[it->second] = std::move(copy);
     } else {
         const size_t index = m_subgraphs.size();
         m_subgraphs.push_back(std::move(copy));
-        addSubgraphToIndex(subgraph.id, index);
+        addSubgraphToIndex(restoredId, index);
     }
 
-    updateWireStates();
+    const bool nowEffectivelyMuted = isSubgraphEffectivelyMuted(restoredId);
+    if (wasEffectivelyMuted != nowEffectivelyMuted) {
+        updateWireStates();
+    }
     ++m_topologyGen;
     VLOG(3) << "Restored subgraph: " << subgraph.name << " (ID: " << subgraph.id << ")";
 }
@@ -2123,6 +2322,7 @@ bool FactoryGraph::removeSubgraph(uint64_t subgraph_id) {
 
     const size_t index = map_it->second;
     const uint64_t fallbackParent = m_subgraphs[index].parent_id;
+    const bool wasEffectivelyMuted = isSubgraphEffectivelyMuted(subgraph_id);
 
     const size_t last_index = m_subgraphs.size() - 1;
     if (index != last_index) {
@@ -2140,7 +2340,9 @@ bool FactoryGraph::removeSubgraph(uint64_t subgraph_id) {
             : kRootSubgraphId;
     }
 
-    updateWireStates();
+    if (wasEffectivelyMuted) {
+        updateWireStates();
+    }
     ++m_topologyGen;
     VLOG(3) << "Removed subgraph ID: " << subgraph_id;
     return true;
@@ -2187,7 +2389,7 @@ bool FactoryGraph::setNodeSubgraph(uint64_t node_id, uint64_t target_subgraph_id
         node->subgraph_id = target_subgraph_id;
         const bool nowMuted = isNodeEffectivelyMuted(node_id);
         if (wasMuted != nowMuted) {
-            updateWireStates();
+            updateWireStatesForNode(node_id);
         }
         ++m_topologyGen;
     }
@@ -2248,8 +2450,12 @@ bool FactoryGraph::setSubgraphMuted(uint64_t subgraph_id, bool muted) {
         return false;
     }
     if (sg->muted != muted) {
+        const bool wasEffectivelyMuted = isSubgraphEffectivelyMuted(subgraph_id);
         sg->muted = muted;
-        updateWireStates();
+        const bool nowEffectivelyMuted = isSubgraphEffectivelyMuted(subgraph_id);
+        if (wasEffectivelyMuted != nowEffectivelyMuted) {
+            updateWireStates();
+        }
         ++m_topologyGen;
     }
     return true;
@@ -3279,6 +3485,7 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, std::shared_ptr<const Ga
         }
     }
 
+    m_resolvedGlobalsDirty = true;
     refreshResolvedGlobals();
     m_visibilityDirty = true;
     ++m_globalsRevision;

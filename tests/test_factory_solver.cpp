@@ -4249,6 +4249,110 @@ TEST_F(FactorySolverTest, Stage1ReducedCostZeroFixing_SingleBottleneckedTargetWi
     EXPECT_DOUBLE_EQ(g.getNode(nSlow)->machine_count, 0.0);
 }
 
+TEST_F(FactorySolverTest, IncrementalSolve_SkipsCleanNodeReevaluation) {
+    const uint64_t nMine = addNode("mine_ore");
+    const uint64_t nSmelt = addNode("smelt_ingot");
+    const uint64_t nPlate = addNode("make_plates");
+
+    Port* pMineOut = getPort(nMine, "iron_ore", false);
+    Port* pSmeltIn = getPort(nSmelt, "iron_ore", true);
+    Port* pSmeltOut = getPort(nSmelt, "iron_ingot", false);
+    Port* pPlateIn = getPort(nPlate, "iron_ingot", true);
+    Port* pPlateOut = getPort(nPlate, "iron_plate", false);
+    ASSERT_NE(pMineOut, nullptr);
+    ASSERT_NE(pSmeltIn, nullptr);
+    ASSERT_NE(pSmeltOut, nullptr);
+    ASSERT_NE(pPlateIn, nullptr);
+    ASSERT_NE(pPlateOut, nullptr);
+
+    addConnection(pMineOut, pSmeltIn);
+    addConnection(pSmeltOut, pPlateIn);
+    graph->setPortConstraint(pPlateOut->id, 20.0);
+
+    // All nodes were evaluated upon creation: solve() must not re-evaluate any clean nodes.
+    const uint64_t evalGenBeforeFirst = graph->getEvalGen();
+    auto res1 = solver->solve(*graph);
+    ASSERT_EQ(res1.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(graph->getEvalGen(), evalGenBeforeFirst);
+    EXPECT_NEAR(pPlateOut->rate, 20.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nPlate)->machine_count, 1.0, 1e-6);
+
+    // Changing only a port constraint + re-solving must also skip node re-evaluation.
+    graph->setPortConstraint(pPlateOut->id, 40.0);
+    const uint64_t evalGenBeforeSecond = graph->getEvalGen();
+    auto res2 = solver->solve(*graph);
+    ASSERT_EQ(res2.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(graph->getEvalGen(), evalGenBeforeSecond);
+    EXPECT_NEAR(pPlateOut->rate, 40.0, 1e-6);
+    EXPECT_NEAR(graph->getNode(nPlate)->machine_count, 2.0, 1e-6);
+
+    // Marking one node dirty triggers incremental re-evaluation on the next solve.
+    graph->markNodeDirty(nSmelt);
+    EXPECT_TRUE(graph->hasDirtyNodes());
+    auto res3 = solver->solve(*graph);
+    ASSERT_EQ(res3.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_FALSE(graph->hasDirtyNodes());
+    EXPECT_EQ(graph->getEvalGen(), evalGenBeforeSecond + 1);
+    EXPECT_NEAR(pPlateOut->rate, 40.0, 1e-6);
+}
+
+TEST_F(FactorySolverTest, LargeFactory_SetupAndMultiComponentPartitioningPerformance) {
+    // 110 disconnected components x 10 nodes each = 1,100 nodes & 2,640 connections.
+    // Exercises O(1) component assignment in partitionComponents() and dirty-node skipping in solve().
+    constexpr int kComponents = 110;
+    std::vector<uint64_t> targetPorts;
+    targetPorts.reserve(kComponents);
+
+    for (int c = 0; c < kComponents; ++c) {
+        uint64_t miners[2];
+        uint64_t smelters[4];
+        uint64_t plates[4];
+        for (int i = 0; i < 2; ++i) miners[i] = addNode("mine_ore");
+        for (int i = 0; i < 4; ++i) smelters[i] = addNode("smelt_ingot");
+        for (int i = 0; i < 4; ++i) plates[i] = addNode("make_plates");
+
+        for (int i = 0; i < 2; ++i) {
+            Port* outP = getPort(miners[i], "iron_ore", false);
+            for (int j = 0; j < 4; ++j) {
+                addConnection(outP, getPort(smelters[j], "iron_ore", true));
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            Port* outP = getPort(smelters[i], "iron_ingot", false);
+            for (int j = 0; j < 4; ++j) {
+                addConnection(outP, getPort(plates[j], "iron_ingot", true));
+            }
+        }
+        Port* pTarget = getPort(plates[0], "iron_plate", false);
+        ASSERT_NE(pTarget, nullptr);
+        graph->setPortConstraint(pTarget->id, 20.0);
+        targetPorts.push_back(pTarget->id);
+    }
+
+    ASSERT_EQ(graph->getNodes().size(), 1100u);
+    ASSERT_EQ(graph->getConnections().size(), 2640u);
+
+    const uint64_t evalGenBeforeFirst = graph->getEvalGen();
+    const auto res1 = solver->solve(*graph);
+    ASSERT_EQ(res1.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(graph->getEvalGen(), evalGenBeforeFirst);
+    for (uint64_t pid : targetPorts) {
+        EXPECT_NEAR(graph->getPort(pid)->rate, 20.0, 1e-4);
+    }
+
+    // Incremental constraint tweak on one component: zero node re-evaluations, fast setup.
+    graph->setPortConstraint(targetPorts[0], 60.0);
+    const uint64_t evalGenBeforeSecond = graph->getEvalGen();
+    const auto res2 = solver->solve(*graph);
+    ASSERT_EQ(res2.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_EQ(graph->getEvalGen(), evalGenBeforeSecond);
+    EXPECT_NEAR(graph->getPort(targetPorts[0])->rate, 60.0, 1e-4);
+    EXPECT_NEAR(graph->getPort(targetPorts[1])->rate, 20.0, 1e-4);
+    EXPECT_LT(res2.setup_time_ms, 1000.0)
+        << "Incremental solve setup on 1,100 nodes / 2,640 wires / 110 components took "
+        << res2.setup_time_ms << " ms";
+}
+
 
 
 

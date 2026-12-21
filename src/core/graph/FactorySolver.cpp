@@ -158,6 +158,7 @@ std::vector<FactorySolver::ComponentData> FactorySolver::partitionComponents(con
     std::sort(all_node_ids.begin(), all_node_ids.end());
 
     std::unordered_map<uint64_t, std::vector<uint64_t>> undir_adj;
+    undir_adj.reserve(all_node_ids.size());
     for (uint64_t nid : all_node_ids) {
         undir_adj[nid] = {};
     }
@@ -178,10 +179,13 @@ std::vector<FactorySolver::ComponentData> FactorySolver::partitionComponents(con
 
     std::unordered_set<uint64_t> visited;
     visited.reserve(all_node_ids.size());
+    std::unordered_map<uint64_t, size_t> node_to_component;
+    node_to_component.reserve(all_node_ids.size());
 
     for (uint64_t root : all_node_ids) {
         if (visited.count(root)) continue;
 
+        const size_t comp_idx = components.size();
         ComponentData comp;
         std::queue<uint64_t> q;
         visited.insert(root);
@@ -192,6 +196,7 @@ std::vector<FactorySolver::ComponentData> FactorySolver::partitionComponents(con
             q.pop();
             comp.nodes.push_back(u);
             comp.node_set.insert(u);
+            node_to_component[u] = comp_idx;
 
             for (uint64_t v : undir_adj[u]) {
                 if (!visited.count(v)) {
@@ -228,16 +233,22 @@ std::vector<FactorySolver::ComponentData> FactorySolver::partitionComponents(con
         components.push_back(std::move(comp));
     }
 
-    // Assign active OK connections to their component
+    // Assign active OK connections to their component in O(1) via node_to_component
     for (const auto& conn : factory_graph.getConnections()) {
         if (conn.state != WireState::OK) continue;
-        for (auto& comp : components) {
-            if (comp.port_set.count(conn.from_port) && comp.port_set.count(conn.to_port)) {
-                comp.connections.push_back(conn.id);
-                comp.port_outgoing[conn.from_port].push_back(conn.id);
-                comp.port_incoming[conn.to_port].push_back(conn.id);
-                break;
-            }
+        const Port* from_port = factory_graph.getPort(conn.from_port);
+        const Port* to_port = factory_graph.getPort(conn.to_port);
+        if (!from_port || !to_port) continue;
+        auto from_it = node_to_component.find(from_port->node_id);
+        if (from_it == node_to_component.end()) continue;
+        auto to_it = node_to_component.find(to_port->node_id);
+        if (to_it == node_to_component.end() || from_it->second != to_it->second) continue;
+
+        ComponentData& comp = components[from_it->second];
+        if (comp.port_set.count(conn.from_port) && comp.port_set.count(conn.to_port)) {
+            comp.connections.push_back(conn.id);
+            comp.port_outgoing[conn.from_port].push_back(conn.id);
+            comp.port_incoming[conn.to_port].push_back(conn.id);
         }
     }
 
@@ -1055,12 +1066,15 @@ FactorySolver::SolverResult FactorySolver::solve(FactoryGraph& factory_graph) {
 
     try {
         absl::Time t_part_start = absl::Now();
-        factory_graph.evaluateAllNodes();
+        factory_graph.evaluateDirtyNodes();
         auto components = partitionComponents(factory_graph);
 
         std::unordered_set<uint64_t> covered_nodes;
+        covered_nodes.reserve(factory_graph.getNodes().size());
         std::unordered_set<uint64_t> covered_ports;
+        covered_ports.reserve(factory_graph.getPorts().size());
         std::unordered_set<uint64_t> covered_conns;
+        covered_conns.reserve(factory_graph.getConnections().size());
         for (auto& comp : components) {
             analyzeComponent(factory_graph, comp);
             for (const auto& [pid, mode] : comp.resolved_modes) {

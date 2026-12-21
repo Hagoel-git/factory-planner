@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <absl/log/log.h>
@@ -129,7 +130,10 @@ public:
     }
 
     void evaluateNode(uint64_t node_id);
+    void evaluateDirtyNodes();
     void evaluateAllNodes();
+    void markNodeDirty(uint64_t node_id);
+    bool hasDirtyNodes() const;
     void updateWireStates();
     const gamedata::NodeEval* getNodeEval(uint64_t node_id) const;
 
@@ -300,14 +304,27 @@ private:
     nlohmann::json m_unresolvedGlobals = nlohmann::json::object();
     nlohmann::json m_invalidGlobalRaw = nlohmann::json::object();
     gamedata::ResolvedGlobals m_resolvedGlobals;
+    struct NodeEvalEntry {
+        gamedata::NodeEval eval;
+        uint64_t globals_revision = 0;
+        NodeKind kind = NodeKind::Recipe;
+        bool is_unresolved = false;
+        std::string recipe_key;
+        std::string machine_key;
+        std::string virtual_resource_key;
+    };
+
     mutable gamedata::EntityVisibility m_entityVisibility;
     mutable bool m_visibilityDirty = true;
     mutable uint64_t m_visibilityRevision = 0;
+    bool m_resolvedGlobalsDirty = true;
+    bool m_allNodesDirty = false;
     uint64_t m_globalsRevision = 1;
     uint64_t m_evalGen = 1;
     uint64_t m_topologyGen = 1;
     uint64_t m_geometryGen = 1;
-    std::unordered_map<uint64_t, gamedata::NodeEval> m_nodeEvals;
+    std::unordered_set<uint64_t> m_dirtyNodes;
+    std::unordered_map<uint64_t, NodeEvalEntry> m_nodeEvals;
 
     std::string m_lastLoadError;
     std::vector<std::string> m_loadWarnings;
@@ -344,6 +361,9 @@ private:
     void removeSubgraphFromIndex(uint64_t id) { m_subgraphIdToIndex.erase(id); }
 
     void refreshResolvedGlobals();
+    void evaluateNodeImpl(Node& node, bool updateIncidentWires);
+    void updateWireState(Connection& conn);
+    void updateWireStatesForNode(uint64_t node_id);
     void recomputePortConstraintCache(Port& port) const;
     void recomputeNodeMachineConstraintCache(Node& node) const;
     void migrateNodeParams(Node& node, const std::string& oldMachineKey,

@@ -2478,6 +2478,35 @@ TEST(UndoRedoSystemTest, MoveToParentAnchorsBesideSubgraphCardByFlowAndAvoidsCol
     EXPECT_EQ(g.getNodePosition(nExp1), (Vec2{220.0f, 0.0f}));
 }
 
+TEST(SubgraphUndoTest, PasteNodeWithInvalidPortFormulaPopulatesNodeEvalImmediately) {
+    FactoryGraph g(makeSubgraphUndoPackage());
+    UndoRedoManager mgr;
+
+    const uint64_t n1 = g.addNode("Mine", "mine");
+    const uint64_t pOut = g.getNode(n1)->output_ports[0];
+    ASSERT_TRUE(g.setPortConstraintExpr(pOut, "1 + * 2", gamedata::RateUnit::PerSecond));
+    ASSERT_NE(g.getNodeEval(n1), nullptr);
+    ASSERT_EQ(g.getNodeEval(n1)->status, gamedata::EvalStatus::WARNING);
+
+    CopyBuffer buf;
+    buf.nodes[n1] = *g.getNode(n1);
+    buf.ports[pOut] = *g.getPort(pOut);
+
+    mgr.executeCommand(std::make_unique<PasteCommand>(buf, false, Vec2{100.0f, 0.0f}), g);
+    ASSERT_EQ(g.getNodes().size(), 2u);
+    uint64_t pastedId = static_cast<uint64_t>(-1);
+    for (const Node& n : g.getNodes()) {
+        if (n.id != n1) {
+            pastedId = n.id;
+            break;
+        }
+    }
+    ASSERT_NE(pastedId, static_cast<uint64_t>(-1));
+    ASSERT_NE(g.getNodeEval(pastedId), nullptr);
+    EXPECT_EQ(g.getNodeEval(pastedId)->status, gamedata::EvalStatus::WARNING);
+    EXPECT_FALSE(g.getNodeEval(pastedId)->messages.empty());
+}
+
 
 
 

@@ -3802,6 +3802,237 @@ TEST(FactoryGraphFormulaSourceOfTruthTest, FormulaOnlySerializationRateUnitSafet
     }
 }
 
+TEST(FactoryGraphPerformanceAndDirtyEvalTest, IncrementalDirtyEvaluationAndIncidentWireUpdates) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "dirty_eval_test", "name": "Dirty Eval Test", "data_version": "1.0" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore", "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" },
+        { "id": "plate", "name": "Plate" }
+      ],
+      "globals": {
+        "speed_mult": { "type": "number", "default": 1.0, "min": 0.1, "max": 100.0 },
+        "extra_mult": { "type": "number", "default": 2.0, "min": 0.1, "max": 100.0 }
+      },
+      "parameters": {
+        "clock": { "type": "number", "default": 100.0, "min": 1.0, "max": 250.0 }
+      },
+      "profiles": {
+        "prof": {
+          "params": ["clock"],
+          "craft_time": "recipe.time / ((param.clock / 100.0) * global.speed_mult)"
+        }
+      },
+      "machines": [
+        { "id": "mach", "name": "Machine", "profile": "prof" }
+      ],
+      "recipes": [
+        { "id": "mine", "name": "Mine", "time": 2.0, "machines": ["mach"], "in": [], "out": [{ "res": "ore", "amount": 2.0 }] },
+        { "id": "smelt", "name": "Smelt", "time": 2.0, "machines": ["mach"], "in": [{ "res": "ore", "amount": 2.0 }], "out": [{ "res": "ingot", "amount": 2.0 }] },
+        { "id": "press", "name": "Press", "time": 2.0, "machines": ["mach"], "in": [{ "res": "ingot", "amount": 2.0 }], "out": [{ "res": "plate", "amount": 1.0 }] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+    const uint64_t nMine = g.addNode("Mine", "mine");
+    const uint64_t nSmelt = g.addNode("Smelt", "smelt");
+    const uint64_t nPress = g.addNode("Press", "press");
+
+    const uint64_t pMineOut = g.getPortBySlot(nMine, "out:0")->id;
+    const uint64_t pSmeltIn = g.getPortBySlot(nSmelt, "in:0")->id;
+    const uint64_t pSmeltOut = g.getPortBySlot(nSmelt, "out:0")->id;
+    const uint64_t pPressIn = g.getPortBySlot(nPress, "in:0")->id;
+
+    // 1. Adding a connection to a muted node immediately initializes wire state to INACTIVE
+    ASSERT_TRUE(g.setNodeMuted(nSmelt, true));
+    const uint64_t c1 = g.addConnection(pMineOut, pSmeltIn);
+    ASSERT_NE(c1, static_cast<uint64_t>(-1));
+    EXPECT_EQ(g.getConnection(c1)->state, WireState::INACTIVE);
+    ASSERT_TRUE(g.setNodeMuted(nSmelt, false));
+    EXPECT_EQ(g.getConnection(c1)->state, WireState::OK);
+
+    const uint64_t c2 = g.addConnection(pSmeltOut, pPressIn);
+    ASSERT_NE(c2, static_cast<uint64_t>(-1));
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::OK);
+
+    // 2. Clean graph: evaluateDirtyNodes() is a true no-op (evalGen unchanged)
+    EXPECT_FALSE(g.hasDirtyNodes());
+    const uint64_t genBeforeClean = g.getEvalGen();
+    g.evaluateDirtyNodes();
+    EXPECT_EQ(g.getEvalGen(), genBeforeClean);
+
+    // 3. markNodeDirty + evaluateDirtyNodes re-evaluates only marked node and clears dirty flag
+    g.markNodeDirty(nSmelt);
+    EXPECT_TRUE(g.hasDirtyNodes());
+    g.evaluateDirtyNodes();
+    EXPECT_FALSE(g.hasDirtyNodes());
+    EXPECT_EQ(g.getEvalGen(), genBeforeClean + 1);
+    EXPECT_EQ(g.getConnection(c1)->state, WireState::OK);
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::OK);
+
+    // 4. Direct field corruption (selected_recipe_key) is detected automatically by evaluateDirtyNodes()
+    g.getNode(nSmelt)->selected_recipe_key = "missing_recipe";
+    g.evaluateDirtyNodes();
+    ASSERT_NE(g.getNodeEval(nSmelt), nullptr);
+    EXPECT_EQ(g.getNodeEval(nSmelt)->status, gamedata::EvalStatus::ERROR);
+    EXPECT_EQ(g.getConnection(c1)->state, WireState::INACTIVE);
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::INACTIVE);
+
+    // Restore recipe directly -> evaluateDirtyNodes() restores OK eval and incident wires
+    g.getNode(nSmelt)->selected_recipe_key = "smelt";
+    g.evaluateDirtyNodes();
+    EXPECT_EQ(g.getNodeEval(nSmelt)->status, gamedata::EvalStatus::OK);
+    EXPECT_EQ(g.getConnection(c1)->state, WireState::OK);
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::OK);
+
+    // 5. Clearing port/machine formula errors via numeric setters immediately clears eval WARNINGs
+    ASSERT_TRUE(g.setPortConstraintExpr(pMineOut, "1 + * 2", gamedata::RateUnit::PerSecond));
+    EXPECT_EQ(g.getNodeEval(nMine)->status, gamedata::EvalStatus::WARNING);
+    ASSERT_TRUE(g.setPortConstraint(pMineOut, 10.0));
+    EXPECT_EQ(g.getNodeEval(nMine)->status, gamedata::EvalStatus::OK);
+    EXPECT_TRUE(g.getNodeEval(nMine)->messages.empty());
+
+    ASSERT_TRUE(g.setNodeMachineConstraintExpr(nMine, "bad_expr +"));
+    EXPECT_EQ(g.getNodeEval(nMine)->status, gamedata::EvalStatus::WARNING);
+    ASSERT_TRUE(g.setNodeMachineConstraint(nMine, 4.0));
+    EXPECT_EQ(g.getNodeEval(nMine)->status, gamedata::EvalStatus::OK);
+    EXPECT_TRUE(g.getNodeEval(nMine)->messages.empty());
+
+    // 6. Global update refreshes resolved globals and all nodes once; subsequent evaluateDirtyNodes() is a no-op
+    ASSERT_TRUE(g.setGlobalParam("speed_mult", gamedata::ParamValue::number(2.0)));
+    EXPECT_NEAR(g.getNodeEval(nMine)->craft_time_s, 1.0, 1e-9);
+    EXPECT_NEAR(g.getNodeEval(nSmelt)->craft_time_s, 1.0, 1e-9);
+    EXPECT_NEAR(g.getNodeEval(nPress)->craft_time_s, 1.0, 1e-9);
+    const uint64_t genAfterGlobal = g.getEvalGen();
+    g.evaluateDirtyNodes();
+    EXPECT_EQ(g.getEvalGen(), genAfterGlobal);
+
+    // 7. Subgraph mute + restoreSubgraph / removeSubgraph keep incident wires accurate
+    const uint64_t sgMuted = g.addSubgraph("MutedSG", kRootSubgraphId);
+    ASSERT_TRUE(g.setSubgraphMuted(sgMuted, true));
+    ASSERT_TRUE(g.setNodeSubgraph(nPress, sgMuted));
+    EXPECT_EQ(g.getConnection(c1)->state, WireState::OK);
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::INACTIVE);
+    const Subgraph savedSg = *g.getSubgraph(sgMuted);
+    ASSERT_TRUE(g.removeSubgraph(sgMuted));
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::OK);
+    g.restoreSubgraph(savedSg);
+    EXPECT_EQ(g.getConnection(c2)->state, WireState::INACTIVE);
+}
+
+TEST(FactoryGraphPerformanceAndDirtyEvalTest, BulkEvaluateAllNodesAndIncidentWires_LinearScaling) {
+    // 1,100 nodes / ~2,900 connections with multiple project globals — previously O(N*E + N*G).
+    nlohmann::json manifest = {
+        {"schema_version", 4},
+        {"game", {{"id", "scale_graph_test"}, {"name", "Scale Test"}, {"data_version", "1.0"}}},
+        {"units", {{"recipe_time", "s"}, {"default_rate", "s"}}},
+        {"resources", nlohmann::json::array({
+            {{"id", "ore"}, {"name", "Ore"}},
+            {{"id", "ingot"}, {"name", "Ingot"}},
+            {{"id", "plate"}, {"name", "Plate"}}
+        })},
+        {"globals", nlohmann::json::object()},
+        {"parameters", {
+            {"clock", {{"type", "number"}, {"default", 100.0}, {"min", 1.0}, {"max", 250.0}}}
+        }},
+        {"profiles", {
+            {"prof", {
+                {"params", nlohmann::json::array({"clock"})},
+                {"craft_time", "recipe.time / ((param.clock / 100.0) * global.g0)"}
+            }}
+        }},
+        {"machines", nlohmann::json::array({
+            {{"id", "mach"}, {"name", "Machine"}, {"profile", "prof"}}
+        })},
+        {"recipes", nlohmann::json::array({
+            {{"id", "mine"}, {"name", "Mine"}, {"time", 1.0}, {"machines", {"mach"}},
+             {"in", nlohmann::json::array()}, {"out", nlohmann::json::array({{{"res", "ore"}, {"amount", 10.0}}})}},
+            {{"id", "smelt"}, {"name", "Smelt"}, {"time", 1.0}, {"machines", {"mach"}},
+             {"in", nlohmann::json::array({{{"res", "ore"}, {"amount", 10.0}}})},
+             {"out", nlohmann::json::array({{{"res", "ingot"}, {"amount", 10.0}}})}},
+            {{"id", "press"}, {"name", "Press"}, {"time", 1.0}, {"machines", {"mach"}},
+             {"in", nlohmann::json::array({{{"res", "ingot"}, {"amount", 10.0}}})},
+             {"out", nlohmann::json::array({{{"res", "plate"}, {"amount", 5.0}}})}}
+        })}
+    };
+    for (int i = 0; i < 32; ++i) {
+        manifest["globals"]["g" + std::to_string(i)] = {
+            {"type", "number"}, {"default", 1.0}, {"min", 0.1}, {"max", 100.0}
+        };
+    }
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest.dump(), {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    FactoryGraph g(pkg);
+
+    // Build 110 components of 10 nodes each (2 miners -> 4 smelters -> 4 presses = 10 nodes, 24 edges each -> 1,100 nodes, 2,640 edges)
+    constexpr int kComponents = 110;
+    std::vector<uint64_t> sampleSmelters;
+    std::vector<uint64_t> sampleIncidentConns;
+    for (int c = 0; c < kComponents; ++c) {
+        uint64_t miners[2];
+        uint64_t smelters[4];
+        uint64_t presses[4];
+        for (int i = 0; i < 2; ++i) miners[i] = g.addNode("M", "mine");
+        for (int i = 0; i < 4; ++i) smelters[i] = g.addNode("S", "smelt");
+        for (int i = 0; i < 4; ++i) presses[i] = g.addNode("P", "press");
+        for (int i = 0; i < 2; ++i) {
+            const uint64_t outP = g.getPortBySlot(miners[i], "out:0")->id;
+            for (int j = 0; j < 4; ++j) {
+                const uint64_t cid = g.addConnection(outP, g.getPortBySlot(smelters[j], "in:0")->id);
+                if (c == 0 && j == 0) sampleIncidentConns.push_back(cid);
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            const uint64_t outP = g.getPortBySlot(smelters[i], "out:0")->id;
+            for (int j = 0; j < 4; ++j) {
+                const uint64_t cid = g.addConnection(outP, g.getPortBySlot(presses[j], "in:0")->id);
+                if (c == 0 && i == 0) sampleIncidentConns.push_back(cid);
+            }
+        }
+        sampleSmelters.push_back(smelters[0]);
+    }
+    ASSERT_EQ(g.getNodes().size(), 1100u);
+    ASSERT_EQ(g.getConnections().size(), 2640u);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    g.evaluateAllNodes();
+    const double fullEvalMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(fullEvalMs, 1500.0) << "evaluateAllNodes() on 1100 nodes / 2640 wires took " << fullEvalMs << " ms";
+
+    // Single-node mute updates only its incident wires cleanly
+    const uint64_t targetSmelter = sampleSmelters[0];
+    ASSERT_TRUE(g.setNodeMuted(targetSmelter, true));
+    for (uint64_t cid : sampleIncidentConns) {
+        EXPECT_EQ(g.getConnection(cid)->state, WireState::INACTIVE);
+    }
+    size_t okCount = 0;
+    for (const Connection& conn : g.getConnections()) {
+        if (conn.state == WireState::OK) ++okCount;
+    }
+    EXPECT_EQ(okCount, g.getConnections().size() - sampleIncidentConns.size());
+    ASSERT_TRUE(g.setNodeMuted(targetSmelter, false));
+    for (uint64_t cid : sampleIncidentConns) {
+        EXPECT_EQ(g.getConnection(cid)->state, WireState::OK);
+    }
+
+    // Dirty check on clean graph skips all re-evaluation
+    const uint64_t genBefore = g.getEvalGen();
+    g.evaluateDirtyNodes();
+    EXPECT_EQ(g.getEvalGen(), genBefore);
+}
+
 
 
 

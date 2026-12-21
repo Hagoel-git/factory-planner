@@ -1041,6 +1041,7 @@ void PasteCommand::execute(FactoryGraph& graph) {
             auto newNode = graph.getNode(newNodeId);
 
             if (newNode) {
+                bool copiedPortFormulaError = false;
                 auto mapPortList = [&](const std::vector<uint64_t>& oldList,
                                        const std::vector<uint64_t>& newList) {
                     for (size_t i = 0; i < oldList.size(); ++i) {
@@ -1061,6 +1062,9 @@ void PasteCommand::execute(FactoryGraph& graph) {
                                 matchedNewPort->constraint_expr_error = oldPortIt->second.constraint_expr_error;
                                 matchedNewPort->user_constraint = oldPortIt->second.user_constraint;
                                 matchedNewPort->constraint_mode = oldPortIt->second.constraint_mode;
+                                if (!matchedNewPort->constraint_expr_error.empty()) {
+                                    copiedPortFormulaError = true;
+                                }
                             }
                         }
                     }
@@ -1068,6 +1072,10 @@ void PasteCommand::execute(FactoryGraph& graph) {
 
                 mapPortList(oldNode.input_ports, newNode->input_ports);
                 mapPortList(oldNode.output_ports, newNode->output_ports);
+                if (copiedPortFormulaError) {
+                    graph.evaluateNode(newNodeId);
+                    newNode = graph.getNode(newNodeId);
+                }
 
                 for (uint64_t newPortId : newNode->input_ports) {
                     if (Port* newPort = graph.getPort(newPortId)) {
@@ -1367,7 +1375,6 @@ void restoreNodeSnapshot(FactoryGraph& graph, uint64_t nodeId,
             graph.restoreConnection(bc);
         }
     }
-    graph.updateWireStates();
 }
 
 } // namespace
