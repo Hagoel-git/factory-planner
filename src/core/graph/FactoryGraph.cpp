@@ -227,6 +227,7 @@ bool FactoryGraph::removeNode(uint64_t node_id) {
     removeNodeFromIndex(node_id);
     m_nodeEvals.erase(node_id);
     m_nodes.pop_back();
+    ++m_evalGen;
     ++m_topologyGen;
     VLOG(3) << "Removed node ID: " << node_id;
     return true;
@@ -605,6 +606,7 @@ void FactoryGraph::clear() {
     refreshResolvedGlobals();
     m_visibilityDirty = true;
     ++m_globalsRevision;
+    ++m_evalGen;
     m_nodeEvals.clear();
     m_lastLoadError.clear();
     m_loadWarnings.clear();
@@ -622,6 +624,7 @@ void FactoryGraph::clear() {
 void FactoryGraph::evaluateNode(uint64_t node_id) {
     Node* node = getNode(node_id);
     if (!node) return;
+    ++m_evalGen;
 
     if (node->isVirtualTerminal()) {
         const Resource* res = m_gameData->findResource(node->virtual_resource_key);
@@ -1839,12 +1842,14 @@ bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand) {
         port->constraint_expr.clear();
         port->constraint_expr_error.clear();
         port->user_constraint = demand;
+        ++m_evalGen;
         return true;
     }
     if (demand < 0.0) {
         port->constraint_expr.clear();
         port->constraint_expr_error.clear();
         port->user_constraint = -1.0;
+        ++m_evalGen;
         return true;
     }
     const double displayInSec =
@@ -1853,6 +1858,7 @@ bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand) {
     port->constraint_expr_unit = gamedata::RateUnit::PerSecond;
     port->constraint_expr_error.clear();
     port->user_constraint = demand;
+    ++m_evalGen;
     return true;
 }
 
@@ -1862,6 +1868,7 @@ bool FactoryGraph::setPortConstraint(uint64_t port_id, double demand, Constraint
     }
     if (Port* port = getPort(port_id)) {
         port->constraint_mode = mode;
+        ++m_evalGen;
     }
     return true;
 }
@@ -1876,6 +1883,7 @@ bool FactoryGraph::setPortConstraintExpr(uint64_t port_id, std::string exprStr, 
     port->constraint_expr = expr::trimMathExpr(exprStr);
     port->constraint_expr_unit = unit;
     recomputePortConstraintCache(*port);
+    ++m_evalGen;
     if (hadError || !port->constraint_expr_error.empty()) {
         evaluateNode(ownerNodeId);
     }
@@ -1889,6 +1897,7 @@ bool FactoryGraph::setPortConstraintExpr(uint64_t port_id, std::string exprStr,
     }
     if (Port* port = getPort(port_id)) {
         port->constraint_mode = mode;
+        ++m_evalGen;
     }
     return true;
 }
@@ -1899,6 +1908,7 @@ bool FactoryGraph::setPortConstraintMode(uint64_t port_id, ConstraintMode mode) 
         return false;
     }
     port->constraint_mode = mode;
+    ++m_evalGen;
     return true;
 }
 
@@ -1934,17 +1944,20 @@ bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines) {
         node->machine_constraint_expr.clear();
         node->machine_constraint_error.clear();
         node->machine_constraint = machines;
+        ++m_evalGen;
         return true;
     }
     if (machines < 0.0) {
         node->machine_constraint_expr.clear();
         node->machine_constraint_error.clear();
         node->machine_constraint = -1.0;
+        ++m_evalGen;
         return true;
     }
     node->machine_constraint_expr = expr::formatNumberAsFormula(machines);
     node->machine_constraint_error.clear();
     node->machine_constraint = machines;
+    ++m_evalGen;
     return true;
 }
 
@@ -1954,6 +1967,7 @@ bool FactoryGraph::setNodeMachineConstraint(uint64_t node_id, double machines, C
     }
     if (Node* node = getNode(node_id)) {
         node->machine_constraint_mode = mode;
+        ++m_evalGen;
     }
     return true;
 }
@@ -1987,6 +2001,7 @@ bool FactoryGraph::setNodeMachineConstraintMode(uint64_t node_id, ConstraintMode
         return false;
     }
     node->machine_constraint_mode = mode;
+    ++m_evalGen;
     return true;
 }
 
@@ -2000,6 +2015,7 @@ bool FactoryGraph::setNodeMuted(uint64_t node_id, bool muted) {
         const gamedata::NodeEval* eval = getNodeEval(node_id);
         node->size = computeNodeLayout(*node, *m_gameData, NodeDensity::Default, eval).size;
         updateWireStates();
+        ++m_evalGen;
     }
     return true;
 }
@@ -3318,6 +3334,7 @@ bool FactoryGraph::deserialize(const nlohmann::json& j, std::shared_ptr<const Ga
     evaluateAllNodes();
     deserializeCrossingWaypoints(j);
     pruneOrphanedRoutingData();
+    ++m_evalGen;
     ++m_topologyGen;
 
     VLOG(3) << "Deserialized FactoryGraph.";

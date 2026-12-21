@@ -100,6 +100,7 @@ public:
     // Asynchronous project loading & migration analysis APIs
     static void setDefaultAsyncLoadingEnabled(bool enabled);
     static bool isDefaultAsyncLoadingEnabled();
+    static std::string formatZoomPercentage(float viewScale);
     void setAsyncLoadingEnabled(bool enabled) { m_asyncLoadingEnabled = enabled; }
     bool isAsyncLoadingEnabled() const { return m_asyncLoadingEnabled; }
 

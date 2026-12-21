@@ -4,6 +4,7 @@
 #include <limits>
 #include <vector>
 
+#include "app/Application.h"
 #include "core/graph/GridSnap.h"
 #include "core/graph/WireGeometry.h"
 #include "services/SettingsManager.h"
@@ -349,4 +350,48 @@ TEST(FlowLodTest, ZoomAdaptiveLodTiersAndMarkerSpacing) {
         EXPECT_EQ(lod.markerSegments, 12);
         EXPECT_FLOAT_EQ(lod.effectiveMarkerDistance, 30.0f);
     }
+}
+
+// =============================================================================
+// 5. Low-Zoom Wire Tessellation LOD & Status Bar Zoom Percentage Formatting
+// =============================================================================
+
+TEST(WireDrawLodTest, ZoomAdaptiveTessellationThresholds) {
+    // >= 0.20 (and non-finite/non-positive): full adaptive Bezier & full polyline
+    for (float z : {0.20f, 0.35f, 1.0f, 4.0f, 0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN()}) {
+        const auto lod = wire_geom::computeWireDrawLodParams(z);
+        EXPECT_FALSE(lod.simplified) << "zoom=" << z;
+        EXPECT_EQ(lod.bezierSegments, 0) << "zoom=" << z;
+        EXPECT_FLOAT_EQ(lod.polylineMinCanvasStep, 0.0f) << "zoom=" << z;
+    }
+
+    // [0.08, 0.20): 5-segment cubic Bezier spans & 2px-screen decimated polylines
+    for (float z : {0.19f, 0.15f, 0.10f, 0.08f}) {
+        const auto lod = wire_geom::computeWireDrawLodParams(z);
+        EXPECT_TRUE(lod.simplified) << "zoom=" << z;
+        EXPECT_EQ(lod.bezierSegments, 5) << "zoom=" << z;
+        EXPECT_NEAR(lod.polylineMinCanvasStep, 2.0f / z, 1e-4f) << "zoom=" << z;
+    }
+
+    // < 0.08: 3-segment cubic Bezier spans & 2px-screen decimated polylines
+    for (float z : {0.079f, 0.05f, 0.04f}) {
+        const auto lod = wire_geom::computeWireDrawLodParams(z);
+        EXPECT_TRUE(lod.simplified) << "zoom=" << z;
+        EXPECT_EQ(lod.bezierSegments, 3) << "zoom=" << z;
+        EXPECT_NEAR(lod.polylineMinCanvasStep, 2.0f / z, 1e-4f) << "zoom=" << z;
+    }
+}
+
+TEST(StatusBarZoomFormatTest, FormatsVisualZoomPercentageAccurately) {
+    EXPECT_EQ(Application::formatZoomPercentage(1.0f), "100%");
+    EXPECT_EQ(Application::formatZoomPercentage(2.0f), "200%");
+    EXPECT_EQ(Application::formatZoomPercentage(8.0f), "800%");
+    EXPECT_EQ(Application::formatZoomPercentage(0.50f), "50%");
+    EXPECT_EQ(Application::formatZoomPercentage(0.10f), "10%");
+    EXPECT_EQ(Application::formatZoomPercentage(0.05f), "5%");
+    EXPECT_EQ(Application::formatZoomPercentage(0.04f), "4%");
+    EXPECT_EQ(Application::formatZoomPercentage(0.002f), "1%");
+    EXPECT_EQ(Application::formatZoomPercentage(0.0f), "100%");
+    EXPECT_EQ(Application::formatZoomPercentage(-2.0f), "100%");
+    EXPECT_EQ(Application::formatZoomPercentage(std::numeric_limits<float>::quiet_NaN()), "100%");
 }

@@ -3222,3 +3222,403 @@ TEST_F(ApplicationLifecycleTest, RightClickUnfocusedCanvasOpensRecipeMenuAndIgno
     EXPECT_FALSE(editor.isRecipePickerOpen());
 }
 
+TEST_F(ApplicationLifecycleTest, ExtendedZoomOutRangeAndStatusBarZoomPercentage) {
+    GameData gd;
+    gd.game.id = "zoom_status_game";
+    gd.game.name = "ZoomStatusGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "ore", "Iron Ore");
+    gamedata::upsertMachine(gd, "miner", "Miner", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "extract_ore", "Extract Ore", 1.0, {"miner"}, {}, {{"ore", 1.0}});
+
+    Application app;
+    addEditorDirectly(app, std::make_unique<FactoryNodeEditor>(gd, dirA / "zoom_status_test.fpp", "zoom_status_test"));
+    ASSERT_EQ(app.getEditorCount(), 1u);
+    FactoryNodeEditor* editor = app.getEditor(0);
+    ASSERT_NE(editor, nullptr);
+    FactoryGraph* graph = editor->getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Place two nodes far apart (24,000 px wide) so Fit View zooms into the extended ~4-5% range.
+    const uint64_t leftId = graph->addNode("Left", "extract_ore", "miner");
+    const uint64_t rightId = graph->addNode("Right", "extract_ore", "miner");
+    graph->setNodePosition(leftId, Vec2{0.0f, 0.0f});
+    graph->setNodePosition(rightId, Vec2{24000.0f, 0.0f});
+
+    auto renderAppFrame = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::EndFrame();
+    };
+
+    renderAppFrame();
+    renderAppFrame();
+
+    // 1. Verify getCurrentZoom() stores ViewScale (NOT InvScale) after rendering frames at multiple zoom levels.
+    namespace ed = ax::NodeEditor;
+    const std::pair<float, std::string> zoomCases[] = {
+        {0.04f, "4%"},
+        {0.05f, "5%"},
+        {0.10f, "10%"},
+        {0.50f, "50%"},
+        {1.00f, "100%"},
+        {2.00f, "200%"},
+        {8.00f, "800%"},
+    };
+    for (const auto& [scale, expectedText] : zoomCases) {
+        ed::SetCurrentEditor(editor->getContext());
+        ed::SetViewState(ImVec2(0.0f, 0.0f), scale);
+        ed::SetCurrentEditor(nullptr);
+
+        renderAppFrame();
+        renderAppFrame();
+
+        EXPECT_NEAR(editor->getCurrentZoom(), scale, 1e-4f)
+            << "getCurrentZoom() must report ViewScale, not InvScale";
+        EXPECT_EQ(Application::formatZoomPercentage(editor->getCurrentZoom()), expectedText);
+
+        ed::SetCurrentEditor(editor->getContext());
+        EXPECT_NEAR(ed::GetCurrentZoom(), 1.0f / scale, 1e-3f);
+        ed::SetCurrentEditor(nullptr);
+    }
+
+    // 2. Verify scroll-wheel zoom-out reaches 4% (ViewScale = 0.04, InvScale = 25.0)
+    //    and scroll-wheel zoom-in preserves the 800% (ViewScale = 8.0) ceiling.
+    ed::SetCurrentEditor(editor->getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+    renderAppFrame();
+
+    ImGuiWindow* editorWin = findEditorWindowContaining("zoom_status_test");
+    ASSERT_NE(editorWin, nullptr);
+    const ImVec2 canvasCenter(editorWin->Pos.x + editorWin->Size.x * 0.5f,
+                              editorWin->Pos.y + editorWin->Size.y * 0.5f);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 0.5f; // Advance mouse-zoom animation quickly
+    io.AddMousePosEvent(canvasCenter.x, canvasCenter.y);
+    renderAppFrame();
+
+    for (int i = 0; i < 20; ++i) {
+        io.AddMouseWheelEvent(0.0f, -1.0f);
+        renderAppFrame();
+        renderAppFrame();
+    }
+    EXPECT_NEAR(editor->getCurrentZoom(), 0.04f, 1e-3f);
+    EXPECT_EQ(Application::formatZoomPercentage(editor->getCurrentZoom()), "4%");
+
+    for (int i = 0; i < 30; ++i) {
+        io.AddMouseWheelEvent(0.0f, 1.0f);
+        renderAppFrame();
+        renderAppFrame();
+    }
+    EXPECT_NEAR(editor->getCurrentZoom(), 8.0f, 1e-3f);
+    EXPECT_EQ(Application::formatZoomPercentage(editor->getCurrentZoom()), "800%");
+
+    // 3. Verify Fit View (NavigateTo) on the 24,000 px graph zooms cleanly into the extended range (< 0.10)
+    //    and scrolling out from below 0.04 never jumps inward.
+    editor->fitView(/*force=*/true);
+    for (int i = 0; i < 4; ++i) {
+        renderAppFrame();
+    }
+    EXPECT_LT(editor->getCurrentZoom(), 0.10f);
+    EXPECT_GT(editor->getCurrentZoom(), 0.01f);
+
+    ed::SetCurrentEditor(editor->getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.02f);
+    ed::SetCurrentEditor(nullptr);
+    renderAppFrame();
+    io.AddMouseWheelEvent(0.0f, -1.0f);
+    renderAppFrame();
+    renderAppFrame();
+    EXPECT_LE(editor->getCurrentZoom(), 0.025f);
+}
+
+TEST_F(ApplicationLifecycleTest, RealNodeRenderCacheAndZoomAdaptiveLod) {
+    namespace ed = ax::NodeEditor;
+
+    GameData gd;
+    gd.game.id = "lod_cache_test";
+    gd.game.name = "LodCacheTest";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+
+    // Augment v3_compat profile with an explicit node_view (header badge + body param row)
+    // so evaluateNodeView and body widget LOD are both actively exercised.
+    if (auto it = gd.profile_index.find("v3_compat"); it != gd.profile_index.end()) {
+        auto& prof = gd.profiles[it->second];
+        prof.node_view.is_present = true;
+        prof.node_view.has_header_badges = true;
+        gamedata::NodeViewHeaderBadge b;
+        b.kind = gamedata::NodeViewBadgeKind::Param;
+        b.param_id = "clock";
+        prof.node_view.header_badges.push_back(std::move(b));
+
+        prof.node_view.has_rows = true;
+        gamedata::NodeViewRow r;
+        r.kind = gamedata::NodeViewRowKind::Param;
+        r.id = "clock";
+        prof.node_view.rows.push_back(std::move(r));
+    }
+
+    gamedata::upsertResource(gd, "ore", "Iron Ore");
+    gamedata::upsertResource(gd, "ingot", "Iron Ingot");
+    gamedata::upsertResource(gd, "plate", "Iron Plate");
+    gamedata::upsertMachine(gd, "smelter", "Smelter", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "smelt", "Smelt Iron", 1.0, {"smelter"}, {{"ore", 1.0}}, {{"ingot", 1.0}});
+    gamedata::upsertRecipe(gd, "press", "Press Plate", 1.0, {"smelter"}, {{"ingot", 1.0}}, {{"plate", 1.0}});
+
+    AppSettings settings = SettingsManager::instance().getSettings();
+    settings.nodeDensity = NodeDensity::Default;
+    settings.linkStyle = LinkStyle::Bezier;
+    SettingsManager::instance().setSettings(settings);
+
+    FactoryNodeEditor editor(gd, dirA / "lod_cache.fpp", "LodCache");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    const uint64_t srcTermId = graph->addVirtualNode(NodeKind::ResourceSource, "ore", "Import Ore");
+    const uint64_t n1 = graph->addNode("Smelter 1", "smelt", "smelter");
+    const uint64_t n2 = graph->addNode("Press 1", "press", "smelter");
+    graph->setNodePosition(srcTermId, Vec2{40.0f, 100.0f});
+    graph->setNodePosition(n1, Vec2{280.0f, 100.0f});
+    graph->setNodePosition(n2, Vec2{600.0f, 100.0f});
+    const uint64_t c1 = graph->addConnection(graph->getNode(srcTermId)->output_ports[0],
+                                             graph->getNode(n1)->input_ports[0]);
+    const uint64_t c2 = graph->addConnection(graph->getNode(n1)->output_ports[0],
+                                             graph->getNode(n2)->input_ports[0]);
+    ASSERT_NE(c1, static_cast<uint64_t>(-1));
+    ASSERT_NE(c2, static_cast<uint64_t>(-1));
+    graph->setPortConstraint(graph->getNode(n2)->output_ports[0], 10.0, ConstraintMode::TARGET);
+    const auto solveRes = editor.getSolver()->solve(*graph);
+    EXPECT_EQ(solveRes.status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    auto renderFrameAndMeasure = [&](int& outVtxCount) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f), ImGuiCond_Always);
+        ImGui::Begin("LodHost", nullptr, ImGuiWindowFlags_NoDecoration);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const int vtxBefore = dl ? dl->VtxBuffer.Size : 0;
+        editor.draw();
+        outVtxCount = dl ? (dl->VtxBuffer.Size - vtxBefore) : 0;
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 1.0f);
+    ed::SetCurrentEditor(nullptr);
+
+    int vtxAt1x = 0;
+    renderFrameAndMeasure(vtxAt1x);
+    renderFrameAndMeasure(vtxAt1x);
+
+    // 1. Static frames, panning, zooming, and node moves MUST hit per-node render cache (0 recomputations).
+    const size_t recomputesAfterWarmup = editor.getNodeRenderCacheRecomputeCount();
+    EXPECT_EQ(recomputesAfterWarmup, 3u);
+    EXPECT_EQ(editor.getNodeRenderCacheSize(), 3u);
+    EXPECT_FALSE(editor.isLastFrameSilhouetteLod());
+
+    // Capture exact pin anchor coordinates at 1.0x zoom for later comparison against silhouette LOD.
+    auto* detail = reinterpret_cast<ed::Detail::EditorContext*>(editor.getContext());
+    ASSERT_NE(detail, nullptr);
+    const uint64_t n1InPort = graph->getNode(n1)->input_ports[0];
+    const uint64_t n1OutPort = graph->getNode(n1)->output_ports[0];
+    const uint64_t termOutPort = graph->getNode(srcTermId)->output_ports[0];
+    auto* pinIn1x = detail->FindPin(IdUtils::toPinId(n1InPort));
+    auto* pinOut1x = detail->FindPin(IdUtils::toPinId(n1OutPort));
+    auto* pinTerm1x = detail->FindPin(IdUtils::toPinId(termOutPort));
+    ASSERT_NE(pinIn1x, nullptr);
+    ASSERT_NE(pinOut1x, nullptr);
+    ASSERT_NE(pinTerm1x, nullptr);
+    const ImVec2 expectedInPivot = pinIn1x->m_Pivot.GetCenter();
+    const ImVec2 expectedOutPivot = pinOut1x->m_Pivot.GetCenter();
+    const ImVec2 expectedTermPivot = pinTerm1x->m_Pivot.GetCenter();
+
+    // Link labels visible at 1.0x
+    auto* link1 = detail->FindLink(IdUtils::toLinkId(c1));
+    ASSERT_NE(link1, nullptr);
+    EXPECT_TRUE(link1->m_LabelVisible);
+
+    // Render 5 unchanged frames at 1.0x -> 0 cache recomputes
+    int dummyVtx = 0;
+    for (int f = 0; f < 5; ++f) {
+        renderFrameAndMeasure(dummyVtx);
+    }
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), recomputesAfterWarmup);
+
+    // Pan & zoom across all LOD tiers (0.40x, 0.30x, 0.15x, 0.05x) -> 0 cache recomputes!
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(25.0f, 15.0f), 0.40f);
+    ed::SetCurrentEditor(nullptr);
+    renderFrameAndMeasure(dummyVtx);
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), recomputesAfterWarmup);
+    EXPECT_FALSE(editor.isLastFrameSilhouetteLod());
+    // Below 0.45x: link label skipped & hidden
+    EXPECT_FALSE(link1->m_LabelVisible);
+
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.30f);
+    ed::SetCurrentEditor(nullptr);
+    int vtxAt030x = 0;
+    renderFrameAndMeasure(vtxAt030x);
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), recomputesAfterWarmup);
+    EXPECT_FALSE(editor.isLastFrameSilhouetteLod());
+    EXPECT_LT(vtxAt030x, vtxAt1x); // Skipped outside pills, link labels, and body param widgets
+
+    // Silhouette LOD with centered machine icon (0.15x < 0.22x, >= 0.12x)
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.15f);
+    ed::SetCurrentEditor(nullptr);
+    int vtxAt015x = 0;
+    renderFrameAndMeasure(vtxAt015x);
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), recomputesAfterWarmup);
+    EXPECT_TRUE(editor.isLastFrameSilhouetteLod());
+    EXPECT_LT(vtxAt015x, vtxAt030x);
+
+    // Pin anchors MUST still be live at exact identical socket coordinates so wires never detach!
+    ASSERT_TRUE(pinIn1x->m_IsLive);
+    ASSERT_TRUE(pinOut1x->m_IsLive);
+    ASSERT_TRUE(pinTerm1x->m_IsLive);
+    EXPECT_NEAR(pinIn1x->m_Pivot.GetCenter().x, expectedInPivot.x, 0.5f);
+    EXPECT_NEAR(pinIn1x->m_Pivot.GetCenter().y, expectedInPivot.y, 0.5f);
+    EXPECT_NEAR(pinOut1x->m_Pivot.GetCenter().x, expectedOutPivot.x, 0.5f);
+    EXPECT_NEAR(pinOut1x->m_Pivot.GetCenter().y, expectedOutPivot.y, 0.5f);
+    EXPECT_NEAR(pinTerm1x->m_Pivot.GetCenter().x, expectedTermPivot.x, 0.5f);
+    EXPECT_NEAR(pinTerm1x->m_Pivot.GetCenter().y, expectedTermPivot.y, 0.5f);
+    EXPECT_TRUE(link1->m_IsLive);
+
+    // Ultra-light silhouette LOD + ultra-coarse wire tessellation (0.05x < 0.12x and < 0.08x)
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.05f);
+    ed::SetCurrentEditor(nullptr);
+    int vtxAt005x = 0;
+    renderFrameAndMeasure(vtxAt005x);
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), recomputesAfterWarmup);
+    EXPECT_TRUE(editor.isLastFrameSilhouetteLod());
+    EXPECT_LT(vtxAt005x, vtxAt015x);
+    EXPECT_NEAR(pinIn1x->m_Pivot.GetCenter().x, expectedInPivot.x, 0.5f);
+    EXPECT_NEAR(pinOut1x->m_Pivot.GetCenter().x, expectedOutPivot.x, 0.5f);
+
+    // Moving a node (geometry-only change) MUST NOT invalidate per-node eval/layout cache
+    graph->setNodePosition(n2, Vec2{640.0f, 120.0f});
+    renderFrameAndMeasure(dummyVtx);
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), recomputesAfterWarmup);
+
+    // 2. Semantic / eval / density changes MUST cleanly invalidate and recompute the cache.
+    ASSERT_TRUE(graph->setNodeParam(n1, "clock", gamedata::ParamValue::number(200.0)));
+    renderFrameAndMeasure(dummyVtx);
+    const size_t afterParam = editor.getNodeRenderCacheRecomputeCount();
+    EXPECT_GT(afterParam, recomputesAfterWarmup);
+
+    renderFrameAndMeasure(dummyVtx);
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), afterParam);
+
+    graph->setPortConstraint(n1OutPort, 5.0, ConstraintMode::LIMIT);
+    renderFrameAndMeasure(dummyVtx);
+    const size_t afterConstraint = editor.getNodeRenderCacheRecomputeCount();
+    EXPECT_GT(afterConstraint, afterParam);
+
+    graph->setNodeMuted(n1, true);
+    renderFrameAndMeasure(dummyVtx);
+    const size_t afterMute = editor.getNodeRenderCacheRecomputeCount();
+    EXPECT_GT(afterMute, afterConstraint);
+
+    settings.nodeDensity = NodeDensity::Minimal;
+    SettingsManager::instance().setSettings(settings);
+    renderFrameAndMeasure(dummyVtx);
+    const size_t afterDensity = editor.getNodeRenderCacheRecomputeCount();
+    EXPECT_GT(afterDensity, afterMute);
+
+    // Restore Default density for cleanliness
+    settings.nodeDensity = NodeDensity::Default;
+    SettingsManager::instance().setSettings(settings);
+}
+
+TEST_F(ApplicationLifecycleTest, OverviewZoom200NodeFactoryLodPerformanceAndCacheStability) {
+    namespace ed = ax::NodeEditor;
+
+    GameData gd;
+    gd.game.id = "overview_200_test";
+    gd.game.name = "Overview200Test";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "a", "Resource A");
+    gamedata::upsertResource(gd, "b", "Resource B");
+    gamedata::upsertMachine(gd, "asm", "Assembler", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "rec", "Process AB", 1.0, {"asm"},
+                           {{"a", 1.0}, {"b", 1.0}}, {{"a", 1.0}, {"b", 1.0}});
+
+    FactoryNodeEditor editor(gd, dirA / "overview_200.fpp", "Overview200");
+    FactoryGraph* graph = editor.getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    constexpr int kCols = 20;
+    constexpr int kRows = 10;
+    std::vector<uint64_t> nodes;
+    nodes.reserve(kCols * kRows);
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            const uint64_t id = graph->addNode("Asm_" + std::to_string(r * kCols + c), "rec", "asm");
+            graph->setNodePosition(id, Vec2{static_cast<float>(c) * 300.0f, static_cast<float>(r) * 200.0f});
+            nodes.push_back(id);
+        }
+    }
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            const Node* src = graph->getNode(nodes[static_cast<size_t>(r * kCols + c)]);
+            const Node* dstH = graph->getNode(nodes[static_cast<size_t>(r * kCols + ((c + 1) % kCols))]);
+            const Node* dstV = graph->getNode(nodes[static_cast<size_t>(((r + 1) % kRows) * kCols + c)]);
+            graph->addConnection(src->output_ports[0], dstH->input_ports[0]);
+            graph->addConnection(src->output_ports[1], dstV->input_ports[1]);
+        }
+    }
+    ASSERT_EQ(graph->getNodes().size(), 200u);
+    ASSERT_EQ(graph->getConnections().size(), 400u);
+
+    auto measureFrame = [&](int& outVtx) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f), ImGuiCond_Always);
+        ImGui::Begin("Overview200Host", nullptr, ImGuiWindowFlags_NoDecoration);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const int vtxBefore = dl ? dl->VtxBuffer.Size : 0;
+        editor.draw();
+        outVtx = dl ? (dl->VtxBuffer.Size - vtxBefore) : 0;
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    // Zoom out to 0.05x (5%) so all 200 nodes and 400 links are visible simultaneously.
+    ed::SetCurrentEditor(editor.getContext());
+    ed::SetViewState(ImVec2(0.0f, 0.0f), 0.05f);
+    ed::SetCurrentEditor(nullptr);
+
+    int vtxOverview = 0;
+    measureFrame(vtxOverview);
+    measureFrame(vtxOverview);
+
+    EXPECT_EQ(editor.getDebugInfo().visibleNodes, 200);
+    EXPECT_EQ(editor.getDebugInfo().visibleConnections, 400);
+    EXPECT_TRUE(editor.isLastFrameSilhouetteLod());
+    EXPECT_NEAR(editor.getCurrentZoom(), 0.05f, 1e-4f);
+
+    const size_t recomputesBefore = editor.getNodeRenderCacheRecomputeCount();
+    const auto tStart = std::chrono::steady_clock::now();
+    for (int f = 0; f < 5; ++f) {
+        measureFrame(vtxOverview);
+    }
+    const double avgMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tStart).count() / 5.0;
+
+    // 0 per-node eval/layout recomputations across all 5 overview frames!
+    EXPECT_EQ(editor.getNodeRenderCacheRecomputeCount(), recomputesBefore);
+    LOG(INFO) << "[Overview LOD 200-node / 400-link @ 5%] avgFrame=" << avgMs
+              << "ms, vertices=" << vtxOverview;
+    EXPECT_LT(avgMs, 500.0); // Generous CI upper bound against catastrophic regression
+}
+

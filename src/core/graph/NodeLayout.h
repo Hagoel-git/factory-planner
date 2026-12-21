@@ -18,6 +18,14 @@ enum class NodeDensity {
     Detailed
 };
 
+// Zoom-adaptive canvas rendering LOD thresholds (in ViewScale units: 1.0 = 100%, 0.10 = 10%).
+struct CanvasLodThresholds {
+    static constexpr float kOutsidePinLabelMinZoom = 0.45f; // Hide floating outside pin rate pills below 45%
+    static constexpr float kBodyParamWidgetMinZoom = 0.35f; // Skip interactive ImGui body param widgets below 35%
+    static constexpr float kSilhouetteMinZoom = 0.22f;      // Render lightweight silhouette cards below 22%
+    static constexpr float kSilhouetteIconMinZoom = 0.12f;  // Skip centered silhouette icons below 12%
+};
+
 struct NodeLayoutMetrics {
     static constexpr float kLayoutEm = 16.0f;
     static constexpr float kOutsideLabelGutter = 72.0f;

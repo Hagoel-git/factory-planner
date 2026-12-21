@@ -521,6 +521,8 @@ void ed::Link::Draw(ImDrawList* drawList, ImU32 color, float extraThickness) con
 
     const float strokeThickness = m_Thickness + extraThickness;
     const float halfThickness   = strokeThickness * 0.5f;
+    const float viewScale       = Editor ? Editor->GetCanvas().ViewScale() : 1.0f;
+    const wire_geom::WireDrawLodParams drawLod = wire_geom::computeWireDrawLodParams(viewScale);
 
     if (m_Path.style == ::LinkStyle::Bezier && !m_Path.bezierSegments.empty())
     {
@@ -531,48 +533,75 @@ void ed::Link::Draw(ImDrawList* drawList, ImU32 color, float extraThickness) con
             drawList->PathBezierCubicCurveTo(
                 ImVec2(seg.p1.x, seg.p1.y),
                 ImVec2(seg.p2.x, seg.p2.y),
-                ImVec2(seg.p3.x, seg.p3.y));
+                ImVec2(seg.p3.x, seg.p3.y),
+                drawLod.bezierSegments);
         drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
     }
     else if (m_Path.polyline.size() >= 2)
     {
-        // Split PathStroke at sharp turns (> 120 deg, dot < -0.5) with a round cap so
-        // ImGui's AddPolyline miter join never twists or thins hairpin/self-overlapping segments.
         const auto& pts = m_Path.polyline;
         const size_t n = pts.size();
-        drawList->PathClear();
-        drawList->PathLineTo(ImVec2(pts[0].x, pts[0].y));
-        for (size_t i = 1; i + 1 < n; ++i)
+        if (drawLod.simplified && drawLod.polylineMinCanvasStep > 0.0f)
         {
-            const ImVec2 pPrev(pts[i - 1].x, pts[i - 1].y);
-            const ImVec2 pCurr(pts[i].x, pts[i].y);
-            const ImVec2 pNext(pts[i + 1].x, pts[i + 1].y);
-            drawList->PathLineTo(pCurr);
-
-            const float dx1 = pCurr.x - pPrev.x;
-            const float dy1 = pCurr.y - pPrev.y;
-            const float dx2 = pNext.x - pCurr.x;
-            const float dy2 = pNext.y - pCurr.y;
-            const float l1Sq = dx1 * dx1 + dy1 * dy1;
-            const float l2Sq = dx2 * dx2 + dy2 * dy2;
-            if (l1Sq > 1e-6f && l2Sq > 1e-6f)
+            const float minStepSq = drawLod.polylineMinCanvasStep * drawLod.polylineMinCanvasStep;
+            drawList->PathClear();
+            ImVec2 lastEmitted(pts[0].x, pts[0].y);
+            drawList->PathLineTo(lastEmitted);
+            for (size_t i = 1; i + 1 < n; ++i)
             {
-                const float cosTurn = (dx1 * dx2 + dy1 * dy2) / sqrtf(l1Sq * l2Sq);
-                if (cosTurn < -0.5f)
+                const ImVec2 pCurr(pts[i].x, pts[i].y);
+                const float dx = pCurr.x - lastEmitted.x;
+                const float dy = pCurr.y - lastEmitted.y;
+                if (dx * dx + dy * dy >= minStepSq)
                 {
-                    drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
-                    drawList->AddCircleFilled(pCurr, strokeThickness * 0.5f, color, 8);
                     drawList->PathLineTo(pCurr);
+                    lastEmitted = pCurr;
                 }
             }
+            drawList->PathLineTo(ImVec2(pts[n - 1].x, pts[n - 1].y));
+            drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
         }
-        drawList->PathLineTo(ImVec2(pts[n - 1].x, pts[n - 1].y));
-        drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
+        else
+        {
+            // Split PathStroke at sharp turns (> 120 deg, dot < -0.5) with a round cap so
+            // ImGui's AddPolyline miter join never twists or thins hairpin/self-overlapping segments.
+            drawList->PathClear();
+            drawList->PathLineTo(ImVec2(pts[0].x, pts[0].y));
+            for (size_t i = 1; i + 1 < n; ++i)
+            {
+                const ImVec2 pPrev(pts[i - 1].x, pts[i - 1].y);
+                const ImVec2 pCurr(pts[i].x, pts[i].y);
+                const ImVec2 pNext(pts[i + 1].x, pts[i + 1].y);
+                drawList->PathLineTo(pCurr);
+
+                const float dx1 = pCurr.x - pPrev.x;
+                const float dy1 = pCurr.y - pPrev.y;
+                const float dx2 = pNext.x - pCurr.x;
+                const float dy2 = pNext.y - pCurr.y;
+                const float l1Sq = dx1 * dx1 + dy1 * dy1;
+                const float l2Sq = dx2 * dx2 + dy2 * dy2;
+                if (l1Sq > 1e-6f && l2Sq > 1e-6f)
+                {
+                    const float cosTurn = (dx1 * dx2 + dy1 * dy2) / sqrtf(l1Sq * l2Sq);
+                    if (cosTurn < -0.5f)
+                    {
+                        drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
+                        drawList->AddCircleFilled(pCurr, strokeThickness * 0.5f, color, 8);
+                        drawList->PathLineTo(pCurr);
+                    }
+                }
+            }
+            drawList->PathLineTo(ImVec2(pts[n - 1].x, pts[n - 1].y));
+            drawList->PathStroke(color, ImDrawFlags_None, strokeThickness);
+        }
     }
     else
     {
         return;
     }
+
+    if (drawLod.simplified)
+        return;
 
     const float startArrowSize  = (m_StartPin && m_StartPin->m_ArrowSize  > 0.0f) ? (m_StartPin->m_ArrowSize  + extraThickness) : 0.0f;
     const float startArrowWidth = (m_StartPin && m_StartPin->m_ArrowWidth > 0.0f) ? (m_StartPin->m_ArrowWidth + extraThickness) : 0.0f;
@@ -630,6 +659,9 @@ void ed::Link::DrawWaypoints(ImDrawList* drawList, const WaypointRef& hoveredWp,
     const ImU32 fillSelected = Editor->GetColor(StyleColor_WaypointHandleSelected);
     const int labelWpIdx     = GetValidLabelWaypointIndex();
 
+    const float viewScale = Editor ? Editor->GetCanvas().ViewScale() : 1.0f;
+    const bool hideUnfocusedWaypoints = (viewScale < wire_geom::kWireDrawLodThreshold);
+
     for (size_t i = 0; i < m_Waypoints.size(); ++i)
     {
         const int idx = static_cast<int>(i);
@@ -639,6 +671,8 @@ void ed::Link::DrawWaypoints(ImDrawList* drawList, const WaypointRef& hoveredWp,
 
         const bool isHovered  = (hoveredWp.Link == m_ID && hoveredWp.Index == idx);
         const bool isSelected = (selectedWp.Link == m_ID && selectedWp.Index == idx);
+        if (hideUnfocusedWaypoints && !isHovered && !isSelected)
+            continue;
 
         const ImVec2 center(m_Waypoints[i].x, m_Waypoints[i].y);
         const float radius = (isHovered || isSelected) ? (c_WaypointHandleRadius + 1.0f) : c_WaypointHandleRadius;
@@ -3181,7 +3215,7 @@ void ed::FlowAnimationController::Release(FlowAnimation* animation)
 //------------------------------------------------------------------------------
 const float ed::NavigateAction::s_DefaultZoomLevels[] =
 {
-    0.1f, 0.15f, 0.20f, 0.25f, 0.33f, 0.5f, 0.75f, 1.0f, 1.25f, 1.50f, 2.0f, 2.5f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f
+    0.04f, 0.05f, 0.065f, 0.08f, 0.1f, 0.125f, 0.15f, 0.20f, 0.25f, 0.33f, 0.5f, 0.75f, 1.0f, 1.25f, 1.50f, 2.0f, 2.5f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f
 };
 
 const int ed::NavigateAction::s_DefaultZoomLevelCount = sizeof(s_DefaultZoomLevels) / sizeof(*s_DefaultZoomLevels);
@@ -3531,16 +3565,26 @@ float ed::NavigateAction::MatchSmoothZoom(float steps)
     const auto power = Editor->GetConfig().SmoothZoomPower;
 
     const auto newZoom = m_Zoom * powf(power, steps);
-    if (newZoom < m_ZoomLevels[0])
-        return m_ZoomLevels[0];
-    else if (newZoom > m_ZoomLevels[m_ZoomLevelCount - 1])
-        return m_ZoomLevels[m_ZoomLevelCount - 1];
+    const float minZoom = (steps < 0.0f && m_Zoom < m_ZoomLevels[0]) ? m_Zoom : m_ZoomLevels[0];
+    const float maxZoom = (steps > 0.0f && m_Zoom > m_ZoomLevels[m_ZoomLevelCount - 1]) ? m_Zoom : m_ZoomLevels[m_ZoomLevelCount - 1];
+    if (newZoom < minZoom)
+        return minZoom;
+    else if (newZoom > maxZoom)
+        return maxZoom;
     else
         return newZoom;
 }
 
 float ed::NavigateAction::MatchZoom(int steps, float fallbackZoom)
 {
+    if (m_ZoomLevelCount <= 0)
+        return fallbackZoom;
+
+    if (steps < 0 && m_Zoom < m_ZoomLevels[0] - 0.001f)
+        return m_Zoom;
+    if (steps > 0 && m_Zoom > m_ZoomLevels[m_ZoomLevelCount - 1] + 0.001f)
+        return m_Zoom;
+
     auto currentZoomIndex = MatchZoomIndex(steps);
     if (currentZoomIndex < 0)
         return fallbackZoom;

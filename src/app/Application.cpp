@@ -193,6 +193,15 @@ bool Application::isDefaultAsyncLoadingEnabled() {
     return g_defaultAsyncLoadingEnabled.load(std::memory_order_relaxed);
 }
 
+std::string Application::formatZoomPercentage(float viewScale) {
+    const float pct = (std::isfinite(viewScale) && viewScale > 0.0f)
+        ? std::max(1.0f, std::round(viewScale * 100.0f))
+        : 100.0f;
+    char zBuf[24];
+    std::snprintf(zBuf, sizeof(zBuf), "%.0f%%", pct);
+    return zBuf;
+}
+
 Application::Application() {
     m_asyncLoadingEnabled = g_defaultAsyncLoadingEnabled.load(std::memory_order_relaxed);
     m_dirDialogState = std::make_shared<DialogState>();
@@ -899,9 +908,7 @@ float Application::drawStatusBar() {
         if (activeEd && activeEd->getGraph()) {
             rateUnitText = gamedata::rateUnitSuffix(activeEd->getGraph()->getRateUnit());
             precisionText = numfmt::displayPrecisionLabel(activeEd->getGraph()->getDisplayPrecision());
-            char zBuf[24];
-            std::snprintf(zBuf, sizeof(zBuf), "%.0f%%", std::round(activeEd->getCurrentZoom() * 100.0f));
-            zoomText = zBuf;
+            zoomText = formatZoomPercentage(activeEd->getCurrentZoom());
         }
         const std::string densityText = std::string("Density: ") + nodeDensityShortLabel(settings.nodeDensity);
         const std::string linkStyleText = std::string("Links: ") + linkStyleShortLabel(settings.linkStyle);

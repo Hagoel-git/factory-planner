@@ -28,6 +28,131 @@
 namespace ed = ax::NodeEditor;
 using namespace factory_editor_internal;
 
+void FactoryNodeEditor::ensureNodeRenderCacheFresh(NodeDensity density) const {
+    const uint64_t topoGen = m_graph ? m_graph->getTopologyGen() : 0;
+    const uint64_t evalGen = m_graph ? m_graph->getEvalGen() : 0;
+    const uint64_t globRev = m_graph ? m_graph->getGlobalsRevision() : 0;
+    const GameData* gdPtr = m_graph ? &m_graph->getGameData() : nullptr;
+
+    if (!m_nodeRenderCacheValid ||
+        m_nodeRenderCacheTopologyGen != topoGen ||
+        m_nodeRenderCacheEvalGen != evalGen ||
+        m_nodeRenderCacheSolveGen != m_solveGen ||
+        m_nodeRenderCacheGlobalsRevision != globRev ||
+        m_nodeRenderCacheDensity != density ||
+        m_nodeRenderCacheGameDataPtr != gdPtr) {
+        m_nodeRenderCache.clear();
+        m_nodeRenderCacheTopologyGen = topoGen;
+        m_nodeRenderCacheEvalGen = evalGen;
+        m_nodeRenderCacheSolveGen = m_solveGen;
+        m_nodeRenderCacheGlobalsRevision = globRev;
+        m_nodeRenderCacheDensity = density;
+        m_nodeRenderCacheGameDataPtr = gdPtr;
+        m_nodeRenderCacheValid = true;
+    }
+}
+
+const FactoryNodeEditor::CachedNodeRenderData& FactoryNodeEditor::getOrComputeNodeRenderData(
+    const Node& node,
+    NodeDensity density) const {
+    if (auto it = m_nodeRenderCache.find(node.id); it != m_nodeRenderCache.end()) {
+        return it->second;
+    }
+
+    CachedNodeRenderData entry;
+    const auto& gameDataRef = m_graph->getGameData();
+    const gamedata::NodeEval* nodeEval = m_graph->getNodeEval(node.id);
+    const gamedata::NodeMetricsResult* nodeMetrics = m_solver ? m_solver->getNodeMetrics(node.id) : nullptr;
+
+    if (!node.isVirtualTerminal() && !node.is_unresolved &&
+        density != NodeDensity::Minimal && nodeEval != nullptr) {
+        const double solvedCraftsPerSec = (nodeEval->craft_time_s > 1e-9)
+            ? (node.machine_count / nodeEval->craft_time_s)
+            : 0.0;
+        entry.nodeView = gamedata::evaluateNodeView(
+            gameDataRef, node.machine_key, node.selected_recipe_key,
+            *nodeEval, nodeMetrics, node.machine_count, solvedCraftsPerSec,
+            m_graph->getResolvedGlobals());
+        entry.hasNodeView = true;
+    }
+
+    if (!node.isVirtualTerminal() && nodeEval != nullptr &&
+        gameDataRef.findMachine(node.machine_key) != nullptr) {
+        entry.resolvedIcon = gamedata::resolveNodeIcon(
+            gameDataRef, node.machine_key, *nodeEval,
+            node.selected_recipe_key, &m_graph->getResolvedGlobals());
+        entry.hasResolvedIcon = true;
+    }
+
+    entry.hasInputGlyph = nodeSideHasConstraintGlyph(*m_graph, node, true);
+    entry.hasOutputGlyph = nodeSideHasConstraintGlyph(*m_graph, node, false);
+
+    entry.layout = computeNodeLayout(
+        node, gameDataRef, density, nodeEval,
+        entry.hasNodeView ? &entry.nodeView : nullptr,
+        entry.hasInputGlyph, entry.hasOutputGlyph);
+
+    if (entry.layout.isTerminal) {
+        if (entry.layout.isTerminalSource && !node.output_ports.empty() && !entry.layout.outputPinRects.empty()) {
+            const uint64_t pid = node.output_ports.front();
+            if (m_graph->getPort(pid) != nullptr) {
+                entry.outputPins.push_back(CachedNodePinAnchor{
+                    pid,
+                    computePinRowGeometry(
+                        entry.layout.outputPinRects.front(), /*isInput=*/false,
+                        entry.layout.size.x, /*showLabel=*/false, entry.hasOutputGlyph)
+                });
+            }
+        } else if (!entry.layout.isTerminalSource && !node.input_ports.empty() && !entry.layout.inputPinRects.empty()) {
+            const uint64_t pid = node.input_ports.front();
+            if (m_graph->getPort(pid) != nullptr) {
+                entry.inputPins.push_back(CachedNodePinAnchor{
+                    pid,
+                    computePinRowGeometry(
+                        entry.layout.inputPinRects.front(), /*isInput=*/true,
+                        entry.layout.size.x, /*showLabel=*/false, entry.hasInputGlyph)
+                });
+            }
+        }
+    } else {
+        entry.inputPins.reserve(entry.layout.inputPinRects.size());
+        size_t inIdx = 0;
+        for (uint64_t pid : node.input_ports) {
+            const Port* p = m_graph->getPort(pid);
+            if (!p || !p->active || p->resource_key.empty() || !gameDataRef.findResource(p->resource_key)) {
+                continue;
+            }
+            if (inIdx >= entry.layout.inputPinRects.size()) break;
+            entry.inputPins.push_back(CachedNodePinAnchor{
+                pid,
+                computePinRowGeometry(
+                    entry.layout.inputPinRects[inIdx++], /*isInput=*/true,
+                    entry.layout.size.x, entry.layout.showResourceNames, entry.hasInputGlyph)
+            });
+        }
+
+        entry.outputPins.reserve(entry.layout.outputPinRects.size());
+        size_t outIdx = 0;
+        for (uint64_t pid : node.output_ports) {
+            const Port* p = m_graph->getPort(pid);
+            if (!p || !p->active || p->resource_key.empty() || !gameDataRef.findResource(p->resource_key)) {
+                continue;
+            }
+            if (outIdx >= entry.layout.outputPinRects.size()) break;
+            entry.outputPins.push_back(CachedNodePinAnchor{
+                pid,
+                computePinRowGeometry(
+                    entry.layout.outputPinRects[outIdx++], /*isInput=*/false,
+                    entry.layout.size.x, entry.layout.showResourceNames, entry.hasOutputGlyph)
+            });
+        }
+    }
+
+    ++m_nodeRenderCacheRecomputeCount;
+    auto [insIt, inserted] = m_nodeRenderCache.emplace(node.id, std::move(entry));
+    return insIt->second;
+}
+
 void FactoryNodeEditor::drawNodes() {
     auto* detailContext = reinterpret_cast<ax::NodeEditor::Detail::EditorContext*>(m_context);
     const theme::ThemePalette& pal = theme::getActiveThemePalette();
@@ -36,6 +161,20 @@ void FactoryNodeEditor::drawNodes() {
         m_lastRenderedDensity = density;
         m_quadtreeNeedsRebuild = true;
     }
+
+    ensureNodeRenderCacheFresh(density);
+
+    // Compute current visual view scale ONCE for all zoom-adaptive LOD tiers in this frame.
+    // ed::GetCurrentZoom() returns InvScale (1.0f / ViewScale).
+    const float canvasInvZoom = ed::GetCurrentZoom();
+    const float canvasViewScale = (std::isfinite(canvasInvZoom) && canvasInvZoom > 1e-6f)
+        ? (1.0f / canvasInvZoom)
+        : 1.0f;
+    const bool showOutsidePinPills = (canvasViewScale >= CanvasLodThresholds::kOutsidePinLabelMinZoom);
+    const bool showBodyParamWidgets = (canvasViewScale >= CanvasLodThresholds::kBodyParamWidgetMinZoom);
+    const bool useSimplifiedCardLod = (canvasViewScale < CanvasLodThresholds::kSilhouetteMinZoom);
+    const bool showSilhouetteIcons = (canvasViewScale >= CanvasLodThresholds::kSilhouetteIconMinZoom);
+    m_lastFrameSilhouetteLod = useSimplifiedCardLod;
 
     ImVec2 screenMin = m_windowPos;
     ImVec2 screenMax = m_windowPos + m_windowSize;
@@ -338,7 +477,9 @@ void FactoryNodeEditor::drawNodes() {
         float saturation = 0.0f;
     };
     std::vector<OutsidePinPill> outsidePills;
-    outsidePills.reserve(32);
+    if (showOutsidePinPills) {
+        outsidePills.reserve(32);
+    }
 
     std::unordered_map<uint64_t, ImVec2> renderedPinSockets;
     std::unordered_map<uint64_t, ImRect> renderedMachineRects;
@@ -372,27 +513,10 @@ void FactoryNodeEditor::drawNodes() {
             evalStatus = gamedata::EvalStatus::ERROR;
         }
 
-        // Precompute EvaluatedNodeView once for non-Minimal recipe cards (D-UI-14)
-        gamedata::EvaluatedNodeView nodeView;
-        bool hasNodeView = false;
-        if (!node->isVirtualTerminal() && !node->is_unresolved &&
-            density != NodeDensity::Minimal && nodeEval != nullptr) {
-            const double solvedCraftsPerSec = (nodeEval->craft_time_s > 1e-9)
-                ? (node->machine_count / nodeEval->craft_time_s)
-                : 0.0;
-            nodeView = gamedata::evaluateNodeView(
-                gameDataRef, node->machine_key, node->selected_recipe_key,
-                *nodeEval, nodeMetrics, node->machine_count, solvedCraftsPerSec,
-                m_graph->getResolvedGlobals());
-            hasNodeView = true;
-        }
-
-        const bool hasInputGlyph = nodeSideHasConstraintGlyph(*m_graph, *node, true);
-        const bool hasOutputGlyph = nodeSideHasConstraintGlyph(*m_graph, *node, false);
-
-        const NodeLayout layout = computeNodeLayout(
-            *node, gameDataRef, density, nodeEval, hasNodeView ? &nodeView : nullptr,
-            hasInputGlyph, hasOutputGlyph);
+        const CachedNodeRenderData& cached = getOrComputeNodeRenderData(*node, density);
+        const gamedata::EvaluatedNodeView& nodeView = cached.nodeView;
+        const bool hasNodeView = cached.hasNodeView;
+        const NodeLayout& layout = cached.layout;
 
         // Keep Node::size synced with deterministic layout (never feed back measured ImGui size)
         if (std::abs(node->size.x - layout.size.x) > 0.5f ||
@@ -457,7 +581,110 @@ void FactoryNodeEditor::drawNodes() {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         std::string nodeDeferredTip;
 
-        auto drawPinRow = [&](const Port& port, const Rect& rowRect, bool isInput, bool showLabel) {
+        // --------------------------------------------------------------------
+        // Far Zoom-Out Silhouette LOD (< 22% visual scale):
+        // Lightweight card fill/border/header strip + optional centered icon
+        // with exact pin anchor registration and zero per-pin icons/text/widgets.
+        // --------------------------------------------------------------------
+        if (useSimplifiedCardLod) {
+            auto registerSilhouettePin = [&](const CachedNodePinAnchor& anchor, bool isInput) {
+                const ImVec2 socketPos(nodeOrigin.x + anchor.geom.socketCenter.x, nodeOrigin.y + anchor.geom.socketCenter.y);
+                const ImVec2 hitMin(nodeOrigin.x + anchor.geom.hitRect.min.x, nodeOrigin.y + anchor.geom.hitRect.min.y);
+                const ImVec2 hitMax(nodeOrigin.x + anchor.geom.hitRect.max.x, nodeOrigin.y + anchor.geom.hitRect.max.y);
+                const ed::PinId edPin = IdUtils::toPinId(anchor.portId);
+                ed::BeginPin(edPin, isInput ? ed::PinKind::Input : ed::PinKind::Output);
+                ed::PinRect(hitMin, hitMax);
+                ed::PinPivotRect(socketPos, socketPos);
+                ed::EndPin();
+            };
+
+            for (const auto& anchor : cached.inputPins) {
+                registerSilhouettePin(anchor, /*isInput=*/true);
+            }
+            for (const auto& anchor : cached.outputPins) {
+                registerSilhouettePin(anchor, /*isInput=*/false);
+            }
+
+            if (dl) {
+                if (layout.isTerminal) {
+                    if (showSilhouetteIcons) {
+                        const ImVec4 termAccent = layout.isTerminalSource
+                            ? pal.terminalSourceAccent
+                            : pal.terminalSinkAccent;
+                        const ImVec2 dirCenter(
+                            nodeOrigin.x + layout.size.x * 0.5f,
+                            nodeOrigin.y + layout.size.y * 0.5f);
+                        ui_icons::drawTerminalDirectionGlyph(
+                            dl, dirCenter, std::min(layout.size.x, layout.size.y) * 0.50f,
+                            layout.isTerminalSource, toU32Alpha(termAccent, nodeBaseAlpha), 1.8f);
+                    }
+                } else {
+                    if (layout.showHeader) {
+                        const float borderW = ed::GetStyle().NodeBorderWidth;
+                        const float borderInset = 0.5f + 0.5f * borderW;
+                        const float innerRounding = std::max(0.0f, ed::GetStyle().NodeRounding - 0.5f * borderW);
+                        const ImVec2 hdrMin(nodeOrigin.x + layout.headerRect.min.x + borderInset,
+                                            nodeOrigin.y + layout.headerRect.min.y + borderInset);
+                        const ImVec2 hdrMax(nodeOrigin.x + layout.headerRect.max.x - borderInset,
+                                            nodeOrigin.y + layout.headerRect.max.y);
+                        dl->AddRectFilled(hdrMin, hdrMax, toU32Alpha(pal.nodeHeaderBg, nodeBaseAlpha),
+                                          innerRounding, ImDrawFlags_RoundCornersTop);
+                        if (evalStatus != gamedata::EvalStatus::OK) {
+                            dl->AddRectFilled(hdrMin, hdrMax,
+                                              toU32Alpha(evalStatusColor(evalStatus), 0.28f * nodeBaseAlpha),
+                                              innerRounding, ImDrawFlags_RoundCornersTop);
+                        }
+                        dl->AddRectFilled(
+                            ImVec2(hdrMin.x, hdrMax.y),
+                            ImVec2(hdrMax.x, hdrMax.y + 1.0f),
+                            toU32Alpha(pal.border, nodeBaseAlpha));
+                    } else if (nodeEffectivelyMuted || evalStatus != gamedata::EvalStatus::OK) {
+                        const ImVec4 dotCol = nodeEffectivelyMuted ? pal.statusMuted : evalStatusColor(evalStatus);
+                        ui_icons::drawStatusDot(dl, ImVec2(nodeOrigin.x + layout.size.x - 7.0f, nodeOrigin.y + 7.0f),
+                                                3.2f, toU32Alpha(dotCol, nodeBaseAlpha));
+                    }
+
+                    if (showSilhouetteIcons) {
+                        if (const Machine* machPtr = gameDataRef.findMachine(node->machine_key)) {
+                            const ImVec2 machMin(nodeOrigin.x + layout.machineIconRect.min.x,
+                                                 nodeOrigin.y + layout.machineIconRect.min.y);
+                            const ImVec2 machMax(nodeOrigin.x + layout.machineIconRect.max.x,
+                                                 nodeOrigin.y + layout.machineIconRect.max.y);
+                            const ImTextureID machTex = (!cached.hasResolvedIcon || cached.resolvedIcon.icon_id.empty())
+                                ? IconCache::instance().getMachineIcon(m_iconPackageId, *machPtr)
+                                : IconCache::instance().getMachineIcon(m_iconPackageId, *machPtr, cached.resolvedIcon.icon_id);
+                            const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(std::round(nodeBaseAlpha * 255.0f)));
+                            dl->AddImage(machTex, machMin, machMax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
+                        }
+                    }
+                }
+            }
+
+            if (layout.isTerminal && ed::GetDoubleClickedNode() == nodeId &&
+                !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+                const uint64_t singlePortId = layout.isTerminalSource
+                    ? (!cached.outputPins.empty() ? cached.outputPins.front().portId : static_cast<uint64_t>(-1))
+                    : (!cached.inputPins.empty() ? cached.inputPins.front().portId : static_cast<uint64_t>(-1));
+                if (singlePortId != static_cast<uint64_t>(-1)) {
+                    openPinConstraintPopover(
+                        singlePortId,
+                        ed::CanvasToScreen(ImVec2(nodeOrigin.x, nodeOrigin.y + layout.size.y + 6.0f)));
+                }
+            }
+
+            ImGui::SetCursorScreenPos(nodeOrigin);
+            ImGui::Dummy(ImVec2(layout.size.x, layout.size.y));
+            ed::EndNode();
+            ed::PopStyleColor(2);
+
+            if (canvasHoverAllowed && deferredTooltip.empty() && node &&
+                ed::GetHoveredNode() == nodeId && !m_activeParamEdit.active && !ImGui::IsAnyItemActive()) {
+                deferredTooltip = buildNodeTooltipText(*node, nodeEval, nodeMetrics);
+            }
+            continue;
+        }
+
+        auto drawPinRow = [&](const Port& port, const PinRowGeometry& g, bool isInput, bool showLabel) {
             const Resource* resPtr = gameDataRef.findResource(port.resource_key);
             const bool isConnected = !m_graph->getConnectionsForPort(port.id).empty();
             const ConstraintMode resolvedMode = m_solver->getResolvedConstraintMode(port.id);
@@ -479,8 +706,6 @@ void FactoryNodeEditor::drawNodes() {
             const float pinAlpha = (nodeEffectivelyMuted ? 0.55f : 1.0f) *
                                    (dragHL == PinDragHighlight::Incompatible ? 0.25f : 1.0f);
 
-            const bool sideHasGlyph = isInput ? hasInputGlyph : hasOutputGlyph;
-            const PinRowGeometry g = computePinRowGeometry(rowRect, isInput, layout.size.x, showLabel, sideHasGlyph);
             const ImVec2 socketPos(nodeOrigin.x + g.socketCenter.x, nodeOrigin.y + g.socketCenter.y);
             const ImVec2 hitMin(nodeOrigin.x + g.hitRect.min.x, nodeOrigin.y + g.hitRect.min.y);
             const ImVec2 hitMax(nodeOrigin.x + g.hitRect.max.x, nodeOrigin.y + g.hitRect.max.y);
@@ -594,7 +819,8 @@ void FactoryNodeEditor::drawNodes() {
             }
 
             // Queue floating outside pin label on dedicated canvas overlay channel (REV-5)
-            if (vis.show_outside_label) {
+            // Skip string formatting when zoomed out below outside-label LOD threshold (< 45%).
+            if (showOutsidePinPills && vis.show_outside_label) {
                 OutsidePinPill pill;
                 pill.socketPos = socketPos;
                 pill.isInput = isInput;
@@ -647,15 +873,15 @@ void FactoryNodeEditor::drawNodes() {
             }
 
             Port* singlePort = nullptr;
-            if (layout.isTerminalSource && !node->output_ports.empty() && !layout.outputPinRects.empty()) {
-                singlePort = m_graph->getPort(node->output_ports.front());
+            if (layout.isTerminalSource && !cached.outputPins.empty()) {
+                singlePort = m_graph->getPort(cached.outputPins.front().portId);
                 if (singlePort) {
-                    drawPinRow(*singlePort, layout.outputPinRects.front(), /*isInput=*/false, /*showLabel=*/false);
+                    drawPinRow(*singlePort, cached.outputPins.front().geom, /*isInput=*/false, /*showLabel=*/false);
                 }
-            } else if (!layout.isTerminalSource && !node->input_ports.empty() && !layout.inputPinRects.empty()) {
-                singlePort = m_graph->getPort(node->input_ports.front());
+            } else if (!layout.isTerminalSource && !cached.inputPins.empty()) {
+                singlePort = m_graph->getPort(cached.inputPins.front().portId);
                 if (singlePort) {
-                    drawPinRow(*singlePort, layout.inputPinRects.front(), /*isInput=*/true, /*showLabel=*/false);
+                    drawPinRow(*singlePort, cached.inputPins.front().geom, /*isInput=*/true, /*showLabel=*/false);
                 }
             }
 
@@ -1028,25 +1254,17 @@ void FactoryNodeEditor::drawNodes() {
             }
 
             // 2. Left (Input) Pin Column
-            size_t inIdx = 0;
-            for (uint64_t pid : node->input_ports) {
-                const Port* p = m_graph->getPort(pid);
-                if (!p || !p->active || p->resource_key.empty() || !gameDataRef.findResource(p->resource_key)) {
-                    continue;
+            for (const auto& anchor : cached.inputPins) {
+                if (const Port* p = m_graph->getPort(anchor.portId)) {
+                    drawPinRow(*p, anchor.geom, /*isInput=*/true, layout.showResourceNames);
                 }
-                if (inIdx >= layout.inputPinRects.size()) break;
-                drawPinRow(*p, layout.inputPinRects[inIdx++], /*isInput=*/true, layout.showResourceNames);
             }
 
             // 3. Right (Output) Pin Column
-            size_t outIdx = 0;
-            for (uint64_t pid : node->output_ports) {
-                const Port* p = m_graph->getPort(pid);
-                if (!p || !p->active || p->resource_key.empty() || !gameDataRef.findResource(p->resource_key)) {
-                    continue;
+            for (const auto& anchor : cached.outputPins) {
+                if (const Port* p = m_graph->getPort(anchor.portId)) {
+                    drawPinRow(*p, anchor.geom, /*isInput=*/false, layout.showResourceNames);
                 }
-                if (outIdx >= layout.outputPinRects.size()) break;
-                drawPinRow(*p, layout.outputPinRects[outIdx++], /*isInput=*/false, layout.showResourceNames);
             }
 
             // 4. Middle Column: Dynamic Machine Icon + Corner icon_badge
@@ -1055,13 +1273,8 @@ void FactoryNodeEditor::drawNodes() {
             const ImVec2 machMax(nodeOrigin.x + layout.machineIconRect.max.x, nodeOrigin.y + layout.machineIconRect.max.y);
             if (dl) {
                 if (machPtr) {
-                    gamedata::ResolvedNodeIcon resolvedIcon;
-                    if (nodeEval != nullptr) {
-                        resolvedIcon = gamedata::resolveNodeIcon(
-                            gameDataRef, node->machine_key, *nodeEval,
-                            node->selected_recipe_key, &m_graph->getResolvedGlobals());
-                    }
-                    const ImTextureID machTex = resolvedIcon.icon_id.empty()
+                    const gamedata::ResolvedNodeIcon& resolvedIcon = cached.resolvedIcon;
+                    const ImTextureID machTex = (!cached.hasResolvedIcon || resolvedIcon.icon_id.empty())
                         ? IconCache::instance().getMachineIcon(m_iconPackageId, *machPtr)
                         : IconCache::instance().getMachineIcon(m_iconPackageId, *machPtr, resolvedIcon.icon_id);
                     const ImU32 tint = IM_COL32(255, 255, 255, static_cast<int>(std::round(nodeBaseAlpha * 255.0f)));
@@ -1286,14 +1499,10 @@ void FactoryNodeEditor::drawNodes() {
                         ImVec2(fMax.x - borderInset, fMin.y + 1.0f),
                         toU32Alpha(pal.border, nodeBaseAlpha));
                 }
-                char nidBuf[32];
-                snprintf(nidBuf, sizeof(nidBuf), "##nbody_%" PRIu64, node->id);
-                ImGui::PushID(nidBuf);
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, 1.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 0.0f));
-                if (nodeBaseAlpha < 0.999f) {
-                    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * nodeBaseAlpha);
-                }
+                const bool allowInteractiveParamWidgets =
+                    showBodyParamWidgets ||
+                    (m_activeParamEdit.active && !m_activeParamEdit.isGlobal && m_activeParamEdit.nodeId == node->id);
+                bool pushedBodyWidgetScope = false;
 
                 size_t rowRectIdx = 0;
                 for (const auto& row : nodeView.rows) {
@@ -1307,9 +1516,23 @@ void FactoryNodeEditor::drawNodes() {
 
                     switch (row.kind) {
                         case gamedata::NodeViewRowKind::Param: {
+                            if (!allowInteractiveParamWidgets) {
+                                break;
+                            }
                             if (const auto* pdef = gameDataRef.findParameter(row.id)) {
                                 const auto pui = resolveEffectiveParamUi(gameDataRef, nodeEval, *pdef);
                                 if (pui.visible) {
+                                    if (!pushedBodyWidgetScope) {
+                                        char nidBuf[32];
+                                        snprintf(nidBuf, sizeof(nidBuf), "##nbody_%" PRIu64, node->id);
+                                        ImGui::PushID(nidBuf);
+                                        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, 1.0f));
+                                        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 0.0f));
+                                        if (nodeBaseAlpha < 0.999f) {
+                                            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * nodeBaseAlpha);
+                                        }
+                                        pushedBodyWidgetScope = true;
+                                    }
                                     ImGui::SetCursorScreenPos(rMin);
                                     ScopedFont uiScope(uiFont, 12.5f);
                                     std::string* tipTarget = (canvasHoverAllowed && deferredTooltip.empty() && nodeDeferredTip.empty())
@@ -1415,11 +1638,13 @@ void FactoryNodeEditor::drawNodes() {
                     if (!node) break;
                 }
 
-                if (nodeBaseAlpha < 0.999f) {
-                    ImGui::PopStyleVar();
+                if (pushedBodyWidgetScope) {
+                    if (nodeBaseAlpha < 0.999f) {
+                        ImGui::PopStyleVar();
+                    }
+                    ImGui::PopStyleVar(2);
+                    ImGui::PopID();
                 }
-                ImGui::PopStyleVar(2);
-                ImGui::PopID();
             }
         }
 
@@ -1444,13 +1669,6 @@ void FactoryNodeEditor::drawNodes() {
             }
         }
     }
-
-    // Current view scale for zoom-adaptive card LOD (Subgraphs spec §4.2: <0.15 silhouette, <0.45 hide pills)
-    const float canvasInvZoom = ed::GetCurrentZoom();
-    const float canvasViewScale = (std::isfinite(canvasInvZoom) && canvasInvZoom > 1e-6f)
-        ? (1.0f / canvasInvZoom)
-        : 1.0f;
-    const bool useSimplifiedCardLod = (canvasViewScale < 0.15f);
 
     // ------------------------------------------------------------------------
     // Subgraph Cards on Active Canvas (Subgraphs spec §4.2)
@@ -1656,7 +1874,7 @@ void FactoryNodeEditor::drawNodes() {
                 }
 
                 // Queue floating outside proxy pin rate pill (Subgraphs spec §4.2)
-                if (vis.show_outside_label) {
+                if (showOutsidePinPills && vis.show_outside_label) {
                     OutsidePinPill pill;
                     pill.socketPos = socketPos;
                     pill.isInput = isInput;
@@ -1712,20 +1930,18 @@ void FactoryNodeEditor::drawNodes() {
         }
 
         if (useSimplifiedCardLod && dl) {
-            // Simplified silhouette LOD (< 0.15 zoom, §4.2): accent fill + icon + name/count + border
+            // Simplified silhouette LOD (< 22% zoom): accent fill + border + optional centered icon (no text)
             const ImVec2 cMin = cardOrigin;
             const ImVec2 cMax(cardOrigin.x + layout.size.x, cardOrigin.y + layout.size.y);
             dl->AddRectFilled(cMin, cMax, toU32Alpha(accentCol, 0.24f * cardBaseAlpha), 5.0f);
             dl->AddRect(cMin, cMax, toU32Alpha(accentCol, 0.90f * cardBaseAlpha), 5.0f, 0, 2.0f);
-            const float iconSz = std::clamp(std::min(layout.size.x, layout.size.y) * 0.42f, 20.0f, 44.0f);
-            const ImVec2 iMin(cMin.x + (layout.size.x - iconSz) * 0.5f, cMin.y + 8.0f);
-            const ImVec2 iMax(iMin.x + iconSz, iMin.y + iconSz);
-            drawResolvedSubgraphIcon(iMin, iMax, cardBaseAlpha);
-            const std::string silLabel = truncateForFont(uiFont, kCanvasUiFontSize, sg->name, layout.size.x - 10.0f);
-            const ImVec2 lSz = calcTextSize(uiFont, kCanvasUiFontSize, silLabel);
-            dl->AddText(uiFont, kCanvasUiFontSize,
-                        ImVec2(cMin.x + (layout.size.x - lSz.x) * 0.5f, std::min(cMax.y - lSz.y - 4.0f, iMax.y + 4.0f)),
-                        toU32Alpha(pal.textPrimary, cardBaseAlpha), silLabel.c_str());
+            if (showSilhouetteIcons) {
+                const float iconSz = std::clamp(std::min(layout.size.x, layout.size.y) * 0.45f, 20.0f, 44.0f);
+                const ImVec2 iMin(cMin.x + (layout.size.x - iconSz) * 0.5f,
+                                  cMin.y + (layout.size.y - iconSz) * 0.5f);
+                const ImVec2 iMax(iMin.x + iconSz, iMin.y + iconSz);
+                drawResolvedSubgraphIcon(iMin, iMax, cardBaseAlpha);
+            }
         } else if (dl) {
             // 1. Subgraph Header (always shown across Minimal / Default / Detailed, §4.2)
             if (layout.showHeader) {
@@ -1980,28 +2196,40 @@ void FactoryNodeEditor::drawNodes() {
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         if (dl) {
-            ui_icons::drawDashedRoundedRect(
-                dl, cardOrigin, ImVec2(cardOrigin.x + layout.size.x, cardOrigin.y + layout.size.y),
-                toU32Alpha(accentCol, 0.80f * portalAlpha), 5.0f, 1.35f, 5.0f, 3.5f);
+            if (useSimplifiedCardLod) {
+                dl->AddRect(cardOrigin, ImVec2(cardOrigin.x + layout.size.x, cardOrigin.y + layout.size.y),
+                            toU32Alpha(accentCol, 0.80f * portalAlpha), 5.0f, 0, 1.5f);
+                if (showSilhouetteIcons) {
+                    const ImVec2 dirCenter(cardOrigin.x + layout.size.x * 0.5f,
+                                           cardOrigin.y + layout.size.y * 0.5f);
+                    ui_icons::drawPortalDirectionGlyph(
+                        dl, dirCenter, std::min(layout.size.x, layout.size.y) * 0.50f,
+                        portal->is_incoming, toU32Alpha(accentCol, portalAlpha), 1.6f);
+                }
+            } else {
+                ui_icons::drawDashedRoundedRect(
+                    dl, cardOrigin, ImVec2(cardOrigin.x + layout.size.x, cardOrigin.y + layout.size.y),
+                    toU32Alpha(accentCol, 0.80f * portalAlpha), 5.0f, 1.35f, 5.0f, 3.5f);
 
-            const ImVec2 dirCenter(
-                cardOrigin.x + (layout.terminalDirGlyphRect.min.x + layout.terminalDirGlyphRect.max.x) * 0.5f,
-                cardOrigin.y + (layout.terminalDirGlyphRect.min.y + layout.terminalDirGlyphRect.max.y) * 0.5f);
-            ui_icons::drawPortalDirectionGlyph(
-                dl, dirCenter, layout.terminalDirGlyphRect.height() * 0.92f,
-                portal->is_incoming, toU32Alpha(accentCol, portalAlpha), 1.55f);
+                const ImVec2 dirCenter(
+                    cardOrigin.x + (layout.terminalDirGlyphRect.min.x + layout.terminalDirGlyphRect.max.x) * 0.5f,
+                    cardOrigin.y + (layout.terminalDirGlyphRect.min.y + layout.terminalDirGlyphRect.max.y) * 0.5f);
+                ui_icons::drawPortalDirectionGlyph(
+                    dl, dirCenter, layout.terminalDirGlyphRect.height() * 0.92f,
+                    portal->is_incoming, toU32Alpha(accentCol, portalAlpha), 1.55f);
 
-            if (layout.showResourceNames && layout.terminalLabelRect.width() > 6.0f) {
-                const std::string truncLabel = truncateForFont(
-                    uiFont, kCanvasUiFontSize, portal->peer_label, layout.terminalLabelRect.width());
-                const ImVec2 tSz = calcTextSize(uiFont, kCanvasUiFontSize, truncLabel);
-                const float tx = portal->is_incoming
-                    ? (cardOrigin.x + layout.terminalLabelRect.min.x)
-                    : (cardOrigin.x + layout.terminalLabelRect.max.x - tSz.x);
-                const float ty = cardOrigin.y + layout.terminalLabelRect.min.y +
-                                 (layout.terminalLabelRect.height() - tSz.y) * 0.5f;
-                dl->AddText(uiFont, kCanvasUiFontSize, ImVec2(tx, ty),
-                            toU32Alpha(pal.textPrimary, portalAlpha), truncLabel.c_str());
+                if (layout.showResourceNames && layout.terminalLabelRect.width() > 6.0f) {
+                    const std::string truncLabel = truncateForFont(
+                        uiFont, kCanvasUiFontSize, portal->peer_label, layout.terminalLabelRect.width());
+                    const ImVec2 tSz = calcTextSize(uiFont, kCanvasUiFontSize, truncLabel);
+                    const float tx = portal->is_incoming
+                        ? (cardOrigin.x + layout.terminalLabelRect.min.x)
+                        : (cardOrigin.x + layout.terminalLabelRect.max.x - tSz.x);
+                    const float ty = cardOrigin.y + layout.terminalLabelRect.min.y +
+                                     (layout.terminalLabelRect.height() - tSz.y) * 0.5f;
+                    dl->AddText(uiFont, kCanvasUiFontSize, ImVec2(tx, ty),
+                                toU32Alpha(pal.textPrimary, portalAlpha), truncLabel.c_str());
+                }
             }
         }
 
@@ -2020,7 +2248,7 @@ void FactoryNodeEditor::drawNodes() {
             ed::PinRect(hitMin, hitMax);
             ed::PinPivotRect(socketPos, socketPos);
 
-            if (dl) {
+            if (!useSimplifiedCardLod && dl) {
                 if (portalDragHL == PinDragHighlight::Compatible) {
                     dl->AddCircleFilled(socketPos, NodeLayoutMetrics::kPinSocketRadius + 2.5f,
                                         toU32Alpha(pal.pinCompatGlow, 0.24f), 16);
@@ -2076,12 +2304,8 @@ void FactoryNodeEditor::drawNodes() {
     // above all links and nodes without shifting any node card dimensions.
     // ------------------------------------------------------------------------
     if (ImDrawList* overlayDl = ed::GetCanvasOverlayDrawList()) {
-        // ed::GetCurrentZoom() returns InvScale (1.0f / ViewScale); invert to get actual zoom factor.
-        const float rawInvZoom = ed::GetCurrentZoom();
-        const float viewScale = (std::isfinite(rawInvZoom) && rawInvZoom > 1e-6f) ? (1.0f / rawInvZoom) : 1.0f;
-
         // 1. Floating outside pin labels (auto-hidden when zoomed out below 45% per REV-5)
-        if (viewScale >= 0.45f) {
+        if (showOutsidePinPills && !outsidePills.empty()) {
             constexpr float kPillGapFromSocket = 7.0f;
             constexpr float kMaxPillH = NodeLayoutMetrics::kPinRowHeight - 2.0f; // <= 20px (zero vertical overlap)
             for (const auto& pill : outsidePills) {
@@ -2386,12 +2610,18 @@ void FactoryNodeEditor::ensureConnectionBoundsFresh() const {
 }
 
 void FactoryNodeEditor::drawConnections() {
-    ensureConnectionStaggerFresh();
-
     const theme::ThemePalette& pal = theme::getActiveThemePalette();
     auto& edStyle = ed::GetStyle();
-    edStyle.LinkLabelFont = FontRegistry::resolveMathFont();
-    edStyle.LinkLabelFontSize = std::max(10.0f, ImGui::GetFontSize() * 0.80f);
+    const float canvasInvZoom = ed::GetCurrentZoom();
+    const float canvasViewScale = (std::isfinite(canvasInvZoom) && canvasInvZoom > 1e-6f)
+        ? (1.0f / canvasInvZoom)
+        : 1.0f;
+    const bool showLinkLabels = (canvasViewScale >= edStyle.LinkLabelMinZoom);
+    if (showLinkLabels) {
+        ensureConnectionStaggerFresh();
+        edStyle.LinkLabelFont = FontRegistry::resolveMathFont();
+        edStyle.LinkLabelFontSize = std::max(10.0f, ImGui::GetFontSize() * 0.80f);
+    }
 
     std::vector<ImVec2> wpBuf;
     int submittedConnections = 0;
@@ -2422,16 +2652,18 @@ void FactoryNodeEditor::drawConnections() {
         const ed::LinkId linkId = IdUtils::toLinkId(c.id);
         if (ed::Link(linkId, IdUtils::toPinId(c.from_port), IdUtils::toPinId(c.to_port), color, 1.5f, wpBuf)) {
             ++submittedConnections;
-            const std::string pillText = formatLinkPillText(c);
-            auto stIt = m_cachedConnectionStagger.find(c.id);
-            const int staggerIdx = (stIt != m_cachedConnectionStagger.end())
-                ? static_cast<int>(stIt->second)
-                : 0;
-            const int labelWpIdx = (c.label_waypoint_index.has_value() &&
-                                    *c.label_waypoint_index < c.waypoints.size())
-                ? static_cast<int>(*c.label_waypoint_index)
-                : -1;
-            ed::SetLinkLabel(linkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride, labelWpIdx);
+            if (showLinkLabels) {
+                const std::string pillText = formatLinkPillText(c);
+                auto stIt = m_cachedConnectionStagger.find(c.id);
+                const int staggerIdx = (stIt != m_cachedConnectionStagger.end())
+                    ? static_cast<int>(stIt->second)
+                    : 0;
+                const int labelWpIdx = (c.label_waypoint_index.has_value() &&
+                                        *c.label_waypoint_index < c.waypoints.size())
+                    ? static_cast<int>(*c.label_waypoint_index)
+                    : -1;
+                ed::SetLinkLabel(linkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride, labelWpIdx);
+            }
             if (m_pendingSelectWaypoint.has_value() && m_pendingSelectWaypoint->first == linkId) {
                 ed::SelectLink(linkId, /*append=*/false);
                 ed::SelectWaypoint(linkId, m_pendingSelectWaypoint->second);
@@ -2473,16 +2705,18 @@ void FactoryNodeEditor::drawConnections() {
         const float thickness = vl.is_bundled() ? 2.4f : 1.5f;
         if (ed::Link(visualLinkId, fromPin, toPin, color, thickness, wpBuf)) {
             ++submittedConnections;
-            const std::string pillText = formatVisualLinkPillText(vl);
-            auto stIt = m_cachedVisualLinkStagger.find(vl.key);
-            const int staggerIdx = (stIt != m_cachedVisualLinkStagger.end())
-                ? static_cast<int>(stIt->second)
-                : 0;
-            const int labelWpIdx = (wpData && wpData->label_waypoint_index.has_value() &&
-                                    *wpData->label_waypoint_index < wpData->waypoints.size())
-                ? static_cast<int>(*wpData->label_waypoint_index)
-                : -1;
-            ed::SetLinkLabel(visualLinkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride, labelWpIdx);
+            if (showLinkLabels) {
+                const std::string pillText = formatVisualLinkPillText(vl);
+                auto stIt = m_cachedVisualLinkStagger.find(vl.key);
+                const int staggerIdx = (stIt != m_cachedVisualLinkStagger.end())
+                    ? static_cast<int>(stIt->second)
+                    : 0;
+                const int labelWpIdx = (wpData && wpData->label_waypoint_index.has_value() &&
+                                        *wpData->label_waypoint_index < wpData->waypoints.size())
+                    ? static_cast<int>(*wpData->label_waypoint_index)
+                    : -1;
+                ed::SetLinkLabel(visualLinkId, pillText.c_str(), staggerIdx, labelAlpha, labelBorderOverride, labelWpIdx);
+            }
             if (m_pendingSelectWaypoint.has_value() && m_pendingSelectWaypoint->first == visualLinkId) {
                 ed::SelectLink(visualLinkId, /*append=*/false);
                 ed::SelectWaypoint(visualLinkId, m_pendingSelectWaypoint->second);

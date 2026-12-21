@@ -1181,6 +1181,17 @@ FlowLodParams computeFlowLodParams(float zoom, float baseMarkerDistance) {
     return params;
 }
 
+WireDrawLodParams computeWireDrawLodParams(float zoom) {
+    WireDrawLodParams params;
+    if (!std::isfinite(zoom) || zoom <= 0.0f || zoom >= kWireDrawLodThreshold) {
+        return params;
+    }
+    params.simplified = true;
+    params.bezierSegments = (zoom < kWireDrawUltraLowZoom) ? 3 : 5;
+    params.polylineMinCanvasStep = 2.0f / std::max(zoom, 0.01f);
+    return params;
+}
+
 Rect computeConnectionAABB(
     const Rect& fromBounds,
     const Rect& toBounds,

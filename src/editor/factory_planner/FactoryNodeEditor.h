@@ -242,6 +242,9 @@ public:
     size_t getCanvasViewRebuildCount() const { return m_canvasViewRebuildCount; }
     const SubgraphHandleTable& getSubgraphHandleTable() const { return m_subgraphHandles; }
     size_t getConnectionBoundsRebuildCount() const { return m_connectionBoundsRebuildCount; }
+    size_t getNodeRenderCacheRecomputeCount() const { return m_nodeRenderCacheRecomputeCount; }
+    size_t getNodeRenderCacheSize() const { return m_nodeRenderCache.size(); }
+    bool isLastFrameSilhouetteLod() const { return m_lastFrameSilhouetteLod; }
     uint64_t getTopologyGen() const { return m_graph ? m_graph->getTopologyGen() : 0; }
     uint64_t getSolveGen() const { return m_solveGen; }
     uint64_t getSelectionGen() const { return m_selectionGen; }
@@ -649,6 +652,36 @@ private:
     };
     mutable CachedGroupTooltip m_groupTooltipCache;
     mutable size_t m_groupTooltipRecomputeCount = 0;
+
+    // Per-node evaluated view, resolved icon, layout, and pin anchor cache (invalidated on graph/solver/density/pack changes)
+    struct CachedNodePinAnchor {
+        uint64_t portId = 0;
+        PinRowGeometry geom;
+    };
+    struct CachedNodeRenderData {
+        gamedata::EvaluatedNodeView nodeView;
+        bool hasNodeView = false;
+        gamedata::ResolvedNodeIcon resolvedIcon;
+        bool hasResolvedIcon = false;
+        bool hasInputGlyph = false;
+        bool hasOutputGlyph = false;
+        NodeLayout layout;
+        std::vector<CachedNodePinAnchor> inputPins;
+        std::vector<CachedNodePinAnchor> outputPins;
+    };
+    mutable std::unordered_map<uint64_t, CachedNodeRenderData> m_nodeRenderCache;
+    mutable uint64_t m_nodeRenderCacheTopologyGen = 0;
+    mutable uint64_t m_nodeRenderCacheEvalGen = 0;
+    mutable uint64_t m_nodeRenderCacheSolveGen = 0;
+    mutable uint64_t m_nodeRenderCacheGlobalsRevision = 0;
+    mutable NodeDensity m_nodeRenderCacheDensity = NodeDensity::Default;
+    mutable const GameData* m_nodeRenderCacheGameDataPtr = nullptr;
+    mutable bool m_nodeRenderCacheValid = false;
+    mutable size_t m_nodeRenderCacheRecomputeCount = 0;
+    bool m_lastFrameSilhouetteLod = false;
+
+    void ensureNodeRenderCacheFresh(NodeDensity density) const;
+    const CachedNodeRenderData& getOrComputeNodeRenderData(const Node& node, NodeDensity density) const;
 
     void runSolve(bool updateDebugTiming = true);
     void syncActiveCameraToState();

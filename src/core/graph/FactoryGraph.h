@@ -71,6 +71,7 @@ public:
     const nlohmann::json& getUnresolvedGlobals() const { return m_unresolvedGlobals; }
     const gamedata::ResolvedGlobals& getResolvedGlobals() const { return m_resolvedGlobals; }
     uint64_t getGlobalsRevision() const { return m_globalsRevision; }
+    uint64_t getEvalGen() const { return m_evalGen; }
     uint64_t getTopologyGen() const { return m_topologyGen; }
     uint64_t getGeometryGen() const { return m_topologyGen + m_geometryGen; }
     const gamedata::EntityVisibility& getEntityVisibility() const;
@@ -303,6 +304,7 @@ private:
     mutable bool m_visibilityDirty = true;
     mutable uint64_t m_visibilityRevision = 0;
     uint64_t m_globalsRevision = 1;
+    uint64_t m_evalGen = 1;
     uint64_t m_topologyGen = 1;
     uint64_t m_geometryGen = 1;
     std::unordered_map<uint64_t, gamedata::NodeEval> m_nodeEvals;

@@ -88,6 +88,10 @@ inline constexpr float kFlowLodMarkerMinZoom = 0.35f;
 inline constexpr float kFlowLodHighPolyMinZoom = 0.75f;
 inline constexpr float kFlowMinScreenMarkerSpacing = 24.0f;
 
+// Low-zoom wire tessellation LOD thresholds (applied in Link::Draw only; hit-testing m_Path unchanged).
+inline constexpr float kWireDrawLodThreshold = 0.20f;
+inline constexpr float kWireDrawUltraLowZoom = 0.08f;
+
 enum class FlowLodMode {
     Skip,
     WireOnly,
@@ -99,6 +103,12 @@ struct FlowLodParams {
     FlowLodMode mode = FlowLodMode::Skip;
     float effectiveMarkerDistance = 30.0f;
     int markerSegments = 0;
+};
+
+struct WireDrawLodParams {
+    bool simplified = false;            // True when zoom < kWireDrawLodThreshold (0.20)
+    int bezierSegments = 0;             // 0 = adaptive ImGui tessellation; >0 = coarse segments per Bezier span
+    float polylineMinCanvasStep = 0.0f; // >0 = decimate consecutive polyline vertices closer than this canvas step
 };
 
 // Pin-proximate flow-label anchor encoding (passed transparently via staggerIndex):
@@ -115,6 +125,12 @@ inline constexpr float kStaggerFractions[5] = { 0.50f, 0.36f, 0.64f, 0.28f, 0.72
 // - 0.35 <= zoom < 0.75: Wire glow + 6-segment markers, spacing >= max(base, 24/zoom)
 // - zoom >= 0.75: Wire glow + 12-segment markers, spacing >= max(base, 24/zoom)
 FlowLodParams computeFlowLodParams(float zoom, float baseMarkerDistance);
+
+// Computes zoom-adaptive wire draw tessellation LOD parameters (without affecting wire hit-testing):
+// - zoom >= 0.20: full adaptive Bezier tessellation & full polyline with sharp-turn caps
+// - 0.08 <= zoom < 0.20: 5-segment cubic Bezier spans & 2px-screen decimated polylines
+// - zoom < 0.08: 3-segment cubic Bezier spans & 2px-screen decimated polylines
+WireDrawLodParams computeWireDrawLodParams(float zoom);
 
 // Computes a conservative axis-aligned bounding box enclosing endpoint rects `fromBounds` and
 // `toBounds` plus all finite `waypoints`, expanded outward by `padding`.

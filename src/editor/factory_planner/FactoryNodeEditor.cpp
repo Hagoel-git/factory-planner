@@ -931,9 +931,11 @@ void FactoryNodeEditor::draw() {
 
     syncSelectionCache();
     {
-        float zoom = ed::GetCurrentZoom();
-        if (std::isfinite(zoom) && zoom > 0.0f) {
-            m_lastZoom = zoom;
+        // ed::GetCurrentZoom() returns InvScale (1.0f / ViewScale); convert to actual visual ViewScale
+        // so m_lastZoom stays consistent with ed::GetViewState(), SubgraphCamera::zoom, and Status Bar %.
+        const float invZoom = ed::GetCurrentZoom();
+        if (std::isfinite(invZoom) && invZoom > 1e-6f) {
+            m_lastZoom = 1.0f / invZoom;
         }
     }
 
@@ -1705,6 +1707,8 @@ bool FactoryNodeEditor::applyMigration(MigrationResult&& result,
 
     // Invalidate all generation caches
     m_canvasViewValid = false;
+    m_nodeRenderCacheValid = false;
+    m_nodeRenderCache.clear();
     m_quadtreeNeedsRebuild = true;
     m_staggerDirty = true;
     m_connectionBoundsDirty = true;
