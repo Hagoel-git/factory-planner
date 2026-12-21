@@ -369,11 +369,15 @@ void buildBezierWirePath(
         }
 
         outPath.bezierSegments.reserve(n - 1);
+        // Limit perpendicular Bezier overshoot at sharp waypoint corners (e.g. long feedback loops)
+        // while keeping G1 tangent direction continuity and smooth gentle curves untouched.
+        constexpr float kMaxCornerPerpOvershoot = 34.0f;
         for (size_t k = 0; k + 1 < n; ++k) {
             const Vec2 q0 = knots[k];
             const Vec2 q1 = knots[k + 1];
             const Vec2 chord = q1 - q0;
             const float dist = length(chord);
+            const Vec2 chordDir = (dist > kEps) ? Vec2{chord.x / dist, chord.y / dist} : Vec2{1.0f, 0.0f};
 
             float hOut = dist / 3.0f;
             float hIn = dist / 3.0f;
@@ -384,12 +388,23 @@ void buildBezierWirePath(
                 } else {
                     hOut = std::min(easeLinkStrength(q0, q1, linkStrength), dist * 0.42f);
                 }
+            } else {
+                const float perpOut = std::abs(tangents[k].x * chordDir.y - tangents[k].y * chordDir.x);
+                if (perpOut > 0.15f) {
+                    hOut = std::min(hOut, kMaxCornerPerpOvershoot / perpOut);
+                }
             }
+
             if (k + 1 == n - 1) {
                 if (dot(chord, tangents[n - 1]) < 0.0f) {
                     hIn = easeLinkStrength(q0, q1, linkStrength * 0.75f);
                 } else {
                     hIn = std::min(easeLinkStrength(q0, q1, linkStrength), dist * 0.42f);
+                }
+            } else {
+                const float perpIn = std::abs(tangents[k + 1].x * chordDir.y - tangents[k + 1].y * chordDir.x);
+                if (perpIn > 0.15f) {
+                    hIn = std::min(hIn, kMaxCornerPerpOvershoot / perpIn);
                 }
             }
 
@@ -884,12 +899,14 @@ FlowLabelAnchor computeFlowLabelAnchor(
     float zoom,
     float minZoom,
     float minScreenLengthPx,
-    std::optional<size_t> labelWaypointIndex) {
+    std::optional<size_t> labelWaypointIndex,
+    Vec2 labelHalfSize,
+    const Rect* startNodeBounds,
+    const Rect* endNodeBounds) {
     FlowLabelAnchor anchor;
-    anchor.t = kStaggerFractions[staggerIndex % 5];
     anchor.totalLength = path.totalLength;
 
-    if (path.polyline.empty() || path.totalLength <= kEps) {
+    if (path.polyline.empty() || !std::isfinite(path.totalLength) || path.totalLength <= kEps) {
         anchor.visible = false;
         return anchor;
     }
@@ -908,70 +925,108 @@ FlowLabelAnchor computeFlowLabelAnchor(
         (void)sampleWirePathPoint(path, hit.arcDistance, &tangent);
         anchor.position = wpPos;
         anchor.tangent = tangent;
-        anchor.t = (path.totalLength > kEps) ? std::clamp(hit.arcDistance / path.totalLength, 0.0f, 1.0f) : 0.5f;
+        const float rawT = (path.totalLength > kEps && std::isfinite(hit.arcDistance))
+            ? (hit.arcDistance / path.totalLength)
+            : 0.5f;
+        anchor.t = std::isfinite(rawT) ? std::clamp(rawT, 0.0f, 1.0f) : 0.5f;
         anchor.waypointSpan = wpIdx;
         anchor.anchoredOnWaypoint = true;
         return anchor;
     }
 
-    float targetDist = anchor.t * path.totalLength;
+    const float halfW = std::isfinite(labelHalfSize.x) ? std::max(0.0f, labelHalfSize.x) : 24.0f;
+    const float halfH = std::isfinite(labelHalfSize.y) ? std::max(0.0f, labelHalfSize.y) : 8.0f;
+    constexpr float kNodeClearancePad = 4.0f;
 
-    if (path.style != LinkStyle::Bezier && !path.straightRuns.empty()) {
-        // Prefer the longest non-stub straight run; fall back to longest overall run.
-        const WireStraightRun* bestRun = nullptr;
-        for (const auto& run : path.straightRuns) {
-            if (!run.isStub && (!bestRun || run.length > bestRun->length)) {
-                bestRun = &run;
-            }
-        }
-        if (!bestRun) {
-            for (const auto& run : path.straightRuns) {
-                if (!bestRun || run.length > bestRun->length) {
-                    bestRun = &run;
-                }
-            }
-        }
+    auto overlapsEndpointNodes = [&](Vec2 pos) -> bool {
+        const Rect pill{
+            pos.x - halfW - kNodeClearancePad,
+            pos.y - halfH - kNodeClearancePad,
+            pos.x + halfW + kNodeClearancePad,
+            pos.y + halfH + kNodeClearancePad
+        };
+        if (startNodeBounds && rectsOverlap(pill, *startNodeBounds)) return true;
+        if (endNodeBounds && rectsOverlap(pill, *endNodeBounds)) return true;
+        return false;
+    };
 
-        if (bestRun &&
-            bestRun->startPolyIndex < path.cumulativeLengths.size() &&
-            bestRun->endPolyIndex < path.cumulativeLengths.size() &&
-            (bestRun->length >= 48.0f || bestRun->length >= 0.35f * path.totalLength)) {
-            const float runStartDist = path.cumulativeLengths[bestRun->startPolyIndex];
-            const float runEndDist = path.cumulativeLengths[bestRun->endPolyIndex];
-            targetDist = runStartDist + anchor.t * (runEndDist - runStartDist);
+    auto isCandidateClear = [&](Vec2 pos) -> bool {
+        if (overlapsEndpointNodes(pos)) return false;
+        if (!waypoints.empty() && minDistanceToWaypoints(pos, waypoints) < kWaypointLabelClearance) {
+            return false;
         }
+        return true;
+    };
+
+    // Place floating flow labels close to the source (output) or target (input) node
+    // so they stay readable near their owning pin and clear of mid-channel wire crossings.
+    const bool nearTarget = (staggerIndex & kLabelTargetSideFlag) != 0;
+    const size_t slot = (staggerIndex & ~kLabelTargetSideFlag) % 5;
+    const float minPinOffset = std::max(kLabelPinBaseOffsetPx, halfW + 14.0f);
+    const float maxPinOffset = path.totalLength * 0.46f;
+    float targetDist = 0.5f * path.totalLength;
+
+    if (maxPinOffset >= minPinOffset) {
+        const float desiredOffset = std::max(minPinOffset, kLabelPinOffsets[slot] + std::max(0.0f, halfW - 24.0f));
+        const float clampedOffset = std::clamp(desiredOffset, minPinOffset, maxPinOffset);
+        targetDist = nearTarget ? (path.totalLength - clampedOffset) : clampedOffset;
+    } else if (slot > 0) {
+        // Short wire with multiple colliding labels: fall back to fractional stagger
+        targetDist = kStaggerFractions[slot] * path.totalLength;
     }
 
     Vec2 tangent{1.0f, 0.0f};
     size_t edgeSpan = 0;
     Vec2 pos = sampleWirePathPoint(path, targetDist, &tangent, &edgeSpan);
 
-    // Floating label on a routed wire: nudge clear of ordinary circular waypoint handles.
-    if (!waypoints.empty() && minDistanceToWaypoints(pos, waypoints) < kWaypointLabelClearance) {
-        const float minClamp = path.totalLength * 0.14f;
-        const float maxClamp = path.totalLength * 0.86f;
-        float bestClearance = minDistanceToWaypoints(pos, waypoints);
-        float bestDist = targetDist;
+    // Slide inward along the wire (never backward into an endpoint node!) until clear of
+    // both endpoint node cards and any circular waypoint handles.
+    if (!isCandidateClear(pos)) {
+        const float dirSign = nearTarget ? -1.0f : 1.0f;
+        const float minClamp = std::min(minPinOffset, path.totalLength * 0.45f);
+        const float maxClamp = std::max(path.totalLength - minPinOffset, path.totalLength * 0.55f);
 
-        constexpr float kOffsets[] = { 24.0f, -24.0f, 36.0f, -36.0f, 52.0f, -52.0f };
-        for (float off : kOffsets) {
-            const float candDist = std::clamp(targetDist + off, minClamp, maxClamp);
-            const Vec2 candPos = sampleWirePathPoint(path, candDist, nullptr);
-            const float clearance = minDistanceToWaypoints(candPos, waypoints);
-            if (clearance >= kWaypointLabelClearance) {
-                bestDist = candDist;
-                bestClearance = clearance;
-                break;
+        float bestDist = targetDist;
+        bool foundClear = false;
+        bool bestAvoidsNodes = !overlapsEndpointNodes(pos);
+        float bestWpClearance = waypoints.empty() ? 1e6f : minDistanceToWaypoints(pos, waypoints);
+
+        auto tryDist = [&](float candDist) {
+            const float safeDist = std::isfinite(candDist) ? candDist : (0.5f * path.totalLength);
+            const float clamped = std::clamp(safeDist, 0.0f, path.totalLength);
+            const Vec2 candPos = sampleWirePathPoint(path, clamped, nullptr);
+            const bool avoidsNodes = !overlapsEndpointNodes(candPos);
+            const float wpClear = waypoints.empty() ? 1e6f : minDistanceToWaypoints(candPos, waypoints);
+            if (avoidsNodes && wpClear >= kWaypointLabelClearance) {
+                bestDist = clamped;
+                foundClear = true;
+                return true;
             }
-            if (clearance > bestClearance) {
-                bestClearance = clearance;
-                bestDist = candDist;
+            if ((avoidsNodes && !bestAvoidsNodes) ||
+                (avoidsNodes == bestAvoidsNodes && wpClear > bestWpClearance)) {
+                bestAvoidsNodes = avoidsNodes;
+                bestWpClearance = wpClear;
+                bestDist = clamped;
             }
+            return false;
+        };
+
+        // March inward from targetDist toward the middle (and beyond if needed for steep exit loops)
+        for (float step = 16.0f; step <= path.totalLength * 0.75f && !foundClear; step += 16.0f) {
+            const float cand = targetDist + step * dirSign;
+            if (cand < minClamp - 1.0f || cand > maxClamp + 1.0f) break;
+            if (tryDist(cand)) break;
+        }
+        // Fallback: check exact midpoint if still obstructed
+        if (!foundClear) {
+            tryDist(0.5f * path.totalLength);
         }
 
+        targetDist = bestDist;
         pos = sampleWirePathPoint(path, bestDist, &tangent, &edgeSpan);
     }
 
+    anchor.t = (path.totalLength > kEps) ? std::clamp(targetDist / path.totalLength, 0.0f, 1.0f) : 0.5f;
     anchor.position = pos;
     anchor.tangent = tangent;
     anchor.waypointSpan = std::min(edgeSpan, waypoints.size());
@@ -982,7 +1037,7 @@ FlowLabelAnchor computeFlowLabelAnchor(
 std::vector<size_t> computeLinkStaggerIndices(std::span<const LinkTopologyEntry> links) {
     const size_t count = links.size();
     std::vector<size_t> result(count, 0);
-    if (count <= 1) {
+    if (count == 0) {
         return result;
     }
 
@@ -990,12 +1045,17 @@ std::vector<size_t> computeLinkStaggerIndices(std::span<const LinkTopologyEntry>
     std::unordered_map<uint64_t, std::vector<size_t>> fanoutGroups;
     fanoutGroups.reserve(count);
 
-    // Group 2: Parallel wires between the same unordered node pair
+    // Group 2: Fan-in mergers (same input port with >= 2 incoming wires)
+    std::unordered_map<uint64_t, std::vector<size_t>> faninGroups;
+    faninGroups.reserve(count);
+
+    // Group 3: Parallel wires between the same unordered node pair
     std::map<std::pair<uint64_t, uint64_t>, std::vector<size_t>> parallelGroups;
 
     for (size_t i = 0; i < count; ++i) {
         const auto& e = links[i];
         fanoutGroups[e.fromPortId].push_back(i);
+        faninGroups[e.toPortId].push_back(i);
         const uint64_t lo = std::min(e.fromNodeId, e.toNodeId);
         const uint64_t hi = std::max(e.fromNodeId, e.toNodeId);
         parallelGroups[{lo, hi}].push_back(i);
@@ -1019,6 +1079,24 @@ std::vector<size_t> computeLinkStaggerIndices(std::span<const LinkTopologyEntry>
         }
     }
 
+    std::vector<size_t> faninGroupSize(count, 1);
+    std::vector<size_t> faninRank(count, 0);
+    for (auto& [portId, indices] : faninGroups) {
+        if (indices.size() < 2) continue;
+        std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+            const auto& la = links[a];
+            const auto& lb = links[b];
+            if (la.fromNodeY != lb.fromNodeY) return la.fromNodeY < lb.fromNodeY;
+            if (la.fromPortOrder != lb.fromPortOrder) return la.fromPortOrder < lb.fromPortOrder;
+            if (la.fromPortId != lb.fromPortId) return la.fromPortId < lb.fromPortId;
+            return la.connectionId < lb.connectionId;
+        });
+        for (size_t r = 0; r < indices.size(); ++r) {
+            faninGroupSize[indices[r]] = indices.size();
+            faninRank[indices[r]] = r;
+        }
+    }
+
     std::vector<size_t> parallelGroupSize(count, 1);
     std::vector<size_t> parallelRank(count, 0);
     for (auto& [nodePair, indices] : parallelGroups) {
@@ -1039,59 +1117,34 @@ std::vector<size_t> computeLinkStaggerIndices(std::span<const LinkTopologyEntry>
         }
     }
 
-    // Track used slots per group to handle overlapping fan-out + parallel groups collision-free.
-    std::unordered_map<uint64_t, std::array<size_t, 5>> fanoutSlotUsage;
-    std::map<std::pair<uint64_t, uint64_t>, std::array<size_t, 5>> parallelSlotUsage;
-
-    // Assign purely single-group members directly by rank, then resolve dual-group members greedily.
-    std::vector<size_t> dualMembers;
+    // Smart pin-proximate placement:
+    // - 1:N fan-out splitter feeding dedicated 1:1 input pins -> anchor near target pin (slot 0),
+    //   giving every consumer its own clean label right beside its input socket.
+    // - Parallel multi-wires between the same node pair -> alternate source-side & target-side
+    //   slots (src 0, tgt 0, src 1, tgt 1, src 2) so labels never collide horizontally.
+    // - N:M many-to-many -> stagger along source-side slots by fanoutRank.
+    // - 1:1 or N:1 fan-in merger -> anchor near source pin (slot 0), keeping each producer's
+    //   outgoing rate right beside its output socket.
     for (size_t i = 0; i < count; ++i) {
         const bool inFanout = fanoutGroupSize[i] >= 2;
+        const bool inFanin = faninGroupSize[i] >= 2;
         const bool inParallel = parallelGroupSize[i] >= 2;
-        if (!inFanout && !inParallel) {
-            result[i] = 0;
-        } else if (inFanout && !inParallel) {
-            const size_t slot = fanoutRank[i] % 5;
-            result[i] = slot;
-            ++fanoutSlotUsage[links[i].fromPortId][slot];
-        } else if (!inFanout && inParallel) {
-            const size_t slot = parallelRank[i] % 5;
-            result[i] = slot;
-            const auto pairKey = std::make_pair(
-                std::min(links[i].fromNodeId, links[i].toNodeId),
-                std::max(links[i].fromNodeId, links[i].toNodeId));
-            ++parallelSlotUsage[pairKey][slot];
+
+        if (inParallel) {
+            const size_t r = parallelRank[i];
+            const bool useTarget = (r % 2) == 1;
+            const size_t slot = (r / 2) % 5;
+            result[i] = useTarget ? (kLabelTargetSideFlag | slot) : slot;
+        } else if (inFanout && !inFanin) {
+            // Dedicated consumer input pin: sit right beside the target pin!
+            result[i] = kLabelTargetSideFlag;
+        } else if (inFanout && inFanin) {
+            // Both source and target pins have multiple wires: stagger on source side by fanoutRank
+            result[i] = fanoutRank[i] % 5;
         } else {
-            dualMembers.push_back(i);
+            // 1:1 wire or N:1 merger: sit right beside the source pin!
+            result[i] = 0;
         }
-    }
-
-    std::sort(dualMembers.begin(), dualMembers.end(), [&](size_t a, size_t b) {
-        if (parallelRank[a] != parallelRank[b]) return parallelRank[a] < parallelRank[b];
-        if (fanoutRank[a] != fanoutRank[b]) return fanoutRank[a] < fanoutRank[b];
-        return links[a].connectionId < links[b].connectionId;
-    });
-
-    for (size_t i : dualMembers) {
-        const auto pairKey = std::make_pair(
-            std::min(links[i].fromNodeId, links[i].toNodeId),
-            std::max(links[i].fromNodeId, links[i].toNodeId));
-        auto& fUsage = fanoutSlotUsage[links[i].fromPortId];
-        auto& pUsage = parallelSlotUsage[pairKey];
-
-        size_t bestSlot = 0;
-        size_t bestScore = std::numeric_limits<size_t>::max();
-        for (size_t s = 0; s < 5; ++s) {
-            const size_t score = fUsage[s] + pUsage[s];
-            if (score < bestScore) {
-                bestScore = score;
-                bestSlot = s;
-                if (score == 0) break;
-            }
-        }
-        result[i] = bestSlot;
-        ++fUsage[bestSlot];
-        ++pUsage[bestSlot];
     }
 
     return result;

@@ -126,34 +126,34 @@ struct AutoLayoutOptions {
     bool snap_to_grid = false;
     float grid_snap_size = 16.0f;
 
-    float base_layer_gap = 76.0f;         // Min horizontal gap between adjacent layers
-    float node_gap_y = 32.0f;             // Min vertical gap between real nodes in a layer
+    float base_layer_gap = 96.0f;         // Min horizontal gap between adjacent layers
+    float node_gap_y = 36.0f;             // Min vertical gap between real nodes in a layer
     float dummy_height = 18.0f;           // Corridor height reserved for a long-edge dummy
     float node_to_dummy_gap_y = 20.0f;    // Vertical clearance between node and routing lane
     float dummy_gap_y = 14.0f;            // Vertical spacing between adjacent parallel lanes
     float track_spacing_x = 14.0f;        // Horizontal channel spacing between vertical risers
-    float component_gap_y = 64.0f;        // Vertical gap between disconnected components
-    float max_channel_extra_x = 220.0f;   // Cap so extreme fan-outs stay visually compact
+    float component_gap_y = 68.0f;        // Vertical gap between disconnected components
+    float max_channel_extra_x = 340.0f;   // Cap so tall/dense columns open cleanly without excessive stretch
     bool preserve_centroid = true;        // Keep layout centered on pre-layout bbox centroid
 };
 
 inline void applyAutoLayoutSpacingPreset(AutoLayoutOptions& options, AutoLayoutSpacing spacing) {
     switch (spacing) {
         case AutoLayoutSpacing::Compact:
-            options.base_layer_gap = 56.0f;
-            options.node_gap_y = 22.0f;
-            options.component_gap_y = 48.0f;
+            options.base_layer_gap = 68.0f;
+            options.node_gap_y = 24.0f;
+            options.component_gap_y = 52.0f;
             break;
         case AutoLayoutSpacing::Spacious:
-            options.base_layer_gap = 104.0f;
-            options.node_gap_y = 44.0f;
-            options.component_gap_y = 84.0f;
+            options.base_layer_gap = 132.0f;
+            options.node_gap_y = 52.0f;
+            options.component_gap_y = 92.0f;
             break;
         case AutoLayoutSpacing::Standard:
         default:
-            options.base_layer_gap = 76.0f;
-            options.node_gap_y = 32.0f;
-            options.component_gap_y = 64.0f;
+            options.base_layer_gap = 96.0f;
+            options.node_gap_y = 36.0f;
+            options.component_gap_y = 68.0f;
             break;
     }
 }

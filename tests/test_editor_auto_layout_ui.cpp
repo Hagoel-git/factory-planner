@@ -71,6 +71,17 @@ TEST_F(ApplicationLifecycleTest, AutoArrange_WholeCanvasSelectionAndUndoRedoSymm
     const Vec2 origPress = g->getNode(press)->position;
     const Vec2 origBystander = g->getNode(bystander)->position;
 
+    // 0. Selection Mode with 0 or 1 selected item must be a strict no-op (never scrambles whole canvas)
+    editorSelectCanvasItems(editor, {}, {}, /*append=*/false);
+    EXPECT_FALSE(editor.autoArrange(/*wholeCanvasOnly=*/false));
+    EXPECT_FALSE(editor.canUndo());
+    EXPECT_EQ(g->getNode(miner)->position, origMiner);
+
+    editorSelectCanvasItems(editor, {miner}, {}, /*append=*/false);
+    EXPECT_FALSE(editor.autoArrange(/*wholeCanvasOnly=*/false));
+    EXPECT_FALSE(editor.canUndo());
+    EXPECT_EQ(g->getNode(miner)->position, origMiner);
+
     // 1. Selection Mode: select only Miner, Smelter, Press -> Bystander must NOT move!
     editorSelectCanvasItems(editor, {miner, smelter, press}, {}, /*append=*/false);
     ASSERT_TRUE(editor.autoArrange(/*wholeCanvasOnly=*/false));

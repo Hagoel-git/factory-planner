@@ -99,6 +99,12 @@ inline bool rectsStrictlyOverlap(const Rect& a, const Rect& b) {
            a.min.y < b.max.y && a.max.y > b.min.y;
 }
 
+inline int64_t quantizeKey(double v, double scale = 1000.0) {
+    if (!std::isfinite(v)) return 0;
+    const double clamped = std::clamp(v * scale, -4.0e15, 4.0e15);
+    return static_cast<int64_t>(std::llround(clamped));
+}
+
 inline float snapCoord(float v, float step) {
     if (step <= 0.0f) return v;
     return std::round(v / step) * step;
@@ -345,6 +351,26 @@ void runCycleRemoval(
         }
 
         const uint32_t k = static_cast<uint32_t>(verts.size());
+        std::vector<uint8_t> isRawFedEntry(k, 0);
+        for (uint32_t vLocal = 0; vLocal < k; ++vLocal) {
+            const uint32_t v = verts[vLocal];
+            for (uint32_t ei : inEdges[v]) {
+                const uint32_t u = comp.di_edges[ei].orig_u;
+                if (sccId[u] != cid && allNodes[comp.global_nodes[u]].is_source_affinity) {
+                    isRawFedEntry[vLocal] = 1;
+                    break;
+                }
+            }
+            if (!isRawFedEntry[vLocal]) {
+                for (const auto& h : comp.ext_anchors[v]) {
+                    if (h.is_incoming && h.anchor_center.x < selectionCenter.x) {
+                        isRawFedEntry[vLocal] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+
         std::vector<std::vector<std::pair<uint32_t, double>>> kOut(k);
         std::vector<std::vector<std::pair<uint32_t, double>>> kIn(k);
         std::vector<uint32_t> activeOutDeg(k, 0);
@@ -362,7 +388,10 @@ void runCycleRemoval(
                 const double flowTerm = 0.5 * std::log10(1.0 + std::max(0.0, e.total_flow));
                 const double srcTerm = (dSrc[u] < kInfDist && dSrc[u] < dSrc[e.orig_v]) ? 0.5 : 0.0;
                 const double snkTerm = (dSnk[e.orig_v] < kInfDist && dSnk[u] > dSnk[e.orig_v]) ? 0.5 : 0.0;
-                const double wFwd = e.weight * (1.0 + flowTerm + srcTerm + snkTerm);
+                // Returning from deeper inside the SCC back into a raw-input entry node is a
+                // recycling feedback arc — down-weight it so raw-fed inputs stay on the left!
+                const double rawReturnPenalty = (isRawFedEntry[vLocal] && !isRawFedEntry[uLocal]) ? 0.25 : 1.0;
+                const double wFwd = e.weight * rawReturnPenalty * (1.0 + flowTerm + srcTerm + snkTerm);
                 kOut[uLocal].emplace_back(vLocal, wFwd);
                 kIn[vLocal].emplace_back(uLocal, wFwd);
                 activeOutDeg[uLocal]++;
@@ -424,12 +453,14 @@ void runCycleRemoval(
             }
             if (remaining == 0) break;
 
-            // Choose vertex maximizing out_w - in_w (tie-break: smaller d_src, then smaller key)
+            // Choose vertex maximizing (out_w - in_w + rawEntryBonus) so raw-input entry machines
+            // anchor the left side of cyclic production lines (tie-break: smaller d_src, then key).
             uint32_t best = k;
             double bestScore = -std::numeric_limits<double>::infinity();
             for (uint32_t i = 0; i < k; ++i) {
                 if (removed[i]) continue;
-                const double score = activeOutW[i] - activeInW[i];
+                const double rawEntryBonus = isRawFedEntry[i] ? 4.0 : 0.0;
+                const double score = (activeOutW[i] - activeInW[i]) + rawEntryBonus;
                 bool take = false;
                 if (best == k) {
                     take = true;
@@ -1315,9 +1346,9 @@ void runCrossingReduction(
         if (!useBfsSeed) {
             for (uint32_t l = 0; l < numLayers; ++l) {
                 std::sort(order[l].begin(), order[l].end(), [&](uint32_t a, uint32_t b) {
-                    const float ya = vertexInitialY(a);
-                    const float yb = vertexInitialY(b);
-                    if (std::abs(ya - yb) > 1e-3f) return ya < yb;
+                    const int64_t qa = quantizeKey(vertexInitialY(a));
+                    const int64_t qb = quantizeKey(vertexInitialY(b));
+                    if (qa != qb) return qa < qb;
                     return vertexKey(a) < vertexKey(b);
                 });
             }
@@ -1429,8 +1460,10 @@ void runCrossingReduction(
             std::vector<size_t> perm(m);
             std::iota(perm.begin(), perm.end(), 0);
             std::stable_sort(perm.begin(), perm.end(), [&](size_t ia, size_t ib) {
-                if (std::abs(bary[ia] - bary[ib]) > 1e-6) {
-                    return bary[ia] < bary[ib];
+                const int64_t qa = quantizeKey(bary[ia], 1e6);
+                const int64_t qb = quantizeKey(bary[ib], 1e6);
+                if (qa != qb) {
+                    return qa < qb;
                 }
                 return ia < ib;
             });
@@ -1866,22 +1899,30 @@ void runCoordinateAssignment(
         }
     }
 
-    // 3. Horizontal X coordinates: column widths, label gutters, and Left-Edge channel track coloring
+    // 3. Horizontal X coordinates: column widths, column heights, label gutters, and Left-Edge channel track coloring
     outLayerW.assign(numLayers, 0.0f);
+    std::vector<float> colHeight(numLayers, 0.0f);
     std::vector<float> gutterLeft(numLayers, 0.0f);
     std::vector<float> gutterRight(numLayers, 0.0f);
 
     for (uint32_t l = 0; l < numLayers; ++l) {
+        float colMinY = std::numeric_limits<float>::infinity();
+        float colMaxY = -std::numeric_limits<float>::infinity();
         for (uint32_t v : lg.layers[l]) {
             if (lg.verts[v].is_dummy) continue;
             const LayoutNode& ln = allNodes[comp.global_nodes[lg.verts[v].comp_node_idx]];
             outLayerW[l] = std::max(outLayerW[l], ln.size.x);
+            colMinY = std::min(colMinY, outVertY[v]);
+            colMaxY = std::max(colMaxY, outVertY[v] + ln.size.y);
             if (ln.has_left_outside_label) {
                 gutterLeft[l] = NodeLayoutMetrics::kOutsideLabelGutter;
             }
             if (ln.has_right_outside_label) {
                 gutterRight[l] = NodeLayoutMetrics::kOutsideLabelGutter;
             }
+        }
+        if (std::isfinite(colMinY) && colMaxY > colMinY) {
+            colHeight[l] = colMaxY - colMinY;
         }
     }
 
@@ -1893,20 +1934,25 @@ void runCoordinateAssignment(
             uint32_t key = 0;
         };
         std::vector<Interval> intervals;
+        float maxWireDeltaY = 0.0f;
         for (uint32_t si : lg.channelSegs[ch]) {
             const LSegment& s = lg.segs[si];
             if (s.is_reversed) continue; // Back-edges use dedicated return lanes
             if (s.is_inner) {
                 const float ya = outVertY[s.u] + lg.verts[s.u].height * 0.5f;
                 const float yb = outVertY[s.v] + lg.verts[s.v].height * 0.5f;
-                if (std::abs(ya - yb) > kPinAlignEps) {
+                const float dy = std::abs(ya - yb);
+                maxWireDeltaY = std::max(maxWireDeltaY, dy);
+                if (dy > kPinAlignEps) {
                     intervals.push_back(Interval{std::min(ya, yb), std::max(ya, yb), (si << 16)});
                 }
             } else {
                 for (uint32_t wk = 0; wk < s.wires.size(); ++wk) {
                     const float ya = outVertY[s.u] + s.wires[wk].dag_src_pin_y;
                     const float yb = outVertY[s.v] + s.wires[wk].dag_dst_pin_y;
-                    if (std::abs(ya - yb) > kPinAlignEps) {
+                    const float dy = std::abs(ya - yb);
+                    maxWireDeltaY = std::max(maxWireDeltaY, dy);
+                    if (dy > kPinAlignEps) {
                         intervals.push_back(Interval{std::min(ya, yb), std::max(ya, yb), (si << 16) | wk});
                     }
                 }
@@ -1915,8 +1961,12 @@ void runCoordinateAssignment(
 
         // Left-Edge interval coloring
         std::sort(intervals.begin(), intervals.end(), [](const Interval& a, const Interval& b) {
-            if (std::abs(a.yMin - b.yMin) > 1e-3f) return a.yMin < b.yMin;
-            if (std::abs(a.yMax - b.yMax) > 1e-3f) return a.yMax < b.yMax;
+            const int64_t qMinA = quantizeKey(a.yMin);
+            const int64_t qMinB = quantizeKey(b.yMin);
+            if (qMinA != qMinB) return qMinA < qMinB;
+            const int64_t qMaxA = quantizeKey(a.yMax);
+            const int64_t qMaxB = quantizeKey(b.yMax);
+            if (qMaxA != qMaxB) return qMaxA < qMaxB;
             return a.key < b.key;
         });
 
@@ -1939,9 +1989,15 @@ void runCoordinateAssignment(
         }
         plan.track_count = static_cast<uint32_t>(trackEndY.size());
 
+        // Adaptive horizontal spacing: tall columns and steep vertical wire drops open up
+        // automatically so curves stay smooth and vertical bundles remain readable.
         const float gutterGap = gutterRight[ch] + gutterLeft[ch + 1] + 24.0f;
+        const float adjColH = std::max(colHeight[ch], colHeight[ch + 1]);
+        const float slopeExtraX = std::min(160.0f, maxWireDeltaY * 0.24f);
+        const float heightExtraX = (adjColH > 260.0f) ? std::min(110.0f, (adjColH - 260.0f) * 0.14f) : 0.0f;
+        const float trackExtraX = static_cast<float>(plan.track_count) * options.track_spacing_x;
         const float extraX = std::min(options.max_channel_extra_x,
-                                      static_cast<float>(plan.track_count) * options.track_spacing_x);
+                                      trackExtraX + std::max(slopeExtraX, heightExtraX));
         plan.gap = std::max(options.base_layer_gap, gutterGap) + extraX;
         plan.margin_left = std::max(wire_geom::kRightAnglePinStub + 6.0f, gutterRight[ch] * 0.5f);
         plan.margin_right = std::max(wire_geom::kRightAnglePinStub + 6.0f, gutterLeft[ch + 1] * 0.5f);
@@ -2067,9 +2123,10 @@ void generateComponentWaypoints(
         return 0.0f;
     };
 
-    // Track per-layer feedback lane allocation (above & below) so multiple back-edges never stack
+    // Track allocated feedback lane Ys (interior + overhead + underneath) so parallel loops stay distinct
     uint32_t overheadLoopCount = 0;
     uint32_t underneathLoopCount = 0;
+    std::vector<float> usedInteriorLaneYs;
 
     auto routeClearOverheadOrUnderneath = [&](uint32_t uIdx, uint32_t vIdx,
                                               Vec2 fromPos, Vec2 toPos,
@@ -2077,9 +2134,16 @@ void generateComponentWaypoints(
                                               float xOut, float xIn) -> std::vector<Vec2> {
         float spanMinTop = std::numeric_limits<float>::infinity();
         float spanMaxBottom = -std::numeric_limits<float>::infinity();
-        for (uint32_t l = minL; l <= maxL && l < numLayers; ++l) {
-            if (std::isfinite(layerMinTop[l])) spanMinTop = std::min(spanMinTop, layerMinTop[l]);
-            if (std::isfinite(layerMaxBottom[l])) spanMaxBottom = std::max(spanMaxBottom, layerMaxBottom[l]);
+        std::vector<std::pair<float, float>> blockedBands;
+
+        for (uint32_t i = 0; i < realCount; ++i) {
+            const uint32_t l = comp.node_layer[i];
+            if (l < minL || l > maxL) continue;
+            const float top = comp.node_pos[i].y;
+            const float bot = top + allNodes[comp.global_nodes[i]].size.y;
+            spanMinTop = std::min(spanMinTop, top);
+            spanMaxBottom = std::max(spanMaxBottom, bot);
+            blockedBands.emplace_back(top - 16.0f, bot + 16.0f);
         }
         if (!std::isfinite(spanMinTop)) {
             spanMinTop = std::min(fromPos.y, toPos.y);
@@ -2087,6 +2151,71 @@ void generateComponentWaypoints(
         }
 
         const float midPinY = 0.5f * (fromPos.y + toPos.y);
+        const Rect uBox = makeNodeRect(comp.node_pos[uIdx], allNodes[comp.global_nodes[uIdx]].size, 3.0f);
+        const Rect vBox = makeNodeRect(comp.node_pos[vIdx], allNodes[comp.global_nodes[vIdx]].size, 3.0f);
+
+        auto trialIsClear = [&](const std::vector<Vec2>& trial) -> bool {
+            if (wire_geom::segmentIntersectsRect(trial[0], trial[1], uBox) ||
+                wire_geom::segmentIntersectsRect(trial[0], trial[1], vBox)) {
+                return false;
+            }
+            return !wirePathClipsAnyNode(fromPos, toPos, trial, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx) &&
+                   !wirePathClipsAnyNode(fromPos, toPos, trial, LinkStyle::Straight, paddedNodeRects, uIdx, vIdx) &&
+                   !wirePathClipsAnyNode(fromPos, toPos, trial, LinkStyle::RightAngle, paddedNodeRects, uIdx, vIdx);
+        };
+
+        // 1. Scan open interior horizontal gaps between node rows across [minL .. maxL] first!
+        //    This routes feedback wires through open middle corridors instead of flying all the way over the top.
+        std::vector<float> interiorCandidates;
+        if (!blockedBands.empty()) {
+            std::sort(blockedBands.begin(), blockedBands.end());
+            std::vector<std::pair<float, float>> merged;
+            for (const auto& b : blockedBands) {
+                if (merged.empty() || b.first > merged.back().second) {
+                    merged.push_back(b);
+                } else {
+                    merged.back().second = std::max(merged.back().second, b.second);
+                }
+            }
+            for (size_t g = 0; g + 1 < merged.size(); ++g) {
+                const float gapTop = merged[g].second;
+                const float gapBot = merged[g + 1].first;
+                if (gapBot < gapTop) continue;
+                const float gapMid = 0.5f * (gapTop + gapBot);
+                for (float off : {0.0f, -kLoopLaneStrideY, kLoopLaneStrideY, -2.0f * kLoopLaneStrideY, 2.0f * kLoopLaneStrideY}) {
+                    const float candY = gapMid + off;
+                    if (candY < gapTop || candY > gapBot) continue;
+                    if (std::abs(candY - fromPos.y) < kLoopClearanceY ||
+                        std::abs(candY - toPos.y) < kLoopClearanceY) {
+                        continue;
+                    }
+                    bool tooCloseToUsed = false;
+                    for (float uy : usedInteriorLaneYs) {
+                        if (std::abs(uy - candY) < kLoopLaneStrideY - 1.0f) {
+                            tooCloseToUsed = true;
+                            break;
+                        }
+                    }
+                    if (!tooCloseToUsed) {
+                        interiorCandidates.push_back(candY);
+                    }
+                }
+            }
+        }
+
+        // Sort interior candidates by proximity to midPinY
+        std::sort(interiorCandidates.begin(), interiorCandidates.end(), [&](float a, float b) {
+            return std::abs(a - midPinY) < std::abs(b - midPinY);
+        });
+        for (float candY : interiorCandidates) {
+            std::vector<Vec2> trial = {Vec2{xOut, candY}, Vec2{xIn, candY}};
+            if (trialIsClear(trial)) {
+                usedInteriorLaneYs.push_back(candY);
+                return trial;
+            }
+        }
+
+        // 2. Fallback: route cleanly overhead or underneath the spanned columns
         const float candAbove = spanMinTop - kLoopClearanceY - static_cast<float>(overheadLoopCount) * kLoopLaneStrideY;
         const float candBelow = spanMaxBottom + kLoopClearanceY + static_cast<float>(underneathLoopCount) * kLoopLaneStrideY;
         const bool preferAbove = (std::abs(candAbove - midPinY) <= std::abs(candBelow - midPinY));
@@ -2109,11 +2238,7 @@ void generateComponentWaypoints(
         // Verify against all 3 styles; if a tall intermediate node still gets clipped by Bezier,
         // expand outward in 16px increments until clear.
         for (int attempt = 0; attempt < 8; ++attempt) {
-            const bool clips =
-                wirePathClipsAnyNode(fromPos, toPos, wps, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx) ||
-                wirePathClipsAnyNode(fromPos, toPos, wps, LinkStyle::Straight, paddedNodeRects, uIdx, vIdx) ||
-                wirePathClipsAnyNode(fromPos, toPos, wps, LinkStyle::RightAngle, paddedNodeRects, uIdx, vIdx);
-            if (!clips) break;
+            if (trialIsClear(wps)) break;
             laneY += preferAbove ? -16.0f : 16.0f;
             wps[0].y = laneY;
             wps[1].y = laneY;
@@ -2179,6 +2304,7 @@ void generateComponentWaypoints(
                             wire_geom::segmentIntersectsRect(trial[0], trial[1], vBox);
                         if (!clips && !clipsEndpoints) {
                             wps = std::move(trial);
+                            usedInteriorLaneYs.push_back(candY);
                             usedCorridor = true;
                         }
                     }
@@ -2198,75 +2324,95 @@ void generateComponentWaypoints(
                     wps.push_back(Vec2{xTrack, 0.5f * (fromPos.y + toPos.y)});
                 }
             } else if (lv > lu + 1) {
-                // Long-span forward edge through dummy corridor
-                const auto& dummies = lg.diEdgeDummies[ei];
-                const float staggerY = (static_cast<float>(wk) - 0.5f * static_cast<float>(wireCount - 1)) * kParallelWireOffset;
+                // Long-span forward edge:
+                // In Bezier mode, emit 0 waypoints whenever a direct curve clears all non-endpoint nodes,
+                // avoiding redundant S-wiggles across open space while preserving clean corridor routing
+                // for Straight/RightAngle and obstructed Bezier curves.
+                const bool bezierDirectClear =
+                    (options.link_style == LinkStyle::Bezier) &&
+                    !wirePathClipsAnyNode(fromPos, toPos, {}, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx);
 
-                struct CorridorRun {
-                    uint32_t startLayer = 0;
-                    uint32_t endLayer = 0;
-                    float y = 0.0f;
-                };
-                std::vector<CorridorRun> runs;
-                for (uint32_t d : dummies) {
-                    const float dy = vertY[d] + lg.verts[d].height * 0.5f + staggerY;
-                    const uint32_t dl = lg.verts[d].layer;
-                    if (!runs.empty() && std::abs(runs.back().y - dy) <= kPinAlignEps) {
-                        runs.back().endLayer = dl;
-                    } else {
-                        runs.push_back(CorridorRun{dl, dl, dy});
-                    }
-                }
+                if (!bezierDirectClear) {
+                    const auto& dummies = lg.diEdgeDummies[ei];
+                    const float staggerY = (static_cast<float>(wk) - 0.5f * static_cast<float>(wireCount - 1)) * kParallelWireOffset;
 
-                if (runs.size() == 1) {
-                    const float yRun = runs[0].y;
-                    if (std::abs(yRun - fromPos.y) <= kPinAlignEps &&
-                        std::abs(yRun - toPos.y) <= kPinAlignEps &&
-                        !wirePathClipsAnyNode(fromPos, toPos, {}, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx)) {
-                        // Perfectly horizontal unobstructed bypass: 0 waypoints needed
-                    } else {
-                        const float xEnter = lookupTrackX(ei, lu, static_cast<uint32_t>(wk));
-                        const float xExit = lookupTrackX(ei, lv - 1, static_cast<uint32_t>(wk));
-                        wps = {Vec2{xEnter, yRun}, Vec2{xExit, yRun}};
-                    }
-                } else if (runs.size() > 1) {
-                    const float xEnter = lookupTrackX(ei, lu, static_cast<uint32_t>(wk));
-                    wps.push_back(Vec2{xEnter, runs.front().y});
-                    for (size_t r = 0; r + 1 < runs.size(); ++r) {
-                        const float xBend = lookupTrackX(ei, runs[r].endLayer, 0);
-                        wps.push_back(Vec2{xBend, runs[r].y});
-                        wps.push_back(Vec2{xBend, runs[r + 1].y});
-                    }
-                    const float xExit = lookupTrackX(ei, lv - 1, static_cast<uint32_t>(wk));
-                    wps.push_back(Vec2{xExit, runs.back().y});
-                }
-
-                // Obstacle Safety Verification Pass across all 3 styles (guards Bezier arch bulges!)
-                auto clipsAnyStyle = [&](const std::vector<Vec2>& cand) {
-                    return wirePathClipsAnyNode(fromPos, toPos, cand, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx) ||
-                           wirePathClipsAnyNode(fromPos, toPos, cand, LinkStyle::Straight, paddedNodeRects, uIdx, vIdx) ||
-                           wirePathClipsAnyNode(fromPos, toPos, cand, LinkStyle::RightAngle, paddedNodeRects, uIdx, vIdx);
-                };
-
-                if (clipsAnyStyle(wps)) {
-                    // Try nudging a single-run corridor Y slightly within the open vertical band first
-                    bool fixed = false;
-                    if (wps.size() == 2 && std::abs(wps[0].y - wps[1].y) <= kPinAlignEps) {
-                        const float baseY = wps[0].y;
-                        for (float delta : {8.0f, -8.0f, 16.0f, -16.0f, 24.0f, -24.0f}) {
-                            std::vector<Vec2> trial = {Vec2{wps[0].x, baseY + delta}, Vec2{wps[1].x, baseY + delta}};
-                            if (!clipsAnyStyle(trial)) {
-                                wps = std::move(trial);
-                                fixed = true;
-                                break;
-                            }
+                    struct CorridorRun {
+                        uint32_t startLayer = 0;
+                        uint32_t endLayer = 0;
+                        float y = 0.0f;
+                    };
+                    std::vector<CorridorRun> runs;
+                    for (uint32_t d : dummies) {
+                        const float dy = vertY[d] + lg.verts[d].height * 0.5f + staggerY;
+                        const uint32_t dl = lg.verts[d].layer;
+                        if (!runs.empty() && std::abs(runs.back().y - dy) <= kPinAlignEps) {
+                            runs.back().endLayer = dl;
+                        } else {
+                            runs.push_back(CorridorRun{dl, dl, dy});
                         }
                     }
-                    if (!fixed) {
-                        // Safe guaranteed-clear overhead/underneath bypass with <= 2 waypoints
+
+                    if (runs.size() == 1) {
+                        const float yRun = runs[0].y;
+                        if (std::abs(yRun - fromPos.y) <= kPinAlignEps &&
+                            std::abs(yRun - toPos.y) <= kPinAlignEps &&
+                            !wirePathClipsAnyNode(fromPos, toPos, {}, options.link_style, paddedNodeRects, uIdx, vIdx)) {
+                            // Perfectly horizontal unobstructed bypass: 0 waypoints needed
+                        } else {
+                            const float xEnter = lookupTrackX(ei, lu, static_cast<uint32_t>(wk));
+                            const float xExit = lookupTrackX(ei, lv - 1, static_cast<uint32_t>(wk));
+                            if (options.link_style == LinkStyle::Bezier) {
+                                // Prefer 1 smooth arch midpoint in Bezier when it clears all obstacles
+                                std::vector<Vec2> singleWp = {Vec2{0.5f * (xEnter + xExit), yRun}};
+                                if (!wirePathClipsAnyNode(fromPos, toPos, singleWp, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx)) {
+                                    wps = std::move(singleWp);
+                                } else {
+                                    wps = {Vec2{xEnter, yRun}, Vec2{xExit, yRun}};
+                                }
+                            } else {
+                                wps = {Vec2{xEnter, yRun}, Vec2{xExit, yRun}};
+                            }
+                        }
+                    } else if (runs.size() > 1) {
                         const float xEnter = lookupTrackX(ei, lu, static_cast<uint32_t>(wk));
+                        wps.push_back(Vec2{xEnter, runs.front().y});
+                        for (size_t r = 0; r + 1 < runs.size(); ++r) {
+                            const float xBend = lookupTrackX(ei, runs[r].endLayer, 0);
+                            wps.push_back(Vec2{xBend, runs[r].y});
+                            wps.push_back(Vec2{xBend, runs[r + 1].y});
+                        }
                         const float xExit = lookupTrackX(ei, lv - 1, static_cast<uint32_t>(wk));
-                        wps = routeClearOverheadOrUnderneath(uIdx, vIdx, fromPos, toPos, lu + 1, lv - 1, xEnter, xExit);
+                        wps.push_back(Vec2{xExit, runs.back().y});
+                    }
+
+                    // Obstacle Safety Verification Pass
+                    auto clipsActiveStyles = [&](const std::vector<Vec2>& cand) {
+                        if (options.link_style == LinkStyle::Bezier) {
+                            return wirePathClipsAnyNode(fromPos, toPos, cand, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx);
+                        }
+                        return wirePathClipsAnyNode(fromPos, toPos, cand, LinkStyle::Bezier, paddedNodeRects, uIdx, vIdx) ||
+                               wirePathClipsAnyNode(fromPos, toPos, cand, LinkStyle::Straight, paddedNodeRects, uIdx, vIdx) ||
+                               wirePathClipsAnyNode(fromPos, toPos, cand, LinkStyle::RightAngle, paddedNodeRects, uIdx, vIdx);
+                    };
+
+                    if (clipsActiveStyles(wps)) {
+                        bool fixed = false;
+                        if (wps.size() == 2 && std::abs(wps[0].y - wps[1].y) <= kPinAlignEps) {
+                            const float baseY = wps[0].y;
+                            for (float delta : {8.0f, -8.0f, 16.0f, -16.0f, 24.0f, -24.0f}) {
+                                std::vector<Vec2> trial = {Vec2{wps[0].x, baseY + delta}, Vec2{wps[1].x, baseY + delta}};
+                                if (!clipsActiveStyles(trial)) {
+                                    wps = std::move(trial);
+                                    fixed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!fixed) {
+                            const float xEnter = lookupTrackX(ei, lu, static_cast<uint32_t>(wk));
+                            const float xExit = lookupTrackX(ei, lv - 1, static_cast<uint32_t>(wk));
+                            wps = routeClearOverheadOrUnderneath(uIdx, vIdx, fromPos, toPos, lu + 1, lv - 1, xEnter, xExit);
+                        }
                     }
                 }
             }
@@ -2501,10 +2647,12 @@ Vec2 computeSelectionNudge(
     }
 
     std::sort(candidates.begin(), candidates.end(), [](Vec2 a, Vec2 b) {
-        const float da = a.x * a.x + a.y * a.y;
-        const float db = b.x * b.x + b.y * b.y;
-        if (std::abs(da - db) > 1e-3f) return da < db;
-        if (std::abs(a.y - b.y) > 1e-3f) return a.y < b.y;
+        const int64_t qda = quantizeKey(static_cast<double>(a.x) * a.x + static_cast<double>(a.y) * a.y);
+        const int64_t qdb = quantizeKey(static_cast<double>(b.x) * b.x + static_cast<double>(b.y) * b.y);
+        if (qda != qdb) return qda < qdb;
+        const int64_t qya = quantizeKey(a.y);
+        const int64_t qyb = quantizeKey(b.y);
+        if (qya != qyb) return qya < qyb;
         return a.x < b.x;
     });
 
@@ -2635,8 +2783,10 @@ AutoLayoutResult computeAbstractAutoLayout(
     std::sort(compOrder.begin(), compOrder.end(), [&](size_t a, size_t b) {
         const auto& ca = components[a];
         const auto& cb = components[b];
-        if (std::abs(ca.pre_bbox_center_y - cb.pre_bbox_center_y) > 1e-3f) {
-            return ca.pre_bbox_center_y < cb.pre_bbox_center_y;
+        const int64_t qa = quantizeKey(ca.pre_bbox_center_y);
+        const int64_t qb = quantizeKey(cb.pre_bbox_center_y);
+        if (qa != qb) {
+            return qa < qb;
         }
         return ca.min_key < cb.min_key;
     });

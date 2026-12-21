@@ -264,22 +264,29 @@ TEST(WireGeometryTest, PointAndRectHitTestingAcrossAllStyles) {
 }
 
 TEST(WireGeometryTest, FlowLabelAnchorZoomLodShortWireAndLabelWaypointAnchor) {
-    // 1. Standard 200 px horizontal wire: zoom threshold at 0.45
+    // 1. Standard 200 px horizontal wire: zoom threshold at 0.45, pin-proximate anchor (~50 px from source pin)
     const WirePath wire200 = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {200.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Bezier);
 
     const FlowLabelAnchor atMinZoom = wire_geom::computeFlowLabelAnchor(wire200, {}, 0, 0.45f);
     EXPECT_TRUE(atMinZoom.visible);
-    EXPECT_NEAR(atMinZoom.position.x, 100.0f, 2.0f);
+    EXPECT_NEAR(atMinZoom.position.x, wire_geom::kLabelPinBaseOffsetPx, 2.0f);
     EXPECT_NEAR(atMinZoom.position.y, 0.0f, 1.0f);
+
+    const FlowLabelAnchor targetSide = wire_geom::computeFlowLabelAnchor(
+        wire200, {}, wire_geom::kLabelTargetSideFlag, 1.0f);
+    EXPECT_TRUE(targetSide.visible);
+    EXPECT_NEAR(targetSide.position.x, 200.0f - wire_geom::kLabelPinBaseOffsetPx, 2.0f);
 
     const FlowLabelAnchor belowMinZoom = wire_geom::computeFlowLabelAnchor(wire200, {}, 0, 0.44f);
     EXPECT_FALSE(belowMinZoom.visible);
 
-    // 2. Tight 40 px gap shows at 1.0x (40 >= 24 px) and hides at 0.5x (20 < 24 px)
+    // 2. Tight 40 px gap shows at 1.0x (40 >= 24 px) and hides at 0.5x (20 < 24 px), centered on short wires
     const WirePath wire40 = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {40.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Straight);
-    EXPECT_TRUE(wire_geom::computeFlowLabelAnchor(wire40, {}, 0, 1.0f).visible);
+    const FlowLabelAnchor anchor40 = wire_geom::computeFlowLabelAnchor(wire40, {}, 0, 1.0f);
+    EXPECT_TRUE(anchor40.visible);
+    EXPECT_NEAR(anchor40.position.x, 20.0f, 1.5f);
     EXPECT_FALSE(wire_geom::computeFlowLabelAnchor(wire40, {}, 0, 0.50f).visible);
 
     // Ultra-short 20 px wire hides even at 1.0x
@@ -289,25 +296,25 @@ TEST(WireGeometryTest, FlowLabelAnchorZoomLodShortWireAndLabelWaypointAnchor) {
 
     // 3. Explicit labelWaypointIndex anchors directly on that waypoint without relocating;
     //    nullopt keeps the label floating and nudges clear of existing waypoint handles.
-    const std::vector<Vec2> midWp{{100.0f, 0.0f}};
+    const std::vector<Vec2> nearPinWp{{50.0f, 0.0f}};
     const WirePath floatingRouted = wire_geom::computeWirePath(
-        {0.0f, 0.0f}, {200.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, midWp, LinkStyle::Straight);
+        {0.0f, 0.0f}, {200.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, nearPinWp, LinkStyle::Straight);
     const FlowLabelAnchor floatingNudged = wire_geom::computeFlowLabelAnchor(
-        floatingRouted, midWp, 0, 1.0f,
+        floatingRouted, nearPinWp, 0, 1.0f,
         wire_geom::kDefaultMinLabelZoom, wire_geom::kDefaultMinLabelScreenLength, std::nullopt);
     EXPECT_TRUE(floatingNudged.visible);
     EXPECT_FALSE(floatingNudged.anchoredOnWaypoint);
-    EXPECT_GE(vecLen(floatingNudged.position - midWp[0]), wire_geom::kWaypointLabelClearance - 0.5f);
+    EXPECT_GE(vecLen(floatingNudged.position - nearPinWp[0]), wire_geom::kWaypointLabelClearance - 0.5f);
 
-    const std::vector<Vec2> twoWps{{80.0f, 0.0f}, {240.0f, 0.0f}};
+    const std::vector<Vec2> twoWps{{120.0f, 0.0f}, {240.0f, 0.0f}};
     const WirePath twoWpPath = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {320.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, twoWps, LinkStyle::Straight);
-    const FlowLabelAnchor midFloat = wire_geom::computeFlowLabelAnchor(
+    const FlowLabelAnchor nearSrcFloat = wire_geom::computeFlowLabelAnchor(
         twoWpPath, twoWps, 0, 1.0f,
         wire_geom::kDefaultMinLabelZoom, wire_geom::kDefaultMinLabelScreenLength, std::nullopt);
-    EXPECT_TRUE(midFloat.visible);
-    EXPECT_FALSE(midFloat.anchoredOnWaypoint);
-    EXPECT_EQ(midFloat.waypointSpan, 1u); // Between wp0 and wp1
+    EXPECT_TRUE(nearSrcFloat.visible);
+    EXPECT_FALSE(nearSrcFloat.anchoredOnWaypoint);
+    EXPECT_EQ(nearSrcFloat.waypointSpan, 0u); // Near source pin, before wp0
 
     const std::vector<Vec2> threeWps{{80.0f, 60.0f}, {160.0f, 120.0f}, {240.0f, 60.0f}};
     const WirePath routed3 = wire_geom::computeWirePath(
@@ -321,17 +328,46 @@ TEST(WireGeometryTest, FlowLabelAnchorZoomLodShortWireAndLabelWaypointAnchor) {
         EXPECT_EQ(anchored.position, threeWps[idx]);
     }
 
-    // 4. RightAngle (0 waypoints) places label along its longest clear run (vertical spine at x=100)
+    // 4. RightAngle (0 waypoints) keeps flow label close to source node rather than far down the vertical spine
     const WirePath tallOrtho = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {200.0f, 400.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::RightAngle);
     const FlowLabelAnchor orthoAnchor = wire_geom::computeFlowLabelAnchor(tallOrtho, {}, 0, 1.0f);
     EXPECT_TRUE(orthoAnchor.visible);
-    EXPECT_NEAR(orthoAnchor.position.x, 100.0f, 2.0f);
-    EXPECT_NEAR(orthoAnchor.position.y, 200.0f, 5.0f);
+    EXPECT_NEAR(orthoAnchor.position.x, wire_geom::kLabelPinBaseOffsetPx, 2.0f);
+    EXPECT_NEAR(orthoAnchor.position.y, 0.0f, 2.0f);
+
+    // 5. Long feedback-loop Bezier with 2 corner waypoints stays tight (no >100px vertical ballooning)
+    const std::vector<Vec2> loopWps{{1020.0f, -100.0f}, {-20.0f, -100.0f}};
+    const WirePath loopBezier = wire_geom::computeWirePath(
+        {980.0f, 200.0f}, {20.0f, 200.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, loopWps, LinkStyle::Bezier, 100.0f);
+    EXPECT_GT(loopBezier.bounds.min.y, -155.0f);
+    EXPECT_LT(loopBezier.bounds.max.x, 1075.0f);
+    EXPECT_GT(loopBezier.bounds.min.x, -75.0f);
+
+    // 6. Wide flow label near a waypoint or steep exit never overlaps endpoint node bounds
+    const Rect srcNodeBox{-180.0f, -60.0f, 0.0f, 40.0f};
+    const Rect dstNodeBox{320.0f, 80.0f, 500.0f, 180.0f};
+    const std::vector<Vec2> nearExitWp{{55.0f, 18.0f}};
+    const WirePath wpNearExit = wire_geom::computeWirePath(
+        {0.0f, 0.0f}, {320.0f, 120.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, nearExitWp, LinkStyle::Bezier);
+    const Vec2 wideHalf{38.0f, 8.0f};
+    const FlowLabelAnchor clearAnchor = wire_geom::computeFlowLabelAnchor(
+        wpNearExit, nearExitWp, 0, 1.0f,
+        wire_geom::kDefaultMinLabelZoom, wire_geom::kDefaultMinLabelScreenLength,
+        std::nullopt, wideHalf, &srcNodeBox, &dstNodeBox);
+    EXPECT_TRUE(clearAnchor.visible);
+    const Rect pillRect{
+        clearAnchor.position.x - wideHalf.x, clearAnchor.position.y - wideHalf.y,
+        clearAnchor.position.x + wideHalf.x, clearAnchor.position.y + wideHalf.y
+    };
+    EXPECT_FALSE(wire_geom::rectsOverlap(pillRect, srcNodeBox));
+    EXPECT_FALSE(wire_geom::rectsOverlap(pillRect, dstNodeBox));
+    EXPECT_GE(vecLen(clearAnchor.position - nearExitWp[0]), wire_geom::kWaypointLabelClearance - 0.5f);
 }
 
 TEST(WireGeometryTest, LinkStaggerFanOutParallelAndCombined) {
-    // 1. Fan-out splitter: 1 output port -> 4 consumers at distinct Y positions
+    // 1. Fan-out splitter (1 output port -> 4 dedicated 1:1 consumer inputs):
+    //    each branch anchors cleanly near its own target (input) pin!
     std::vector<LinkTopologyEntry> fanout{
         {10, 100, 201, 1, 2, 0.0f, 300.0f, 0, 0},
         {11, 100, 202, 1, 3, 0.0f, 100.0f, 0, 0},
@@ -340,22 +376,16 @@ TEST(WireGeometryTest, LinkStaggerFanOutParallelAndCombined) {
     };
     const auto fanoutIdx = wire_geom::computeLinkStaggerIndices(fanout);
     ASSERT_EQ(fanoutIdx.size(), 4u);
-    // Sorted by toNodeY: idx 1 (Y=100)->0, idx 2 (Y=200)->1, idx 0 (Y=300)->2, idx 3 (Y=400)->3
-    EXPECT_EQ(fanoutIdx[1], 0u);
-    EXPECT_EQ(fanoutIdx[2], 1u);
-    EXPECT_EQ(fanoutIdx[0], 2u);
-    EXPECT_EQ(fanoutIdx[3], 3u);
-
-    // Verify resulting stagger anchor fractions match {0.50, 0.36, 0.64, 0.28}
     const WirePath sampleWire = wire_geom::computeWirePath(
         {0.0f, 0.0f}, {300.0f, 0.0f}, {1.0f, 0.0f}, {-1.0f, 0.0f}, {}, LinkStyle::Bezier);
-    EXPECT_FLOAT_EQ(wire_geom::computeFlowLabelAnchor(sampleWire, {}, fanoutIdx[1], 1.0f).t, 0.50f);
-    EXPECT_FLOAT_EQ(wire_geom::computeFlowLabelAnchor(sampleWire, {}, fanoutIdx[2], 1.0f).t, 0.36f);
-    EXPECT_FLOAT_EQ(wire_geom::computeFlowLabelAnchor(sampleWire, {}, fanoutIdx[0], 1.0f).t, 0.64f);
-    EXPECT_FLOAT_EQ(wire_geom::computeFlowLabelAnchor(sampleWire, {}, fanoutIdx[3], 1.0f).t, 0.28f);
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(fanoutIdx[i], wire_geom::kLabelTargetSideFlag);
+        const FlowLabelAnchor a = wire_geom::computeFlowLabelAnchor(sampleWire, {}, fanoutIdx[i], 1.0f);
+        EXPECT_NEAR(a.position.x, 300.0f - wire_geom::kLabelPinBaseOffsetPx, 2.0f);
+    }
 
     // 2. Parallel multi-wires between same node pair (Node 1 -> Node 2 on 3 distinct ports)
-    //    plus an isolated link (Node 3 -> Node 4)
+    //    plus an isolated link (Node 3 -> Node 4): parallel labels alternate source/target sides
     std::vector<LinkTopologyEntry> parallel{
         {20, 101, 201, 1, 2, 0.0f, 0.0f, 0, 0},
         {21, 102, 202, 1, 2, 0.0f, 0.0f, 1, 1},
@@ -366,7 +396,7 @@ TEST(WireGeometryTest, LinkStaggerFanOutParallelAndCombined) {
     ASSERT_EQ(parIdx.size(), 4u);
     std::set<size_t> parSlots{parIdx[0], parIdx[1], parIdx[2]};
     EXPECT_EQ(parSlots.size(), 3u);
-    EXPECT_EQ(parIdx[3], 0u); // Isolated wire stays centered (t=0.50)
+    EXPECT_EQ(parIdx[3], 0u); // Isolated wire anchors near source pin
 
     // Distinct parallel anchors along X
     const float x0 = wire_geom::computeFlowLabelAnchor(sampleWire, {}, parIdx[0], 1.0f).position.x;
@@ -378,9 +408,9 @@ TEST(WireGeometryTest, LinkStaggerFanOutParallelAndCombined) {
 
     // 3. Combined: Node 1 port 101 fans out to Node 2 AND Node 3, while Node 1 port 102 also connects to Node 2
     std::vector<LinkTopologyEntry> combined{
-        {30, 101, 201, 1, 2, 0.0f, 0.0f, 0, 0},   // in BOTH fanout(101) and parallel(1,2)
-        {31, 101, 301, 1, 3, 0.0f, 100.0f, 0, 0}, // in fanout(101) only
-        {32, 102, 202, 1, 2, 0.0f, 0.0f, 1, 1},   // in parallel(1,2) only
+        {30, 101, 201, 1, 2, 0.0f, 0.0f, 0, 0},   // in BOTH fanout(101) and parallel(1,2) -> src 0
+        {31, 101, 301, 1, 3, 0.0f, 100.0f, 0, 0}, // in fanout(101) only -> target side of Node 3
+        {32, 102, 202, 1, 2, 0.0f, 0.0f, 1, 1},   // in parallel(1,2) only -> target 0 of Node 2
     };
     const auto combIdx = wire_geom::computeLinkStaggerIndices(combined);
     ASSERT_EQ(combIdx.size(), 3u);

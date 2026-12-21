@@ -979,6 +979,10 @@ bool FactoryNodeEditor::autoArrange(bool wholeCanvasOnly) {
         for (uint64_t pid : m_selectedPortalIds) {
             selectedItems.push_back(LayoutItemKey{LayoutItemKind::BoundaryPortal, pid});
         }
+        // Selection Auto-Arrange (Ctrl+L) requires at least 2 selected items so 0/1 selection never scrambles the canvas.
+        if (selectedItems.size() < 2) {
+            return false;
+        }
     }
 
     const AutoLayoutResult layout = computeCanvasAutoLayout(

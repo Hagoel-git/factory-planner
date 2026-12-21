@@ -764,25 +764,20 @@ void ed::Link::UpdateLabelGeometry()
 
     const auto& style = Editor->GetStyle();
     const float viewScale = Editor->GetCanvas().ViewScale();
-    const int validLabelWp = GetValidLabelWaypointIndex();
-    const std::optional<size_t> optLabelWp = (validLabelWp >= 0)
-        ? std::optional<size_t>(static_cast<size_t>(validLabelWp))
-        : std::nullopt;
-    m_LabelAnchor = wire_geom::computeFlowLabelAnchor(
-        m_Path,
-        m_Waypoints,
-        static_cast<size_t>(ImMax(0, m_LabelStaggerIndex)),
-        viewScale,
-        style.LinkLabelMinZoom,
-        style.LinkLabelMinScreenLength,
-        optLabelWp);
-
-    if (!m_LabelAnchor.visible)
+    const float effectiveZoom = (std::isfinite(viewScale) && viewScale > 0.0f) ? viewScale : 0.0f;
+    if (m_Path.polyline.empty() || !std::isfinite(m_Path.totalLength) || m_Path.totalLength <= 1e-5f ||
+        effectiveZoom < style.LinkLabelMinZoom ||
+        m_Path.totalLength * effectiveZoom < style.LinkLabelMinScreenLength)
     {
         m_LabelVisible = false;
         m_LabelRect = ImRect();
         return;
     }
+
+    const int validLabelWp = GetValidLabelWaypointIndex();
+    const std::optional<size_t> optLabelWp = (validLabelWp >= 0)
+        ? std::optional<size_t>(static_cast<size_t>(validLabelWp))
+        : std::nullopt;
 
     ImFont* font = style.LinkLabelFont ? style.LinkLabelFont : ImGui::GetFont();
     const float fontSize = (style.LinkLabelFontSize > 0.0f) ? style.LinkLabelFontSize : ImGui::GetFontSize();
@@ -792,8 +787,45 @@ void ed::Link::UpdateLabelGeometry()
 
     const float padX = 4.5f;
     const float padY = 1.0f;
-    const ImVec2 center(m_LabelAnchor.position.x, m_LabelAnchor.position.y);
     const ImVec2 halfSize(textSize.x * 0.5f + padX, textSize.y * 0.5f + padY);
+
+    Rect startBounds{};
+    Rect endBounds{};
+    const Rect* startBoundsPtr = nullptr;
+    const Rect* endBoundsPtr = nullptr;
+    if (m_StartPin && m_StartPin->m_Node && !m_StartPin->m_Node->m_Bounds.IsInverted())
+    {
+        const ImRect& b = m_StartPin->m_Node->m_Bounds;
+        startBounds = Rect{b.Min.x, b.Min.y, b.Max.x, b.Max.y};
+        startBoundsPtr = &startBounds;
+    }
+    if (m_EndPin && m_EndPin->m_Node && !m_EndPin->m_Node->m_Bounds.IsInverted())
+    {
+        const ImRect& b = m_EndPin->m_Node->m_Bounds;
+        endBounds = Rect{b.Min.x, b.Min.y, b.Max.x, b.Max.y};
+        endBoundsPtr = &endBounds;
+    }
+
+    m_LabelAnchor = wire_geom::computeFlowLabelAnchor(
+        m_Path,
+        m_Waypoints,
+        static_cast<size_t>(ImMax(0, m_LabelStaggerIndex)),
+        viewScale,
+        style.LinkLabelMinZoom,
+        style.LinkLabelMinScreenLength,
+        optLabelWp,
+        Vec2{halfSize.x, halfSize.y},
+        startBoundsPtr,
+        endBoundsPtr);
+
+    if (!m_LabelAnchor.visible)
+    {
+        m_LabelVisible = false;
+        m_LabelRect = ImRect();
+        return;
+    }
+
+    const ImVec2 center(m_LabelAnchor.position.x, m_LabelAnchor.position.y);
     m_LabelRect = ImRect(center - halfSize, center + halfSize);
     m_LabelVisible = true;
 }

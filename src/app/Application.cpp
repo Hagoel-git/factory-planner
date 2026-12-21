@@ -1686,7 +1686,7 @@ void Application::drawShortcutsModal() {
             {"Ctrl+A", "Select All Nodes"},
             {"Delete", "Delete Selected Nodes, Subgraphs, Portals, Links, or Waypoint"},
             {"M", "Mute / Unmute Selected Node(s) or Subgraph(s)"},
-            {"Ctrl+L", "Auto-Arrange Selection (or Whole Canvas)"},
+            {"Ctrl+L", "Auto-Arrange Selection (2+ items)"},
             {"Ctrl+Shift+L", "Auto-Arrange Whole Canvas"},
             {"F2", "Rename Selected Subgraph"}
         });
@@ -2077,8 +2077,14 @@ void Application::drawMenuBar() {
                 toggleMuteActiveEditor();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Auto-Arrange", "Ctrl+L", false, hasOpenProjects)) {
-                VLOG(1) << "Menu: Auto-Arrange selected.";
+            const FactoryNodeEditor* editEd = getActiveEditor();
+            const size_t editSelCount = editEd
+                ? (editEd->getSelectedNodeIds().size() +
+                   editEd->getSelectedSubgraphIds().size() +
+                   editEd->getSelectedPortalIds().size())
+                : 0u;
+            if (ImGui::MenuItem("Auto-Arrange Selection", "Ctrl+L", false, hasOpenProjects && editSelCount >= 2)) {
+                VLOG(1) << "Menu: Auto-Arrange Selection selected.";
                 autoArrangeActiveEditor(/*wholeCanvasOnly=*/false);
             }
             if (ImGui::MenuItem("Auto-Arrange Whole Canvas", "Ctrl+Shift+L", false, hasOpenProjects)) {

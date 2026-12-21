@@ -264,6 +264,34 @@ TEST(GraphLayoutTest, CycleHandling_FlowWeightedCatalystReturnReversesReturnNotS
     EXPECT_EQ(res.reversed_edge_count, 1u);
     ASSERT_EQ(wps.at(retCat).size(), 2u);
     EXPECT_TRUE(wps.at(fwdMain).empty());
+
+    // Platinum-line topology: a raw-input entry node (Entry) fed by a ResourceSource that outputs
+    // to a 2-branch processing chain (Mid -> BranchA, BranchB) which BOTH recycle back into Entry.
+    // Even though Entry has 2 incoming recycle wires and only 1 outgoing wire inside the SCC,
+    // Entry (and its raw import) must stay on the LEFT side, reversing the 2 recycle arcs!
+    {
+        std::vector<LayoutNode> nodes(5);
+        nodes[0] = LayoutNode{0, {LayoutItemKind::RealNode, 1}, {0, 0}, {164, 36}, true, false, false, /*is_source_affinity=*/true};
+        nodes[1] = LayoutNode{1, {LayoutItemKind::RealNode, 2}, {0, 0}, {176, 96}}; // Entry (raw-fed)
+        nodes[2] = LayoutNode{2, {LayoutItemKind::RealNode, 3}, {0, 0}, {176, 96}}; // Mid (fans out)
+        nodes[3] = LayoutNode{3, {LayoutItemKind::RealNode, 4}, {0, 0}, {176, 96}}; // BranchA (recycles to Entry)
+        nodes[4] = LayoutNode{4, {LayoutItemKind::RealNode, 5}, {0, 0}, {176, 96}}; // BranchB (recycles to Entry)
+
+        std::vector<LayoutEdge> edges;
+        edges.push_back(LayoutEdge{0, {false, 1, {}}, 0, 1, 18, 30, 0, 0, 1, 2, 10.0, true});
+        edges.push_back(LayoutEdge{1, {false, 2, {}}, 1, 2, 48, 48, 0, 0, 1, 1, 10.0, true});
+        edges.push_back(LayoutEdge{2, {false, 3, {}}, 2, 3, 30, 48, 0, 0, 2, 1, 5.0, true});
+        edges.push_back(LayoutEdge{3, {false, 4, {}}, 2, 4, 66, 48, 1, 0, 2, 1, 5.0, true});
+        edges.push_back(LayoutEdge{4, {false, 5, {}}, 3, 1, 48, 66, 0, 1, 1, 2, 1.0, true}); // Recycle A -> Entry
+        edges.push_back(LayoutEdge{5, {false, 6, {}}, 4, 1, 48, 66, 0, 1, 1, 2, 1.0, true}); // Recycle B -> Entry
+
+        const AutoLayoutResult platRes = computeAbstractAutoLayout(nodes, edges, opts);
+        const auto pMap = toPosMap(platRes);
+        EXPECT_LT(pMap.at(nodes[0].key).x, pMap.at(nodes[1].key).x); // Raw Import left of Entry
+        EXPECT_LT(pMap.at(nodes[1].key).x, pMap.at(nodes[2].key).x); // Entry left of Mid
+        EXPECT_LT(pMap.at(nodes[2].key).x, pMap.at(nodes[3].key).x); // Mid left of BranchA
+        EXPECT_LT(pMap.at(nodes[2].key).x, pMap.at(nodes[4].key).x); // Mid left of BranchB
+    }
 }
 
 TEST(GraphLayoutTest, LayerAssignment_NetworkSimplexOptimalSpanAndTerminalAdjacency) {
@@ -557,6 +585,65 @@ TEST(GraphLayoutTest, Waypoints_LongSpanFeedbackRightAngleTracksAndAllStyleWireC
         std::sort(trackXs.begin(), trackXs.end());
         EXPECT_GT(trackXs.back() - trackXs.front(), 4.0f);
         assertNoWireClipsNonEndpointNodes(nodes, edges, res, LinkStyle::RightAngle);
+    }
+
+    // 3. Style-aware Bezier waypoints: unobstructed multi-layer wire emits 0 waypoints in Bezier,
+    //    while RightAngle still emits clean corridor routing waypoints.
+    {
+        // Top chain: 0 -> 1 -> 2 -> 3; bottom branch: 4 (layer 0) -> 3 (layer 3) with open space below 1 & 2
+        std::vector<LayoutNode> nodes(5);
+        nodes[0] = LayoutNode{0, {LayoutItemKind::RealNode, 1}, {0, 0}, {176, 80}};
+        nodes[1] = LayoutNode{1, {LayoutItemKind::RealNode, 2}, {250, 0}, {176, 80}};
+        nodes[2] = LayoutNode{2, {LayoutItemKind::RealNode, 3}, {500, 0}, {176, 80}};
+        nodes[3] = LayoutNode{3, {LayoutItemKind::RealNode, 4}, {750, 60}, {176, 80}};
+        nodes[4] = LayoutNode{4, {LayoutItemKind::RealNode, 5}, {0, 200}, {176, 80}};
+        std::vector<LayoutEdge> edges;
+        edges.push_back(LayoutEdge{0, {false, 1, {}}, 0, 1, 40, 40, 0, 0, 1, 1, 10, true});
+        edges.push_back(LayoutEdge{1, {false, 2, {}}, 1, 2, 40, 40, 0, 0, 1, 1, 10, true});
+        edges.push_back(LayoutEdge{2, {false, 3, {}}, 2, 3, 40, 20, 0, 0, 1, 2, 10, true});
+        edges.push_back(LayoutEdge{3, {false, 4, {}}, 4, 3, 40, 60, 0, 1, 1, 2, 10, true}); // Unobstructed skip wire!
+
+        AutoLayoutOptions bezOpts;
+        bezOpts.link_style = LinkStyle::Bezier;
+        bezOpts.preserve_centroid = false;
+        const AutoLayoutResult bezRes = computeAbstractAutoLayout(nodes, edges, bezOpts);
+        EXPECT_TRUE(toConnWpMap(bezRes).at(4).empty());
+        assertNoWireClipsNonEndpointNodes(nodes, edges, bezRes, LinkStyle::Bezier);
+
+        AutoLayoutOptions orthoOpts = bezOpts;
+        orthoOpts.link_style = LinkStyle::RightAngle;
+        const AutoLayoutResult orthoRes = computeAbstractAutoLayout(nodes, edges, orthoOpts);
+        assertNoWireClipsNonEndpointNodes(nodes, edges, orthoRes, LinkStyle::RightAngle);
+    }
+
+    // 4. Adaptive column gap: a tall 6-node column with steep vertical drops gets a wider horizontal gap
+    //    than a compact 1-node-per-column chain.
+    {
+        AutoLayoutOptions opts;
+        opts.preserve_centroid = false;
+
+        std::vector<LayoutNode> shortNodes = {
+            LayoutNode{0, {LayoutItemKind::RealNode, 1}, {0, 0}, {176, 80}},
+            LayoutNode{1, {LayoutItemKind::RealNode, 2}, {0, 0}, {176, 80}}
+        };
+        std::vector<LayoutEdge> shortEdges = {
+            LayoutEdge{0, {false, 1, {}}, 0, 1, 40, 40, 0, 0, 1, 1, 10, true}
+        };
+        const AutoLayoutResult shortRes = computeAbstractAutoLayout(shortNodes, shortEdges, opts);
+        const auto shortPos = toPosMap(shortRes);
+        const float shortGap = shortPos.at(shortNodes[1].key).x - (shortPos.at(shortNodes[0].key).x + 176.0f);
+
+        std::vector<LayoutNode> tallNodes(7);
+        tallNodes[0] = LayoutNode{0, {LayoutItemKind::RealNode, 1}, {0, 0}, {176, 80}};
+        std::vector<LayoutEdge> tallEdges;
+        for (uint32_t i = 0; i < 6; ++i) {
+            tallNodes[i + 1] = LayoutNode{i + 1, {LayoutItemKind::RealNode, 10 + i}, {0, 0}, {176, 100}};
+            tallEdges.push_back(LayoutEdge{i, {false, 100 + i, {}}, 0, i + 1, 40, 50, 0, 0, 1, 1, 10, true});
+        }
+        const AutoLayoutResult tallRes = computeAbstractAutoLayout(tallNodes, tallEdges, opts);
+        const auto tallPos = toPosMap(tallRes);
+        const float tallGap = tallPos.at(tallNodes[1].key).x - (tallPos.at(tallNodes[0].key).x + 176.0f);
+        EXPECT_GT(tallGap, shortGap + 40.0f);
     }
 }
 

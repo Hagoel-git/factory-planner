@@ -101,6 +101,12 @@ struct FlowLodParams {
     int markerSegments = 0;
 };
 
+// Pin-proximate flow-label anchor encoding (passed transparently via staggerIndex):
+// Bit 16 selects anchoring near the target (input) pin instead of the source (output) pin
+// (used automatically for fan-out splitter branches and alternating parallel multi-wires).
+inline constexpr size_t kLabelTargetSideFlag = static_cast<size_t>(1u) << 16;
+inline constexpr float kLabelPinBaseOffsetPx = 50.0f;
+inline constexpr float kLabelPinOffsets[5] = { 50.0f, 92.0f, 134.0f, 70.0f, 112.0f };
 inline constexpr float kStaggerFractions[5] = { 0.50f, 0.36f, 0.64f, 0.28f, 0.72f };
 
 // Computes zoom-adaptive flow animation LOD parameters (REV-8, §5.2):
@@ -167,7 +173,7 @@ bool segmentIntersectsRect(Vec2 a, Vec2 b, const Rect& rect);
 
 // Computes the connection flow-label anchor position, tangent, waypoint span, and visibility.
 // When `labelWaypointIndex` is set and in range, the label sits directly on that waypoint.
-// Otherwise it floats automatically along the wire and nudges clear of existing waypoint handles.
+// Otherwise it floats near the source/target pin and slides clear of endpoint node bounds and waypoint handles.
 FlowLabelAnchor computeFlowLabelAnchor(
     const WirePath& path,
     std::span<const Vec2> waypoints,
@@ -175,7 +181,10 @@ FlowLabelAnchor computeFlowLabelAnchor(
     float zoom = 1.0f,
     float minZoom = kDefaultMinLabelZoom,
     float minScreenLengthPx = kDefaultMinLabelScreenLength,
-    std::optional<size_t> labelWaypointIndex = std::nullopt);
+    std::optional<size_t> labelWaypointIndex = std::nullopt,
+    Vec2 labelHalfSize = Vec2{24.0f, 8.0f},
+    const Rect* startNodeBounds = nullptr,
+    const Rect* endNodeBounds = nullptr);
 
 // Computes deterministic per-connection stagger indices for fan-out splitters
 // (>= 2 outgoing links on the same output port) and parallel multi-wires
