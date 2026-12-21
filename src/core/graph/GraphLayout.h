@@ -102,6 +102,8 @@ struct LayoutNode {
     bool is_sink_affinity = false;        // ResourceSink / outgoing portal / sink
     bool has_left_outside_label = false;  // Reserves kOutsideLabelGutter on left
     bool has_right_outside_label = false; // Reserves kOutsideLabelGutter on right
+    bool is_constrained_source = false;   // Source node with an explicit user constraint (or incoming portal)
+    bool has_constrained_unwired_input = false; // Node with an explicitly constrained unwired input pin
 };
 
 struct LayoutEdge {

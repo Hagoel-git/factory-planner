@@ -335,6 +335,34 @@ void runCycleRemoval(
         }
     }
 
+    // Propagate constrained-source provenance through trivial (acyclic) upstream nodes so
+    // `ConstrainedSource -> Preprocess -> SCC_Entry` still marks SCC_Entry as a primary entry,
+    // without leaking across nontrivial cycles.
+    std::vector<uint8_t> constrainedUpstream(n, 0);
+    {
+        std::queue<uint32_t> q;
+        for (uint32_t v = 0; v < n; ++v) {
+            if (allNodes[comp.global_nodes[v]].is_constrained_source) {
+                constrainedUpstream[v] = 1;
+                if (sccs[sccId[v]].size() == 1) {
+                    q.push(v);
+                }
+            }
+        }
+        while (!q.empty()) {
+            const uint32_t u = q.front();
+            q.pop();
+            for (uint32_t ei : outEdges[u]) {
+                const uint32_t v = comp.di_edges[ei].orig_v;
+                if (sccId[v] == sccId[u]) continue;
+                if (sccs[sccId[v]].size() == 1 && !constrainedUpstream[v]) {
+                    constrainedUpstream[v] = 1;
+                    q.push(v);
+                }
+            }
+        }
+    }
+
     // 3. Eades-Lin-Smyth weighted greedy FAS per nontrivial SCC
     for (int cid = 0; cid < static_cast<int>(sccs.size()); ++cid) {
         auto& verts = sccs[cid];
@@ -351,22 +379,71 @@ void runCycleRemoval(
         }
 
         const uint32_t k = static_cast<uint32_t>(verts.size());
-        std::vector<uint8_t> isRawFedEntry(k, 0);
+        // Classify SCC entry points into two tiers:
+        //   Tier 2 (primary): explicitly constrained input (constrained ResourceSource /
+        //     constrained 0-input extractor / incoming BoundaryPortal / constrained unwired input
+        //     pin, or a left-side external anchor in Selection mode).
+        //   Tier 1 (unconstrained fresh-dominant fallback): ONLY used when the SCC has NO Tier-2
+        //     primary entry, and only for nodes whose external raw source flow clearly outweighs
+        //     recycled intra-SCC input flow (so unconstrained reagent makeup feeds like Chlorine /
+        //     Oxygen / Water do not yank recycled reagent loops to the far left).
+        std::vector<uint8_t> isPrimaryEntry(k, 0);
+        std::vector<uint8_t> hasUnconstrainedSourceIn(k, 0);
+        std::vector<double> extSourceFlow(k, 0.0);
+        std::vector<double> intraInFlow(k, 0.0);
+        std::vector<uint32_t> extSourceEdges(k, 0);
+        std::vector<uint32_t> intraInEdges(k, 0);
+        bool sccHasPrimaryEntry = false;
+
         for (uint32_t vLocal = 0; vLocal < k; ++vLocal) {
             const uint32_t v = verts[vLocal];
+            if (allNodes[comp.global_nodes[v]].has_constrained_unwired_input) {
+                isPrimaryEntry[vLocal] = 1;
+            }
             for (uint32_t ei : inEdges[v]) {
-                const uint32_t u = comp.di_edges[ei].orig_u;
-                if (sccId[u] != cid && allNodes[comp.global_nodes[u]].is_source_affinity) {
-                    isRawFedEntry[vLocal] = 1;
-                    break;
+                const DiEdge& e = comp.di_edges[ei];
+                const uint32_t u = e.orig_u;
+                if (sccId[u] == cid) {
+                    intraInFlow[vLocal] += std::max(0.0, e.total_flow);
+                    intraInEdges[vLocal] += 1;
+                } else {
+                    if (constrainedUpstream[u]) {
+                        isPrimaryEntry[vLocal] = 1;
+                    }
+                    if (allNodes[comp.global_nodes[u]].is_source_affinity) {
+                        if (!constrainedUpstream[u]) {
+                            hasUnconstrainedSourceIn[vLocal] = 1;
+                        }
+                        extSourceFlow[vLocal] += std::max(0.0, e.total_flow);
+                        extSourceEdges[vLocal] += 1;
+                    }
                 }
             }
-            if (!isRawFedEntry[vLocal]) {
+            if (!isPrimaryEntry[vLocal]) {
                 for (const auto& h : comp.ext_anchors[v]) {
                     if (h.is_incoming && h.anchor_center.x < selectionCenter.x) {
-                        isRawFedEntry[vLocal] = 1;
+                        isPrimaryEntry[vLocal] = 1;
                         break;
                     }
+                }
+            }
+            if (isPrimaryEntry[vLocal]) {
+                sccHasPrimaryEntry = true;
+            }
+        }
+
+        std::vector<uint8_t> entryTier(k, 0);
+        for (uint32_t vLocal = 0; vLocal < k; ++vLocal) {
+            if (isPrimaryEntry[vLocal]) {
+                entryTier[vLocal] = 2;
+            } else if (!sccHasPrimaryEntry && hasUnconstrainedSourceIn[vLocal]) {
+                const double totalIn = extSourceFlow[vLocal] + intraInFlow[vLocal];
+                if (totalIn > 1e-9) {
+                    if (extSourceFlow[vLocal] > intraInFlow[vLocal] + 1e-9) {
+                        entryTier[vLocal] = 1;
+                    }
+                } else if (extSourceEdges[vLocal] >= intraInEdges[vLocal]) {
+                    entryTier[vLocal] = 1;
                 }
             }
         }
@@ -388,10 +465,13 @@ void runCycleRemoval(
                 const double flowTerm = 0.5 * std::log10(1.0 + std::max(0.0, e.total_flow));
                 const double srcTerm = (dSrc[u] < kInfDist && dSrc[u] < dSrc[e.orig_v]) ? 0.5 : 0.0;
                 const double snkTerm = (dSnk[e.orig_v] < kInfDist && dSnk[u] > dSnk[e.orig_v]) ? 0.5 : 0.0;
-                // Returning from deeper inside the SCC back into a raw-input entry node is a
-                // recycling feedback arc — down-weight it so raw-fed inputs stay on the left!
-                const double rawReturnPenalty = (isRawFedEntry[vLocal] && !isRawFedEntry[uLocal]) ? 0.25 : 1.0;
-                const double wFwd = e.weight * rawReturnPenalty * (1.0 + flowTerm + srcTerm + snkTerm);
+                // Returning from deeper inside the SCC back into a higher-tier entry node is a
+                // recycling feedback arc — down-weight it so primary inputs stay on the left.
+                double returnPenalty = 1.0;
+                if (entryTier[vLocal] > entryTier[uLocal]) {
+                    returnPenalty = (entryTier[vLocal] >= 2) ? 0.20 : 0.40;
+                }
+                const double wFwd = e.weight * returnPenalty * (1.0 + flowTerm + srcTerm + snkTerm);
                 kOut[uLocal].emplace_back(vLocal, wFwd);
                 kIn[vLocal].emplace_back(uLocal, wFwd);
                 activeOutDeg[uLocal]++;
@@ -453,14 +533,14 @@ void runCycleRemoval(
             }
             if (remaining == 0) break;
 
-            // Choose vertex maximizing (out_w - in_w + rawEntryBonus) so raw-input entry machines
-            // anchor the left side of cyclic production lines (tie-break: smaller d_src, then key).
+            // Choose vertex maximizing (out_w - in_w + entryBonus) so constrained/primary entry
+            // machines anchor the left side of cyclic production lines (tie-break: smaller d_src, then key).
             uint32_t best = k;
             double bestScore = -std::numeric_limits<double>::infinity();
             for (uint32_t i = 0; i < k; ++i) {
                 if (removed[i]) continue;
-                const double rawEntryBonus = isRawFedEntry[i] ? 4.0 : 0.0;
-                const double score = (activeOutW[i] - activeInW[i]) + rawEntryBonus;
+                const double entryBonus = (entryTier[i] >= 2) ? 6.0 : ((entryTier[i] == 1) ? 2.0 : 0.0);
+                const double score = (activeOutW[i] - activeInW[i]) + entryBonus;
                 bool take = false;
                 if (best == k) {
                     take = true;
@@ -3157,6 +3237,7 @@ AutoLayoutResult computeCanvasAutoLayout(
                     pinAnchors[PortLookupKey{LayoutItemKind::RealNode, node->id, p->id, {}, true}] =
                         PinAnchorInfo{g.socketCenter.y, 0u, 1u};
                     ln.has_right_outside_label = checkPortOutsideLabel(*p, false);
+                    ln.is_constrained_source = (p->user_constraint >= 0.0 || !p->constraint_expr.empty());
                 }
             } else if (!isSource && !node->input_ports.empty() && !nl.inputPinRects.empty()) {
                 if (const Port* p = graph.getPort(node->input_ports.front())) {
@@ -3182,10 +3263,15 @@ AutoLayoutResult computeCanvasAutoLayout(
                 if (checkPortOutsideLabel(*p, true)) {
                     ln.has_left_outside_label = true;
                 }
+                if (graph.getConnectionsForPort(p->id).empty() &&
+                    (p->user_constraint >= 0.0 || !p->constraint_expr.empty())) {
+                    ln.has_constrained_unwired_input = true;
+                }
                 ++inIdx;
             }
 
             uint32_t outIdx = 0;
+            bool anyConstrainedOutput = false;
             for (uint64_t pid : node->output_ports) {
                 const Port* p = graph.getPort(pid);
                 if (!p || !p->active || p->resource_key.empty() || !pkg.findResource(p->resource_key)) {
@@ -3199,11 +3285,19 @@ AutoLayoutResult computeCanvasAutoLayout(
                 if (checkPortOutsideLabel(*p, false)) {
                     ln.has_right_outside_label = true;
                 }
+                if (p->user_constraint >= 0.0 || !p->constraint_expr.empty()) {
+                    anyConstrainedOutput = true;
+                }
                 ++outIdx;
             }
 
             ln.is_source_affinity = (inIdx == 0 && outIdx > 0);
             ln.is_sink_affinity = (outIdx == 0 && inIdx > 0);
+            if (ln.is_source_affinity) {
+                const bool hasMachineConstraint =
+                    (node->machine_constraint >= 0.0 || !node->machine_constraint_expr.empty());
+                ln.is_constrained_source = hasMachineConstraint || anyConstrainedOutput;
+            }
         }
 
         itemKeyToIndex[ln.key] = ln.index;
@@ -3236,6 +3330,9 @@ AutoLayoutResult computeCanvasAutoLayout(
             if (resolveProxyPinVisualState(pin).show_outside_label) {
                 ln.has_left_outside_label = true;
             }
+            if (!pin.has_crossing_wires && pin.has_constraint) {
+                ln.has_constrained_unwired_input = true;
+            }
         }
         for (uint32_t i = 0; i < card.output_pins.size() && i < nl.outputPinRects.size(); ++i) {
             const ProxyPinView& pin = card.output_pins[i];
@@ -3245,6 +3342,9 @@ AutoLayoutResult computeCanvasAutoLayout(
                 PinAnchorInfo{g.socketCenter.y, i, static_cast<uint32_t>(nl.outputPinRects.size())};
             if (resolveProxyPinVisualState(pin).show_outside_label) {
                 ln.has_right_outside_label = true;
+            }
+            if (ln.is_source_affinity && pin.has_constraint) {
+                ln.is_constrained_source = true;
             }
         }
 
@@ -3264,6 +3364,7 @@ AutoLayoutResult computeCanvasAutoLayout(
         ln.pin_to_left_border = portal.is_incoming;
         ln.pin_to_right_border = !portal.is_incoming;
         ln.is_source_affinity = portal.is_incoming;
+        ln.is_constrained_source = portal.is_incoming;
         ln.is_sink_affinity = !portal.is_incoming;
 
         if (portal.is_incoming && !nl.outputPinRects.empty()) {

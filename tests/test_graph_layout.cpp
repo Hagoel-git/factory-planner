@@ -292,6 +292,102 @@ TEST(GraphLayoutTest, CycleHandling_FlowWeightedCatalystReturnReversesReturnNotS
         EXPECT_LT(pMap.at(nodes[2].key).x, pMap.at(nodes[3].key).x); // Mid left of BranchA
         EXPECT_LT(pMap.at(nodes[2].key).x, pMap.at(nodes[4].key).x); // Mid left of BranchB
     }
+
+    // GTNH Platinum Line topology: ONE constrained main input (Platinum Metallic Powder [T])
+    // plus unconstrained reagent/makeup imports (Chlorine, Hydrogen, Nitrogen, Oxygen, Water)
+    // feeding recycled reagent loops (Hydrochloric Acid, Ammonia -> Ammonium Chloride, Nitric Acid).
+    // Only the constrained main input anchors the left entry (Platinum Residue Dust); unconstrained
+    // makeup imports must NOT yank Hydrochloric Acid or Nitric Acid ahead of their upstream producers.
+    {
+        enum Idx : uint32_t {
+            kPlatSrc = 0, // Constrained main input [T]
+            kPRD,         // Platinum Residue Dust (main entry)
+            kPSD,         // Platinum Salt Dust
+            kRPSD,        // Refined Platinum Salt Dust
+            kPlatMetA,    // Platinum Metallic Powder (4501K)
+            kPlatMetB,    // Platinum Metallic Powder (1801K)
+            kPD,          // Platinum Dust
+            kCD,          // Calcium Dust
+            kHCl,         // Hydrochloric Acid (recycles Cl from PlatMetA/B/CD + makeup H/Cl)
+            kAC,          // Ammonium Chloride (HCl + Ammonia -> PSD)
+            kNA,          // Nitric Acid (PSD + O + H2O -> NAC)
+            kNAC,         // Nitric Acid Cell
+            kEC,          // Empty Cell (PSD + NAC -> PRD Aqua Regia + NAC)
+            kAmmonia,     // Ammonia (N + H -> AC)
+            kChlorineSrc, // Unconstrained makeup
+            kHydrogenSrc, // Unconstrained makeup
+            kNitrogenSrc, // Unconstrained makeup
+            kOxygenSrc,   // Unconstrained makeup
+            kWaterSrc,    // Unconstrained makeup
+            kCount
+        };
+        std::vector<LayoutNode> nodes(kCount);
+        for (uint32_t i = 0; i < kCount; ++i) {
+            nodes[i].index = i;
+            nodes[i].key = LayoutItemKey{LayoutItemKind::RealNode, 100 + i};
+            nodes[i].size = (i == kPlatSrc || i >= kChlorineSrc) ? Vec2{164, 36} : Vec2{176, 96};
+        }
+        nodes[kPlatSrc].is_source_affinity = true;
+        nodes[kPlatSrc].is_constrained_source = true;
+        for (uint32_t s : {kChlorineSrc, kHydrogenSrc, kNitrogenSrc, kOxygenSrc, kWaterSrc}) {
+            nodes[s].is_source_affinity = true;
+            nodes[s].is_constrained_source = false;
+        }
+
+        std::vector<LayoutEdge> edges;
+        auto addE = [&](uint32_t u, uint32_t v, double flow) {
+            const uint32_t idx = static_cast<uint32_t>(edges.size());
+            edges.push_back(LayoutEdge{idx, {false, 200 + idx, {}}, u, v, 18.0f, 30.0f, 0, 0, 1, 1, flow, true});
+        };
+        // Main constrained input & spine
+        addE(kPlatSrc, kPRD, 0.19);
+        addE(kPRD, kPSD, 2500.0);
+        addE(kPSD, kRPSD, 1.11);
+        addE(kRPSD, kPlatMetA, 0.09);
+        addE(kRPSD, kPlatMetB, 0.17);
+        addE(kPlatMetA, kPRD, 0.09);     // Recycle to PRD
+        addE(kPlatMetB, kPRD, 0.17);     // Recycle to PRD
+        addE(kPSD, kPD, 0.28);
+        addE(kPD, kCD, 0.21);
+        // Chlorine / HCl / Ammonium Chloride recycle loop + unconstrained makeup
+        addE(kPlatMetA, kHCl, 77.33);
+        addE(kPlatMetB, kHCl, 14.50);
+        addE(kCD, kHCl, 138.89);
+        addE(kChlorineSrc, kHCl, 19.28);
+        addE(kHydrogenSrc, kHCl, 250.0);
+        addE(kNitrogenSrc, kAmmonia, 250.0);
+        addE(kHydrogenSrc, kAmmonia, 750.0);
+        addE(kAmmonia, kAC, 250.0);
+        addE(kHCl, kAC, 250.0);
+        addE(kAC, kPSD, 250.0);          // Single return wire to PSD
+        // Nitric Acid / Aqua Regia loop + unconstrained O/H2O
+        addE(kPSD, kNA, 625.0);
+        addE(kOxygenSrc, kNA, 312.5);
+        addE(kWaterSrc, kNA, 312.5);
+        addE(kNA, kNAC, 625.0);
+        addE(kNAC, kEC, 0.62);
+        addE(kEC, kNAC, 0.62);
+        addE(kPSD, kEC, 1875.0);
+        addE(kEC, kPRD, 2500.0);         // Aqua Regia return to PRD
+
+        const AutoLayoutResult gtnhRes = computeAbstractAutoLayout(nodes, edges, opts);
+        const auto gPos = toPosMap(gtnhRes);
+        // Constrained main input anchors the far left of the production spine
+        EXPECT_LT(gPos.at(nodes[kPlatSrc].key).x, gPos.at(nodes[kPRD].key).x);
+        EXPECT_LT(gPos.at(nodes[kPRD].key).x, gPos.at(nodes[kPSD].key).x);
+        EXPECT_LT(gPos.at(nodes[kPSD].key).x, gPos.at(nodes[kRPSD].key).x);
+        EXPECT_LT(gPos.at(nodes[kRPSD].key).x, gPos.at(nodes[kPlatMetA].key).x);
+        // Unconstrained makeup inputs must NOT pull HCl or Nitric Acid left of their upstream producers
+        EXPECT_LT(gPos.at(nodes[kPlatMetA].key).x, gPos.at(nodes[kHCl].key).x);
+        EXPECT_LT(gPos.at(nodes[kCD].key).x, gPos.at(nodes[kHCl].key).x);
+        EXPECT_LT(gPos.at(nodes[kPSD].key).x, gPos.at(nodes[kNA].key).x);
+        // Only the 5 natural recycle arcs reverse (not the 3 HCl inputs + PSD->NA)
+        EXPECT_LE(gtnhRes.reversed_edge_count, 5u);
+        assertZeroPairwiseOverlap(nodes, gtnhRes, opts.node_gap_y);
+        for (LinkStyle st : {LinkStyle::Bezier, LinkStyle::Straight, LinkStyle::RightAngle}) {
+            assertNoWireClipsNonEndpointNodes(nodes, edges, gtnhRes, st);
+        }
+    }
 }
 
 TEST(GraphLayoutTest, LayerAssignment_NetworkSimplexOptimalSpanAndTerminalAdjacency) {
