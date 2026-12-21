@@ -14,6 +14,7 @@
 #include "core/data/GameDataV4.h"
 #include "core/graph/GraphMath.h"
 #include "core/graph/Node.h"
+#include "core/graph/NodeLayout.h"
 #include "core/graph/Subgraph.h"
 
 class FactoryGraph;
@@ -1209,6 +1210,60 @@ public:
     CommandFlags getFlags() const override { return CommandFlags{true, true}; }
     std::string getDescription() const override { return "Detach Portal to Local Terminal"; }
     uint64_t getCreatedTerminalNodeId() const { return m_hasChanges ? m_createdNode.id : static_cast<uint64_t>(-1); }
+};
+
+// Places a synthesized ProductionGenerator preview graph into `targetSubgraphId` as either
+// flat nodes or wrapped inside a new smart-named Subgraph Card, with single-step exact-ID undo/redo.
+class PlaceGeneratedGraphCommand : public Command {
+private:
+    uint64_t m_targetSubgraphId = kRootSubgraphId;
+    bool m_wrapAsSubgraph = false;
+    std::optional<Vec2> m_anchorOverride;
+    std::string m_subgraphName;
+    NodeDensity m_layoutDensity = NodeDensity::Default;
+
+    // Immutable snapshot of the preview graph captured at construction
+    std::vector<Node> m_srcNodes;
+    std::unordered_map<uint64_t, Port> m_srcPorts;
+    std::vector<Connection> m_srcConnections;
+    Rect m_previewBounds{};
+
+    // Realized graph objects for exact-ID Undo/Redo
+    bool m_hasCreatedSubgraph = false;
+    Subgraph m_createdSubgraph;
+    std::vector<Node> m_createdNodes;
+    std::unordered_multimap<uint64_t, Port> m_createdPorts;
+    std::vector<Connection> m_createdConnections;
+    std::vector<uint64_t> m_createdNodeIds;
+    std::vector<uint64_t> m_createdTopLevelNodeIds;
+    std::vector<uint64_t> m_createdConnectionIds;
+    bool m_executed = false;
+    bool m_hasChanges = false;
+
+public:
+    PlaceGeneratedGraphCommand(
+        const FactoryGraph& previewGraph,
+        uint64_t targetSubgraphId = kRootSubgraphId,
+        bool wrapAsSubgraph = false,
+        std::optional<Vec2> anchorOverride = std::nullopt,
+        std::string subgraphNameOverride = {},
+        NodeDensity layoutDensity = NodeDensity::Default);
+
+    void execute(FactoryGraph& graph) override;
+    void undo(FactoryGraph& graph) override;
+    CommandFlags getFlags() const override { return CommandFlags{true, true}; }
+    std::string getDescription() const override {
+        return m_wrapAsSubgraph
+            ? ("Place Generated Subgraph: " + m_subgraphName)
+            : ("Place Generated Line (" + std::to_string(m_srcNodes.size()) + " nodes)");
+    }
+
+    uint64_t getCreatedSubgraphId() const {
+        return (m_hasChanges && m_hasCreatedSubgraph) ? m_createdSubgraph.id : kRootSubgraphId;
+    }
+    const std::vector<uint64_t>& getCreatedNodeIds() const { return m_createdNodeIds; }
+    const std::vector<uint64_t>& getCreatedTopLevelNodeIds() const { return m_createdTopLevelNodeIds; }
+    const std::vector<uint64_t>& getCreatedConnectionIds() const { return m_createdConnectionIds; }
 };
 
 class UndoRedoManager {

@@ -1,0 +1,1611 @@
+#include <gtest/gtest.h>
+
+#include <absl/log/log.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "SyntheticPackageGenerator.h"
+#include "core/data/GameDataLoader.h"
+#include "core/data/NodeEvaluator.h"
+#include "core/graph/FactoryGraph.h"
+#include "core/graph/FactorySolver.h"
+#include "core/graph/NodeLayout.h"
+#include "core/graph/ProductionGenerator.h"
+#include "core/graph/SubgraphView.h"
+#include "services/UndoRedoSystem.h"
+
+namespace {
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+
+    explicit TempDirGuard(const std::string& prefix) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = std::filesystem::temp_directory_path() /
+              ("fp_gen_test_" + prefix + "_" + std::to_string(stamp));
+        std::filesystem::create_directories(dir);
+    }
+
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::shared_ptr<const gamedata::GamePackage> loadPackageFromJson(const std::string& manifest) {
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport report;
+    const bool ok = gamedata::loadGamePackageFromMemory(manifest, {}, *pkg, report);
+    EXPECT_TRUE(ok) << (report.errors.empty() ? "load failed" : report.errors.front().formatted);
+    return pkg;
+}
+
+std::shared_ptr<const gamedata::GamePackage> loadSatisfactoryFixture() {
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport report;
+    const std::filesystem::path path =
+        std::filesystem::path(FP_TEST_DATA_DIR) / "satisfactory" / "game.json";
+    const bool ok = gamedata::loadGamePackage(path, *pkg, report);
+    EXPECT_TRUE(ok) << (report.errors.empty() ? "load failed" : report.errors.front().formatted);
+    return pkg;
+}
+
+// Mandatory WYSIWYG parity & layout non-overlap verification helper (Spec §4.2)
+void assertWysiwygAndLayout(const GeneratorResult& res, double tol = 1e-4) {
+    ASSERT_EQ(res.status, GeneratorStatus::Success) << res.error_message;
+    ASSERT_NE(res.preview_graph, nullptr);
+    ASSERT_NE(res.preview_solver, nullptr);
+    EXPECT_TRUE(res.wysiwyg_verified) << "max_rel_err=" << res.wysiwyg_max_rel_error;
+    EXPECT_LE(res.wysiwyg_max_rel_error, tol);
+
+    // Independent fresh FactorySolver pass must match every target, input, and machine count
+    FactorySolver freshSolver;
+    const auto freshRes = freshSolver.solve(*res.preview_graph);
+    ASSERT_EQ(freshRes.status, FactorySolver::SolverResultStatus::SUCCESS);
+
+    for (const auto& ar : res.active_recipes) {
+        const Node* n = res.preview_graph->getNode(ar.graph_node_id);
+        ASSERT_NE(n, nullptr) << "Missing synthesized node for recipe " << ar.recipe_id;
+        EXPECT_NEAR(n->machine_count, ar.machine_count, std::max(1e-5, tol * ar.machine_count))
+            << "Machine count mismatch for recipe " << ar.recipe_id;
+        EXPECT_NEAR(n->crafts, ar.crafts_per_s, std::max(1e-5, tol * ar.crafts_per_s))
+            << "Craft rate mismatch for recipe " << ar.recipe_id;
+    }
+
+    // Verify every target sink achieves its requested rate
+    for (const auto& t : res.produced_targets) {
+        double sinkSum = 0.0;
+        for (const Node& n : res.preview_graph->getNodes()) {
+            if (n.kind == NodeKind::ResourceSink && n.virtual_resource_key == t.resource_id) {
+                for (uint64_t pid : n.input_ports) {
+                    if (const Port* p = res.preview_graph->getPort(pid)) {
+                        sinkSum += p->rate;
+                    }
+                }
+            }
+        }
+        EXPECT_NEAR(sinkSum, t.rate_per_s, std::max(1e-5, tol * t.rate_per_s))
+            << "Target rate mismatch for " << t.resource_id;
+    }
+
+    // Verify 0 pairwise node AABB overlaps from Auto-Layout
+    const auto& pkg = res.preview_graph->getGameData();
+    std::vector<std::pair<uint64_t, Rect>> boxes;
+    for (const Node& n : res.preview_graph->getNodes()) {
+        const Vec2 sz = computeNodeLayout(n, pkg, NodeDensity::Default, res.preview_graph->getNodeEval(n.id)).size;
+        boxes.emplace_back(n.id, Rect{n.position, Vec2{n.position.x + sz.x, n.position.y + sz.y}});
+    }
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        for (size_t j = i + 1; j < boxes.size(); ++j) {
+            const Rect& a = boxes[i].second;
+            const Rect& b = boxes[j].second;
+            const bool overlapX = (a.min.x < b.max.x - 0.5f) && (b.min.x < a.max.x - 0.5f);
+            const bool overlapY = (a.min.y < b.max.y - 0.5f) && (b.min.y < a.max.y - 0.5f);
+            EXPECT_FALSE(overlapX && overlapY)
+                << "Auto-layout overlap between nodes " << boxes[i].first << " and " << boxes[j].first;
+        }
+    }
+}
+
+const GeneratorActiveRecipeSummary* findActiveRecipe(const GeneratorResult& res, std::string_view recipeId) {
+    for (const auto& ar : res.active_recipes) {
+        if (ar.recipe_id == recipeId) return &ar;
+    }
+    return nullptr;
+}
+
+double findUsedInputRate(const GeneratorResult& res, std::string_view resourceId) {
+    for (const auto& u : res.used_inputs) {
+        if (u.resource_id == resourceId) return u.rate_per_s;
+    }
+    return 0.0;
+}
+
+double findExcessRate(const GeneratorResult& res, std::string_view resourceId) {
+    for (const auto& ex : res.excess_byproducts) {
+        if (ex.resource_id == resourceId) return ex.rate_per_s;
+    }
+    return 0.0;
+}
+
+bool hasFixKind(const GeneratorInfeasibilityReport& rep, GeneratorFixKind kind, std::string_view targetId = {}) {
+    for (const auto& d : rep.diagnostics) {
+        for (const auto& f : d.fixes) {
+            if (f.kind == kind && (targetId.empty() || f.target_id == targetId)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+const GeneratorFixAction* findFix(const GeneratorInfeasibilityReport& rep,
+                                  GeneratorFixKind kind,
+                                  std::string_view targetId = {}) {
+    for (const auto& d : rep.diagnostics) {
+        for (const auto& f : d.fixes) {
+            if (f.kind == kind && (targetId.empty() || f.target_id == targetId)) {
+                return &f;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Rich synthetic test pack covering chains, alternates, objectives, byproducts, cycles,
+// fluids vs items, extra_ports, chance, requires, globals visibility, and picker filters.
+std::shared_ptr<const gamedata::GamePackage> makeRichGeneratorTestPackage() {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "gen_rich", "name": "Generator Rich Test Pack" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",  "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L", "display_scale": 1 }
+      },
+      "attributes": {
+        "machine": {
+          "power": { "type": "number", "default": 10 },
+          "min_tier": { "type": "number", "default": 1 },
+          "max_tier": { "type": "number", "default": 3 }
+        },
+        "recipe": {
+          "tier": { "type": "number", "default": 1 },
+          "alternate": { "type": "bool", "default": false }
+        }
+      },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "t": { "type": "number", "default": 1 } },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "t": 1 } },
+            { "key": "mv", "label": "MV", "attrs": { "t": 2 } },
+            { "key": "hv", "label": "HV", "attrs": { "t": 3 } }
+          ]
+        }
+      },
+      "globals": {
+        "unlock_advanced": { "label": "Unlock Advanced", "type": "bool", "default": true }
+      },
+      "parameters": {
+        "clock": { "label": "Clock", "type": "number", "default": 100, "min": 10, "max": 250 },
+        "tier": {
+          "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv",
+          "allowed_if": "option.t >= machine.min_tier && option.t <= machine.max_tier"
+        },
+        "fuel_choice": {
+          "label": "Fuel", "type": "resource_choice",
+          "resources": ["coal", "wood"], "default": "coal"
+        }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "split_sign": true, "display": ["totals", "body"] },
+        "ceil_cost": { "label": "Ceil Cost", "unit": "", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "std": {
+          "params": ["clock"],
+          "craft_time": "recipe.time / (machine.speed * (param.clock / 100))",
+          "metrics": {
+            "power": { "per_machine": "machine.power * (param.clock / 100)" },
+            "ceil_cost": { "value": "ceil(node.machines) * 5" }
+          }
+        },
+        "tiered": {
+          "params": ["tier"],
+          "requires": [{ "expr": "param.tier.t >= recipe.tier", "message": "Tier too low for recipe" }],
+          "craft_time": "recipe.time / machine.speed",
+          "metrics": {
+            "power": { "per_machine": "machine.power * param.tier.t" }
+          }
+        },
+        "burner": {
+          "params": ["fuel_choice"],
+          "craft_time": "recipe.time / machine.speed",
+          "extra_ports": [
+            { "id": "fuel", "dir": "in", "resource_param": "fuel_choice", "amount": "1.0" }
+          ],
+          "metrics": {
+            "power": { "per_machine": "0" }
+          }
+        },
+        "generator": {
+          "craft_time": "recipe.time / machine.speed",
+          "metrics": {
+            "power": { "per_machine": "-machine.power" }
+          }
+        }
+      },
+      "recipe_picker": {
+        "filters": [
+          {
+            "id": "max_tier", "label": "Max Tier", "type": "enum", "option_set": "tiers",
+            "match": "recipe.tier <= option.t"
+          },
+          {
+            "id": "no_alt", "label": "Alternate Only", "type": "tristate",
+            "match": "recipe.alternate"
+          }
+        ]
+      },
+      "resources": [
+        { "id": "iron-ore", "name": "Iron Ore", "kind": "item" },
+        { "id": "copper-ore", "name": "Copper Ore", "kind": "item" },
+        { "id": "crude-oil", "name": "Crude Oil", "kind": "fluid" },
+        { "id": "water", "name": "Water", "kind": "fluid" },
+        { "id": "coal", "name": "Coal", "kind": "item" },
+        { "id": "wood", "name": "Wood", "kind": "item" },
+        { "id": "diamond", "name": "Diamond", "kind": "item" },
+        { "id": "iron-ingot", "name": "Iron Ingot", "kind": "item" },
+        { "id": "copper-ingot", "name": "Copper Ingot", "kind": "item" },
+        { "id": "iron-plate", "name": "Iron Plate", "kind": "item" },
+        { "id": "iron-rod", "name": "Iron Rod", "kind": "item" },
+        { "id": "screws", "name": "Screws", "kind": "item" },
+        { "id": "rip", "name": "Reinforced Iron Plate", "kind": "item" },
+        { "id": "plastic", "name": "Plastic", "kind": "item" },
+        { "id": "hor", "name": "Heavy Oil Residue", "kind": "fluid" },
+        { "id": "fuel", "name": "Fuel", "kind": "fluid" },
+        { "id": "polymer", "name": "Polymer", "kind": "item" },
+        { "id": "widget", "name": "Widget", "kind": "item" },
+        { "id": "crystal", "name": "Crystal", "kind": "item" },
+        { "id": "u238", "name": "Uranium-238", "kind": "item" },
+        { "id": "u235", "name": "Uranium-235", "kind": "item" },
+        { "id": "cat", "name": "Catalyst", "kind": "item" },
+        { "id": "spent-cat", "name": "Spent Catalyst", "kind": "item" },
+        { "id": "chem-prod", "name": "Chemical Product", "kind": "item" },
+        { "id": "recyc-feed", "name": "Recycle Feed", "kind": "item" },
+        { "id": "recyc-prod", "name": "Recycle Product", "kind": "item" },
+        { "id": "recyc-byp", "name": "Recycle Byproduct", "kind": "item" },
+        { "id": "byp-mid", "name": "Byproduct Mid", "kind": "item" },
+        { "id": "loop-a", "name": "Loop A", "kind": "item" },
+        { "id": "loop-b", "name": "Loop B", "kind": "item" },
+        { "id": "rare-dust", "name": "Rare Dust", "kind": "item" },
+        { "id": "adv-chip", "name": "Advanced Chip", "kind": "item" },
+        { "id": "burner-brick", "name": "Burner Brick", "kind": "item" },
+        { "id": "hv-core", "name": "HV Core", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "smelter-eco", "name": "Eco Smelter", "profile": "std", "speed": 1.0, "attrs": { "power": 2 } },
+        { "id": "smelter-fast", "name": "Fast Smelter", "profile": "std", "speed": 4.0, "attrs": { "power": 40 } },
+        { "id": "assembler", "name": "Assembler", "profile": "std", "speed": 1.0, "attrs": { "power": 15 } },
+        { "id": "refinery", "name": "Refinery", "profile": "std", "speed": 1.0, "attrs": { "power": 30 } },
+        { "id": "sink", "name": "Awesome Sink", "profile": "std", "speed": 1.0, "attrs": { "power": 1 } },
+        { "id": "coal-gen", "name": "Coal Generator", "profile": "generator", "speed": 1.0, "attrs": { "power": 75 } },
+        { "id": "kiln", "name": "Burner Kiln", "profile": "burner", "speed": 1.0, "attrs": { "power": 0 } },
+        { "id": "gt-mach", "name": "Tiered Machine", "profile": "tiered", "speed": 1.0, "attrs": { "power": 10, "min_tier": 1, "max_tier": 3 } },
+        { "id": "hv-only-mach", "name": "HV Dedicated Machine", "profile": "tiered", "speed": 2.0, "attrs": { "power": 20, "min_tier": 3, "max_tier": 3 } }
+      ],
+      "recipes": [
+        { "id": "smelt-iron", "name": "Iron Ingot", "time": 2.0, "machines": ["smelter-eco", "smelter-fast"],
+          "in": [["iron-ore", 2]], "out": [["iron-ingot", 2]] },
+        { "id": "smelt-iron-alloy", "name": "Alternate: Iron Alloy Ingot", "time": 2.0, "machines": ["smelter-eco"],
+          "attrs": { "alternate": true },
+          "in": [["iron-ore", 1], ["copper-ore", 1]], "out": [["iron-ingot", 3]] },
+        { "id": "smelt-copper", "name": "Copper Ingot", "time": 2.0, "machines": ["smelter-eco", "smelter-fast"],
+          "in": [["copper-ore", 2]], "out": [["copper-ingot", 2]] },
+        { "id": "iron-plate", "name": "Iron Plate", "time": 2.0, "machines": ["assembler"],
+          "in": [["iron-ingot", 3]], "out": [["iron-plate", 2]] },
+        { "id": "iron-rod", "name": "Iron Rod", "time": 2.0, "machines": ["assembler"],
+          "in": [["iron-ingot", 1]], "out": [["iron-rod", 1]] },
+        { "id": "screws", "name": "Screws", "time": 1.0, "machines": ["assembler"],
+          "in": [["iron-rod", 1]], "out": [["screws", 4]] },
+        { "id": "rip-base", "name": "Reinforced Iron Plate", "time": 6.0, "machines": ["assembler"],
+          "in": [["iron-plate", 6], ["screws", 12]], "out": [["rip", 1]] },
+        { "id": "rip-stitched", "name": "Alternate: Stitched Iron Plate", "time": 4.0, "machines": ["assembler"],
+          "attrs": { "alternate": true },
+          "in": [["iron-plate", 4], ["copper-ingot", 4]], "out": [["rip", 1]] },
+
+        { "id": "plastic-byp", "name": "Plastic (With HOR)", "time": 2.0, "machines": ["refinery"],
+          "in": [["crude-oil", 1000]], "out": [["plastic", 2], ["hor", 500]] },
+        { "id": "plastic-clean", "name": "Plastic (Clean)", "time": 4.0, "machines": ["refinery"],
+          "attrs": { "alternate": true },
+          "in": [["crude-oil", 1500]], "out": [["plastic", 2]] },
+        { "id": "hor-to-fuel", "name": "Diluted Fuel", "time": 2.0, "machines": ["refinery"],
+          "in": [["hor", 500], ["water", 1000]], "out": [["fuel", 1000]] },
+        { "id": "fuel-to-plastic", "name": "Recycled Plastic", "time": 2.0, "machines": ["refinery"],
+          "in": [["fuel", 500], ["polymer", 1]], "out": [["plastic", 2]] },
+        { "id": "sink-hor", "name": "Sink HOR", "time": 1.0, "machines": ["sink"],
+          "in": [["hor", 1000]], "out": [] },
+        { "id": "burn-coal", "name": "Burn Coal", "time": 4.0, "machines": ["coal-gen"],
+          "in": [["coal", 1], ["water", 1000]], "out": [] },
+
+        { "id": "widget-eco-raw", "name": "Widget (Low Raw, High Machines/Power)", "time": 10.0, "machines": ["smelter-fast"],
+          "in": [["iron-ore", 1]], "out": [["widget", 1]] },
+        { "id": "widget-fast-mach", "name": "Widget (Few Machines, High Raw/Power)", "time": 1.0, "machines": ["smelter-fast"],
+          "in": [["iron-ore", 5]], "out": [["widget", 1]] },
+        { "id": "widget-low-power", "name": "Widget (Low Power, Mid Raw/Machines)", "time": 4.0, "machines": ["smelter-eco"],
+          "in": [["iron-ore", 3]], "out": [["widget", 1]] },
+
+        { "id": "crystal-fluid", "name": "Crystal (Lots of Water + 1 Diamond)", "time": 2.0, "machines": ["refinery"],
+          "in": [["water", 1000], ["diamond", 1]], "out": [["crystal", 1]] },
+        { "id": "crystal-diamonds", "name": "Crystal (10 Diamonds, No Water)", "time": 2.0, "machines": ["refinery"],
+          "in": [["diamond", 10]], "out": [["crystal", 1]] },
+
+        { "id": "kovarex", "name": "Kovarex Enrichment", "time": 1.0, "machines": ["assembler"],
+          "in": [["u238", 2], ["u235", 40]], "out": [["u238", 1], ["u235", 41]] },
+
+        { "id": "cat-use", "name": "Catalyzed Synthesis", "time": 1.0, "machines": ["refinery"],
+          "in": [["iron-ore", 2], ["cat", 10]], "out": [["chem-prod", 2], ["spent-cat", 10]] },
+        { "id": "cat-regen-full", "name": "Full Catalyst Regen", "time": 1.0, "machines": ["refinery"],
+          "in": [["spent-cat", 10]], "out": [["cat", 10]] },
+        { "id": "cat-regen-lossy", "name": "Lossy Catalyst Regen", "time": 1.0, "machines": ["refinery"],
+          "in": [["spent-cat", 10]], "out": [["cat", 9]] },
+
+        { "id": "two-hop-make", "name": "Make Recyc Prod + Byp", "time": 1.0, "machines": ["refinery"],
+          "in": [["recyc-feed", 4]], "out": [["recyc-prod", 2], ["recyc-byp", 4]] },
+        { "id": "two-hop-step1", "name": "Recyc Byp to Mid", "time": 1.0, "machines": ["refinery"],
+          "in": [["recyc-byp", 4]], "out": [["byp-mid", 2]] },
+        { "id": "two-hop-step2", "name": "Mid back to Recyc Feed", "time": 1.0, "machines": ["refinery"],
+          "in": [["byp-mid", 2]], "out": [["recyc-feed", 2]] },
+        { "id": "ext-recyc-feed", "name": "Extract Recyc Feed", "time": 1.0, "machines": ["refinery"],
+          "in": [], "out": [["recyc-feed", 1]] },
+
+        { "id": "loop-ab", "name": "A to B", "time": 1.0, "machines": ["assembler"],
+          "in": [["loop-a", 1]], "out": [["loop-b", 1]] },
+        { "id": "loop-ba", "name": "B to A", "time": 1.0, "machines": ["assembler"],
+          "in": [["loop-b", 1]], "out": [["loop-a", 1]] },
+        { "id": "make-loop-a", "name": "Make Loop A", "time": 1.0, "machines": ["assembler"],
+          "in": [["iron-ore", 1]], "out": [["loop-a", 1]] },
+
+        { "id": "chance-dust", "name": "Sift Rare Dust", "time": 2.0, "machines": ["assembler"],
+          "in": [["iron-ore", 2]],
+          "out": [{ "res": "rare-dust", "amount": 1, "chance": 0.25 }] },
+
+        { "id": "adv-chip-rec", "name": "Advanced Chip", "time": 2.0, "machines": ["assembler"],
+          "visible_if": "global.unlock_advanced",
+          "in": [["iron-ingot", 2]], "out": [["adv-chip", 1]] },
+
+        { "id": "bake-brick", "name": "Bake Burner Brick", "time": 2.0, "machines": ["kiln"],
+          "in": [["iron-ore", 1]], "out": [["burner-brick", 1]] },
+
+        { "id": "hv-core-rec", "name": "HV Core", "time": 2.0, "machines": ["gt-mach", "hv-only-mach"],
+          "attrs": { "tier": 3 },
+          "in": [["iron-ingot", 2]], "out": [["hv-core", 1]] }
+      ]
+    })JSON";
+    return loadPackageFromJson(manifest);
+}
+
+} // namespace
+
+// ============================================================================
+// 1. Core Chains, Diamond Shared Intermediate, Multi-Target & Ready Intermediates
+// ============================================================================
+
+TEST(ProductionGeneratorTest, LinearChainAndFormulaPreservation) {
+    auto pkg = loadSatisfactoryFixture();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    GeneratorRequest req;
+    GeneratorTargetSpec t;
+    t.resource_id = "iron-plate";
+    t.rate_expr = "10 * 2"; // 20/min = 1/3 /s
+    t.rate_unit = gamedata::RateUnit::PerMinute;
+    t.canonical_rate_per_s = 20.0 / 60.0;
+    req.targets.push_back(t);
+
+    const auto res = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(res);
+
+    // Hand math:
+    // iron-plate: 3 iron-ingot -> 2 iron-plate in 6s (20/min per Constructor). Need 20/min => 1.0 Constructor, 30/min iron-ingot.
+    // iron-ingot: 1 iron-ore -> 1 iron-ingot in 2s (30/min per Smelter). Need 30/min => 1.0 Smelter, 30/min iron-ore.
+    const auto* plateRec = findActiveRecipe(res, "iron-plate");
+    const auto* ingotRec = findActiveRecipe(res, "iron-ingot");
+    ASSERT_NE(plateRec, nullptr);
+    ASSERT_NE(ingotRec, nullptr);
+    EXPECT_NEAR(plateRec->machine_count, 1.0, 1e-5);
+    EXPECT_NEAR(ingotRec->machine_count, 1.0, 1e-5);
+    EXPECT_NEAR(findUsedInputRate(res, "iron-ore"), 0.5, 1e-5); // 30/min = 0.5/s
+
+    // Verify formula expression preserved on ResourceSink
+    bool foundFormula = false;
+    for (const Node& n : res.preview_graph->getNodes()) {
+        if (n.kind == NodeKind::ResourceSink && n.virtual_resource_key == "iron-plate") {
+            const Port* p = res.preview_graph->getPort(n.input_ports.front());
+            ASSERT_NE(p, nullptr);
+            EXPECT_EQ(p->constraint_expr, "10 * 2");
+            EXPECT_EQ(p->constraint_mode, ConstraintMode::TARGET);
+            foundFormula = true;
+        }
+    }
+    EXPECT_TRUE(foundFormula);
+}
+
+TEST(ProductionGeneratorTest, DiamondSharedIntermediateAndMultiTarget) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // Target 1: 10/min Reinforced Iron Plate (using base recipe by blacklisting stitched alt)
+    //   rip-base: 6 iron-plate + 12 screws -> 1 rip (6s)
+    //   10/min rip = 1/6 /s -> needs 1/s iron-plate (1.5/s iron-ingot) and 2/s screws (0.5/s iron-rod -> 0.5/s iron-ingot)
+    //   Total iron-ingot = 2.0/s -> shared between iron-plate & iron-rod (diamond!)
+    // Target 2: 60/min Copper Ingot (1.0/s)
+    GeneratorRequest req;
+    req.targets.push_back({"rip", "", gamedata::RateUnit::PerMinute, 10.0 / 60.0});
+    req.targets.push_back({"copper-ingot", "", gamedata::RateUnit::PerMinute, 1.0});
+    addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "rip-stitched");
+    addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "smelt-iron-alloy");
+
+    const auto res = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(res);
+
+    const auto* smeltIron = findActiveRecipe(res, "smelt-iron");
+    const auto* smeltCopper = findActiveRecipe(res, "smelt-copper");
+    ASSERT_NE(smeltIron, nullptr);
+    ASSERT_NE(smeltCopper, nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "iron-ore"), 2.0, 1e-5);
+    EXPECT_NEAR(findUsedInputRate(res, "copper-ore"), 1.0, 1e-5);
+}
+
+TEST(ProductionGeneratorTest, ReadyIntermediateCappedConsumedFirstAndUnlimitedSkipsUpstream) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // Base request: 10/min RIP -> needs 120/min (2.0/s) Screws + 60/min (1.0/s) Iron Plate.
+    GeneratorRequest req;
+    req.targets.push_back({"rip", "", gamedata::RateUnit::PerMinute, 10.0 / 60.0});
+    addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "rip-stitched");
+    addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "smelt-iron-alloy");
+
+    // Add capped ready intermediate: 60/min (1.0/s) Screws
+    GeneratorInputSpec readyScrews;
+    readyScrews.resource_id = "screws";
+    readyScrews.enabled = true;
+    readyScrews.unlimited = false;
+    readyScrews.limit_expr = "60";
+    readyScrews.limit_unit = gamedata::RateUnit::PerMinute;
+    readyScrews.canonical_limit_per_s = 1.0;
+    req.inputs.push_back(readyScrews);
+
+    const auto resCapped = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(resCapped);
+
+    // Must consume all 1.0/s ready screws and craft only remaining 1.0/s screws (= 0.25/s rods)
+    EXPECT_NEAR(findUsedInputRate(resCapped, "screws"), 1.0, 1e-5);
+    const auto* screwRec = findActiveRecipe(resCapped, "screws");
+    ASSERT_NE(screwRec, nullptr);
+    EXPECT_NEAR(screwRec->crafts_per_s, 0.25, 1e-5); // 0.25 * 4 = 1.0/s crafted
+    // Total iron ore = 1.5 (for 1.0 plate) + 0.25 (for 0.25 rods) = 1.75/s
+    EXPECT_NEAR(findUsedInputRate(resCapped, "iron-ore"), 1.75, 1e-5);
+
+    // Now make Screws UNLIMITED -> must skip upstream screws & iron-rod recipes completely!
+    req.inputs.back().unlimited = true;
+    const auto resUnlimited = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(resUnlimited);
+
+    EXPECT_NEAR(findUsedInputRate(resUnlimited, "screws"), 2.0, 1e-5);
+    EXPECT_EQ(findActiveRecipe(resUnlimited, "screws"), nullptr);
+    EXPECT_EQ(findActiveRecipe(resUnlimited, "iron-rod"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(resUnlimited, "iron-ore"), 1.5, 1e-5);
+}
+
+TEST(ProductionGeneratorTest, InvalidRequestsReturnClearStatus) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // Empty targets
+    {
+        GeneratorRequest req;
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::InvalidRequest);
+    }
+    // Unknown target resource
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"does-not-exist", "", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::InvalidRequest);
+    }
+    // Non-linear Value metric requested for MinimizeMetric
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"widget", "", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMetric;
+        req.objective_metric_id = "ceil_cost";
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::InvalidRequest);
+    }
+}
+
+// ============================================================================
+// 2. All Objectives, Negative-Power Coercivity & Fluid/Item Normalization
+// ============================================================================
+
+TEST(ProductionGeneratorTest, ObjectivesChooseDistinctOptimaAndNegativePowerBounded) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    EXPECT_TRUE(index.isLinearMetric("power"));
+    EXPECT_FALSE(index.isLinearMetric("ceil_cost"));
+
+    // 1. MinimizeRawInputs -> widget-eco-raw (1 ore/widget)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"widget", "", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "widget-eco-raw"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "burn-coal"), nullptr);
+    }
+
+    // 2. MinimizeMachines -> widget-fast-mach (0.25 machines/widget in smelter-fast speed 4)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"widget", "", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "widget-fast-mach"), nullptr);
+    }
+
+    // 3. MinimizeMetric("power") -> widget-low-power (4 machines * 2 MW = 8 MW vs 10 MW / 100 MW)
+    //    AND burn-coal (-75 MW generator) MUST NOT cause UNBOUNDED or run spuriously!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"widget", "", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMetric;
+        req.objective_metric_id = "power";
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "widget-low-power"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "burn-coal"), nullptr);
+    }
+
+    // 4. MinimizeByproducts -> plastic-clean (0 HOR) instead of plastic-byp (500 HOR)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"plastic", "", gamedata::RateUnit::PerSecond, 2.0});
+        req.objective = GeneratorObjectiveKind::MinimizeByproducts;
+        req.allow_disposal_sinks = false;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "hor-to-fuel");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "plastic-clean"), nullptr);
+        EXPECT_EQ(findExcessRate(res, "hor"), 0.0);
+    }
+
+    // 5. CustomWeighted: heavy machine weight picks widget-fast-mach; heavy power weight picks widget-low-power
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"widget", "", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::CustomWeighted;
+        req.objective_metric_id = "power";
+        req.weights.raw_input_weight = 0.0;
+        req.weights.machine_weight = 100.0;
+        req.weights.metric_weight = 0.0;
+        req.weights.byproduct_weight = 0.0;
+        const auto resMach = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(resMach);
+        EXPECT_NE(findActiveRecipe(resMach, "widget-fast-mach"), nullptr);
+
+        req.weights.machine_weight = 0.0;
+        req.weights.metric_weight = 100.0;
+        const auto resPow = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(resPow);
+        EXPECT_NE(findActiveRecipe(resPow, "widget-low-power"), nullptr);
+    }
+}
+
+TEST(ProductionGeneratorTest, FluidVsItemNormalizationPreventsFluidDominance) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // crystal-fluid uses 1000 L Water + 1 Diamond; crystal-diamonds uses 10 Diamonds.
+    // Median fluid port amount is ~1000 L, median item amount is ~2 -> normalized cost:
+    //   crystal-fluid ≈ 1000/1000 + 1/2 = 1.5  <  crystal-diamonds ≈ 10/2 = 5.0!
+    // Unnormalized cost:
+    //   crystal-fluid = 1001  >  crystal-diamonds = 10!
+    GeneratorRequest req;
+    req.targets.push_back({"crystal", "", gamedata::RateUnit::PerSecond, 1.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+
+    req.weights.normalize_resource_kinds = true;
+    const auto resNorm = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(resNorm);
+    EXPECT_NE(findActiveRecipe(resNorm, "crystal-fluid"), nullptr);
+
+    req.weights.normalize_resource_kinds = false;
+    const auto resRaw = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(resRaw);
+    EXPECT_NE(findActiveRecipe(resRaw, "crystal-diamonds"), nullptr);
+}
+
+// ============================================================================
+// 3. Alternates & Blacklist Workflow (Reverse Chronological, Undo Last, Clear)
+// ============================================================================
+
+TEST(ProductionGeneratorTest, AlternatesAndBlacklistWorkflow) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.targets.push_back({"iron-ingot", "", gamedata::RateUnit::PerSecond, 6.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+
+    // 1. Default: smelt-iron-alloy uses 2 ore -> 3 ingots (total 4 ore for 6 ingots) vs smelt-iron (6 ore)
+    const auto res0 = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res0);
+    ASSERT_NE(findActiveRecipe(res0, "smelt-iron-alloy"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res0, "smelt-iron-alloy")->machine_id, "smelter-eco");
+
+    // 2. Blacklist smelt-iron-alloy -> switches to smelt-iron
+    addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "smelt-iron-alloy", "Iron Alloy");
+    const auto res1 = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res1);
+    ASSERT_NE(findActiveRecipe(res1, "smelt-iron"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res1, "smelt-iron-alloy"), nullptr);
+
+    // 3. Blacklist smelter-fast -> forces smelter-eco on MinimizeMachines
+    req.objective = GeneratorObjectiveKind::MinimizeMachines;
+    const auto resFast = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(resFast);
+    EXPECT_EQ(findActiveRecipe(resFast, "smelt-iron")->machine_id, "smelter-fast");
+
+    addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "smelter-fast", "Fast Smelter");
+    const auto resEco = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(resEco);
+    EXPECT_EQ(findActiveRecipe(resEco, "smelt-iron")->machine_id, "smelter-eco");
+
+    // 4. Reverse chronological ordering, Undo Last, and Clear All
+    addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "copper-ore", "Copper Ore");
+    const auto ordered = orderedBlacklistNewestFirst(req);
+    ASSERT_EQ(ordered.size(), 3u);
+    EXPECT_EQ(ordered[0].kind, GeneratorBlacklistKind::ResourceInput);
+    EXPECT_EQ(ordered[0].id, "copper-ore");
+    EXPECT_EQ(ordered[1].kind, GeneratorBlacklistKind::Machine);
+    EXPECT_EQ(ordered[1].id, "smelter-fast");
+    EXPECT_EQ(ordered[2].kind, GeneratorBlacklistKind::Recipe);
+    EXPECT_EQ(ordered[2].id, "smelt-iron-alloy");
+
+    // Verify ResourceInput synced to req.inputs as disabled
+    bool copperDisabledInInputs = false;
+    for (const auto& inp : req.inputs) {
+        if (inp.resource_id == "copper-ore" && !inp.enabled) {
+            copperDisabledInInputs = true;
+        }
+    }
+    EXPECT_TRUE(copperDisabledInInputs);
+
+    // Undo Last restores copper-ore
+    const auto undone = undoLastBlacklistEntry(req);
+    ASSERT_TRUE(undone.has_value());
+    EXPECT_EQ(undone->id, "copper-ore");
+    for (const auto& inp : req.inputs) {
+        if (inp.resource_id == "copper-ore") {
+            EXPECT_TRUE(inp.enabled);
+        }
+    }
+
+    // Clear All recovers original optimum
+    clearBlacklist(req);
+    EXPECT_TRUE(req.blacklist.empty());
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    const auto resRecovered = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(resRecovered);
+    EXPECT_NE(findActiveRecipe(resRecovered, "smelt-iron-alloy"), nullptr);
+
+    // Disabling copper-ore input switches smelt-iron-alloy -> smelt-iron automatically
+    addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "copper-ore", "Copper Ore");
+    const auto resNoCopper = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(resNoCopper);
+    EXPECT_NE(findActiveRecipe(resNoCopper, "smelt-iron"), nullptr);
+    EXPECT_EQ(findActiveRecipe(resNoCopper, "smelt-iron-alloy"), nullptr);
+}
+
+// ============================================================================
+// 4. Byproducts, Catalytic Loops, Self-Loops, Lossless Cycles & Policies
+// ============================================================================
+
+TEST(ProductionGeneratorTest, KovarexSelfLoopComputesExactMakeupAndSelfWire) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // Kovarex: 2 u238 + 40 u235 -> 1 u238 + 41 u235 (net: 1 u238 -> 1 u235)
+    GeneratorRequest req;
+    req.targets.push_back({"u235", "", gamedata::RateUnit::PerSecond, 2.0});
+    // Ensure u235 is NOT supplied as external input
+    req.auto_raw_inputs = false;
+    req.inputs.push_back({"u238", true, true});
+
+    const auto res = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(res);
+
+    const auto* kov = findActiveRecipe(res, "kovarex");
+    ASSERT_NE(kov, nullptr);
+    EXPECT_NEAR(kov->crafts_per_s, 2.0, 1e-5);
+    EXPECT_NEAR(findUsedInputRate(res, "u238"), 2.0, 1e-5);
+    EXPECT_NEAR(findUsedInputRate(res, "u235"), 0.0, 1e-5);
+
+    // Must wire self-loops on u235 and u238
+    size_t selfLoops = 0;
+    for (const Connection& c : res.preview_graph->getConnections()) {
+        const Port* fp = res.preview_graph->getPort(c.from_port);
+        const Port* tp = res.preview_graph->getPort(c.to_port);
+        if (fp && tp && fp->node_id == kov->graph_node_id && tp->node_id == kov->graph_node_id) {
+            ++selfLoops;
+        }
+    }
+    EXPECT_EQ(selfLoops, 2u);
+}
+
+TEST(ProductionGeneratorTest, CatalyticCycleClosedAndLossyMakeup) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // 1. Closed 100% regeneration cycle (0 external catalyst needed!)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"chem-prod", "", gamedata::RateUnit::PerSecond, 4.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "cat-regen-lossy");
+        addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "cat");
+
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "cat-use"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "cat-regen-full"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "cat"), 0.0, 1e-5);
+        EXPECT_NEAR(findUsedInputRate(res, "iron-ore"), 4.0, 1e-5);
+    }
+
+    // 2. Lossy 90% regeneration cycle (needs 10% external catalyst makeup!)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"chem-prod", "", gamedata::RateUnit::PerSecond, 4.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "cat-regen-full");
+        // cat is not a natural raw since cat-regen outputs it; supply it as ready makeup input
+        req.inputs.push_back({"cat", true, true});
+
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        // 4 chem-prod/s -> 2 crafts/s of cat-use -> 20 cat/s used -> 18 cat/s regenerated -> 2 cat/s makeup!
+        EXPECT_NEAR(findUsedInputRate(res, "cat"), 2.0, 1e-5);
+        EXPECT_NEAR(findUsedInputRate(res, "iron-ore"), 4.0, 1e-5);
+    }
+}
+
+TEST(ProductionGeneratorTest, TwoHopByproductRecyclingAndLosslessCycleZeroFlow) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // 2-hop recycling: two-hop-make (4 recyc-feed -> 2 recyc-prod + 4 recyc-byp)
+    //   -> two-hop-step1 (4 recyc-byp -> 2 byp-mid) -> two-hop-step2 (2 byp-mid -> 2 recyc-feed)
+    // Net recyc-feed needed for 2 recyc-prod = 2 recyc-feed instead of 4!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"recyc-prod", "", gamedata::RateUnit::PerSecond, 2.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+
+        EXPECT_NE(findActiveRecipe(res, "two-hop-make"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "two-hop-step1"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "two-hop-step2"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "recyc-feed"), 2.0, 1e-5);
+        EXPECT_NEAR(findExcessRate(res, "recyc-byp"), 0.0, 1e-5);
+    }
+
+    // Lossless A <-> B cycle must yield x_AB = x_BA = 0 (no phantom flow)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"loop-a", "", gamedata::RateUnit::PerSecond, 3.0});
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+
+        EXPECT_NE(findActiveRecipe(res, "make-loop-a"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "loop-ab"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "loop-ba"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "iron-ore"), 3.0, 1e-5);
+    }
+}
+
+TEST(ProductionGeneratorTest, ByproductPoliciesAndDisposalSinks) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // Base: produce 2/s Plastic. Block recycling so HOR is a pure byproduct.
+    GeneratorRequest baseReq;
+    baseReq.targets.push_back({"plastic", "", gamedata::RateUnit::PerSecond, 2.0});
+    baseReq.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    addBlacklistEntry(baseReq, GeneratorBlacklistKind::Recipe, "hor-to-fuel");
+    addBlacklistEntry(baseReq, GeneratorBlacklistKind::Recipe, "two-hop-step1");
+
+    // 1. AllowWithPenalty + sinks OFF -> picks plastic-byp (1000 oil < 1500 oil) with 500 HOR excess
+    {
+        auto req = baseReq;
+        req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+        req.allow_disposal_sinks = false;
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "plastic-byp"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "sink-hor"), nullptr);
+        EXPECT_NEAR(findExcessRate(res, "hor"), 500.0, 1e-4);
+    }
+
+    // 2. AllowWithPenalty + sinks ON -> picks plastic-byp AND sinks 500 HOR into sink-hor (0 excess!)
+    {
+        auto req = baseReq;
+        req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+        req.allow_disposal_sinks = true;
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "plastic-byp"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "sink-hor"), nullptr);
+        EXPECT_NEAR(findExcessRate(res, "hor"), 0.0, 1e-4);
+    }
+
+    // 3. MinimizeStrict + sinks OFF -> prefers plastic-clean (0 byproduct > lower oil!)
+    {
+        auto req = baseReq;
+        req.byproduct_policy = GeneratorByproductPolicy::MinimizeStrict;
+        req.allow_disposal_sinks = false;
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "plastic-clean"), nullptr);
+        EXPECT_NEAR(findExcessRate(res, "hor"), 0.0, 1e-4);
+    }
+
+    // 4. ForbidExcess + sinks OFF -> picks plastic-clean (hard s_hor = 0)
+    {
+        auto req = baseReq;
+        req.byproduct_policy = GeneratorByproductPolicy::ForbidExcess;
+        req.allow_disposal_sinks = false;
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "plastic-clean"), nullptr);
+        EXPECT_NEAR(findExcessRate(res, "hor"), 0.0, 1e-4);
+    }
+}
+
+// ============================================================================
+// 5. GameData v4 Mechanics: extra_ports, chance, requires, globals, filters, extractors
+// ============================================================================
+
+TEST(ProductionGeneratorTest, ExtraPortsDynamicFuelChoiceChanceRequiresAndGlobals) {
+    auto pkg = makeRichGeneratorTestPackage();
+
+    // 1. Dynamic extra_ports resource_choice: bake-brick uses kiln (xin:fuel = coal or wood).
+    //    Disable coal -> generator automatically expands resource_choice and selects wood!
+    {
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        GeneratorRequest req;
+        req.targets.push_back({"burner-brick", "", gamedata::RateUnit::PerSecond, 1.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "coal");
+
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "coal"), 0.0, 1e-5);
+        EXPECT_NEAR(findUsedInputRate(res, "wood"), 1.0, 1e-5);
+    }
+
+    // 2. Chance < 1: chance-dust has amount=1, chance=0.25 -> needs 4 crafts/s for 1 dust/s
+    {
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        GeneratorRequest req;
+        req.targets.push_back({"rare-dust", "", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        const auto* dustRec = findActiveRecipe(res, "chance-dust");
+        ASSERT_NE(dustRec, nullptr);
+        EXPECT_NEAR(dustRec->crafts_per_s, 4.0, 1e-5);
+        EXPECT_NEAR(findUsedInputRate(res, "iron-ore"), 8.0, 1e-5);
+    }
+
+    // 3. requires + default_param_overrides:
+    //    hv-core-rec requires tier >= 3. Default tier on gt-mach is lv (1) -> gt-mach BLOCKED,
+    //    while hv-only-mach (min_tier=3) resolves to hv (3) and succeeds.
+    //    If we blacklist hv-only-mach, default lv blocks gt-mach (Infeasible Tier 1),
+    //    and setting default_param_overrides["tier"] = "hv" unlocks gt-mach!
+    {
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        GeneratorRequest req;
+        req.targets.push_back({"hv-core", "", gamedata::RateUnit::PerSecond, 1.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "hv-only-mach");
+
+        const auto resBlocked = ProductionGenerator::generate(pkg, req, globals);
+        EXPECT_EQ(resBlocked.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(resBlocked.infeasibility.tier, 1);
+
+        req.default_param_overrides["tier"] = gamedata::ParamValue::string("hv");
+        const auto resUnlocked = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(resUnlocked);
+        ASSERT_NE(findActiveRecipe(resUnlocked, "hv-core-rec"), nullptr);
+        EXPECT_EQ(findActiveRecipe(resUnlocked, "hv-core-rec")->machine_id, "gt-mach");
+    }
+
+    // 4. Out-of-range default_param_overrides clamped safely (clock=999 -> clamped to 250, no error/BLOCKED)
+    {
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerSecond, 1.0});
+        req.default_param_overrides["clock"] = gamedata::ParamValue::number(999.0);
+        // Invalid enum override on hv-only-mach ("lv" not in [hv]) must be ignored safely
+        req.default_param_overrides["tier"] = gamedata::ParamValue::string("lv");
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        const auto* plateRec = findActiveRecipe(res, "iron-plate");
+        ASSERT_NE(plateRec, nullptr);
+        const Node* n = res.preview_graph->getNode(plateRec->graph_node_id);
+        ASSERT_NE(n, nullptr);
+        auto clockOpt = res.preview_graph->getNodeParam(n->id, "clock");
+        ASSERT_TRUE(clockOpt.has_value());
+        EXPECT_NEAR(clockOpt->asNumber(), 250.0, 1e-6);
+    }
+
+    // 5. Project Globals visible_if: adv-chip-rec hidden when unlock_advanced == false
+    {
+        std::unordered_map<std::string, gamedata::ParamValue> storedGlobals;
+        storedGlobals["unlock_advanced"] = gamedata::ParamValue::boolean(false);
+        const auto globalsOff = gamedata::resolveProjectGlobals(*pkg, storedGlobals);
+
+        GeneratorRequest req;
+        req.targets.push_back({"adv-chip", "", gamedata::RateUnit::PerSecond, 1.0});
+        const auto resHidden = ProductionGenerator::generate(pkg, req, globalsOff, {}, &storedGlobals);
+        EXPECT_EQ(resHidden.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(resHidden.infeasibility.tier, 1);
+
+        storedGlobals["unlock_advanced"] = gamedata::ParamValue::boolean(true);
+        const auto globalsOn = gamedata::resolveProjectGlobals(*pkg, storedGlobals);
+        const auto resVisible = ProductionGenerator::generate(pkg, req, globalsOn, {}, &storedGlobals);
+        assertWysiwygAndLayout(resVisible);
+    }
+
+    // 6. Pack recipe_picker.filters: setting max_tier = lv blocks tier 3 hv-core-rec,
+    //    and setting no_alt = No excludes alternate recipes (smelt-iron-alloy).
+    {
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        GeneratorRequest req;
+        req.targets.push_back({"iron-ingot", "", gamedata::RateUnit::PerSecond, 6.0});
+        req.picker_filters.tristate_filters["no_alt"] = gamedata::RecipePickerTristate::No;
+        const auto res = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(findActiveRecipe(res, "smelt-iron-alloy"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "smelt-iron"), nullptr);
+    }
+}
+
+TEST(ProductionGeneratorTest, IncludeExtractorNodesRespectsObjectivesAndCaps) {
+    auto pkg = loadSatisfactoryFixture();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1. include_extractor_nodes = false -> ResourceSource(iron-ore), no iron-ore recipe node
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerMinute, 20.0 / 60.0});
+        req.include_extractor_nodes = false;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(findActiveRecipe(res, "iron-ore"), nullptr);
+    }
+
+    // 2. include_extractor_nodes = true + MinimizeMachines -> picks Miner Mk3 (speed 4, fewest machines)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerMinute, 20.0 / 60.0});
+        req.include_extractor_nodes = true;
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        const auto* ext = findActiveRecipe(res, "iron-ore");
+        ASSERT_NE(ext, nullptr);
+        EXPECT_EQ(ext->machine_id, "miner-mk3");
+    }
+
+    // 3. include_extractor_nodes = true + MinimizeMetric("power") -> picks Miner Mk1 (5 MW/(item/s) < 7.5 < 11.25)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerMinute, 20.0 / 60.0});
+        req.include_extractor_nodes = true;
+        req.objective = GeneratorObjectiveKind::MinimizeMetric;
+        req.objective_metric_id = "power";
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        const auto* ext = findActiveRecipe(res, "iron-ore");
+        ASSERT_NE(ext, nullptr);
+        EXPECT_EQ(ext->machine_id, "miner-mk1");
+    }
+
+    // 4. Extractor MUST respect iron-ore limit = 0 (disabled) and finite cap (< needed)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerMinute, 20.0 / 60.0});
+        req.include_extractor_nodes = true;
+        addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "iron-ore");
+        const auto resDisabled = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(resDisabled.status, GeneratorStatus::Infeasible);
+
+        clearBlacklist(req);
+        req.inputs.clear();
+        // Need 30/min (0.5/s) iron-ore, cap at 15/min (0.25/s) -> must be Infeasible with 50% max saturation!
+        req.inputs.push_back({"iron-ore", true, false, "15", gamedata::RateUnit::PerMinute, 0.25});
+        const auto resCapped = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(resCapped.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(resCapped.infeasibility.tier, 2);
+        EXPECT_NEAR(resCapped.infeasibility.max_achievable_saturation, 0.5, 1e-4);
+    }
+
+    // 5. preferred_machines_only narrows Miner Mk1/Mk2/Mk3 to Miner Mk2
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerMinute, 20.0 / 60.0});
+        req.include_extractor_nodes = true;
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        req.preferred_machines_only = true;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals, {"miner-mk2"});
+        assertWysiwygAndLayout(res);
+        const auto* ext = findActiveRecipe(res, "iron-ore");
+        ASSERT_NE(ext, nullptr);
+        EXPECT_EQ(ext->machine_id, "miner-mk2");
+    }
+}
+
+// ============================================================================
+// 6. 3-Tier Infeasibility Diagnostics & 1-Click Repair Actions
+// ============================================================================
+
+TEST(ProductionGeneratorTest, Tier1InfeasibilityDiagnosticsAndFixes) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1a. Blacklisted-only recipe -> ReenableRecipe fix resolves it
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerSecond, 1.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "iron-plate");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 1);
+        const auto* fix = findFix(res.infeasibility, GeneratorFixKind::ReenableRecipe, "iron-plate");
+        ASSERT_NE(fix, nullptr);
+        EXPECT_TRUE(applyGeneratorFixAction(req, *fix, *pkg));
+        const auto fixed = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(fixed);
+    }
+
+    // 1b. Blacklisted-only machine -> ReenableMachine fix resolves it
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerSecond, 1.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "assembler");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 1);
+        const auto* fix = findFix(res.infeasibility, GeneratorFixKind::ReenableMachine, "assembler");
+        ASSERT_NE(fix, nullptr);
+        EXPECT_TRUE(applyGeneratorFixAction(req, *fix, *pkg));
+        const auto fixed = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(fixed);
+    }
+
+    // 1c. Disabled raw input -> EnableInputResource fix resolves it
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"plastic", "", gamedata::RateUnit::PerSecond, 2.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "crude-oil");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 1);
+        const auto* fix = findFix(res.infeasibility, GeneratorFixKind::EnableInputResource, "crude-oil");
+        ASSERT_NE(fix, nullptr);
+        EXPECT_TRUE(applyGeneratorFixAction(req, *fix, *pkg));
+        const auto fixed = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(fixed);
+    }
+
+    // 1d. Blocking pack filter -> ClearPickerFilters fix resolves it
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"hv-core", "", gamedata::RateUnit::PerSecond, 1.0});
+        req.picker_filters.enum_filters["max_tier"] = "lv";
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 1);
+        const auto* fix = findFix(res.infeasibility, GeneratorFixKind::ClearPickerFilters);
+        ASSERT_NE(fix, nullptr);
+        EXPECT_TRUE(applyGeneratorFixAction(req, *fix, *pkg));
+        const auto fixed = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(fixed);
+    }
+}
+
+TEST(ProductionGeneratorTest, Tier2InfeasibilityNumericCapAndForbidExcessFixes) {
+    auto pkg = makeRichGeneratorTestPackage();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 2a. Numeric input cap shortfall: need 1500/s Crude Oil for 3/s Plastic (clean), capped at 1000/s -> 66.67% max!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"plastic", "", gamedata::RateUnit::PerSecond, 3.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "plastic-clean");
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "hor-to-fuel");
+        // plastic-byp needs 1000 crude-oil for 2 plastic -> 1500 crude-oil for 3 plastic
+        req.inputs.push_back({"crude-oil", true, false, "1000", gamedata::RateUnit::PerSecond, 1000.0});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 2);
+        EXPECT_NEAR(res.infeasibility.max_achievable_saturation, 2.0 / 3.0, 1e-4);
+
+        const auto* scaleFix = findFix(res.infeasibility, GeneratorFixKind::ScaleTargetsToMax);
+        const auto* raiseFix = findFix(res.infeasibility, GeneratorFixKind::RaiseInputLimit, "crude-oil");
+        ASSERT_NE(scaleFix, nullptr);
+        ASSERT_NE(raiseFix, nullptr);
+        EXPECT_NEAR(raiseFix->suggested_value, 1500.0, 1e-3);
+
+        // Applying ScaleTargetsToMax succeeds at 2.0/s
+        auto reqScaled = req;
+        EXPECT_TRUE(applyGeneratorFixAction(reqScaled, *scaleFix, *pkg));
+        const auto resScaled = ProductionGenerator::generate(pkg, reqScaled, index, globals);
+        assertWysiwygAndLayout(resScaled);
+        EXPECT_NEAR(resScaled.produced_targets.front().rate_per_s, 2.0, 1e-3);
+
+        // Applying RaiseInputLimit succeeds at full 3.0/s
+        auto reqRaised = req;
+        EXPECT_TRUE(applyGeneratorFixAction(reqRaised, *raiseFix, *pkg));
+        const auto resRaised = ProductionGenerator::generate(pkg, reqRaised, index, globals);
+        assertWysiwygAndLayout(resRaised);
+        EXPECT_NEAR(resRaised.produced_targets.front().rate_per_s, 3.0, 1e-3);
+    }
+
+    // 2b. ForbidExcess with unavoidable HOR byproduct & sinks disabled -> offers BOTH AllowByproductExcess and EnableDisposalSinks
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"plastic", "", gamedata::RateUnit::PerSecond, 2.0});
+        req.byproduct_policy = GeneratorByproductPolicy::ForbidExcess;
+        req.allow_disposal_sinks = false;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "plastic-clean");
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "hor-to-fuel");
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "two-hop-step1");
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 2);
+
+        const auto* allowFix = findFix(res.infeasibility, GeneratorFixKind::AllowByproductExcess);
+        const auto* sinkFix = findFix(res.infeasibility, GeneratorFixKind::EnableDisposalSinks);
+        ASSERT_NE(allowFix, nullptr);
+        ASSERT_NE(sinkFix, nullptr);
+
+        auto reqAllow = req;
+        EXPECT_TRUE(applyGeneratorFixAction(reqAllow, *allowFix, *pkg));
+        assertWysiwygAndLayout(ProductionGenerator::generate(pkg, reqAllow, index, globals));
+
+        auto reqSink = req;
+        EXPECT_TRUE(applyGeneratorFixAction(reqSink, *sinkFix, *pkg));
+        const auto resSink = ProductionGenerator::generate(pkg, reqSink, index, globals);
+        assertWysiwygAndLayout(resSink);
+        EXPECT_NE(findActiveRecipe(resSink, "sink-hor"), nullptr);
+    }
+}
+
+// ============================================================================
+// 7. Parallel-Branch WYSIWYG Pinning Parity
+// ============================================================================
+
+TEST(ProductionGeneratorTest, ParallelAlternateSplitPinsMinimallyForWysiwygParity) {
+    // Construct a case where Generator MUST blend two parallel recipes producing the SAME output:
+    //   Recipe A: 1 copper-ore -> 1 widget (time 10s, 10 machines per widget, LOW power 2 MW/mach = 20 MW)
+    //   Recipe B: 1 iron-ore   -> 1 widget (time 1s,   1 machine  per widget, HIGH power 50 MW/mach = 50 MW)
+    // Cap copper-ore at 3/s, target widget = 5/s, objective = MinimizeMetric("power"):
+    //   Generator picks A = 3/s (30 machines) + B = 2/s (2 machines) to minimize power.
+    //   Without pinning, FactorySolver Stage 2b (which minimizes MACHINES) would shift all 5/s to B (5 machines)!
+    //   Minimal WYSIWYG pinning MUST cap B at 2 machines (or push copper-ore) so FactorySolver matches 100%!
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wysiwyg_split", "name": "WYSIWYG Split Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": { "machine": { "power": { "type": "number", "default": 10 } } },
+      "metrics": { "power": { "label": "Power", "unit": "MW", "aggregate": "sum", "display": ["totals"] } },
+      "profiles": {
+        "p": { "metrics": { "power": { "per_machine": "machine.power" } } }
+      },
+      "resources": [
+        { "id": "copper", "name": "Copper" },
+        { "id": "iron", "name": "Iron" },
+        { "id": "widget", "name": "Widget" }
+      ],
+      "machines": [
+        { "id": "m-eco", "name": "Eco", "profile": "p", "attrs": { "power": 2 } },
+        { "id": "m-fast", "name": "Fast", "profile": "p", "attrs": { "power": 50 } }
+      ],
+      "recipes": [
+        { "id": "rec-a", "name": "Rec A", "time": 10.0, "machines": ["m-eco"], "in": [["copper", 1]], "out": [["widget", 1]] },
+        { "id": "rec-b", "name": "Rec B", "time": 1.0,  "machines": ["m-fast"], "in": [["iron", 1]],   "out": [["widget", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    GeneratorRequest req;
+    req.targets.push_back({"widget", "", gamedata::RateUnit::PerSecond, 5.0});
+    req.inputs.push_back({"copper", true, false, "3", gamedata::RateUnit::PerSecond, 3.0});
+    req.objective = GeneratorObjectiveKind::MinimizeMetric;
+    req.objective_metric_id = "power";
+
+    const auto res = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(res, 1e-5);
+
+    const auto* a = findActiveRecipe(res, "rec-a");
+    const auto* b = findActiveRecipe(res, "rec-b");
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    EXPECT_NEAR(a->crafts_per_s, 3.0, 1e-5);
+    EXPECT_NEAR(a->machine_count, 30.0, 1e-5);
+    EXPECT_NEAR(b->crafts_per_s, 2.0, 1e-5);
+    EXPECT_NEAR(b->machine_count, 2.0, 1e-5);
+    EXPECT_GE(res.stats.wysiwyg_pins_added, 1u);
+}
+
+// ============================================================================
+// 8. Placement & Subgraph Integration (Flat & Wrap as Subgraph + Single Undo/Redo)
+// ============================================================================
+
+TEST(ProductionGeneratorTest, FlatAndSubgraphPlacementWithUndoRedoAndProxyPins) {
+    auto pkg = loadSatisfactoryFixture();
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    GeneratorRequest req;
+    req.targets.push_back({"iron-plate", "", gamedata::RateUnit::PerMinute, 20.0 / 60.0});
+    const auto gen = ProductionGenerator::generate(pkg, req, globals);
+    assertWysiwygAndLayout(gen);
+
+    // Pre-existing graph with one Copper Ingot line at (0, 0)
+    FactoryGraph targetGraph(pkg);
+    const uint64_t existingSmelter = targetGraph.addNode("Existing Copper", "copper-ingot", "smelter");
+    targetGraph.setNodePosition(existingSmelter, Vec2{0.0f, 0.0f});
+    const Node* exNode = targetGraph.getNode(existingSmelter);
+    ASSERT_NE(exNode, nullptr);
+    targetGraph.setPortConstraint(exNode->output_ports.front(), 0.5, ConstraintMode::TARGET);
+    targetGraph.evaluateAllNodes();
+
+    const size_t baseNodeCount = targetGraph.getNodes().size();
+    const size_t basePortCount = targetGraph.getPorts().size();
+    const size_t baseConnCount = targetGraph.getConnections().size();
+    const size_t baseSgCount = targetGraph.getSubgraphs().size();
+
+    UndoRedoManager undoMgr;
+
+    // 8a. Flat Placement
+    {
+        auto cmd = std::make_unique<PlaceGeneratedGraphCommand>(
+            *gen.preview_graph, kRootSubgraphId, /*wrapAsSubgraph=*/false);
+        const auto* cmdPtr = cmd.get();
+        undoMgr.executeCommand(std::move(cmd), targetGraph);
+
+        EXPECT_EQ(cmdPtr->getCreatedSubgraphId(), kRootSubgraphId);
+        EXPECT_EQ(cmdPtr->getCreatedNodeIds().size(), gen.preview_graph->getNodes().size());
+        EXPECT_EQ(cmdPtr->getCreatedConnectionIds().size(), gen.preview_graph->getConnections().size());
+
+        // Placed nodes must sit to the right of existingSmelter with zero overlap
+        const Vec2 exSize = computeNodeLayout(*targetGraph.getNode(existingSmelter), *pkg,
+                                              NodeDensity::Default, targetGraph.getNodeEval(existingSmelter)).size;
+        for (uint64_t nid : cmdPtr->getCreatedNodeIds()) {
+            const Node* n = targetGraph.getNode(nid);
+            ASSERT_NE(n, nullptr);
+            EXPECT_GT(n->position.x, exSize.x);
+        }
+
+        // Solve combined graph: both existing Copper and generated Iron Plate solve accurately
+        FactorySolver solver;
+        ASSERT_EQ(solver.solve(targetGraph).status, FactorySolver::SolverResultStatus::SUCCESS);
+        EXPECT_NEAR(targetGraph.getNode(existingSmelter)->machine_count, 1.0, 1e-5);
+
+        // Single Undo cleans up completely
+        undoMgr.undo(targetGraph);
+        EXPECT_EQ(targetGraph.getNodes().size(), baseNodeCount);
+        EXPECT_EQ(targetGraph.getPorts().size(), basePortCount);
+        EXPECT_EQ(targetGraph.getConnections().size(), baseConnCount);
+        EXPECT_EQ(targetGraph.getSubgraphs().size(), baseSgCount);
+
+        // Single Redo restores exact node/connection count and solver state
+        undoMgr.redo(targetGraph);
+        EXPECT_EQ(targetGraph.getNodes().size(), baseNodeCount + gen.preview_graph->getNodes().size());
+        ASSERT_EQ(solver.solve(targetGraph).status, FactorySolver::SolverResultStatus::SUCCESS);
+
+        // Undo again before testing Wrap as Subgraph
+        undoMgr.undo(targetGraph);
+    }
+
+    // 8b. Wrap as Subgraph Placement
+    {
+        auto cmd = std::make_unique<PlaceGeneratedGraphCommand>(
+            *gen.preview_graph, kRootSubgraphId, /*wrapAsSubgraph=*/true);
+        const auto* cmdPtr = cmd.get();
+        undoMgr.executeCommand(std::move(cmd), targetGraph);
+
+        const uint64_t sgId = cmdPtr->getCreatedSubgraphId();
+        ASSERT_NE(sgId, kRootSubgraphId);
+        const Subgraph* sg = targetGraph.getSubgraph(sgId);
+        ASSERT_NE(sg, nullptr);
+        EXPECT_FALSE(sg->name.empty());
+
+        // Solve combined graph (INV-SOLVE-1 parity across Subgraph boundary)
+        FactorySolver solver;
+        ASSERT_EQ(solver.solve(targetGraph).status, FactorySolver::SolverResultStatus::SUCCESS);
+        EXPECT_NEAR(targetGraph.getNode(existingSmelter)->machine_count, 1.0, 1e-5);
+
+        // Build Root canvas view -> new Subgraph Card must expose iron-ore input & iron-plate output proxy pins!
+        const SubgraphCanvasView rootView = buildSubgraphCanvasView(targetGraph, &solver, kRootSubgraphId);
+        ASSERT_EQ(rootView.subgraph_cards.size(), 1u);
+        const SubgraphCardView& card = rootView.subgraph_cards.front();
+        EXPECT_EQ(card.subgraph_id, sgId);
+        EXPECT_NEAR(card.total_machines, gen.total_machines, 1e-5);
+
+        bool hasIronOreInPin = false;
+        for (const auto& pin : card.input_pins) {
+            if (pin.resource_key == "iron-ore" && pin.has_stub_terminals) {
+                hasIronOreInPin = true;
+                EXPECT_NEAR(pin.stub_rate, 0.5, 1e-5);
+            }
+        }
+        bool hasIronPlateOutPin = false;
+        for (const auto& pin : card.output_pins) {
+            if (pin.resource_key == "iron-plate" && pin.has_stub_terminals) {
+                hasIronPlateOutPin = true;
+                EXPECT_NEAR(pin.stub_rate, 20.0 / 60.0, 1e-5);
+            }
+        }
+        EXPECT_TRUE(hasIronOreInPin);
+        EXPECT_TRUE(hasIronPlateOutPin);
+
+        // Single Undo deletes the Subgraph and every inner node/port/connection
+        undoMgr.undo(targetGraph);
+        EXPECT_EQ(targetGraph.getSubgraphs().size(), baseSgCount);
+        EXPECT_EQ(targetGraph.getNodes().size(), baseNodeCount);
+        EXPECT_EQ(targetGraph.getPorts().size(), basePortCount);
+        EXPECT_EQ(targetGraph.getConnections().size(), baseConnCount);
+
+        // Redo restores exact Subgraph ID and inner nodes
+        undoMgr.redo(targetGraph);
+        EXPECT_NE(targetGraph.getSubgraph(sgId), nullptr);
+        EXPECT_EQ(targetGraph.getNodes().size(), baseNodeCount + gen.preview_graph->getNodes().size());
+    }
+}
+
+// ============================================================================
+// 9. 50k Synthetic Pack Scale, GTNH Hub Stop Rule & Cancellation
+// ============================================================================
+
+TEST(ProductionGeneratorTest, Synthetic50kScaleHubStopAndCancellation) {
+    TempDirGuard tmp("50k_gen");
+    test_helpers::SyntheticPackageConfig cfg;
+    cfg.recipe_count = 50000;
+    cfg.resource_count = 3500;
+    cfg.machine_count = 200;
+    cfg.category_count = 50;
+    cfg.shard_count = 20;
+
+    const auto written = test_helpers::writeSyntheticPackage(tmp.dir, cfg);
+    ASSERT_TRUE(written.ok) << written.error;
+
+    // Append a realistic target chain + Water/Ore raw hubs + 2,000 incidental Water byproduct recipes
+    // chained into the 50k synthetic recipes so we genuinely stress the GTNH Hub Stop Rule!
+    {
+        std::string extraShard;
+        extraShard.reserve(256 * 1024);
+        extraShard += R"JSON({
+          "resources": [
+            { "id": "hub-water", "name": "Hub Water", "kind": "fluid" },
+            { "id": "hub-ore",   "name": "Hub Ore",   "kind": "item" },
+            { "id": "chain-mid1","name": "Chain Mid 1", "kind": "item" },
+            { "id": "chain-mid2","name": "Chain Mid 2", "kind": "item" },
+            { "id": "chain-end", "name": "Chain End",   "kind": "item" }
+          ],
+          "recipes": [
+            { "id": "hub-ext-water", "name": "Infinite Water", "category": "cat-00", "time": 20, "attrs": { "eut": 16 },
+              "in": [], "out": [["hub-water", 1000]] },
+            { "id": "chain-step1", "name": "Chain Step 1", "category": "cat-00", "time": 40, "attrs": { "eut": 16 },
+              "in": [["hub-ore", 2], ["hub-water", 500]], "out": [["chain-mid1", 1]] },
+            { "id": "chain-step2", "name": "Chain Step 2", "category": "cat-01", "time": 60, "attrs": { "eut": 30 },
+              "in": [["chain-mid1", 2], ["hub-water", 1000]], "out": [["chain-mid2", 1]] },
+            { "id": "chain-step3", "name": "Chain Step 3", "category": "cat-02", "time": 80, "attrs": { "eut": 30 },
+              "in": [["chain-mid2", 1], ["hub-ore", 1]], "out": [["chain-end", 1]] })JSON";
+        for (size_t k = 0; k < 2000; ++k) {
+            extraShard += ",\n            {\"id\":\"byp-water-";
+            extraShard += test_helpers::paddedIndex(k, 4);
+            extraShard += "\",\"name\":\"Incidental Water ";
+            extraShard += std::to_string(k);
+            extraShard += "\",\"category\":\"cat-00\",\"time\":40,\"attrs\":{\"eut\":16},\"in\":[[\"res-";
+            extraShard += test_helpers::paddedIndex(k % cfg.resource_count, 4);
+            extraShard += "\",1]],\"out\":[[\"res-";
+            extraShard += test_helpers::paddedIndex((k + 1) % cfg.resource_count, 4);
+            extraShard += "\",1],[\"hub-water\",100]]}";
+        }
+        extraShard += "\n          ]\n        }\n";
+        std::string err;
+        ASSERT_TRUE(atomicWriteFile(tmp.dir / "recipes" / "shard_99_chain.json", extraShard, &err)) << err;
+    }
+
+    auto pkg = std::make_shared<gamedata::GamePackage>();
+    gamedata::LoadReport loadRep;
+    ASSERT_TRUE(gamedata::loadGamePackage(tmp.dir / "game.json", *pkg, loadRep))
+        << (loadRep.errors.empty() ? "" : loadRep.errors.front().formatted);
+    ASSERT_GE(pkg->recipes.size(), 52004u);
+
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+    // 9a. Cancellation test on index build & generate
+    {
+        std::atomic<bool> cancel{true};
+        const auto cancelledIdx = CatalogIncidenceIndex::build(*pkg, globals, 1, &cancel);
+        EXPECT_TRUE(cancelledIdx.cancelled());
+    }
+
+    // 9b. Build index once, verify hub resources classified as natural raw
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals, 1);
+    EXPECT_FALSE(index.cancelled());
+    EXPECT_TRUE(index.isNaturalRaw("hub-water"));
+    EXPECT_TRUE(index.isNaturalRaw("hub-ore"));
+    EXPECT_FALSE(index.isNaturalRaw("chain-end"));
+
+    {
+        std::atomic<bool> cancel{true};
+        GeneratorRequest req;
+        req.targets.push_back({"chain-end", "", gamedata::RateUnit::PerSecond, 1.0});
+        const auto cancelledRes = ProductionGenerator::generate(pkg, req, index, globals, {}, nullptr, &cancel);
+        EXPECT_EQ(cancelledRes.status, GeneratorStatus::Cancelled);
+    }
+
+    // 9c. Generate on 50k pack: cone must stay tiny (3 recipes) and solve fast with WYSIWYG parity
+    GeneratorRequest req;
+    req.targets.push_back({"chain-end", "", gamedata::RateUnit::PerSecond, 1.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+
+    EXPECT_LE(res.stats.backward_cone_recipes, 10u);
+    EXPECT_EQ(res.active_recipes.size(), 3u);
+    // Hand math for 1 chain-end/s:
+    //   step3: 1 chain-mid2 + 1 hub-ore -> 1 chain-end
+    //   step2: 2 chain-mid1 + 1000 hub-water -> 1 chain-mid2
+    //   step1: 4 hub-ore + 1000 hub-water -> 2 chain-mid1
+    //   Total: 5 hub-ore/s, 2000 hub-water/s!
+    EXPECT_NEAR(findUsedInputRate(res, "hub-ore"), 5.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "hub-water"), 2000.0, 1e-3);
+
+    LOG(INFO) << "[50k Generator Benchmark] pack_recipes=" << res.stats.total_pack_recipes
+              << " cone=" << res.stats.final_cone_recipes
+              << " cands=" << res.stats.evaluated_candidates
+              << " index_ms=" << res.stats.index_time_ms
+              << " prune_ms=" << res.stats.prune_time_ms
+              << " eval_ms=" << res.stats.eval_time_ms
+              << " lp_ms=" << res.stats.lp_time_ms
+              << " synth_ms=" << res.stats.synthesize_time_ms
+              << " layout_ms=" << res.stats.layout_time_ms
+              << " total_ms=" << res.stats.total_time_ms;
+
+    // 9d. With include_extractor_nodes = true, hub-water MUST still only expand hub-ext-water (cone == 4, NOT 52,000!)
+    req.include_extractor_nodes = true;
+    const auto resExt = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(resExt);
+    EXPECT_LE(resExt.stats.backward_cone_recipes, 10u);
+    EXPECT_NE(findActiveRecipe(resExt, "hub-ext-water"), nullptr);
+}
+
+TEST(ProductionGeneratorTest, EdgeCasesStrictModeTier3CycleExprParsingRawTargetAndTargetExcess) {
+    // 1. Strict mode missing raw input -> Tier 1 EnableInputResource fix resolves it
+    {
+        auto pkg = loadSatisfactoryFixture();
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        GeneratorRequest req;
+        req.auto_raw_inputs = false; // Strict whitelist mode
+        // Parse purely from rate_expr (canonical_rate_per_s = 0) + merge duplicate targets (10/min + 10/min = 20/min)
+        req.targets.push_back({"iron-plate", "5 * 2", gamedata::RateUnit::PerMinute, 0.0});
+        req.targets.push_back({"iron-plate", "10", gamedata::RateUnit::PerMinute, 0.0});
+
+        const auto resStrict = ProductionGenerator::generate(pkg, req, globals);
+        ASSERT_EQ(resStrict.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(resStrict.infeasibility.tier, 1);
+        const auto* fix = findFix(resStrict.infeasibility, GeneratorFixKind::EnableInputResource, "iron-ore");
+        ASSERT_NE(fix, nullptr);
+
+        EXPECT_TRUE(applyGeneratorFixAction(req, *fix, *pkg));
+        const auto resFixed = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(resFixed);
+        EXPECT_NEAR(resFixed.produced_targets.front().rate_per_s, 20.0 / 60.0, 1e-5);
+        EXPECT_NEAR(findUsedInputRate(resFixed, "iron-ore"), 0.5, 1e-5);
+    }
+
+    // 2. Natural raw target directly (iron-ore = 30/min) with include_extractor_nodes OFF vs ON
+    {
+        auto pkg = loadSatisfactoryFixture();
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        GeneratorRequest req;
+        req.targets.push_back({"iron-ore", "30", gamedata::RateUnit::PerMinute, 0.5});
+
+        req.include_extractor_nodes = false;
+        const auto resSrcOnly = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(resSrcOnly);
+        EXPECT_TRUE(resSrcOnly.active_recipes.empty());
+        EXPECT_NEAR(findUsedInputRate(resSrcOnly, "iron-ore"), 0.5, 1e-5);
+
+        req.include_extractor_nodes = true;
+        const auto resExt = ProductionGenerator::generate(pkg, req, globals);
+        assertWysiwygAndLayout(resExt);
+        EXPECT_NE(findActiveRecipe(resExt, "iron-ore"), nullptr);
+    }
+
+    // 3. Tier 3 closed net-consuming cycle infeasibility + co-product target excess parity
+    {
+        const std::string manifest = R"JSON({
+          "schema_version": 4,
+          "game": { "id": "edge_cases", "name": "Edge Cases" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resources": [
+            { "id": "raw", "name": "Raw" },
+            { "id": "pa",  "name": "Prod A" },
+            { "id": "pb",  "name": "Prod B" },
+            { "id": "ca",  "name": "Cycle A" },
+            { "id": "cb",  "name": "Cycle B" }
+          ],
+          "machines": [{ "id": "m", "name": "M" }],
+          "recipes": [
+            { "id": "make-ab", "name": "Make A+B", "time": 1.0, "machines": ["m"],
+              "in": [["raw", 1]], "out": [["pa", 2], ["pb", 1]] },
+            { "id": "loss-1", "name": "Lossy 1", "time": 1.0, "machines": ["m"],
+              "in": [["ca", 2]], "out": [["cb", 1]] },
+            { "id": "loss-2", "name": "Lossy 2", "time": 1.0, "machines": ["m"],
+              "in": [["cb", 1]], "out": [["ca", 1]] }
+          ]
+        })JSON";
+        auto pkg = loadPackageFromJson(manifest);
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+
+        // 3a. Co-product target excess: need pa=1/s and pb=1/s -> make-ab runs at 1/s producing 2 pa (1 excess!) + 1 pb
+        {
+            GeneratorRequest req;
+            req.targets.push_back({"pa", "", gamedata::RateUnit::PerSecond, 1.0});
+            req.targets.push_back({"pb", "", gamedata::RateUnit::PerSecond, 1.0});
+            const auto res = ProductionGenerator::generate(pkg, req, globals);
+            assertWysiwygAndLayout(res);
+            EXPECT_NEAR(findExcessRate(res, "pa"), 1.0, 1e-5);
+        }
+
+        // 3b. Closed net-consuming cycle -> Tier 3 conflict diagnostic (never crashes or returns cryptic empty report)
+        {
+            GeneratorRequest req;
+            req.targets.push_back({"ca", "", gamedata::RateUnit::PerSecond, 1.0});
+            const auto res = ProductionGenerator::generate(pkg, req, globals);
+            ASSERT_EQ(res.status, GeneratorStatus::Infeasible);
+            EXPECT_EQ(res.infeasibility.tier, 3);
+            EXPECT_FALSE(res.infeasibility.diagnostics.empty());
+        }
+    }
+}

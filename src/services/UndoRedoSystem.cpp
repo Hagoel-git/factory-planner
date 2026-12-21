@@ -2,6 +2,7 @@
 #include "imgui_node_editor.h"
 #include "core/graph/FactoryGraph.h"
 #include "core/graph/NodeLayout.h"
+#include "core/graph/ProductionGenerator.h"
 #include "core/graph/SubgraphView.h"
 #include "common/IdUtils.h"
 #include <algorithm>
@@ -2924,5 +2925,297 @@ void DetachPortalToVirtualTerminalCommand::undo(FactoryGraph& graph) {
     for (const auto& [k, d] : m_removedCrossingWaypoints) {
         graph.setCrossingWaypoints(k, d);
     }
+    graph.updateWireStates();
+}
+
+PlaceGeneratedGraphCommand::PlaceGeneratedGraphCommand(
+    const FactoryGraph& previewGraph,
+    uint64_t targetSubgraphId,
+    bool wrapAsSubgraph,
+    std::optional<Vec2> anchorOverride,
+    std::string subgraphNameOverride,
+    NodeDensity layoutDensity)
+    : m_targetSubgraphId(targetSubgraphId),
+      m_wrapAsSubgraph(wrapAsSubgraph),
+      m_anchorOverride(anchorOverride),
+      m_subgraphName(std::move(subgraphNameOverride)),
+      m_layoutDensity(layoutDensity) {
+    m_srcNodes = previewGraph.getNodes();
+    std::sort(m_srcNodes.begin(), m_srcNodes.end(), [](const Node& a, const Node& b) {
+        return a.id < b.id;
+    });
+
+    for (const Port& p : previewGraph.getPorts()) {
+        m_srcPorts.emplace(p.id, p);
+    }
+
+    m_srcConnections = previewGraph.getConnections();
+    std::sort(m_srcConnections.begin(), m_srcConnections.end(), [](const Connection& a, const Connection& b) {
+        return a.id < b.id;
+    });
+
+    const auto& pkg = previewGraph.getGameData();
+    bool hasBounds = false;
+    std::vector<uint64_t> allNodeIds;
+    allNodeIds.reserve(m_srcNodes.size());
+    for (const Node& n : m_srcNodes) {
+        allNodeIds.push_back(n.id);
+        const Vec2 pos = n.position.isFinite() ? n.position : Vec2{0.0f, 0.0f};
+        const Vec2 sz = computeNodeLayout(n, pkg, m_layoutDensity, previewGraph.getNodeEval(n.id)).size;
+        const Rect r{pos, Vec2{pos.x + std::max(0.0f, sz.x), pos.y + std::max(0.0f, sz.y)}};
+        if (!hasBounds) {
+            m_previewBounds = r;
+            hasBounds = true;
+        } else {
+            m_previewBounds.min.x = std::min(m_previewBounds.min.x, r.min.x);
+            m_previewBounds.min.y = std::min(m_previewBounds.min.y, r.min.y);
+            m_previewBounds.max.x = std::max(m_previewBounds.max.x, r.max.x);
+            m_previewBounds.max.y = std::max(m_previewBounds.max.y, r.max.y);
+        }
+    }
+
+    if (m_wrapAsSubgraph && m_subgraphName.empty()) {
+        m_subgraphName = proposeSubgraphName(previewGraph, kRootSubgraphId, allNodeIds);
+        if (m_subgraphName.empty()) {
+            m_subgraphName = "Generated Line";
+        }
+    }
+}
+
+void PlaceGeneratedGraphCommand::execute(FactoryGraph& graph) {
+    if (ed::GetCurrentEditor() != nullptr) {
+        ed::ClearSelection();
+    }
+
+    if (!m_executed) {
+        if (m_srcNodes.empty()) {
+            m_executed = true;
+            return;
+        }
+
+        const uint64_t resolvedTargetSg =
+            (m_targetSubgraphId == kRootSubgraphId || graph.getSubgraph(m_targetSubgraphId) != nullptr)
+                ? m_targetSubgraphId
+                : kRootSubgraphId;
+
+        const Vec2 anchor = m_anchorOverride.has_value()
+            ? *m_anchorOverride
+            : computeFreePlacementAnchor(graph, resolvedTargetSg, m_previewBounds, m_layoutDensity);
+
+        uint64_t destSubgraphId = resolvedTargetSg;
+        Vec2 nodeDelta{0.0f, 0.0f};
+
+        if (m_wrapAsSubgraph) {
+            const uint64_t newSgId = graph.addSubgraph(m_subgraphName, resolvedTargetSg, anchor);
+            if (newSgId == kRootSubgraphId) {
+                m_executed = true;
+                return;
+            }
+            if (Subgraph* createdSg = graph.getSubgraph(newSgId)) {
+                createdSg->camera.initialized = false;
+                m_createdSubgraph = *createdSg;
+                m_hasCreatedSubgraph = true;
+            }
+            destSubgraphId = newSgId;
+            nodeDelta = Vec2{-m_previewBounds.min.x, -m_previewBounds.min.y};
+        } else {
+            nodeDelta = Vec2{anchor.x - m_previewBounds.min.x, anchor.y - m_previewBounds.min.y};
+        }
+
+        std::unordered_map<uint64_t, uint64_t> oldToNewNode;
+        std::unordered_map<uint64_t, uint64_t> oldToNewPort;
+
+        for (const Node& srcNode : m_srcNodes) {
+            uint64_t newId = static_cast<uint64_t>(-1);
+            if (srcNode.isVirtualTerminal()) {
+                newId = graph.addVirtualNode(srcNode.kind, srcNode.virtual_resource_key, srcNode.name);
+            } else {
+                newId = graph.addNode(srcNode.name, srcNode.selected_recipe_key, srcNode.machine_key);
+            }
+            if (newId == static_cast<uint64_t>(-1)) {
+                continue;
+            }
+
+            if (!srcNode.isVirtualTerminal()) {
+                for (const auto& [paramId, paramVal] : srcNode.params) {
+                    if (srcNode.param_exprs.find(paramId) == srcNode.param_exprs.end()) {
+                        graph.setNodeParam(newId, paramId, paramVal);
+                    }
+                }
+                for (const auto& [paramId, paramExpr] : srcNode.param_exprs) {
+                    graph.setNodeParamExpr(newId, paramId, paramExpr);
+                }
+                if (!srcNode.machine_constraint_expr.empty()) {
+                    graph.setNodeMachineConstraintExpr(newId, srcNode.machine_constraint_expr, srcNode.machine_constraint_mode);
+                } else if (srcNode.machine_constraint >= 0.0 && std::isfinite(srcNode.machine_constraint)) {
+                    graph.setNodeMachineConstraint(newId, srcNode.machine_constraint, srcNode.machine_constraint_mode);
+                } else if (srcNode.machine_constraint_mode != ConstraintMode::AUTO) {
+                    graph.setNodeMachineConstraintMode(newId, srcNode.machine_constraint_mode);
+                }
+            }
+            if (destSubgraphId != kRootSubgraphId) {
+                graph.setNodeSubgraph(newId, destSubgraphId);
+            }
+            if (srcNode.muted) {
+                graph.setNodeMuted(newId, true);
+            }
+            if (srcNode.isVirtualTerminal()) {
+                graph.setNodeLocalOnly(newId, srcNode.local_only);
+            }
+
+            const Vec2 srcPos = srcNode.position.isFinite() ? srcNode.position : Vec2{0.0f, 0.0f};
+            graph.setNodePosition(newId, Vec2{srcPos.x + nodeDelta.x, srcPos.y + nodeDelta.y});
+
+            oldToNewNode[srcNode.id] = newId;
+            m_createdNodeIds.push_back(newId);
+            if (!m_wrapAsSubgraph) {
+                m_createdTopLevelNodeIds.push_back(newId);
+            }
+
+            Node* newNodePtr = graph.getNode(newId);
+            if (!newNodePtr) continue;
+
+            auto mapPorts = [&](const std::vector<uint64_t>& srcList,
+                                const std::vector<uint64_t>& dstList) {
+                for (size_t i = 0; i < srcList.size(); ++i) {
+                    const uint64_t oldPid = srcList[i];
+                    auto pit = m_srcPorts.find(oldPid);
+                    Port* dstPort = nullptr;
+                    if (pit != m_srcPorts.end() && !pit->second.slot_key.empty()) {
+                        dstPort = graph.getPortBySlot(newId, pit->second.slot_key);
+                    }
+                    if (!dstPort && i < dstList.size()) {
+                        dstPort = graph.getPort(dstList[i]);
+                    }
+                    if (!dstPort) continue;
+
+                    oldToNewPort[oldPid] = dstPort->id;
+                    if (pit != m_srcPorts.end()) {
+                        const Port& sp = pit->second;
+                        if (!sp.constraint_expr.empty()) {
+                            graph.setPortConstraintExpr(dstPort->id, sp.constraint_expr,
+                                                        sp.constraint_expr_unit, sp.constraint_mode);
+                        } else if (sp.user_constraint >= 0.0 && std::isfinite(sp.user_constraint)) {
+                            graph.setPortConstraint(dstPort->id, sp.user_constraint, sp.constraint_mode);
+                        } else if (sp.constraint_mode != ConstraintMode::AUTO) {
+                            graph.setPortConstraintMode(dstPort->id, sp.constraint_mode);
+                        }
+                    }
+                }
+            };
+
+            mapPorts(srcNode.input_ports, newNodePtr->input_ports);
+            mapPorts(srcNode.output_ports, newNodePtr->output_ports);
+        }
+
+        graph.evaluateDirtyNodes();
+
+        // Snapshot final nodes & ports
+        for (uint64_t newId : m_createdNodeIds) {
+            if (const Node* n = graph.getNode(newId)) {
+                m_createdNodes.push_back(*n);
+                for (uint64_t pid : n->input_ports) {
+                    if (const Port* p = graph.getPort(pid)) {
+                        m_createdPorts.insert({newId, *p});
+                    }
+                }
+                for (uint64_t pid : n->output_ports) {
+                    if (const Port* p = graph.getPort(pid)) {
+                        m_createdPorts.insert({newId, *p});
+                    }
+                }
+            }
+        }
+
+        // Recreate internal connections with translated waypoints
+        for (const Connection& srcConn : m_srcConnections) {
+            auto fromIt = oldToNewPort.find(srcConn.from_port);
+            auto toIt = oldToNewPort.find(srcConn.to_port);
+            if (fromIt == oldToNewPort.end() || toIt == oldToNewPort.end()) continue;
+
+            const uint64_t newConnId = graph.addConnection(fromIt->second, toIt->second);
+            if (newConnId == static_cast<uint64_t>(-1)) continue;
+
+            if (!srcConn.waypoints.empty()) {
+                std::vector<Vec2> translated;
+                translated.reserve(srcConn.waypoints.size());
+                std::optional<size_t> translatedLabelIdx;
+                for (size_t i = 0; i < srcConn.waypoints.size(); ++i) {
+                    const Vec2& wp = srcConn.waypoints[i];
+                    if (wp.isFinite()) {
+                        if (srcConn.label_waypoint_index.has_value() && *srcConn.label_waypoint_index == i) {
+                            translatedLabelIdx = translated.size();
+                        }
+                        translated.push_back(Vec2{wp.x + nodeDelta.x, wp.y + nodeDelta.y});
+                    }
+                }
+                if (!translated.empty()) {
+                    graph.setConnectionWaypoints(newConnId, std::move(translated));
+                    if (translatedLabelIdx.has_value()) {
+                        graph.setConnectionLabelWaypoint(newConnId, translatedLabelIdx);
+                    }
+                }
+            }
+
+            if (const Connection* c = graph.getConnection(newConnId)) {
+                m_createdConnections.push_back(*c);
+                m_createdConnectionIds.push_back(newConnId);
+            }
+        }
+
+        if (m_hasCreatedSubgraph) {
+            if (const Subgraph* finalSg = graph.getSubgraph(m_createdSubgraph.id)) {
+                m_createdSubgraph = *finalSg;
+            }
+            if (ed::GetCurrentEditor() != nullptr) {
+                ed::SelectNode(IdUtils::toSubgraphNodeId(m_createdSubgraph.id), true);
+            }
+        } else if (ed::GetCurrentEditor() != nullptr) {
+            for (uint64_t nid : m_createdTopLevelNodeIds) {
+                ed::SelectNode(IdUtils::toNodeId(nid), true);
+            }
+        }
+
+        graph.updateWireStates();
+        m_hasChanges = !m_createdNodes.empty() || m_hasCreatedSubgraph;
+        m_executed = true;
+    } else if (m_hasChanges) {
+        if (m_hasCreatedSubgraph) {
+            graph.restoreSubgraph(m_createdSubgraph);
+        }
+        for (const Node& node : m_createdNodes) {
+            std::vector<Port> ports;
+            auto range = m_createdPorts.equal_range(node.id);
+            for (auto it = range.first; it != range.second; ++it) {
+                ports.push_back(it->second);
+            }
+            graph.restoreNode(node, ports);
+        }
+        for (const Connection& conn : m_createdConnections) {
+            graph.restoreConnection(conn);
+        }
+        if (ed::GetCurrentEditor() != nullptr) {
+            if (m_hasCreatedSubgraph) {
+                ed::SelectNode(IdUtils::toSubgraphNodeId(m_createdSubgraph.id), true);
+            } else {
+                for (uint64_t nid : m_createdTopLevelNodeIds) {
+                    ed::SelectNode(IdUtils::toNodeId(nid), true);
+                }
+            }
+        }
+        graph.updateWireStates();
+    }
+}
+
+void PlaceGeneratedGraphCommand::undo(FactoryGraph& graph) {
+    if (!m_hasChanges) return;
+
+    for (auto it = m_createdNodes.rbegin(); it != m_createdNodes.rend(); ++it) {
+        graph.removeNode(it->id);
+    }
+    if (m_hasCreatedSubgraph) {
+        graph.removeSubgraph(m_createdSubgraph.id);
+    }
+    graph.pruneOrphanedRoutingData();
     graph.updateWireStates();
 }

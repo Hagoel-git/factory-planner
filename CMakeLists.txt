@@ -236,6 +236,8 @@ set(FACTORY_PLANNER_LIB_SRC
         src/core/graph/NodeLayout.cpp
         src/core/graph/GraphLayout.h
         src/core/graph/GraphLayout.cpp
+        src/core/graph/ProductionGenerator.h
+        src/core/graph/ProductionGenerator.cpp
         src/core/graph/FactoryGraph.h
         src/core/graph/FactoryGraph.cpp
         src/core/graph/ProjectMigrator.h

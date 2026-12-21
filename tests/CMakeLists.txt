@@ -16,6 +16,7 @@ add_executable(
         test_editor_subgraphs_ui.cpp
         test_editor_auto_layout_ui.cpp
         test_graph_layout.cpp
+        test_production_generator.cpp
         test_golden.cpp
         test_expr.cpp
         test_gamedata_v4.cpp

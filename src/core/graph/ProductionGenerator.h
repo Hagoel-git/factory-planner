@@ -1,0 +1,441 @@
+#ifndef PRODUCTIONGENERATOR_H
+#define PRODUCTIONGENERATOR_H
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "common/NumberFormat.h"
+#include "core/data/GameDataV4.h"
+#include "core/data/RecipeSearchIndex.h"
+#include "core/graph/GraphLayout.h"
+#include "core/graph/GraphMath.h"
+
+class FactoryGraph;
+class FactorySolver;
+
+// ============================================================================
+// Production Generator Request & Diagnostic Types (Spec Part 2, §2.1 & §2.4)
+// ============================================================================
+
+enum class GeneratorObjectiveKind : uint8_t {
+    MinimizeRawInputs,   // Default: minimize weighted external/raw input consumption
+    MinimizeMachines,    // Minimize total machine count sum(M_k)
+    MinimizeMetric,      // Minimize gross positive consumption of a pack linear metric (e.g. power, eut)
+    MinimizeByproducts,  // Minimize unconsumed excess & disposal waste
+    CustomWeighted       // User-configured linear combination in Advanced Weights
+};
+
+enum class GeneratorByproductPolicy : uint8_t {
+    AllowWithPenalty,    // Default: excess allowed, minimized in Stage 2 tie-break
+    MinimizeStrict,      // Promotes byproduct minimization aggressively (Stage 1 = byproducts)
+    ForbidExcess         // Hard s_i = 0 for all non-target resources (must recycle or sink)
+};
+
+struct GeneratorTargetSpec {
+    std::string resource_id;
+    std::string rate_expr;                                      // Optional formula source of truth, e.g. "144*16"
+    gamedata::RateUnit rate_unit = gamedata::RateUnit::PerMinute;
+    double canonical_rate_per_s = 0.0;                          // Derived cache (> 0)
+};
+
+struct GeneratorInputSpec {
+    std::string resource_id;
+    bool enabled = true;                                        // false == hard limit 0 (disabled)
+    bool unlimited = true;                                      // Ignored when !enabled
+    std::string limit_expr;                                     // Optional formula source of truth when !unlimited
+    gamedata::RateUnit limit_unit = gamedata::RateUnit::PerMinute;
+    double canonical_limit_per_s = 0.0;                         // Derived cache (>= 0)
+    std::optional<double> custom_cost_weight;                   // Optional Advanced override (default = auto)
+    bool auto_added_raw = false;                                // UI tag: auto-populated from pack raw resources
+};
+
+enum class GeneratorBlacklistKind : uint8_t {
+    Recipe,
+    Machine,
+    ResourceInput   // Synchronized with GeneratorInputSpec::enabled = false (limit 0)
+};
+
+struct GeneratorBlacklistEntry {
+    GeneratorBlacklistKind kind = GeneratorBlacklistKind::Recipe;
+    std::string id;                // recipe_id, machine_id, or resource_id
+    std::string display_name;      // Cached human label for Blacklist tab
+    uint64_t seq = 0;              // Monotonic sequence (newest-first display + Undo Last)
+
+    bool operator==(const GeneratorBlacklistEntry&) const = default;
+};
+
+struct GeneratorAdvancedWeights {
+    double raw_input_weight = 1.0;
+    double machine_weight = 0.0;
+    double metric_weight = 0.0;
+    double byproduct_weight = 0.1;
+    bool normalize_resource_kinds = true; // Scales fluid/gas vs item magnitudes automatically
+};
+
+struct GeneratorPickerFilters {
+    std::unordered_map<std::string, std::string> enum_filters;
+    std::unordered_map<std::string, gamedata::RecipePickerTristate> tristate_filters;
+    std::unordered_map<std::string, gamedata::RecipePickerRangeValue> range_filters;
+
+    bool empty() const {
+        return enum_filters.empty() && tristate_filters.empty() && range_filters.empty();
+    }
+
+    size_t activeCount() const {
+        size_t n = 0;
+        for (const auto& [_, v] : enum_filters) {
+            if (!v.empty()) ++n;
+        }
+        for (const auto& [_, v] : tristate_filters) {
+            if (v != gamedata::RecipePickerTristate::Any) ++n;
+        }
+        for (const auto& [_, v] : range_filters) {
+            if (v.active()) ++n;
+        }
+        return n;
+    }
+
+    void clear() {
+        enum_filters.clear();
+        tristate_filters.clear();
+        range_filters.clear();
+    }
+
+    bool operator==(const GeneratorPickerFilters&) const = default;
+};
+
+struct GeneratorRequest {
+    std::vector<GeneratorTargetSpec> targets;
+    std::vector<GeneratorInputSpec> inputs;        // User-added intermediates + capped/disabled raws
+    std::vector<GeneratorBlacklistEntry> blacklist;
+    uint64_t next_blacklist_seq = 1;
+
+    GeneratorObjectiveKind objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    std::string objective_metric_id;               // Used when objective == MinimizeMetric or CustomWeighted
+    GeneratorByproductPolicy byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    GeneratorAdvancedWeights weights;
+
+    bool auto_raw_inputs = true;                   // G2: pack natural raws unlimited unless capped/0
+    bool allow_disposal_sinks = true;              // Permit out=[] sink recipes for unwanted byproducts
+    bool include_extractor_nodes = false;          // false = ResourceSource terminals; true = in=[] machines
+    bool preferred_machines_only = false;          // Restrict to graph.preferredMachines when matched
+
+    // Pack-declared recipe_picker filter selections (e.g. GTNH Max Tier / Cleanroom, Satisfactory Alternates)
+    GeneratorPickerFilters picker_filters;
+
+    // Optional generator-wide default node parameter overrides (e.g. voltage_tier="hv", clock=100)
+    std::unordered_map<std::string, gamedata::ParamValue> default_param_overrides;
+
+    // Layout options used to arrange the preview graph immediately (anchored at (0, 0))
+    AutoLayoutOptions layout_options;
+
+    // Display formatting preferences mirrored onto the preview graph and diagnostic messages
+    std::optional<gamedata::RateUnit> display_rate_unit;
+    numfmt::DisplayPrecision display_precision = numfmt::DisplayPrecision::Auto;
+};
+
+enum class GeneratorStatus : uint8_t {
+    Success,
+    Infeasible,
+    Cancelled,
+    InvalidRequest,
+    Error
+};
+
+inline const char* generatorStatusToString(GeneratorStatus status) {
+    switch (status) {
+        case GeneratorStatus::Success:        return "SUCCESS";
+        case GeneratorStatus::Infeasible:     return "INFEASIBLE";
+        case GeneratorStatus::Cancelled:      return "CANCELLED";
+        case GeneratorStatus::InvalidRequest: return "INVALID_REQUEST";
+        case GeneratorStatus::Error:
+        default:                              return "ERROR";
+    }
+}
+
+enum class GeneratorFixKind : uint8_t {
+    ReenableRecipe,          // Remove recipe_id from blacklist
+    ReenableMachine,         // Remove machine_id from blacklist
+    EnableInputResource,     // Set input resource enabled = true (unlimited)
+    RaiseInputLimit,         // Set input resource limit to suggested_value
+    ScaleTargetsToMax,       // Multiply all target rates by suggested_value (max_saturation)
+    AllowByproductExcess,    // Switch ByproductPolicy -> AllowWithPenalty
+    EnableDisposalSinks,     // Set allow_disposal_sinks = true
+    ClearPickerFilters       // Clear active recipe_picker filters
+};
+
+struct GeneratorFixAction {
+    GeneratorFixKind kind = GeneratorFixKind::ReenableRecipe;
+    std::string target_id;
+    std::string label;                  // Button text, e.g. "Raise Iron Ore limit to 180/min"
+    double suggested_value = 0.0;       // Canonical rate (/s) or saturation fraction in [0, 1]
+
+    bool operator==(const GeneratorFixAction&) const = default;
+};
+
+struct GeneratorDiagnostic {
+    std::string summary;                // Plain-language explanation
+    std::string detail;                 // Root-cause chain / numbers
+    std::vector<GeneratorFixAction> fixes;
+};
+
+struct GeneratorInfeasibilityReport {
+    int tier = 0;                       // 1 = structural reachability, 2 = elastic/max-achievable LP, 3 = conflict
+    double max_achievable_saturation = 0.0;
+    std::vector<GeneratorDiagnostic> diagnostics;
+
+    bool empty() const { return diagnostics.empty(); }
+};
+
+struct GeneratorActiveRecipeSummary {
+    uint32_t recipe_idx = 0;
+    std::string recipe_id;
+    std::string machine_id;
+    double crafts_per_s = 0.0;
+    double machine_count = 0.0;
+    uint64_t graph_node_id = static_cast<uint64_t>(-1);
+};
+
+struct GeneratorResourceRate {
+    std::string resource_id;
+    double rate_per_s = 0.0;
+    bool is_natural_raw = false;
+};
+
+struct GeneratorStats {
+    size_t total_pack_recipes = 0;
+    size_t backward_cone_recipes = 0;
+    size_t forward_cone_recipes = 0;
+    size_t final_cone_recipes = 0;
+    size_t evaluated_candidates = 0;
+    size_t active_recipes = 0;
+    size_t wysiwyg_pin_iterations = 0;
+    size_t wysiwyg_pins_added = 0;
+
+    double index_time_ms = 0.0;
+    double prune_time_ms = 0.0;
+    double eval_time_ms = 0.0;
+    double lp_time_ms = 0.0;
+    double synthesize_time_ms = 0.0;
+    double layout_time_ms = 0.0;
+    double total_time_ms = 0.0;
+};
+
+struct GeneratorResult {
+    GeneratorStatus status = GeneratorStatus::Error;
+    std::string error_message;
+
+    std::unique_ptr<FactoryGraph> preview_graph;
+    std::unique_ptr<FactorySolver> preview_solver;
+    Rect preview_bounding_box{};
+
+    std::vector<GeneratorActiveRecipeSummary> active_recipes;
+    std::vector<GeneratorResourceRate> used_inputs;
+    std::vector<GeneratorResourceRate> produced_targets;
+    std::vector<GeneratorResourceRate> excess_byproducts;
+
+    double total_machines = 0.0;
+    double lp_primary_objective = 0.0;
+    bool wysiwyg_verified = false;
+    double wysiwyg_max_rel_error = 0.0;
+
+    GeneratorInfeasibilityReport infeasibility;
+    GeneratorStats stats;
+
+    GeneratorResult() = default;
+    GeneratorResult(GeneratorResult&&) noexcept = default;
+    GeneratorResult& operator=(GeneratorResult&&) noexcept = default;
+    GeneratorResult(const GeneratorResult&) = delete;
+    GeneratorResult& operator=(const GeneratorResult&) = delete;
+    ~GeneratorResult();
+};
+
+// ============================================================================
+// Stage A: Lazy Cached CatalogIncidenceIndex (§2.2)
+// ============================================================================
+
+struct LinearMetricInfo {
+    std::string metric_id;
+    std::string label;
+    std::string unit;
+};
+
+class CatalogIncidenceIndex {
+public:
+    static CatalogIncidenceIndex build(
+        const gamedata::GamePackage& pkg,
+        const gamedata::ResolvedGlobals& globals,
+        uint64_t globalsRevision = 1,
+        const std::atomic<bool>* cancelFlag = nullptr);
+
+    bool empty() const { return m_resourceCount == 0 && m_recipeCount == 0; }
+    bool cancelled() const { return m_cancelled; }
+    uint64_t globalsRevision() const { return m_globalsRevision; }
+    size_t resourceCount() const { return m_resourceCount; }
+    size_t recipeCount() const { return m_recipeCount; }
+    double buildTimeMs() const { return m_buildTimeMs; }
+
+    bool isNaturalRaw(uint32_t resIdx) const {
+        return resIdx < m_isNaturalRaw.size() && m_isNaturalRaw[resIdx] != 0;
+    }
+    bool isNaturalRaw(std::string_view resId) const;
+
+    bool isExtractorRecipe(uint32_t recipeIdx) const {
+        return recipeIdx < m_isExtractorRecipe.size() && m_isExtractorRecipe[recipeIdx] != 0;
+    }
+    bool isDisposalRecipe(uint32_t recipeIdx) const {
+        return recipeIdx < m_isDisposalRecipe.size() && m_isDisposalRecipe[recipeIdx] != 0;
+    }
+
+    const std::vector<uint32_t>& producersOf(uint32_t resIdx) const;
+    const std::vector<uint32_t>& consumersOf(uint32_t resIdx) const;
+    const std::vector<uint32_t>& extractorsOf(uint32_t resIdx) const;
+    const std::vector<uint32_t>& disposalRecipes() const { return m_disposalRecipes; }
+    const std::vector<uint32_t>& disposalRecipesFor(uint32_t resIdx) const;
+    const std::vector<uint32_t>& naturalRawResources() const { return m_naturalRawResources; }
+
+    double kindUnitScale(std::string_view kindId) const;
+    double resourceUnitScale(uint32_t resIdx) const;
+
+    const std::vector<LinearMetricInfo>& linearMetrics() const { return m_linearMetrics; }
+    bool isLinearMetric(std::string_view metricId) const;
+
+    const gamedata::EntityVisibility& entityVisibility() const { return m_visibility; }
+
+private:
+    friend class ProductionGenerator;
+
+    struct ExtraPortIncidence {
+        uint32_t res_idx = 0;
+        uint32_t machine_idx = 0;
+        bool is_input = true;
+    };
+
+    struct RecipeParamInputGroup {
+        std::vector<uint32_t> candidate_res_indices;
+        bool allow_none = false;
+    };
+
+    bool m_cancelled = false;
+    uint64_t m_globalsRevision = 0;
+    size_t m_resourceCount = 0;
+    size_t m_recipeCount = 0;
+    double m_buildTimeMs = 0.0;
+
+    gamedata::EntityVisibility m_visibility;
+
+    std::unordered_map<std::string, uint32_t> m_resourceIdToIdx;
+    std::vector<uint8_t> m_isNaturalRaw;
+    std::vector<uint32_t> m_naturalRawResources;
+
+    std::vector<uint8_t> m_isExtractorRecipe;
+    std::vector<uint8_t> m_isDisposalRecipe;
+    std::vector<uint32_t> m_disposalRecipes;
+    std::vector<std::vector<uint32_t>> m_disposalByRes;
+
+    // Resource -> deduplicated sorted recipe indices
+    std::vector<std::vector<uint32_t>> m_producersOf;
+    std::vector<std::vector<uint32_t>> m_consumersOf;
+    std::vector<std::vector<uint32_t>> m_extractorsOf;
+
+    // Per-recipe static incidence for O(1) cone expansion and co-inductive dead-end pruning
+    std::vector<std::vector<uint32_t>> m_recipeStaticInputs;         // All static input resources (fixed + param candidates)
+    std::vector<std::vector<uint32_t>> m_recipeMandatoryInputs;      // Unconditionally enabled fixed static inputs
+    std::vector<std::vector<uint32_t>> m_recipeStaticOutputs;        // All static output resources (fixed + param candidates)
+    std::vector<std::vector<uint32_t>> m_recipeNetSelfLoopResources; // Resources where static a_out >= a_in > 0 on this recipe
+    std::vector<std::vector<RecipeParamInputGroup>> m_recipeParamInputGroups;
+
+    // Per-recipe extra-port incidence (from default batch eval + extra_port resource_param candidates)
+    std::vector<std::vector<ExtraPortIncidence>> m_recipeExtraPorts;
+    std::vector<uint8_t> m_recipeHasAnyExtraInput;
+    std::vector<uint8_t> m_recipeHasAnyExtraOutput;
+
+    // Resource-kind median positive port amount scaling
+    std::unordered_map<std::string, double> m_kindUnitScale;
+    std::vector<double> m_resourceUnitScale;
+
+    // Linear metrics discovered across profiles & recipe overrides
+    std::vector<LinearMetricInfo> m_linearMetrics;
+    std::unordered_set<std::string> m_linearMetricIds;
+};
+
+// ============================================================================
+// Production Generator Engine (§2.2–§2.5, §2.7)
+// ============================================================================
+
+class ProductionGenerator {
+public:
+    static constexpr size_t kMaxResourceChoiceVariants = 8;
+
+    static GeneratorResult generate(
+        std::shared_ptr<const gamedata::GamePackage> pkg,
+        const GeneratorRequest& req,
+        const CatalogIncidenceIndex& index,
+        const gamedata::ResolvedGlobals& globals,
+        const std::vector<std::string>& preferredMachines = {},
+        const std::unordered_map<std::string, gamedata::ParamValue>* storedGlobals = nullptr,
+        const std::atomic<bool>* cancelFlag = nullptr);
+
+    // Convenience overload that builds a transient CatalogIncidenceIndex on the fly.
+    static GeneratorResult generate(
+        std::shared_ptr<const gamedata::GamePackage> pkg,
+        const GeneratorRequest& req,
+        const gamedata::ResolvedGlobals& globals,
+        const std::vector<std::string>& preferredMachines = {},
+        const std::unordered_map<std::string, gamedata::ParamValue>* storedGlobals = nullptr,
+        const std::atomic<bool>* cancelFlag = nullptr);
+};
+
+// ============================================================================
+// Headless Blacklist, Fix-Action & Free-Placement Helpers (§2.4, §2.6)
+// ============================================================================
+
+// Inserts (or bumps to most-recent) a blacklist entry and synchronizes ResourceInput entries
+// with `req.inputs` (setting enabled = false). Returns true if newly added or updated.
+bool addBlacklistEntry(
+    GeneratorRequest& req,
+    GeneratorBlacklistKind kind,
+    const std::string& id,
+    const std::string& displayName = {});
+
+// Removes a blacklist entry and, for ResourceInput, re-enables the corresponding input spec.
+bool removeBlacklistEntry(
+    GeneratorRequest& req,
+    GeneratorBlacklistKind kind,
+    const std::string& id);
+
+// Removes the most recently added blacklist entry (highest seq) and returns it if present.
+std::optional<GeneratorBlacklistEntry> undoLastBlacklistEntry(GeneratorRequest& req);
+
+// Clears all blacklist entries and re-enables all 0-disabled inputs.
+void clearBlacklist(GeneratorRequest& req);
+
+// Returns a copy of `req.blacklist` sorted in reverse chronological order (highest seq first).
+std::vector<GeneratorBlacklistEntry> orderedBlacklistNewestFirst(const GeneratorRequest& req);
+
+// Applies a 1-click infeasibility repair action directly to `req`.
+bool applyGeneratorFixAction(
+    GeneratorRequest& req,
+    const GeneratorFixAction& fix,
+    const gamedata::GamePackage& pkg);
+
+// Computes a clean, non-overlapping top-left anchor on `targetSubgraphId` for placing a
+// generated graph (or wrapped Subgraph Card) beside existing items.
+Vec2 computeFreePlacementAnchor(
+    const FactoryGraph& targetGraph,
+    uint64_t targetSubgraphId,
+    const Rect& previewBounds,
+    NodeDensity density = NodeDensity::Default,
+    float gapX = 96.0f);
+
+#endif // PRODUCTIONGENERATOR_H
