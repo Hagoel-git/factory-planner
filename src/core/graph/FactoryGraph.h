@@ -42,6 +42,11 @@ struct FormulaProblem {
 class FactoryGraph {
 public:
     uint64_t addNode(const std::string& name, std::string recipe_key, std::string machine_key = {});
+    uint64_t addNodeWithParams(
+        const std::string& name,
+        std::string recipe_key,
+        std::string machine_key,
+        const std::unordered_map<std::string, gamedata::ParamValue>& initial_params);
     uint64_t addVirtualNode(NodeKind kind, const std::string& resource_key, std::string name = {});
     void restoreNode(const Node& node, const std::vector<Port>& ports);
     bool removeNode(uint64_t node_id);
@@ -362,6 +367,11 @@ private:
 
     void refreshResolvedGlobals();
     void evaluateNodeImpl(Node& node, bool updateIncidentWires);
+    bool setNodeRecipeImpl(uint64_t node_id, const std::string& recipe_key,
+                           const std::unordered_map<std::string, uint64_t>& preassigned_port_ids,
+                           std::string preferred_machine_key,
+                           bool evaluate_now);
+    bool applyNodeParamNoEval(Node& node, const std::string& param_id, const gamedata::ParamValue& value);
     void updateWireState(Connection& conn);
     void updateWireStatesForNode(uint64_t node_id);
     void recomputePortConstraintCache(Port& port) const;

@@ -217,9 +217,11 @@ struct FactoryNodeEditor::GeneratorPanelState {
         std::shared_ptr<const CatalogIncidenceIndex> built_index;
         const GameData* index_pkg_ptr = nullptr;
         uint64_t index_globals_rev = 0;
+        uint64_t solved_globals_rev = 0;
     };
     struct AsyncJob {
         uint64_t id = 0;
+        uint64_t globals_rev = 0;
         std::shared_ptr<std::atomic<bool>> cancel_flag;
         std::shared_ptr<AsyncShared> shared;
         std::thread worker;
@@ -337,7 +339,7 @@ struct FactoryNodeEditor::GeneratorPanelState {
     }
 
     void ensurePackMetaFresh(const FactoryGraph& graph);
-    void applyResult(GeneratorResult&& res, const FactoryGraph& ownerGraph);
+    void applyResult(GeneratorResult&& res, uint64_t solvedGlobalsRev);
     void rebuildPreviewRenderCacheIfNeeded(NodeDensity density, LinkStyle linkStyle);
 };
 
@@ -403,6 +405,18 @@ void FactoryNodeEditor::GeneratorPanelState::ensurePackMetaFresh(const FactoryGr
         st.cached_meta_pkg_ptr = pkgPtr;
         st.cached_meta_globals_rev = globRev;
 
+        // Invalidate globals-dependent CatalogIncidenceIndex and derived UI caches immediately
+        if (st.cached_index &&
+            (st.cached_index_pkg_ptr != pkgPtr || st.cached_index_globals_rev != globRev)) {
+            st.cached_index.reset();
+            st.cached_index_pkg_ptr = nullptr;
+            st.cached_index_globals_rev = 0;
+            ++st.cached_index_gen;
+        }
+        st.show_alternates_browser = false;
+        st.alternates_recipe_indices.clear();
+        st.clearStamp();
+
         // If selected objective metric is no longer available in this pack, reset gracefully
         if (st.req.objective == GeneratorObjectiveKind::MinimizeMetric) {
             bool found = false;
@@ -443,14 +457,14 @@ void FactoryNodeEditor::GeneratorPanelState::ensurePackMetaFresh(const FactoryGr
 
 void FactoryNodeEditor::GeneratorPanelState::applyResult(
     GeneratorResult&& res,
-    const FactoryGraph& ownerGraph) {
+    uint64_t solvedGlobalsRev) {
     auto& st = *this;
     st.last_result = std::move(res);
     ++st.result_generation;
     st.invalidatePreviewCache();
     st.preview_fit_requested = true;
     st.preview_totals_valid = false;
-    st.last_solved_globals_rev = ownerGraph.getGlobalsRevision();
+    st.last_solved_globals_rev = solvedGlobalsRev;
 
     if (st.last_result->status == GeneratorStatus::Success &&
         st.last_result->preview_graph && st.last_result->preview_solver) {
@@ -717,6 +731,7 @@ void FactoryNodeEditor::pumpGeneratorAsync() {
     std::shared_ptr<const CatalogIncidenceIndex> builtIndex;
     const GameData* indexPkgPtr = nullptr;
     uint64_t indexGlobalsRev = 0;
+    uint64_t solvedGlobalsRev = 0;
     {
         std::lock_guard<std::mutex> lock(job->shared->mutex);
         cancelled = job->shared->cancelled;
@@ -724,6 +739,7 @@ void FactoryNodeEditor::pumpGeneratorAsync() {
         builtIndex = std::move(job->shared->built_index);
         indexPkgPtr = job->shared->index_pkg_ptr;
         indexGlobalsRev = job->shared->index_globals_rev;
+        solvedGlobalsRev = job->shared->solved_globals_rev;
     }
 
     if (builtIndex && m_graph &&
@@ -736,7 +752,7 @@ void FactoryNodeEditor::pumpGeneratorAsync() {
     }
 
     if (!cancelled && res.status != GeneratorStatus::Cancelled && m_graph) {
-        st.applyResult(std::move(res), *m_graph);
+        st.applyResult(std::move(res), solvedGlobalsRev);
     }
 }
 
@@ -1021,12 +1037,13 @@ void FactoryNodeEditor::triggerGeneratorRegenerate(bool synchronous) {
         }
         GeneratorResult res = ProductionGenerator::generate(
             pkg, reqCopy, *cachedIndex, globals, preferredMachines, &storedGlobals, nullptr);
-        st.applyResult(std::move(res), *m_graph);
+        st.applyResult(std::move(res), globalsRev);
         return;
     }
 
     auto job = std::make_unique<GeneratorPanelState::AsyncJob>();
     job->id = st.next_job_id++;
+    job->globals_rev = globalsRev;
     job->cancel_flag = std::make_shared<std::atomic<bool>>(false);
     job->shared = std::make_shared<GeneratorPanelState::AsyncShared>();
 
@@ -1071,6 +1088,7 @@ void FactoryNodeEditor::triggerGeneratorRegenerate(bool synchronous) {
             shared->cancelled = wasCancelled;
             if (!wasCancelled) {
                 shared->result = std::move(res);
+                shared->solved_globals_rev = globalsRev;
             }
             if (newlyBuiltIndex) {
                 shared->built_index = std::move(newlyBuiltIndex);
@@ -1503,9 +1521,14 @@ void FactoryNodeEditor::drawGeneratorPanel() {
     ImFont* mathFont = FontRegistry::resolveMathFont();
     ImFont* uiFont = ImGui::GetFont();
 
-    // Auto-regenerate if project globals changed underneath an active preview
-    if (st.last_result.has_value() && !isGeneratorBusy() &&
-        st.last_solved_globals_rev != m_graph->getGlobalsRevision() &&
+    // Auto-regenerate if project globals changed underneath an active preview or in-flight job
+    const uint64_t curGlobalsRev = m_graph->getGlobalsRevision();
+    const bool activeJobStaleGlobals =
+        st.active_job && st.active_job->globals_rev != curGlobalsRev;
+    const bool previewStaleGlobals =
+        st.last_result.has_value() && !isGeneratorBusy() &&
+        st.last_solved_globals_rev != curGlobalsRev;
+    if ((activeJobStaleGlobals || previewStaleGlobals) &&
         st.auto_regenerate && !st.req.targets.empty()) {
         triggerGeneratorRegenerate(/*synchronous=*/false);
     }

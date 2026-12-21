@@ -1875,3 +1875,137 @@ TEST(ProductionGeneratorTest, LargeCatalogHubExplosionTriggersGuidedBoundedCone)
     EXPECT_EQ(findActiveRecipe(res, "make-hog-cell"), nullptr);
     EXPECT_NEAR(findUsedInputRate(res, "oil"), 10.0, 1e-5);
 }
+
+TEST(ProductionGeneratorTest, StageDColumnScalingHandles1e11ParallelCoefficients) {
+    // Regression test for Task 7d.2: high-parallel recipes with 1e11 stoichiometric coefficients
+    // sharing resource rows with normal 1x recipes must not inflate rowScale to 1e11 or cause
+    // singular LU pivots, and must not be dropped by kZeroEps when active at normal target rates.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "col_scale_test", "name": "Column Scaling Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "raw_a",    "name": "Raw A" },
+        { "id": "mid_b",    "name": "Mid B" },
+        { "id": "target_c", "name": "Target C" }
+      ],
+      "machines": [
+        { "id": "normal_m", "name": "Normal Machine" },
+        { "id": "mega_m",   "name": "Mega Parallel Machine" }
+      ],
+      "recipes": [
+        { "id": "normal_ab", "name": "Normal A->B", "time": 1.0, "machines": ["normal_m"],
+          "in": [["raw_a", 1]], "out": [["mid_b", 1]] },
+        { "id": "mega_ab_expensive", "name": "Mega A->B (Expensive)", "time": 1.0, "machines": ["mega_m"],
+          "in": [["raw_a", 200000000000]], "out": [["mid_b", 100000000000]] },
+        { "id": "normal_bc", "name": "Normal B->C", "time": 1.0, "machines": ["normal_m"],
+          "in": [["mid_b", 2]], "out": [["target_c", 1]] },
+        { "id": "mega_bc_efficient", "name": "Mega B->C (Efficient)", "time": 100000000000.0, "machines": ["mega_m"],
+          "in": [["mid_b", 100000000000]], "out": [["target_c", 100000000000]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Case 1: Mixed normal + 1e11-parallel optimal path (normal_ab: 1 raw_a -> 1 mid_b,
+    // mega_bc_efficient: 1e11 mid_b -> 1e11 target_c). Target = 10 target_c/s means
+    // mega_bc_efficient runs at x_k = 1e-10 crafts/s (< kZeroEps = 1e-9), which must remain active!
+    GeneratorRequest req;
+    req.targets.push_back({"target_c", "10", gamedata::RateUnit::PerSecond, 10.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    req.capture_cone_trace = true;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    ASSERT_TRUE(res.cone_trace.has_value());
+    EXPECT_LE(res.cone_trace->lp_max_row_scale, 1.0 + 1e-9);
+    EXPECT_GE(res.cone_trace->lp_max_col_scale, 1e11);
+
+    EXPECT_NE(findActiveRecipe(res, "normal_ab"), nullptr);
+    const auto* megaBc = findActiveRecipe(res, "mega_bc_efficient");
+    ASSERT_NE(megaBc, nullptr);
+    EXPECT_NEAR(megaBc->crafts_per_s, 1e-10, 1e-15);
+    EXPECT_NEAR(megaBc->machine_count, 10.0, 1e-4);
+    EXPECT_EQ(findActiveRecipe(res, "mega_ab_expensive"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "normal_bc"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "raw_a"), 10.0, 1e-5);
+
+    // Case 2: Blacklist mega_bc_efficient -> normal recipes win cleanly even with 2e11 candidate in cone
+    GeneratorRequest reqNormal = req;
+    addBlacklistEntry(reqNormal, GeneratorBlacklistKind::Recipe, "mega_bc_efficient", "Mega B->C");
+    const auto resNormal = ProductionGenerator::generate(pkg, reqNormal, index, globals);
+    assertWysiwygAndLayout(resNormal);
+    ASSERT_TRUE(resNormal.cone_trace.has_value());
+    EXPECT_LE(resNormal.cone_trace->lp_max_row_scale, 1.0 + 1e-9);
+    EXPECT_GE(resNormal.cone_trace->lp_max_col_scale, 2e11);
+    EXPECT_NE(findActiveRecipe(resNormal, "normal_ab"), nullptr);
+    EXPECT_NE(findActiveRecipe(resNormal, "normal_bc"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(resNormal, "raw_a"), 20.0, 1e-5);
+}
+
+TEST(ProductionGeneratorTest, StageFAddNodeWithParamsEvaluatesOnce) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "batch_eval_test", "name": "Batch Eval Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "parameters": {
+        "clock": { "label": "Clock", "type": "number", "default": 100, "min": 1, "max": 250 },
+        "bonus": { "label": "Bonus", "type": "int",    "default": 1,   "min": 1, "max": 4 }
+      },
+      "profiles": {
+        "mod_profile": {
+          "params": ["clock", "bonus"],
+          "craft_time": "recipe.time / (param.clock / 100.0)",
+          "output_amount": "port.amount * param.bonus"
+        }
+      },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "plate", "name": "Plate" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter", "profile": "mod_profile" }
+      ],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt", "time": 2.0, "machines": ["smelter"],
+          "in": [["ore", 1]], "out": [["plate", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    FactoryGraph graphBatched(pkg);
+    const uint64_t evalGenBefore = graphBatched.getEvalGen();
+    const std::unordered_map<std::string, gamedata::ParamValue> params = {
+        {"clock", gamedata::ParamValue::number(200.0)},
+        {"bonus", gamedata::ParamValue::number(3.0)}
+    };
+    const uint64_t nidBatched = graphBatched.addNodeWithParams("Smelt", "smelt", "smelter", params);
+    const uint64_t evalGenAfter = graphBatched.getEvalGen();
+
+    // Must evaluate exactly once (not 1 + params.size())
+    EXPECT_EQ(evalGenAfter - evalGenBefore, 1u);
+    EXPECT_FALSE(graphBatched.hasDirtyNodes());
+
+    // Must match addNode + setNodeParam identically
+    FactoryGraph graphSeq(pkg);
+    const uint64_t nidSeq = graphSeq.addNode("Smelt", "smelt", "smelter");
+    for (const auto& [pid, pval] : params) {
+        ASSERT_TRUE(graphSeq.setNodeParam(nidSeq, pid, pval));
+    }
+
+    const auto* evalBatched = graphBatched.getNodeEval(nidBatched);
+    const auto* evalSeq = graphSeq.getNodeEval(nidSeq);
+    ASSERT_NE(evalBatched, nullptr);
+    ASSERT_NE(evalSeq, nullptr);
+    EXPECT_NEAR(evalBatched->craft_time_s, evalSeq->craft_time_s, 1e-9);
+    EXPECT_NEAR(evalBatched->craft_time_s, 1.0, 1e-9);
+
+    const Port* pBatched = graphBatched.getPortBySlot(nidBatched, "out:0");
+    const Port* pSeq = graphSeq.getPortBySlot(nidSeq, "out:0");
+    ASSERT_NE(pBatched, nullptr);
+    ASSERT_NE(pSeq, nullptr);
+    EXPECT_NEAR(pBatched->amount_per_craft, pSeq->amount_per_craft, 1e-9);
+    EXPECT_NEAR(pBatched->amount_per_craft, 3.0, 1e-9);
+}

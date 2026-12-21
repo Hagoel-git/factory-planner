@@ -825,4 +825,87 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_DisabledRawResourcesRemovedFromI
     EXPECT_NEAR(edPtr->generatorRequest().inputs[0].canonical_limit_per_s, 2.0, 1e-6);
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_ProjectGlobalChangeInvalidatesIndexAndRefreshesPreview) {
+    // Regression test for Task 7d.2: changing a Project Global (e.g. max_unlocked_tier) must
+    // invalidate the Generator's cached CatalogIncidenceIndex and auto-regenerate the preview
+    // cleanly without accepting stale results under the new globals revision.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "gen_globals_sync", "name": "Generator Globals Sync" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "attributes": {
+        "machine": {
+          "tier": { "type": "number", "default": 1 }
+        }
+      },
+      "globals": {
+        "max_tier": { "label": "Max Unlocked Tier", "type": "int", "default": 1, "min": 1, "max": 2 }
+      },
+      "profiles": {
+        "tiered_prof": {
+          "visible_if": "machine.tier <= global.max_tier",
+          "craft_time": "recipe.time / machine.speed"
+        }
+      },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "plate", "name": "Plate" }
+      ],
+      "machines": [
+        { "id": "m_t1", "name": "Smelter T1", "profile": "tiered_prof", "speed": 1.0, "attrs": { "tier": 1 } },
+        { "id": "m_t2", "name": "Smelter T2", "profile": "tiered_prof", "speed": 4.0, "attrs": { "tier": 2 } }
+      ],
+      "recipes": [
+        { "id": "smelt_t1", "name": "Smelt T1", "time": 2.0, "machines": ["m_t1"],
+          "in": [["ore", 2]], "out": [["plate", 1]] },
+        { "id": "smelt_t2", "name": "Smelt T2", "time": 2.0, "machines": ["m_t2"],
+          "in": [["ore", 1]], "out": [["plate", 1]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    Application app;
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_globals_sync.fpp", "GenGlobalsSync");
+    FactoryNodeEditor* edPtr = ed.get();
+    edPtr->setGeneratorAsyncEnabled(false);
+    edPtr->setGeneratorAutoRegenerate(true);
+    addEditorDirectly(app, std::move(ed));
+
+    GeneratorTargetSpec target;
+    target.resource_id = "plate";
+    target.rate_expr = "60";
+    target.rate_unit = gamedata::RateUnit::PerMinute;
+    target.canonical_rate_per_s = 1.0;
+    edPtr->generatorRequest().targets.push_back(target);
+
+    // At max_tier = 1: only smelt_t1 (2 ore -> 1 plate) is visible
+    edPtr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+    ASSERT_EQ(edPtr->generatorLastResult()->active_recipes.size(), 1u);
+    EXPECT_EQ(edPtr->generatorLastResult()->active_recipes[0].recipe_id, "smelt_t1");
+
+    // Raise Project Global max_tier -> 2; drawing the Generator panel must invalidate the
+    // cached index and auto-regenerate to the cheaper smelt_t2 (1 ore -> 1 plate).
+    ASSERT_TRUE(edPtr->getGraph()->setGlobalParam("max_tier", gamedata::ParamValue::number(2.0)));
+
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(900, 600), ImGuiCond_Always);
+    if (ImGui::Begin("GlobalsSyncHost")) {
+        edPtr->drawGeneratorPanel();
+    }
+    ImGui::End();
+    ImGui::Render();
+
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+    ASSERT_EQ(edPtr->generatorLastResult()->active_recipes.size(), 1u);
+    EXPECT_EQ(edPtr->generatorLastResult()->active_recipes[0].recipe_id, "smelt_t2");
+}
+
 

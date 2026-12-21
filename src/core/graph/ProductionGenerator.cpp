@@ -215,8 +215,9 @@ struct StageLockHandle {
 
     void relax(double relTol, double absTol) const {
         if (constraint != nullptr && max_abs_coeff > 0.0) {
-            const double tol = std::max(absTol, relTol * std::abs(objective_val));
-            constraint->SetUB((objective_val + tol) / max_abs_coeff);
+            const double scaledObj = objective_val / max_abs_coeff;
+            const double scaledTol = std::max(absTol, relTol * std::abs(scaledObj));
+            constraint->SetUB(scaledObj + scaledTol);
         }
     }
 };
@@ -229,15 +230,22 @@ MPSolver::ResultStatus solveMinimizeStage(
     double& outObjectiveVal) {
     operations_research::MPObjective* obj = solver.MutableObjective();
     obj->Clear();
+    double maxAbsCoeff = 0.0;
     for (const auto& [var, coeff] : terms) {
         if (var != nullptr && std::isfinite(coeff) && coeff != 0.0) {
-            obj->SetCoefficient(var, obj->GetCoefficient(var) + coeff);
+            maxAbsCoeff = std::max(maxAbsCoeff, std::abs(coeff));
+        }
+    }
+    const double invScale = (maxAbsCoeff > 0.0) ? (1.0 / maxAbsCoeff) : 1.0;
+    for (const auto& [var, coeff] : terms) {
+        if (var != nullptr && std::isfinite(coeff) && coeff != 0.0) {
+            obj->SetCoefficient(var, obj->GetCoefficient(var) + coeff * invScale);
         }
     }
     obj->SetOptimizationDirection(false);
     const MPSolver::ResultStatus status = solveGlopWithRetry(solver);
     if (status == MPSolver::OPTIMAL) {
-        outObjectiveVal = obj->Value();
+        outObjectiveVal = (maxAbsCoeff > 0.0) ? (obj->Value() * maxAbsCoeff) : obj->Value();
     }
     return status;
 }
@@ -318,10 +326,11 @@ StageLockHandle lockMinimizeStage(
         return handle;
     }
 
-    const double tol = std::max(1e-11, 1e-8 * std::abs(objectiveVal));
+    const double scaledObj = objectiveVal / maxAbsCoeff;
+    const double scaledTol = std::max(1e-11, 1e-8 * std::abs(scaledObj));
     MPConstraint* c = solver.MakeRowConstraint(
         -MPSolver::infinity(),
-        (objectiveVal + tol) / maxAbsCoeff);
+        scaledObj + scaledTol);
     for (const auto& [var, coeff] : terms) {
         if (var != nullptr && coeff != 0.0) {
             c->SetCoefficient(var, c->GetCoefficient(var) + coeff / maxAbsCoeff);
@@ -2958,7 +2967,11 @@ GeneratorResult ProductionGenerator::generate(
         }
     }
 
-    // Precompute net stoichiometry rows: coneSlot -> [(candIdx, netCoeff)]
+    // Precompute column-scaled net stoichiometry rows: coneSlot -> [(candIdx, netCoeff / colScale[k])].
+    // Normalizing each candidate column by its characteristic stoichiometric magnitude before row scaling
+    // prevents high-parallel candidates (e.g. 1e11 fluid/item amounts) from inflating rowScale[c] and
+    // crushing normal recipes / u_c / s_c in the same row to ~1e-12.
+    std::vector<double> colScale(numCands, 1.0);
     std::vector<std::vector<std::pair<size_t, double>>> rowNetTerms(numConeRes);
     std::vector<double> rowScale(numConeRes, 1.0);
     for (size_t k = 0; k < numCands; ++k) {
@@ -2966,11 +2979,30 @@ GeneratorResult ProductionGenerator::generate(
         std::map<uint32_t, double> net;
         for (const auto& [resIdx, amt] : cand.out_amounts) net[resIdx] += amt;
         for (const auto& [resIdx, amt] : cand.in_amounts) net[resIdx] -= amt;
+
+        double maxAbsNet = 0.0;
+        for (const auto& [resIdx, coeff] : net) {
+            if (std::abs(coeff) <= 1e-12) continue;
+            maxAbsNet = std::max(maxAbsNet, std::abs(coeff));
+        }
+        if (cand.is_extractor) {
+            for (const auto& [resIdx, amt] : cand.out_amounts) {
+                if (amt > 1e-12) {
+                    maxAbsNet = std::max(maxAbsNet, amt);
+                }
+            }
+        }
+        if (maxAbsNet > 0.0 && std::isfinite(maxAbsNet)) {
+            colScale[k] = maxAbsNet;
+        }
+        const double invColScale = 1.0 / colScale[k];
+
         for (const auto& [resIdx, coeff] : net) {
             if (std::abs(coeff) <= 1e-12) continue;
             const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
-            rowNetTerms[c].emplace_back(k, coeff);
-            rowScale[c] = std::max(rowScale[c], std::abs(coeff));
+            const double scaledCoeff = coeff * invColScale;
+            rowNetTerms[c].emplace_back(k, scaledCoeff);
+            rowScale[c] = std::max(rowScale[c], std::abs(scaledCoeff));
         }
     }
 
@@ -2986,6 +3018,16 @@ GeneratorResult ProductionGenerator::generate(
             }
             result.cone_trace->lp_min_row_scale = minS;
             result.cone_trace->lp_max_row_scale = maxS;
+        }
+        if (!colScale.empty()) {
+            double minC = colScale[0];
+            double maxC = colScale[0];
+            for (double s : colScale) {
+                minC = std::min(minC, s);
+                maxC = std::max(maxC, s);
+            }
+            result.cone_trace->lp_min_col_scale = minC;
+            result.cone_trace->lp_max_col_scale = maxC;
         }
     }
 
@@ -3024,7 +3066,7 @@ GeneratorResult ProductionGenerator::generate(
         row->SetCoefficient(sVars[c], -invScale);
     }
 
-    // Extractor cap coupling: u'_c + sum_{k in ext(c)} a_out * x'_k <= U'_c
+    // Extractor cap coupling: u'_c + sum_{k in ext(c)} (a_out / colScale[k]) * x̃_k <= U'_c
     for (size_t c = 0; c < numConeRes; ++c) {
         if (extractorsByCone[c].empty()) continue;
         const uint32_t resIdx = coneResources[c];
@@ -3033,7 +3075,7 @@ GeneratorResult ProductionGenerator::generate(
         for (size_t k : extractorsByCone[c]) {
             auto it = candidates[k].out_amounts.find(resIdx);
             if (it != candidates[k].out_amounts.end()) {
-                maxCoeff = std::max(maxCoeff, it->second);
+                maxCoeff = std::max(maxCoeff, it->second / colScale[k]);
             }
         }
         const double invScale = 1.0 / maxCoeff;
@@ -3045,7 +3087,7 @@ GeneratorResult ProductionGenerator::generate(
         for (size_t k : extractorsByCone[c]) {
             auto it = candidates[k].out_amounts.find(resIdx);
             if (it != candidates[k].out_amounts.end() && it->second > kZeroEps) {
-                capRow->SetCoefficient(xVars[k], it->second * invScale);
+                capRow->SetCoefficient(xVars[k], (it->second / colScale[k]) * invScale);
             }
         }
     }
@@ -3080,13 +3122,14 @@ GeneratorResult ProductionGenerator::generate(
         const auto& cand = candidates[k];
         const double prefFactor = cand.is_preferred_machine ? 0.5 : 1.0;
         const double altPenalty = cand.is_alternate ? 0.01 : 0.0;
-        maxXPars = std::max(maxXPars, cand.craft_time_s + 0.05 * prefFactor + altPenalty);
+        maxXPars = std::max(maxXPars, (cand.craft_time_s + 0.05 * prefFactor + altPenalty) / colScale[k]);
     }
     const double invMaxXPars = 1.0 / maxXPars;
 
     for (size_t k = 0; k < numCands; ++k) {
         const auto& cand = candidates[k];
-        termsMach.emplace_back(xVars[k], cand.craft_time_s);
+        const double invColScale = 1.0 / colScale[k];
+        termsMach.emplace_back(xVars[k], cand.craft_time_s * invColScale);
 
         if (cand.is_extractor) {
             double extRawCost = 0.0;
@@ -3094,14 +3137,14 @@ GeneratorResult ProductionGenerator::generate(
                 extRawCost += inputCostWeight(resIdx) * amt;
             }
             if (extRawCost > 0.0) {
-                termsRaw.emplace_back(xVars[k], extRawCost);
+                termsRaw.emplace_back(xVars[k], extRawCost * invColScale);
             }
         }
 
         if (!metricId.empty()) {
             auto mit = cand.metric_per_craft.find(metricId);
             if (mit != cand.metric_per_craft.end() && mit->second > 0.0) {
-                termsMetric.emplace_back(xVars[k], mit->second);
+                termsMetric.emplace_back(xVars[k], mit->second * invColScale);
             }
         }
 
@@ -3111,13 +3154,13 @@ GeneratorResult ProductionGenerator::generate(
                 sinkCost += resourceNormWeight(resIdx) * amt;
             }
             if (sinkCost > 0.0) {
-                termsByp.emplace_back(xVars[k], kDisposalSinkBypWeight * sinkCost);
+                termsByp.emplace_back(xVars[k], kDisposalSinkBypWeight * sinkCost * invColScale);
             }
         }
 
         const double prefFactor = cand.is_preferred_machine ? 0.5 : 1.0;
         const double altPenalty = cand.is_alternate ? 0.01 : 0.0;
-        termsPars.emplace_back(xVars[k], (cand.craft_time_s + 0.05 * prefFactor + altPenalty) * invMaxXPars);
+        termsPars.emplace_back(xVars[k], ((cand.craft_time_s + 0.05 * prefFactor + altPenalty) * invColScale) * invMaxXPars);
     }
 
     auto appendScaled = [](LpTerms& dst, const LpTerms& src, double scale) {
@@ -3225,7 +3268,7 @@ GeneratorResult ProductionGenerator::generate(
                 double maxCoeff = 1.0;
                 for (size_t k : extractorsByCone[c]) {
                     auto it = candidates[k].out_amounts.find(resIdx);
-                    if (it != candidates[k].out_amounts.end()) maxCoeff = std::max(maxCoeff, it->second);
+                    if (it != candidates[k].out_amounts.end()) maxCoeff = std::max(maxCoeff, it->second / colScale[k]);
                 }
                 const double invScale = 1.0 / maxCoeff;
                 MPConstraint* capRow = probeA->MakeRowConstraint(-kInf, (inputCap[resIdx] / rateScale) * invScale);
@@ -3233,7 +3276,7 @@ GeneratorResult ProductionGenerator::generate(
                 for (size_t k : extractorsByCone[c]) {
                     auto it = candidates[k].out_amounts.find(resIdx);
                     if (it != candidates[k].out_amounts.end() && it->second > kZeroEps) {
-                        capRow->SetCoefficient(ax[k], it->second * invScale);
+                        capRow->SetCoefficient(ax[k], (it->second / colScale[k]) * invScale);
                     }
                 }
                 extCapRows.emplace_back(c, capRow);
@@ -3355,7 +3398,7 @@ GeneratorResult ProductionGenerator::generate(
                 double maxCoeff = 1.0;
                 for (size_t k : extractorsByCone[c]) {
                     auto it = candidates[k].out_amounts.find(resIdx);
-                    if (it != candidates[k].out_amounts.end()) maxCoeff = std::max(maxCoeff, it->second);
+                    if (it != candidates[k].out_amounts.end()) maxCoeff = std::max(maxCoeff, it->second / colScale[k]);
                 }
                 const double invScale = 1.0 / maxCoeff;
                 const double rhs = (inputCap[resIdx] / rateScale) * invScale;
@@ -3364,7 +3407,7 @@ GeneratorResult ProductionGenerator::generate(
                 for (size_t k : extractorsByCone[c]) {
                     auto it = candidates[k].out_amounts.find(resIdx);
                     if (it != candidates[k].out_amounts.end() && it->second > kZeroEps) {
-                        capRow->SetCoefficient(bx[k], it->second * invScale);
+                        capRow->SetCoefficient(bx[k], (it->second / colScale[k]) * invScale);
                     }
                 }
             }
@@ -3383,7 +3426,7 @@ GeneratorResult ProductionGenerator::generate(
                 }
             }
             for (size_t k = 0; k < numCands; ++k) {
-                objB->SetCoefficient(bx[k], 1e-5 * candidates[k].craft_time_s);
+                objB->SetCoefficient(bx[k], 1e-5 * (candidates[k].craft_time_s / colScale[k]));
             }
 
             if (solveGlopWithRetry(*probeB) == MPSolver::OPTIMAL) {
@@ -3560,13 +3603,25 @@ GeneratorResult ProductionGenerator::generate(
         const double raw = scaled * rateScale;
         return (std::abs(raw) <= kZeroEps) ? 0.0 : raw;
     };
+    auto cleanXSol = [&](const MPVariable* var, double cScale) -> double {
+        if (!var) return 0.0;
+        const double scaled = var->solution_value();
+        if (!std::isfinite(scaled) || std::abs(scaled) <= kScaledZeroEps) {
+            return 0.0;
+        }
+        const double flowRate = scaled * rateScale;
+        if (std::abs(flowRate) <= kZeroEps) {
+            return 0.0;
+        }
+        return flowRate / cScale;
+    };
 
     std::vector<double> xSol(numCands, 0.0);
     std::vector<double> uSol(numConeRes, 0.0);
     std::vector<double> sSol(numConeRes, 0.0);
 
     auto snapshotCurrentSolution = [&]() {
-        for (size_t k = 0; k < numCands; ++k) xSol[k] = cleanSol(xVars[k]);
+        for (size_t k = 0; k < numCands; ++k) xSol[k] = cleanXSol(xVars[k], colScale[k]);
         for (size_t c = 0; c < numConeRes; ++c) {
             uSol[c] = cleanSol(uVars[c]);
             sSol[c] = cleanSol(sVars[c]);
@@ -3576,7 +3631,7 @@ GeneratorResult ProductionGenerator::generate(
     snapshotCurrentSolution();
 
     // Lock Stage 1 (reduced-cost zero-fixing + objective cap) & run Stage 2 (if non-empty)
-    fixZeroVariablesByReducedCost(xVars, uVars, sVars, std::max(1.0, std::abs(stage1Obj)));
+    fixZeroVariablesByReducedCost(xVars, uVars, sVars, std::max(1.0, std::abs(solver->Objective().Value())));
     const StageLockHandle lock1 = lockMinimizeStage(*solver, stage1Terms, stage1Obj);
     StageLockHandle lock2;
 
@@ -3589,7 +3644,7 @@ GeneratorResult ProductionGenerator::generate(
         }
         if (st2 == MPSolver::OPTIMAL) {
             snapshotCurrentSolution();
-            fixZeroVariablesByReducedCost(xVars, uVars, sVars, std::max(1.0, std::abs(stage2Obj)));
+            fixZeroVariablesByReducedCost(xVars, uVars, sVars, std::max(1.0, std::abs(solver->Objective().Value())));
             lock2 = lockMinimizeStage(*solver, stage2Terms, stage2Obj);
         } else {
             LOG(WARNING) << "ProductionGenerator: GLOP LP Stage 2 returned status "
@@ -3680,14 +3735,11 @@ GeneratorResult ProductionGenerator::generate(
     std::vector<ActiveNodeInfo> activeNodes;
 
     for (size_t k = 0; k < numCands; ++k) {
-        if (xSol[k] <= kZeroEps) continue;
+        if (xSol[k] <= 0.0) continue;
         const auto& cand = candidates[k];
         const gamedata::Recipe& rec = pkg->recipes[cand.recipe_idx];
 
-        const uint64_t nid = previewGraph->addNode(rec.name, rec.id, cand.machine_id);
-        for (const auto& [pid, pval] : cand.params) {
-            previewGraph->setNodeParam(nid, pid, pval);
-        }
+        const uint64_t nid = previewGraph->addNodeWithParams(rec.name, rec.id, cand.machine_id, cand.params);
 
         // If this is an extractor for a finite-capped raw resource, pin the cap if single-extractor
         if (cand.is_extractor) {
@@ -3787,7 +3839,9 @@ GeneratorResult ProductionGenerator::generate(
         activeSinks.push_back(ActiveSinkInfo{t.res_idx, sinkId, inPid, t.rate_per_s});
     }
 
-    previewGraph->evaluateAllNodes();
+    if (previewGraph->hasDirtyNodes()) {
+        previewGraph->evaluateDirtyNodes();
+    }
 
     // 4.4 Minimum-Edge Greedy Spanning-Forest Flow Wiring (Per Resource)
     struct PortFlowBucket {

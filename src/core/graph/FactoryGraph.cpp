@@ -140,6 +140,30 @@ uint64_t FactoryGraph::addNode(const std::string& name, std::string recipe_key, 
     return id;
 }
 
+uint64_t FactoryGraph::addNodeWithParams(
+    const std::string& name,
+    std::string recipe_key,
+    std::string machine_key,
+    const std::unordered_map<std::string, gamedata::ParamValue>& initial_params) {
+    uint64_t id = m_nextNodeId++;
+    size_t index = m_nodes.size();
+    m_nodes.emplace_back(name, id);
+    addNodeToIndex(id, index);
+    if (setNodeRecipeImpl(id, std::move(recipe_key), {}, std::move(machine_key), /*evaluate_now=*/false)) {
+        if (Node* node = getNode(id)) {
+            for (const auto& [pid, pval] : initial_params) {
+                applyNodeParamNoEval(*node, pid, pval);
+            }
+        }
+        evaluateNode(id);
+    } else {
+        markNodeDirty(id);
+    }
+    ++m_topologyGen;
+    VLOG(3) << "Added node with params: " << name << " (ID: " << id << ")";
+    return id;
+}
+
 uint64_t FactoryGraph::addVirtualNode(NodeKind kind, const std::string& resource_key, std::string name) {
     if (kind == NodeKind::Recipe || resource_key.empty()) {
         return static_cast<uint64_t>(-1);
@@ -1046,13 +1070,12 @@ const gamedata::NodeEval* FactoryGraph::getNodeEval(uint64_t node_id) const {
     return (it != m_nodeEvals.end()) ? &it->second.eval : nullptr;
 }
 
-bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, const gamedata::ParamValue& value) {
-    Node* node = getNode(node_id);
-    if (!node || node->is_unresolved || node->isVirtualTerminal()) {
+bool FactoryGraph::applyNodeParamNoEval(Node& node, const std::string& param_id, const gamedata::ParamValue& value) {
+    if (node.is_unresolved || node.isVirtualTerminal()) {
         return false;
     }
 
-    const gamedata::Machine* machine = m_gameData->findMachine(node->machine_key);
+    const gamedata::Machine* machine = m_gameData->findMachine(node.machine_key);
     const gamedata::Profile* profile =
         machine ? m_gameData->findProfile(machine->profile) : m_gameData->findProfile("default");
     if (!profile) {
@@ -1066,15 +1089,23 @@ bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, c
         return false;
     }
 
-    node->params[param_id] = value;
+    node.params[param_id] = value;
     if ((pdef->type == gamedata::ParameterType::Number || pdef->type == gamedata::ParameterType::Int) &&
         value.isNumber() && std::isfinite(value.asNumber())) {
-        node->param_exprs[param_id] =
+        node.param_exprs[param_id] =
             expr::formatNumberAsFormula(value.asNumber(), pdef->type == gamedata::ParameterType::Int);
-        node->param_expr_errors.erase(param_id);
+        node.param_expr_errors.erase(param_id);
     }
-    if (node->invalid_param_raw.is_object() && node->invalid_param_raw.contains(param_id)) {
-        node->invalid_param_raw.erase(param_id);
+    if (node.invalid_param_raw.is_object() && node.invalid_param_raw.contains(param_id)) {
+        node.invalid_param_raw.erase(param_id);
+    }
+    return true;
+}
+
+bool FactoryGraph::setNodeParam(uint64_t node_id, const std::string& param_id, const gamedata::ParamValue& value) {
+    Node* node = getNode(node_id);
+    if (!node || !applyNodeParamNoEval(*node, param_id, value)) {
+        return false;
     }
     evaluateNode(node_id);
     return true;
@@ -1429,6 +1460,14 @@ void FactoryGraph::migrateNodeParams(Node& node, const std::string& /*oldMachine
 bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key,
                                  const std::unordered_map<std::string, uint64_t>& preassigned_port_ids,
                                  std::string preferred_machine_key) {
+    return setNodeRecipeImpl(node_id, recipe_key, preassigned_port_ids, std::move(preferred_machine_key),
+                             /*evaluate_now=*/true);
+}
+
+bool FactoryGraph::setNodeRecipeImpl(uint64_t node_id, const std::string& recipe_key,
+                                     const std::unordered_map<std::string, uint64_t>& preassigned_port_ids,
+                                     std::string preferred_machine_key,
+                                     bool evaluate_now) {
     Node* node = getNode(node_id);
     if (!node || node->isVirtualTerminal()) {
         return false;
@@ -1533,7 +1572,9 @@ bool FactoryGraph::setNodeRecipe(uint64_t node_id, const std::string& recipe_key
         }
     }
 
-    evaluateNode(node_id);
+    if (evaluate_now) {
+        evaluateNode(node_id);
+    }
     VLOG(3) << "Set recipe '" << recipe_key << "' for node ID: " << node_id;
     return true;
 }

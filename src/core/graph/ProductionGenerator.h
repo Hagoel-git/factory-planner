@@ -245,6 +245,8 @@ struct GeneratorConeTrace {
     size_t lp_col_count = 0;
     double lp_min_row_scale = 0.0;
     double lp_max_row_scale = 0.0;
+    double lp_min_col_scale = 0.0;
+    double lp_max_col_scale = 0.0;
 };
 
 struct GeneratorStats {

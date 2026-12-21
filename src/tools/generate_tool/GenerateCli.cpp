@@ -247,6 +247,8 @@ json coneTraceToJson(const GeneratorConeTrace& trace) {
     j["lp_col_count"] = trace.lp_col_count;
     j["lp_min_row_scale"] = trace.lp_min_row_scale;
     j["lp_max_row_scale"] = trace.lp_max_row_scale;
+    j["lp_min_col_scale"] = trace.lp_min_col_scale;
+    j["lp_max_col_scale"] = trace.lp_max_col_scale;
 
     json targetDists = json::array();
     for (const auto& td : trace.target_dists) {
@@ -977,7 +979,8 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             out << "  lp_matrix: rows=" << ct.lp_row_count
                 << " cols=" << ct.lp_col_count
                 << " row_scale=[" << std::scientific << std::setprecision(2)
-                << ct.lp_min_row_scale << ", " << ct.lp_max_row_scale << "]\n" << std::fixed;
+                << ct.lp_min_row_scale << ", " << ct.lp_max_row_scale << "]"
+                << " col_scale=[" << ct.lp_min_col_scale << ", " << ct.lp_max_col_scale << "]\n" << std::fixed;
             if (!ct.target_dists.empty()) {
                 out << "  target_dists:";
                 for (const auto& td : ct.target_dists) {

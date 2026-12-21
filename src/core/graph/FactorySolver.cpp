@@ -2207,8 +2207,11 @@ void FactorySolver::updateComponentGraph(FactoryGraph& factory_graph, const Comp
 
         const Port* ref_port = factory_graph.getPort(ref_port_id);
         const double r_ref = ref_port ? ref_port->rate : 0.0;
-        node->crafts = cleanValue(r_ref / a_ref);
-        node->machine_count = cleanValue(node->crafts * eval->craft_time_s);
+        // r_ref is already cleaned against kZeroEpsilon; preserve tiny crafts/s on high-parallel
+        // recipes (e.g. a_ref = 1e11, r_ref = 10 -> crafts = 1e-10) so machine_count stays exact.
+        const double raw_crafts = (r_ref > 0.0) ? (r_ref / a_ref) : 0.0;
+        node->crafts = raw_crafts;
+        node->machine_count = cleanValue(raw_crafts * eval->craft_time_s);
     }
 
     for (const ActiveGoal& goal : comp.active_goals) {
