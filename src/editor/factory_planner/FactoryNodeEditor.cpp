@@ -610,6 +610,37 @@ std::vector<uint64_t> FactoryNodeEditor::collectExpandedSelectedNodeIds(bool rec
     return out;
 }
 
+size_t FactoryNodeEditor::getExpandedSelectedNodeCount() const {
+    if (!m_graph) return 0;
+    if (m_selectedSubgraphIds.empty()) {
+        return m_selectedNodeIds.size();
+    }
+    const uint64_t topoGen = m_graph->getTopologyGen();
+    if (topoGen == m_expandedSelCountTopoGen && m_selectionGen == m_expandedSelCountSelGen) {
+        return m_cachedExpandedSelCount;
+    }
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(m_selectedNodeIds.size() + m_selectedSubgraphIds.size() * 16);
+    for (uint64_t nid : m_selectedNodeIds) {
+        if (m_graph->getNode(nid) != nullptr) {
+            seen.insert(nid);
+        }
+    }
+    for (uint64_t sgId : m_selectedSubgraphIds) {
+        if (m_graph->getSubgraph(sgId) == nullptr) continue;
+        for (uint64_t nid : m_graph->collectSubgraphDescendantNodes(sgId)) {
+            if (m_graph->getNode(nid) != nullptr) {
+                seen.insert(nid);
+            }
+        }
+    }
+    m_cachedExpandedSelCount = seen.size();
+    m_expandedSelCountTopoGen = topoGen;
+    m_expandedSelCountSelGen = m_selectionGen;
+    ++m_expandedSelCountRecomputeCount;
+    return m_cachedExpandedSelCount;
+}
+
 void FactoryNodeEditor::ensureSharedInspectorCacheFresh() const {
     if (!m_graph) return;
     const uint64_t topoGen = m_graph->getTopologyGen();
@@ -1718,6 +1749,8 @@ bool FactoryNodeEditor::applyMigration(MigrationResult&& result,
     m_explorerCacheSolveGen = 0;
     m_sharedCacheTopologyGen = 0;
     m_sharedCacheSolveGen = 0;
+    m_expandedSelCountTopoGen = 0;
+    m_expandedSelCountSelGen = 0;
     m_subgraphInnerBulkTopoGen = 0;
     m_subgraphInnerBulkSolveGen = 0;
     m_totalsCache.valid = false;

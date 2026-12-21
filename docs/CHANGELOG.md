@@ -14,6 +14,7 @@ This document holds the user-facing changelog that is also used in release notes
 
 ### Fixed
 - **Status Bar Zoom Percentage:** Fixed the bottom Status Bar displaying the inverted zoom factor (e.g. `1000%` when zoomed out to `10%`) so it now shows the true visual zoom percentage (`4%`–`800%`).
+- **Large Subgraph Selection Performance:** Fixed severe FPS drops when selecting large subgraphs by grouping Inspector **Boundary Ports** into collapsible per-resource sections (auto-collapsed with scrollable `ImGuiListClipper` virtualization on large subgraphs) and caching the expanded selected node count used by the **Totals & Balance** scope bar and multi-selection **Inspector**.
 
 ## v0.13-alpha 2026-Dec-20
 

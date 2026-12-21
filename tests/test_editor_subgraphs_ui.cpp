@@ -2050,3 +2050,69 @@ TEST_F(ApplicationLifecycleTest, SubgraphWorkbench_VirtualTerminalStubsPromoteUn
     ASSERT_NE(graph->getNode(nExp), nullptr);
 }
 
+TEST_F(ApplicationLifecycleTest, SubgraphInspector_BigSubgraphSelectionCachesSelectionAndCollapsesBoundaryPorts) {
+    GameData gd;
+    gd.game.id = "big_sg_perf_game";
+    gd.game.name = "BigSubgraphPerfGame";
+    gd.units.recipe_time = gamedata::RecipeTimeUnit::Seconds;
+    gd.units.default_rate = gamedata::RateUnit::PerSecond;
+    gamedata::ensureV3CompatProfile(gd);
+    gamedata::upsertResource(gd, "ore", "Iron Ore");
+    gamedata::upsertResource(gd, "ingot", "Iron Ingot");
+    gamedata::upsertMachine(gd, "smelter", "Smelter", 1.0, "v3_compat");
+    gamedata::upsertRecipe(gd, "smelt", "Smelt Iron", 1.0, {"smelter"}, {{"ore", 1.0}}, {{"ingot", 1.0}});
+
+    Application app;
+    addEditorDirectly(app, std::make_unique<FactoryNodeEditor>(gd, dirA / "big_sg_perf.fpp", "BigSgPerf"));
+    FactoryNodeEditor* editor = app.getEditor(0);
+    ASSERT_NE(editor, nullptr);
+    FactoryGraph* graph = editor->getGraph();
+    ASSERT_NE(graph, nullptr);
+
+    // Build a 400-node subgraph (400 unwired input ports + 400 unwired output ports = 800 boundary ports).
+    const uint64_t bigSg = graph->addSubgraph("BigFactory", kRootSubgraphId, Vec2{100.0f, 100.0f});
+    for (int i = 0; i < 400; ++i) {
+        const uint64_t nid = graph->addNode("Smelter_" + std::to_string(i), "smelt", "smelter");
+        graph->setNodePosition(nid, Vec2{static_cast<float>(i % 20) * 240.0f, static_cast<float>(i / 20) * 160.0f});
+        graph->setNodeSubgraph(nid, bigSg);
+    }
+
+    app.setInspectorOpen(true);
+    app.setTotalsOpen(true);
+
+    auto renderApp = [&]() {
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::EndFrame();
+    };
+
+    renderApp();
+    editorSelectCanvasItems(*editor, {}, {bigSg}, /*append=*/false);
+    renderApp();
+    renderApp();
+
+    // Expanded selection count must reflect all 400 inner nodes and stay cached across frames.
+    EXPECT_EQ(editor->getExpandedSelectedNodeCount(), 400u);
+    const size_t expRecomputesAfterWarmup = editor->getExpandedSelectionRecomputeCount();
+    EXPECT_EQ(expRecomputesAfterWarmup, 1u);
+
+    const auto tStart = std::chrono::steady_clock::now();
+    for (int f = 0; f < 5; ++f) {
+        renderApp();
+    }
+    const double avgMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tStart).count() / 5.0;
+
+    // 0 recomputations across 5 frames with Inspector + Totals & Balance open!
+    EXPECT_EQ(editor->getExpandedSelectionRecomputeCount(), expRecomputesAfterWarmup);
+    LOG(INFO) << "[Big Subgraph Selected (400 nodes / 800 boundary ports)] avgFrame=" << avgMs << "ms";
+    EXPECT_LT(avgMs, 200.0);
+
+    // Mutating topology invalidates cached expanded selection count cleanly.
+    const uint64_t extraNode = graph->addNode("Extra", "smelt", "smelter");
+    graph->setNodeSubgraph(extraNode, bigSg);
+    renderApp();
+    EXPECT_EQ(editor->getExpandedSelectedNodeCount(), 401u);
+    EXPECT_GT(editor->getExpandedSelectionRecomputeCount(), expRecomputesAfterWarmup);
+}
+

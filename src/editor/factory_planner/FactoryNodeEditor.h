@@ -245,6 +245,8 @@ public:
     size_t getNodeRenderCacheRecomputeCount() const { return m_nodeRenderCacheRecomputeCount; }
     size_t getNodeRenderCacheSize() const { return m_nodeRenderCache.size(); }
     bool isLastFrameSilhouetteLod() const { return m_lastFrameSilhouetteLod; }
+    size_t getExpandedSelectedNodeCount() const;
+    size_t getExpandedSelectionRecomputeCount() const { return m_expandedSelCountRecomputeCount; }
     uint64_t getTopologyGen() const { return m_graph ? m_graph->getTopologyGen() : 0; }
     uint64_t getSolveGen() const { return m_solveGen; }
     uint64_t getSelectionGen() const { return m_selectionGen; }
@@ -618,6 +620,11 @@ private:
     mutable uint64_t m_sharedCacheSolveGen = 0;
     mutable uint64_t m_sharedCacheSelectionGen = 0;
     mutable SharedInspectorData m_cachedSharedInspector;
+
+    mutable uint64_t m_expandedSelCountTopoGen = 0;
+    mutable uint64_t m_expandedSelCountSelGen = 0;
+    mutable size_t m_cachedExpandedSelCount = 0;
+    mutable size_t m_expandedSelCountRecomputeCount = 0;
 
     // Scoped Totals & Custom Panels generation-cached state (REV-3, ADD-3 §5, §7.1)
     TotalsScope m_totalsScope = TotalsScope::Project;

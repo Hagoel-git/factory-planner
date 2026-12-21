@@ -999,9 +999,7 @@ void FactoryNodeEditor::drawNodeListBlock(
 
 void FactoryNodeEditor::drawTotalsScopeBar(const char* idPrefix) {
     const theme::ThemePalette& pal = theme::getActiveThemePalette();
-    const std::vector<uint64_t> expandedSel =
-        collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/false);
-    const size_t selCount = expandedSel.size();
+    const size_t selCount = getExpandedSelectedNodeCount();
     const bool inSubgraph = (m_activeSubgraphId != kRootSubgraphId) &&
                             (m_graph->getSubgraph(m_activeSubgraphId) != nullptr);
 

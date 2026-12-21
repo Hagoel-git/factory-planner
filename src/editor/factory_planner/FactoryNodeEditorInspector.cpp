@@ -1427,12 +1427,141 @@ void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
 
     ImGui::Spacing();
 
-    // 4. Boundary Ports (collapsible, default open)
+    // 4. Boundary Ports (collapsible, default open; per-resource groups collapse & virtualize for large subgraphs)
     if (card && ImGui::CollapsingHeader("Boundary Ports###sg_boundary_ports", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (card->input_pins.empty() && card->output_pins.empty()) {
             ImGui::TextDisabled("No boundary ports.");
         } else {
+            size_t totalUnderlyingPorts = 0;
+            for (const ProxyPinView& p : card->input_pins) {
+                totalUnderlyingPorts += p.underlying_port_ids.size();
+            }
+            for (const ProxyPinView& p : card->output_pins) {
+                totalUnderlyingPorts += p.underlying_port_ids.size();
+            }
+            const bool autoExpandResourcePins = (totalUnderlyingPorts <= 8);
+
             bool mutated = false;
+            uint64_t deferredFocusNodeId = static_cast<uint64_t>(-1);
+
+            auto drawSingleUnderlyingPort = [&](uint64_t portId, float fixedRowHeight) {
+                const Port* port = m_graph->getPort(portId);
+                const Node* owner = port ? m_graph->getNode(port->node_id) : nullptr;
+                const float rowStartY = ImGui::GetCursorPosY();
+                if (!port || !owner) {
+                    if (fixedRowHeight > 0.0f) {
+                        ImGui::SetCursorPosY(rowStartY + fixedRowHeight);
+                    }
+                    return;
+                }
+
+                ImGui::PushID(static_cast<int>(portId));
+                std::string ownerLabel = owner->name.empty()
+                    ? ("Node #" + std::to_string(owner->id))
+                    : owner->name;
+                if (owner->subgraph_id != subgraphId && owner->subgraph_id != kRootSubgraphId) {
+                    const std::string subPath = m_graph->formatSubgraphPath(owner->subgraph_id);
+                    if (!subPath.empty()) {
+                        ownerLabel = subPath + " / " + ownerLabel;
+                    }
+                }
+                const std::string pRate = formatResourceValueWithUnit(
+                    *m_graph, port->resource_key, port->rate);
+                const float goBtnW = ImGui::CalcTextSize("Go").x + ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f;
+                ImFont* mathFont = FontRegistry::resolveMathFont();
+                const float rateW = mathFont
+                    ? mathFont->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.0f, pRate.c_str()).x
+                    : ImGui::CalcTextSize(pRate.c_str()).x;
+                const float sp = ImGui::GetStyle().ItemSpacing.x;
+                const float maxOwnerW = std::max(36.0f, ImGui::GetContentRegionAvail().x - rateW - goBtnW - sp * 2.0f);
+                const std::string truncOwner = truncateTextToWidth(ownerLabel, maxOwnerW);
+
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("%s", truncOwner.c_str());
+                if (truncOwner != ownerLabel && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", ownerLabel.c_str());
+                }
+                ImGui::SameLine();
+                {
+                    ScopedFont mf(mathFont);
+                    ImGui::TextUnformatted(pRate.c_str());
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Go##bp_go")) {
+                    deferredFocusNodeId = owner->id;
+                    mutated = true;
+                }
+
+                if (!mutated) {
+                    // Inline MathInput constraint + Mode selector
+                    const std::string editExpr = m_graph->getPortConstraintEditExpr(port->id);
+                    const std::string rateSuffix = m_graph->formatResourceRateSuffix(port->resource_key);
+                    const float modeW = 86.0f;
+                    const float inputW = std::max(70.0f, ImGui::GetContentRegionAvail().x - modeW - 4.0f);
+
+                    MathInputConfig mcfg;
+                    mcfg.label = "##bp_constraint";
+                    mcfg.width = inputW;
+                    mcfg.stored_formula = port->constraint_expr;
+                    mcfg.edit_formula = editExpr;
+                    mcfg.display_value_text = (port->user_constraint >= 0.0)
+                        ? formatResourceValueWithUnit(*m_graph, port->resource_key, port->user_constraint)
+                        : std::string{};
+                    mcfg.stored_error = port->constraint_expr_error;
+                    mcfg.placeholder = "Unconstrained";
+                    mcfg.preview_unit_suffix = rateSuffix;
+                    mcfg.eval_options.si_unit = resourceSiUnitSpec(gameData, port->resource_key);
+                    mcfg.eval_options.allow_negative = false;
+                    mcfg.display_precision = m_graph->getDisplayPrecision();
+                    mcfg.allow_empty = true;
+                    mcfg.show_inline_preview = true;
+
+                    MathInputResult mres = drawMathInput(m_subgraphBoundaryPortMathSessions[port->id], mcfg);
+                    if (mres.hovered && !mres.tooltip_addition.empty()) {
+                        ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
+                    }
+                    if (mres.committed && mres.valid && mres.current_text != editExpr) {
+                        executeCommand(std::make_unique<SetPortConstraintCommand>(
+                            port->id, port->constraint_expr, port->constraint_expr_unit,
+                            mres.current_text, m_graph->getRateUnit()));
+                        mutated = true;
+                    }
+
+                    if (!mutated) {
+                        ImGui::SameLine(0.0f, 4.0f);
+                        const ConstraintMode resolvedMode = m_solver->getResolvedConstraintMode(port->id);
+                        const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
+                            ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
+                            : "Auto";
+                        const std::string modePreview = (port->constraint_mode == ConstraintMode::AUTO)
+                            ? "Auto"
+                            : constraintModeToString(port->constraint_mode);
+                        ImGui::SetNextItemWidth(modeW);
+                        if (ImGui::BeginCombo("##bp_mode", modePreview.c_str())) {
+                            auto modeOpt = [&](const char* lbl, ConstraintMode m) {
+                                const bool sel = (port->constraint_mode == m);
+                                if (ImGui::Selectable(lbl, sel) && !sel) {
+                                    executeCommand(std::make_unique<SetPortConstraintModeCommand>(
+                                        port->id, port->constraint_mode, m));
+                                    mutated = true;
+                                }
+                                if (sel) ImGui::SetItemDefaultFocus();
+                            };
+                            modeOpt(autoLbl.c_str(), ConstraintMode::AUTO);
+                            modeOpt("Limit", ConstraintMode::LIMIT);
+                            modeOpt("Target", ConstraintMode::TARGET);
+                            modeOpt("Push", ConstraintMode::PUSH);
+                            ImGui::EndCombo();
+                        }
+                    }
+                }
+
+                ImGui::PopID();
+                if (fixedRowHeight > 0.0f) {
+                    ImGui::SetCursorPosY(rowStartY + fixedRowHeight);
+                }
+            };
+
             auto drawPinGroup = [&](const char* groupLabel, const ImVec4& hdrCol,
                                     const std::vector<ProxyPinView>& pins) {
                 if (pins.empty() || mutated) return;
@@ -1445,13 +1574,29 @@ void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
                     ImGui::PushID(static_cast<int>(pi));
                     ImGui::PushID(pin.is_output ? "out" : "in");
 
+                    const float rowStartX = ImGui::GetCursorPosX();
+                    const float rowStartY = ImGui::GetCursorPosY();
+                    const ImGuiTreeNodeFlags pinNodeFlags =
+                        ImGuiTreeNodeFlags_SpanAvailWidth |
+                        ImGuiTreeNodeFlags_FramePadding |
+                        ImGuiTreeNodeFlags_AllowOverlap |
+                        (autoExpandResourcePins ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None);
+                    const bool pinOpen = ImGui::TreeNodeEx("##bp_res_node", pinNodeFlags, "%s", "");
+
+                    const float contentX = rowStartX + ImGui::GetTreeNodeToLabelSpacing();
+                    ImGui::SameLine();
+                    ImGui::SetCursorPosX(contentX);
                     const Resource* res = gameData.findResource(pin.resource_key);
                     const std::string resName = (res && !res->name.empty()) ? res->name : pin.resource_key;
                     if (res) {
+                        const float iconYOff = std::max(0.0f, (ImGui::GetFrameHeight() - fontSize) * 0.5f);
+                        ImGui::SetCursorPosY(rowStartY + iconYOff);
                         ImGui::Image(IconCache::instance().getResourceIcon(m_iconPackageId, *res),
                                      ImVec2(fontSize, fontSize));
-                        ImGui::SameLine();
+                        ImGui::SameLine(0.0f, 4.0f);
+                        ImGui::SetCursorPosY(rowStartY);
                     }
+                    ImGui::AlignTextToFramePadding();
                     ImGui::TextUnformatted(resName.c_str());
                     ImGui::SameLine();
                     {
@@ -1465,110 +1610,46 @@ void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
                                 *m_graph, pin.resource_key, pin.excess_rate);
                             ImGui::TextColored(pal.statusWarning, "%s", excStr.c_str());
                         }
+                        if (pin.underlying_port_ids.size() > 1) {
+                            ImGui::SameLine();
+                            ImGui::TextDisabled("(%zu)", pin.underlying_port_ids.size());
+                        }
                     }
 
-                    ImGui::Indent(12.0f);
-                    for (uint64_t portId : pin.underlying_port_ids) {
-                        if (mutated) break;
-                        const Port* port = m_graph->getPort(portId);
-                        const Node* owner = port ? m_graph->getNode(port->node_id) : nullptr;
-                        if (!port || !owner) continue;
-
-                        ImGui::PushID(static_cast<int>(portId));
-                        std::string ownerLabel = owner->name.empty()
-                            ? ("Node #" + std::to_string(owner->id))
-                            : owner->name;
-                        if (owner->subgraph_id != subgraphId && owner->subgraph_id != kRootSubgraphId) {
-                            const std::string subPath = m_graph->formatSubgraphPath(owner->subgraph_id);
-                            if (!subPath.empty()) {
-                                ownerLabel = subPath + " / " + ownerLabel;
+                    if (pinOpen) {
+                        const size_t portCount = pin.underlying_port_ids.size();
+                        constexpr size_t kClipThreshold = 8;
+                        if (portCount <= kClipThreshold) {
+                            for (uint64_t portId : pin.underlying_port_ids) {
+                                if (mutated) break;
+                                drawSingleUnderlyingPort(portId, /*fixedRowHeight=*/0.0f);
                             }
-                        }
-                        ImGui::TextDisabled("%s", ownerLabel.c_str());
-                        ImGui::SameLine();
-                        {
-                            ScopedFont mf(FontRegistry::resolveMathFont());
-                            const std::string pRate = formatResourceValueWithUnit(
-                                *m_graph, port->resource_key, port->rate);
-                            ImGui::TextUnformatted(pRate.c_str());
-                        }
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Go##bp_go")) {
-                            const uint64_t targetNid = owner->id;
-                            ImGui::PopID();
-                            ImGui::Unindent(12.0f);
-                            ImGui::PopID();
-                            ImGui::PopID();
-                            focusNode(targetNid, /*zoomToFit=*/false);
-                            mutated = true;
-                            break;
-                        }
-
-                        // Inline MathInput constraint + Mode selector
-                        const std::string editExpr = m_graph->getPortConstraintEditExpr(port->id);
-                        const std::string rateSuffix = m_graph->formatResourceRateSuffix(port->resource_key);
-                        const float modeW = 86.0f;
-                        const float inputW = std::max(70.0f, ImGui::GetContentRegionAvail().x - modeW - 4.0f);
-
-                        MathInputConfig mcfg;
-                        mcfg.label = "##bp_constraint";
-                        mcfg.width = inputW;
-                        mcfg.stored_formula = port->constraint_expr;
-                        mcfg.edit_formula = editExpr;
-                        mcfg.display_value_text = (port->user_constraint >= 0.0)
-                            ? formatResourceValueWithUnit(*m_graph, port->resource_key, port->user_constraint)
-                            : std::string{};
-                        mcfg.stored_error = port->constraint_expr_error;
-                        mcfg.placeholder = "Unconstrained";
-                        mcfg.preview_unit_suffix = rateSuffix;
-                        mcfg.eval_options.si_unit = resourceSiUnitSpec(gameData, port->resource_key);
-                        mcfg.eval_options.allow_negative = false;
-                        mcfg.display_precision = m_graph->getDisplayPrecision();
-                        mcfg.allow_empty = true;
-                        mcfg.show_inline_preview = true;
-
-                        MathInputResult mres = drawMathInput(m_subgraphBoundaryPortMathSessions[port->id], mcfg);
-                        if (mres.hovered && !mres.tooltip_addition.empty()) {
-                            ImGui::SetTooltip("%s", mres.tooltip_addition.c_str());
-                        }
-                        if (mres.committed && mres.valid && mres.current_text != editExpr) {
-                            executeCommand(std::make_unique<SetPortConstraintCommand>(
-                                port->id, port->constraint_expr, port->constraint_expr_unit,
-                                mres.current_text, m_graph->getRateUnit()));
-                            mutated = true;
-                        }
-
-                        if (!mutated) {
-                            ImGui::SameLine(0.0f, 4.0f);
-                            const ConstraintMode resolvedMode = m_solver->getResolvedConstraintMode(port->id);
-                            const std::string autoLbl = (resolvedMode != ConstraintMode::AUTO)
-                                ? (std::string("Auto (") + constraintModeToString(resolvedMode) + ")")
-                                : "Auto";
-                            const std::string modePreview = (port->constraint_mode == ConstraintMode::AUTO)
-                                ? "Auto"
-                                : constraintModeToString(port->constraint_mode);
-                            ImGui::SetNextItemWidth(modeW);
-                            if (ImGui::BeginCombo("##bp_mode", modePreview.c_str())) {
-                                auto modeOpt = [&](const char* lbl, ConstraintMode m) {
-                                    const bool sel = (port->constraint_mode == m);
-                                    if (ImGui::Selectable(lbl, sel) && !sel) {
-                                        executeCommand(std::make_unique<SetPortConstraintModeCommand>(
-                                            port->id, port->constraint_mode, m));
-                                        mutated = true;
+                        } else {
+                            const float itemSpacingY = ImGui::GetStyle().ItemSpacing.y;
+                            const float fixedRowH = ImGui::GetFrameHeight() * 2.0f + itemSpacingY * 2.0f;
+                            const float childH = std::min(240.0f, fixedRowH * static_cast<float>(portCount) + 6.0f);
+                            if (ImGui::BeginChild("##bp_ports_scroll", ImVec2(0.0f, childH), ImGuiChildFlags_Borders)) {
+                                ImGuiListClipper clipper;
+                                clipper.Begin(static_cast<int>(portCount), fixedRowH);
+                                for (size_t idx = 0; idx < portCount; ++idx) {
+                                    auto sIt = m_subgraphBoundaryPortMathSessions.find(pin.underlying_port_ids[idx]);
+                                    if (sIt != m_subgraphBoundaryPortMathSessions.end() &&
+                                        (sIt->second.active_id != 0 || sIt->second.swap_focus_next_frame)) {
+                                        clipper.IncludeItemByIndex(static_cast<int>(idx));
                                     }
-                                    if (sel) ImGui::SetItemDefaultFocus();
-                                };
-                                modeOpt(autoLbl.c_str(), ConstraintMode::AUTO);
-                                modeOpt("Limit", ConstraintMode::LIMIT);
-                                modeOpt("Target", ConstraintMode::TARGET);
-                                modeOpt("Push", ConstraintMode::PUSH);
-                                ImGui::EndCombo();
+                                }
+                                while (clipper.Step() && !mutated) {
+                                    for (int idx = clipper.DisplayStart; idx < clipper.DisplayEnd && !mutated; ++idx) {
+                                        drawSingleUnderlyingPort(
+                                            pin.underlying_port_ids[static_cast<size_t>(idx)], fixedRowH);
+                                    }
+                                }
                             }
+                            ImGui::EndChild();
                         }
-
-                        ImGui::PopID();
+                        ImGui::TreePop();
                     }
-                    ImGui::Unindent(12.0f);
+
                     ImGui::PopID();
                     ImGui::PopID();
                 }
@@ -1579,6 +1660,11 @@ void FactoryNodeEditor::drawSubgraphInspectorSection(uint64_t subgraphId) {
                 ImGui::Spacing();
             }
             drawPinGroup("Outputs", pal.statusOk, card->output_pins);
+            if (deferredFocusNodeId != static_cast<uint64_t>(-1)) {
+                ImGui::PopID();
+                focusNode(deferredFocusNodeId, /*zoomToFit=*/false);
+                return;
+            }
             if (mutated) {
                 ImGui::PopID();
                 return;
@@ -1766,17 +1852,16 @@ void FactoryNodeEditor::drawMultiNodeInspectorSection() {
     const size_t sgCount = m_selectedSubgraphIds.size();
     const size_t directNodeCount = m_selectedNodeIds.size();
     if (sgCount > 0) {
-        const std::vector<uint64_t> allExpanded =
-            collectExpandedSelectedNodeIds(/*recipeOnlyForSubgraphs=*/false);
+        const size_t expandedCount = getExpandedSelectedNodeCount();
         if (directNodeCount > 0) {
             ImGui::Text("%zu %s, %zu %s selected (%zu total %s)",
                         sgCount, sgCount == 1 ? "subgraph" : "subgraphs",
                         directNodeCount, directNodeCount == 1 ? "node" : "nodes",
-                        allExpanded.size(), allExpanded.size() == 1 ? "node" : "nodes");
+                        expandedCount, expandedCount == 1 ? "node" : "nodes");
         } else {
             ImGui::Text("%zu %s selected (%zu total %s)",
                         sgCount, sgCount == 1 ? "subgraph" : "subgraphs",
-                        allExpanded.size(), allExpanded.size() == 1 ? "node" : "nodes");
+                        expandedCount, expandedCount == 1 ? "node" : "nodes");
         }
     } else {
         {
