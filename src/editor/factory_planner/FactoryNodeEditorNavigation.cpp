@@ -135,6 +135,7 @@ bool FactoryNodeEditor::enterSubgraphImmediate(uint64_t targetSubgraphId, bool r
     m_activeBodyParamPopup = PendingParamPopup{};
     m_pendingBodyParamPopup = PendingParamPopup{};
     m_showFitViewConfirmation = false;
+    cancelGeneratorStamp();
     m_flowAnimationUntil = 0.0;
     m_navigationAnimationUntil = 0.0;
 

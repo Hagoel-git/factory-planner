@@ -13,6 +13,7 @@ struct SessionState {
     bool showGlobals = true;
     bool showExplorer = false;
     bool showProblems = false;
+    bool showGenerator = false;
     std::unordered_map<std::string, bool> packPanels; // "<game_id>:<panel_id>" -> open
 };
 

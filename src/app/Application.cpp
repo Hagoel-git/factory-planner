@@ -327,6 +327,7 @@ void Application::buildDefaultDockLayout(unsigned int dockspaceId, float width, 
     ImGui::DockBuilderDockWindow("Project Globals###panel_globals", m_dockRightBottomId);
     ImGui::DockBuilderDockWindow("Graph Explorer###panel_explorer", m_dockLeftId);
     ImGui::DockBuilderDockWindow("Problems###panel_problems", m_dockBottomId);
+    ImGui::DockBuilderDockWindow("Generator###panel_generator", m_dockBottomId);
 
     if (FactoryNodeEditor* activeEd = getActiveEditor(); activeEd && activeEd->getGraph()) {
         const auto& gd = activeEd->getGraph()->getGameData();
@@ -804,7 +805,29 @@ void Application::drawWorkbenchPanels() {
         m_focusProblemsPanelNextFrame = false;
     }
 
-    // 6. Standalone pack-defined dockable panels (ADD-3 §5)
+    // 6. Production Generator
+    if (m_showGenerator) {
+        if (dockingEnabled && m_dockBottomId != 0) {
+            ImGui::SetNextWindowDockID(m_dockBottomId, dockCond);
+        }
+        ImGui::SetNextWindowSize(ImVec2(880.0f * m_dpiScale, 480.0f * m_dpiScale), ImGuiCond_FirstUseEver);
+        if (m_focusGeneratorPanelNextFrame) {
+            ImGui::SetNextWindowFocus();
+            m_focusGeneratorPanelNextFrame = false;
+        }
+        if (ImGui::Begin("Generator###panel_generator", &m_showGenerator, panelFlags)) {
+            if (activeEd) {
+                activeEd->drawGeneratorPanel();
+            } else {
+                ImGui::TextDisabled("No active project.");
+            }
+        }
+        ImGui::End();
+    } else {
+        m_focusGeneratorPanelNextFrame = false;
+    }
+
+    // 7. Standalone pack-defined dockable panels (ADD-3 §5)
     if (activeEd && activeEd->getGraph()) {
         const auto& gd = activeEd->getGraph()->getGameData();
         for (size_t pi = 0; pi < gd.panels.size(); ++pi) {
@@ -2133,6 +2156,11 @@ void Application::drawMenuBar() {
                     m_focusProblemsPanelNextFrame = true;
                 }
             }
+            if (ImGui::MenuItem("Generator", nullptr, &m_showGenerator)) {
+                if (m_showGenerator) {
+                    m_focusGeneratorPanelNextFrame = true;
+                }
+            }
             if (FactoryNodeEditor* activeEd = getActiveEditor();
                 activeEd && activeEd->getGraph() && !activeEd->getGraph()->getGameData().panels.empty()) {
                 const auto& gd = activeEd->getGraph()->getGameData();
@@ -2254,19 +2282,24 @@ void Application::drawMenuBar() {
 void Application::handleShortcuts() {
     // Handle keyboard shortcuts split into Global / Active-Project / Canvas-Only scopes (REV-1, REV-9).
     ImGuiIO &io = ImGui::GetIO();
+    FactoryNodeEditor* activeEd = getActiveEditor();
+    const bool hasActiveProject = (activeEd != nullptr);
+    const bool canvasFocused = hasActiveProject && activeEd->isFocused();
+
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-        VLOG(1) << "Escape key pressed, closing dialogs.";
-        m_showNewProjectDialog = false;
-        m_showShortcutsModal = false;
+        if (hasActiveProject && activeEd->isGeneratorStampActive()) {
+            VLOG(1) << "Escape key pressed, cancelling Generator stamp mode.";
+            activeEd->cancelGeneratorStamp();
+        } else {
+            VLOG(1) << "Escape key pressed, closing dialogs.";
+            m_showNewProjectDialog = false;
+            m_showShortcutsModal = false;
+        }
     }
     if (ImGui::IsKeyPressed(ImGuiKey_F3) && !io.WantTextInput) {
         VLOG(1) << "F3 key pressed, toggling debug window.";
         m_showDebugWindow = !m_showDebugWindow;
     }
-
-    FactoryNodeEditor* activeEd = getActiveEditor();
-    const bool hasActiveProject = (activeEd != nullptr);
-    const bool canvasFocused = hasActiveProject && activeEd->isFocused();
 
     // Update Alt snap modifier state machine (REV-7): clean Alt tap toggles snapToGrid in TapToggle mode
     // while ignoring Alt+Click, Alt+Drag, chorded keys, popups, text inputs, and OS focus loss.
@@ -3258,6 +3291,7 @@ void Application::restoreSession() {
     m_showGlobals = session.showGlobals;
     m_showExplorer = session.showExplorer;
     m_showProblems = session.showProblems;
+    m_showGenerator = session.showGenerator;
     m_packPanelOpen = session.packPanels;
 
     int restoredIndex = 0;
@@ -3354,6 +3388,7 @@ void Application::saveSession() {
     state.showGlobals = m_showGlobals;
     state.showExplorer = m_showExplorer;
     state.showProblems = m_showProblems;
+    state.showGenerator = m_showGenerator;
     state.packPanels = m_packPanelOpen;
     SessionManager::instance().setSessionState(state);
     SessionManager::instance().save();
@@ -4195,6 +4230,13 @@ void Application::pumpAsyncTasks() {
             }
         }
     }
+
+    // 5. Pump per-editor Production Generator async jobs so completed jobs reap promptly.
+    for (auto& editor : m_editors) {
+        if (editor) {
+            editor->pumpGeneratorAsync();
+        }
+    }
 }
 
 void Application::waitForPendingLoads() {
@@ -4790,6 +4832,7 @@ void Application::resetWindowLayout() {
     m_showGlobals = true;
     m_showExplorer = false;
     m_showProblems = false;
+    m_showGenerator = false;
     if (FactoryNodeEditor* activeEd = getActiveEditor(); activeEd && activeEd->getGraph()) {
         const auto& gd = activeEd->getGraph()->getGameData();
         for (const auto& panel : gd.panels) {

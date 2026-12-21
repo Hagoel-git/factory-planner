@@ -11,6 +11,7 @@
 #include "core/graph/GraphDiagnostics.h"
 #include "core/graph/GraphLayout.h"
 #include "core/graph/NodeLayout.h"
+#include "core/graph/ProductionGenerator.h"
 #include "core/graph/ScopedTotals.h"
 #include "core/graph/SubgraphView.h"
 #include "editor/widgets/MathInput.h"
@@ -161,6 +162,39 @@ public:
     void drawGlobalsPanel();
     void drawProblemsPanel(bool* requestFocusGlobalsOut = nullptr);
     void drawGraphExplorerPanel(bool focusSearch = false);
+    void drawGeneratorPanel();
+
+    // Production Generator per-tab APIs (async worker, preview state, blacklist, fix & placement)
+    void pumpGeneratorAsync();
+    void waitForGenerator();
+    void cancelGenerator();
+    bool isGeneratorBusy() const;
+    bool isGeneratorStampActive() const;
+    bool startGeneratorStamp(bool wrapAsSubgraph);
+    void cancelGeneratorStamp();
+    bool placeGeneratedPreview(std::optional<Vec2> anchorOverride = std::nullopt,
+                               std::optional<bool> wrapOverride = std::nullopt);
+    GeneratorRequest& generatorRequest();
+    const GeneratorRequest& generatorRequest() const;
+    const GeneratorResult* generatorLastResult() const;
+    void triggerGeneratorRegenerate(bool synchronous = false);
+    bool blacklistFromGenerator(GeneratorBlacklistKind kind,
+                                const std::string& id,
+                                const std::string& displayName = {});
+    bool restoreFromGeneratorBlacklist(GeneratorBlacklistKind kind, const std::string& id);
+    bool undoLastGeneratorBlacklist();
+    void clearGeneratorBlacklist();
+    bool applyGeneratorFix(const GeneratorFixAction& fix);
+    bool isGeneratorUndoBannerVisible() const;
+    bool clickGeneratorUndoBanner();
+    bool isGeneratorWrapAsSubgraph() const;
+    void setGeneratorWrapAsSubgraph(bool wrap);
+    bool isGeneratorStampWithCursor() const;
+    void setGeneratorStampWithCursor(bool stamp);
+    bool isGeneratorAutoRegenerate() const;
+    void setGeneratorAutoRegenerate(bool autoRegen);
+    void setGeneratorAsyncEnabled(bool enabled);
+    bool isGeneratorAsyncEnabled() const;
 
     TotalsScope getTotalsScope() const { return m_totalsScope; }
     void setTotalsScope(TotalsScope scope);
@@ -175,7 +209,7 @@ public:
 
     bool hasActiveAnimations() const {
         double now = glfwGetTime();
-        return now < m_flowAnimationUntil || now < m_navigationAnimationUntil;
+        return now < m_flowAnimationUntil || now < m_navigationAnimationUntil || isGeneratorBusy();
     }
     double getFlowAnimationUntil() const { return m_flowAnimationUntil; }
     double getNavigationAnimationUntil() const { return m_navigationAnimationUntil; }
@@ -826,6 +860,18 @@ private:
     std::optional<Rect> resolveVisualEndpointPinEdge(const VisualEndpointKey& ep, NodeDensity density) const;
     void ensureConnectionStaggerFresh() const;
     void ensureConnectionBoundsFresh() const;
+
+    struct GeneratorPanelState;
+    struct GeneratorPanelStateDeleter {
+        void operator()(GeneratorPanelState* p) const;
+    };
+    std::unique_ptr<GeneratorPanelState, GeneratorPanelStateDeleter> m_generator;
+
+    GeneratorPanelState& ensureGeneratorState();
+    void resetGeneratorStateForNewPack();
+    void shutdownGeneratorWorker();
+    void drawAndHandleGeneratorStampOverlay();
+    void flushPendingGeneratorStampCommit();
 
     void drawNodes();
     void drawConnections();

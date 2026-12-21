@@ -255,6 +255,10 @@ FactoryNodeEditor::FactoryNodeEditor(PreparedProject&& prepared)
 }
 
 FactoryNodeEditor::~FactoryNodeEditor() {
+    // Stop and join any in-flight Production Generator worker before tearing down graph/pack state
+    shutdownGeneratorWorker();
+    m_generator.reset();
+
     // Clear graph and solver before releasing cached pack references
     if (m_graph) m_graph->clear();
     m_graph.reset();
@@ -954,10 +958,13 @@ void FactoryNodeEditor::draw() {
 
     drawNodes();
     drawConnections();
-    if (m_isFocused) {
-        handleUserInteractions();
+    drawAndHandleGeneratorStampOverlay();
+    if (!isGeneratorStampActive()) {
+        if (m_isFocused) {
+            handleUserInteractions();
+        }
+        handleContextMenus();
     }
-    handleContextMenus();
     handlePopups();
 
     syncSelectionCache();
@@ -973,6 +980,8 @@ void FactoryNodeEditor::draw() {
     ed::End(); // End node editor
     m_inEditorBeginEnd = false;
     m_hasRenderedOnce = true;
+
+    flushPendingGeneratorStampCommit();
 
     // Flush any scope navigation triggered inside Begin..End (double-click card/portal, context menu jumps)
     // and apply first-entry auto-fit now that m_Canvas is initialized and out of Begin..End.
@@ -1755,6 +1764,7 @@ bool FactoryNodeEditor::applyMigration(MigrationResult&& result,
     m_subgraphInnerBulkSolveGen = 0;
     m_totalsCache.valid = false;
     m_groupTooltipCache.valid = false;
+    resetGeneratorStateForNewPack();
     ++m_scopeGen;
 
     rebuildQuadtree();

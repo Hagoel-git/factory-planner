@@ -79,6 +79,9 @@ void SessionManager::loadSession() {
             if (panels.contains("problems") && panels["problems"].is_boolean()) {
                 m_state.showProblems = panels["problems"].get<bool>();
             }
+            if (panels.contains("generator") && panels["generator"].is_boolean()) {
+                m_state.showGenerator = panels["generator"].get<bool>();
+            }
         }
         if (j.contains("packPanels") && j["packPanels"].is_object()) {
             m_state.packPanels.clear();
@@ -114,7 +117,8 @@ void SessionManager::saveSession() const {
             {"totals", m_state.showTotals},
             {"globals", m_state.showGlobals},
             {"explorer", m_state.showExplorer},
-            {"problems", m_state.showProblems}
+            {"problems", m_state.showProblems},
+            {"generator", m_state.showGenerator}
         };
         if (!m_state.packPanels.empty()) {
             nlohmann::json pp = nlohmann::json::object();

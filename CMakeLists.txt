@@ -269,6 +269,7 @@ set(FACTORY_PLANNER_LIB_SRC
         src/editor/factory_planner/FactoryNodeEditorTotalsPanels.cpp
         src/editor/factory_planner/FactoryNodeEditorInspector.cpp
         src/editor/factory_planner/FactoryNodeEditorSidePanels.cpp
+        src/editor/factory_planner/FactoryNodeEditorGenerator.cpp
         src/editor/widgets/MathInput.h
         src/editor/widgets/MathInput.cpp
         src/editor/widgets/VectorIcons.h

@@ -72,6 +72,7 @@ public:
     bool isGlobalsOpen() const { return m_showGlobals; }
     bool isExplorerOpen() const { return m_showExplorer; }
     bool isProblemsOpen() const { return m_showProblems; }
+    bool isGeneratorOpen() const { return m_showGenerator; }
     bool isShortcutsModalOpen() const { return m_showShortcutsModal; }
     bool isMigratePackModalOpen() const { return m_showMigratePackModal; }
     bool isNotificationCenterOpen() const { return m_showNotificationCenter; }
@@ -86,6 +87,12 @@ public:
     void setGlobalsOpen(bool open) { m_showGlobals = open; }
     void setExplorerOpen(bool open) { m_showExplorer = open; }
     void setProblemsOpen(bool open) { m_showProblems = open; }
+    void setGeneratorOpen(bool open) {
+        m_showGenerator = open;
+        if (open) {
+            m_focusGeneratorPanelNextFrame = true;
+        }
+    }
     void setShortcutsModalOpen(bool open) { m_showShortcutsModal = open; }
     void setPackPanelOpen(const std::string& gameId, const std::string& panelId, bool open);
     bool hasGameDataPackages() const { return !m_cachedGameDataPackages.empty(); }
@@ -179,10 +186,12 @@ private:
     bool m_showGlobals = true;
     bool m_showExplorer = false;
     bool m_showProblems = false;
+    bool m_showGenerator = false;
     bool m_showShortcutsModal = false;
     std::unordered_map<std::string, bool> m_packPanelOpen; // "<game_id>:<panel_id>" -> open
     bool m_focusExplorerSearchNextFrame = false;
     bool m_focusProblemsPanelNextFrame = false;
+    bool m_focusGeneratorPanelNextFrame = false;
     bool m_focusGlobalsPanelNextFrame = false;
     bool m_focusInspectorPanelNextFrame = false;
     std::string m_focusPackPanelKeyNextFrame;
