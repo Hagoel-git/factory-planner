@@ -960,4 +960,64 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanelG11MinimizeNodesAndMilpControlsRe
     ImGui::Render();
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_MachineBlacklistCoalescedAsyncAndAliasedInputSafety) {
+    // Regression test covering:
+    //  1) Aliased const std::string& passed into blacklistFromGenerator / restoreFromGeneratorBlacklist
+    //     when mutating st.req.inputs (must never UAF on reallocation/erase).
+    //  2) Rapid consecutive async machine blacklists coalescing cleanly via pending_regen into the
+    //     final blacklisted state without spawning overlapping worker storms.
+    //  3) Summary BOM Disable Machine button & Blacklist tab "+ Disable Machine..." popup rendering cleanly.
+    const auto pkg = makeGeneratorUiTestPackage();
+    Application app;
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_bl_safety.fpp", "GenBlSafety");
+    FactoryNodeEditor* edPtr = ed.get();
+    edPtr->setGeneratorAsyncEnabled(true);
+    edPtr->setGeneratorAutoRegenerate(true);
+    addEditorDirectly(app, std::move(ed));
+
+    addPlateTarget(*edPtr, 60.0);
+    edPtr->triggerGeneratorRegenerate(/*synchronous=*/false);
+    edPtr->waitForGenerator();
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+
+    // 1) Pass an aliased reference directly into st.req.inputs across blacklist + restore
+    GeneratorInputSpec spec;
+    spec.resource_id = "coal";
+    spec.enabled = true;
+    spec.unlimited = true;
+    spec.auto_added_raw = true;
+    edPtr->generatorRequest().inputs.push_back(spec);
+    const std::string& aliasedRef = edPtr->generatorRequest().inputs.back().resource_id;
+    ASSERT_TRUE(edPtr->blacklistFromGenerator(GeneratorBlacklistKind::ResourceInput, aliasedRef, "Coal"));
+    ASSERT_TRUE(edPtr->restoreFromGeneratorBlacklist(
+        GeneratorBlacklistKind::ResourceInput, edPtr->generatorRequest().blacklist.front().id));
+    edPtr->waitForGenerator();
+    EXPECT_TRUE(edPtr->generatorRequest().blacklist.empty());
+
+    // 2) Rapid async machine blacklists coalesce cleanly; final result respects disabled machine
+    ASSERT_TRUE(edPtr->blacklistFromGenerator(GeneratorBlacklistKind::Machine, "smelter_eco", "Eco Smelter"));
+    ASSERT_TRUE(edPtr->blacklistFromGenerator(GeneratorBlacklistKind::Machine, "void_bin", "Void Bin"));
+    edPtr->waitForGenerator();
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+    for (const auto& ar : edPtr->generatorLastResult()->active_recipes) {
+        EXPECT_NE(ar.machine_id, "smelter_eco");
+        EXPECT_NE(ar.machine_id, "void_bin");
+    }
+
+    // 3) Render panel frames exercising Summary & Blacklist popups cleanly
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(960, 640), ImGuiCond_Always);
+        if (ImGui::Begin("GenBlUiHost")) {
+            if (f == 1) ImGui::OpenPopup("##gen_machine_blacklist_popup");
+            edPtr->drawGeneratorPanel();
+        }
+        ImGui::End();
+        ImGui::Render();
+    }
+}
+
 

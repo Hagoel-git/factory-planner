@@ -2694,3 +2694,141 @@ TEST(ProductionGeneratorTest, Pass3bByproductClosureHandlesVectorGrowthAndWysiwy
     EXPECT_NEAR(findUsedInputRate(res, "acid"), 4.0, 1e-4);
     EXPECT_GT(findExcessRate(res, "waste"), 1.0);
 }
+
+TEST(ProductionGeneratorTest, TraceRateSourcePreservedUnderLargeRateScaleNoUnconnectedInputs) {
+    // Regression test for GTNH HOG=1000/s trace-rate catalyst/fuel inputs (e.g. 5e-5/s DTR or
+    // Quicksilver Drop when rateScale=1000): dust-stripping must never delete an active
+    // ResourceSource that a surviving recipe consumes, and WYSIWYG must stay exact.
+    const std::string json = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "trace_rate_scale", "name": "Trace Rate Scale" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "bulk_oil",  "name": "Bulk Oil" },
+        { "id": "trace_cat", "name": "Trace Catalyst" },
+        { "id": "hog",       "name": "High Octane Gasoline" }
+      ],
+      "machines": [
+        { "id": "reactor", "name": "Reactor" }
+      ],
+      "recipes": [
+        {
+          "id": "make_hog",
+          "name": "Make HOG",
+          "time": 1.0,
+          "machines": ["reactor"],
+          "in": [["bulk_oil", 1000.0], ["trace_cat", 0.00005]],
+          "out": [["hog", 1000.0]]
+        }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(json);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.targets.push_back({"hog", "1000", gamedata::RateUnit::PerSecond, 1000.0});
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-6);
+    EXPECT_NEAR(findUsedInputRate(res, "bulk_oil"), 1000.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "trace_cat"), 0.00005, 1e-8);
+
+    // Every active input port on every recipe node must be wired (zero orphaned trace inputs)
+    ASSERT_NE(res.preview_graph, nullptr);
+    for (const Node& n : res.preview_graph->getNodes()) {
+        if (n.isVirtualTerminal()) continue;
+        for (uint64_t pid : n.input_ports) {
+            const Port* p = res.preview_graph->getPort(pid);
+            if (!p || !p->active) continue;
+            EXPECT_FALSE(res.preview_graph->getConnectionsForPort(pid).empty())
+                << "Orphaned active input port " << p->slot_key << " (" << p->resource_key << ")";
+        }
+    }
+}
+
+TEST(ProductionGeneratorTest, AutoRawRespectsPickerFiltersAndBlacklistedExtractorMachines) {
+    // Regression test for GTNH auto_raw leakage: if a resource is classified as natural raw
+    // solely because of an extractor recipe (e.g. magic bee, mob crusher, fluid drill, mass fab),
+    // filtering out that extractor (e.g. magic=no) or blacklisting its machine must prevent
+    // auto_raw from supplying that resource for free.
+    const std::string json = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "auto_raw_ext_filter", "name": "Auto Raw Extractor Filter" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "recipe": { "magic": { "type": "bool", "default": false } }
+      },
+      "resources": [
+        { "id": "ore",    "name": "Platinum Ore" },
+        { "id": "nugget", "name": "Platinum Nugget" },
+        { "id": "ingot",  "name": "Platinum Ingot" }
+      ],
+      "machines": [
+        { "id": "apiary",  "name": "Magic Apiary" },
+        { "id": "smelter", "name": "Smelter" }
+      ],
+      "recipes": [
+        {
+          "id": "bee_nugget",
+          "name": "Magic Bee Platinum",
+          "time": 1.0,
+          "machines": ["apiary"],
+          "attrs": { "magic": true },
+          "in": [],
+          "out": [["nugget", 9.0]]
+        },
+        {
+          "id": "ore_to_nugget",
+          "name": "Smelt Ore to Nuggets",
+          "time": 1.0,
+          "machines": ["smelter"],
+          "in": [["ore", 1.0]],
+          "out": [["nugget", 9.0]]
+        },
+        {
+          "id": "nugget_to_ingot",
+          "name": "Pack Ingot",
+          "time": 1.0,
+          "machines": ["smelter"],
+          "in": [["nugget", 9.0]],
+          "out": [["ingot", 1.0]]
+        }
+      ],
+      "recipe_picker": {
+        "filters": [
+          { "id": "magic", "label": "Magic", "type": "tristate", "match": "recipe.magic" }
+        ]
+      }
+    })JSON";
+
+    auto pkg = loadPackageFromJson(json);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+    ASSERT_TRUE(index.isNaturalRaw("nugget"));
+
+    // 1) Default auto_raw: magic bee extractor is allowed, so nugget can be used as raw input.
+    GeneratorRequest reqBase;
+    reqBase.targets.push_back({"ingot", "1", gamedata::RateUnit::PerSecond, 1.0});
+    const auto resBase = ProductionGenerator::generate(pkg, reqBase, index, globals);
+    assertWysiwygAndLayout(resBase);
+    EXPECT_NEAR(findUsedInputRate(resBase, "nugget"), 9.0, 1e-4);
+
+    // 2) Filter magic=no: bee extractor is disallowed -> nugget is NOT free raw; must smelt ore!
+    GeneratorRequest reqNoMagic = reqBase;
+    reqNoMagic.picker_filters.tristate_filters["magic"] = gamedata::RecipePickerTristate::No;
+    const auto resNoMagic = ProductionGenerator::generate(pkg, reqNoMagic, index, globals);
+    assertWysiwygAndLayout(resNoMagic);
+    EXPECT_NEAR(findUsedInputRate(resNoMagic, "nugget"), 0.0, 1e-6);
+    EXPECT_NEAR(findUsedInputRate(resNoMagic, "ore"), 1.0, 1e-4);
+
+    // 3) Blacklist apiary machine (without magic filter): same result, must smelt ore!
+    GeneratorRequest reqNoApiary = reqBase;
+    addBlacklistEntry(reqNoApiary, GeneratorBlacklistKind::Machine, "apiary", "Magic Apiary");
+    const auto resNoApiary = ProductionGenerator::generate(pkg, reqNoApiary, index, globals);
+    assertWysiwygAndLayout(resNoApiary);
+    EXPECT_NEAR(findUsedInputRate(resNoApiary, "nugget"), 0.0, 1e-6);
+    EXPECT_NEAR(findUsedInputRate(resNoApiary, "ore"), 1.0, 1e-4);
+}

@@ -4353,6 +4353,55 @@ TEST_F(FactorySolverTest, LargeFactory_SetupAndMultiComponentPartitioningPerform
         << res2.setup_time_ms << " ms";
 }
 
+TEST_F(FactorySolverTest, WideDynamicRangeStoichiometrySolvesWithoutGlopDrift) {
+    // Regression test for GTNH Godforge / trace-catalyst ratio spans (~1e9 dynamic range):
+    // FactorySolver must recover cleanly via fresh-basis / presolve-off fallback instead of
+    // reporting false INFEASIBLE on wide-range stoichiometry graphs.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wide_range_solver", "name": "Wide Range Solver" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "fuel",   "name": "Fuel" },
+        { "id": "ore",    "name": "Ore" },
+        { "id": "steel",  "name": "Steel" },
+        { "id": "oil",    "name": "Oil" },
+        { "id": "out",    "name": "Final" }
+      ],
+      "machines": [
+        { "id": "mega",  "name": "Mega" },
+        { "id": "small", "name": "Small" }
+      ],
+      "recipes": [
+        { "id": "r_mega", "name": "Mega Smelt", "time": 0.001, "machines": ["mega"],
+          "in": [["fuel", 0.00002], ["ore", 50000.0]], "out": [["steel", 50000.0]] },
+        { "id": "r_mix",  "name": "Mix", "time": 200.0, "machines": ["small"],
+          "in": [["steel", 0.001], ["oil", 1000.0]], "out": [["out", 1000.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport rep;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, rep));
+    FactoryGraph g(pkg);
+    const uint64_t nMega = g.addNode("Mega", "r_mega", "mega");
+    const uint64_t nMix = g.addNode("Mix", "r_mix", "small");
+    const Port* steelOut = g.getPortBySlot(nMega, "out:0");
+    const Port* steelIn = g.getPortBySlot(nMix, "in:0");
+    const Port* finalOut = g.getPortBySlot(nMix, "out:0");
+    ASSERT_NE(steelOut, nullptr);
+    ASSERT_NE(steelIn, nullptr);
+    ASSERT_NE(finalOut, nullptr);
+    ASSERT_NE(g.addConnection(steelOut->id, steelIn->id), static_cast<uint64_t>(-1));
+    g.setPortConstraint(finalOut->id, 1000.0, ConstraintMode::TARGET);
+
+    FactorySolver s;
+    const auto sr = s.solve(g);
+    ASSERT_EQ(sr.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(g.getPort(finalOut->id)->rate, 1000.0, 1e-4);
+    EXPECT_NEAR(g.getPort(steelIn->id)->rate, 0.001, 1e-7);
+}
+
 
 
 

@@ -228,6 +228,7 @@ struct FactoryNodeEditor::GeneratorPanelState {
     };
     std::unique_ptr<AsyncJob> active_job;
     std::vector<std::unique_ptr<AsyncJob>> cancelling_jobs;
+    bool pending_regen = false;
     uint64_t next_job_id = 1;
     uint64_t last_solved_globals_rev = 0;
 
@@ -300,8 +301,11 @@ struct FactoryNodeEditor::GeneratorPanelState {
     };
     UndoBanner undo_banner;
 
-    // Blacklist tab filter (0=All, 1=Recipes, 2=Machines, 3=Inputs)
+    // Blacklist tab filter (0=All, 1=Recipes, 2=Machines, 3=Inputs) & quick machine disable picker
     int blacklist_filter = 0;
+    bool open_machine_blacklist_popup = false;
+    bool machine_bl_focus_search = false;
+    char machine_bl_search[128] = "";
 
     // Cursor Ghost Stamp state (G6)
     bool stamp_active = false;
@@ -362,6 +366,7 @@ void FactoryNodeEditor::shutdownGeneratorWorker() {
     if (!m_generator) return;
     auto& st = *m_generator;
     st.clearStamp();
+    st.pending_regen = false;
     if (st.active_job) {
         if (st.active_job->cancel_flag) {
             st.active_job->cancel_flag->store(true, std::memory_order_relaxed);
@@ -751,8 +756,17 @@ void FactoryNodeEditor::pumpGeneratorAsync() {
         ++st.cached_index_gen;
     }
 
-    if (!cancelled && res.status != GeneratorStatus::Cancelled && m_graph) {
+    if (!cancelled && res.status != GeneratorStatus::Cancelled && !st.pending_regen && m_graph) {
         st.applyResult(std::move(res), solvedGlobalsRev);
+    }
+
+    // 3. If another regeneration was queued while the previous job was in flight, launch one
+    //    fresh coalesced job now so rapid clicks never stack concurrent SCIP worker threads.
+    if (st.pending_regen && !st.active_job && m_graph) {
+        st.pending_regen = false;
+        if (!st.req.targets.empty()) {
+            triggerGeneratorRegenerate(/*synchronous=*/false);
+        }
     }
 }
 
@@ -760,6 +774,9 @@ void FactoryNodeEditor::waitForGenerator() {
     if (!m_generator) return;
     auto& st = *m_generator;
     while (true) {
+        if (!st.active_job && st.pending_regen) {
+            pumpGeneratorAsync();
+        }
         std::shared_ptr<GeneratorPanelState::AsyncShared> nextShared;
         if (st.active_job && st.active_job->shared) {
             nextShared = st.active_job->shared;
@@ -782,7 +799,9 @@ void FactoryNodeEditor::waitForGenerator() {
 }
 
 void FactoryNodeEditor::cancelGenerator() {
-    if (!m_generator || !m_generator->active_job) return;
+    if (!m_generator) return;
+    m_generator->pending_regen = false;
+    if (!m_generator->active_job) return;
     auto job = std::move(m_generator->active_job);
     if (job->cancel_flag) {
         job->cancel_flag->store(true, std::memory_order_relaxed);
@@ -791,7 +810,7 @@ void FactoryNodeEditor::cancelGenerator() {
 }
 
 bool FactoryNodeEditor::isGeneratorBusy() const {
-    return m_generator && m_generator->active_job != nullptr;
+    return m_generator && (m_generator->active_job != nullptr || m_generator->pending_regen);
 }
 
 bool FactoryNodeEditor::isGeneratorStampActive() const {
@@ -991,14 +1010,26 @@ void FactoryNodeEditor::triggerGeneratorRegenerate(bool synchronous) {
     auto& st = ensureGeneratorState();
     st.ensurePackMetaFresh(*m_graph);
     st.clearStamp();
-    cancelGenerator();
 
     if (st.req.targets.empty()) {
+        cancelGenerator();
         st.last_result.reset();
         st.preview_totals_valid = false;
         st.invalidatePreviewCache();
         return;
     }
+
+    // In async mode, coalesce rapid consecutive triggers into a single pending job rather than
+    // spawning overlapping SCIP worker threads in cancelling_jobs.
+    if (!synchronous && st.async_enabled && st.active_job) {
+        if (st.active_job->cancel_flag) {
+            st.active_job->cancel_flag->store(true, std::memory_order_relaxed);
+        }
+        st.pending_regen = true;
+        return;
+    }
+
+    cancelGenerator();
 
     // Build request snapshot with current display & layout settings
     GeneratorRequest reqCopy = st.req;
@@ -1071,7 +1102,6 @@ void FactoryNodeEditor::triggerGeneratorRegenerate(bool synchronous) {
                     shared->done = true;
                 }
                 shared->cv.notify_all();
-                glfwPostEmptyEvent();
                 return;
             }
             localIndex = idx;
@@ -1098,7 +1128,6 @@ void FactoryNodeEditor::triggerGeneratorRegenerate(bool synchronous) {
             shared->done = true;
         }
         shared->cv.notify_all();
-        glfwPostEmptyEvent();
     });
 
     st.active_job = std::move(job);
@@ -1112,30 +1141,33 @@ bool FactoryNodeEditor::blacklistFromGenerator(
     auto& st = ensureGeneratorState();
     const auto& pkg = m_graph->getGameData();
 
+    // Copy by value up front because mutating st.req.inputs / st.req.blacklist below can
+    // reallocate containers that a caller's const std::string& argument may alias.
+    const std::string idCopy = id;
     std::string label = displayName;
     if (label.empty()) {
         if (kind == GeneratorBlacklistKind::Recipe) {
-            if (const Recipe* r = pkg.findRecipe(id)) label = r->name.empty() ? r->id : r->name;
+            if (const Recipe* r = pkg.findRecipe(idCopy)) label = r->name.empty() ? r->id : r->name;
         } else if (kind == GeneratorBlacklistKind::Machine) {
-            if (const Machine* m = pkg.findMachine(id)) label = m->name.empty() ? m->id : m->name;
+            if (const Machine* m = pkg.findMachine(idCopy)) label = m->name.empty() ? m->id : m->name;
         } else if (kind == GeneratorBlacklistKind::ResourceInput) {
-            label = getResourceDisplayName(pkg, id);
+            label = getResourceDisplayName(pkg, idCopy);
         }
-        if (label.empty()) label = id;
+        if (label.empty()) label = idCopy;
     }
 
     const bool wasInInputs = std::any_of(
         st.req.inputs.begin(), st.req.inputs.end(),
-        [&](const GeneratorInputSpec& inp) { return inp.resource_id == id; });
+        [&](const GeneratorInputSpec& inp) { return inp.resource_id == idCopy; });
 
-    if (!addBlacklistEntry(st.req, kind, id, label)) {
+    if (!addBlacklistEntry(st.req, kind, idCopy, label)) {
         return false;
     }
 
     if (kind == GeneratorBlacklistKind::ResourceInput && !wasInInputs) {
-        const bool isNatRaw = st.cached_index && st.cached_index->isNaturalRaw(id);
+        const bool isNatRaw = st.cached_index && st.cached_index->isNaturalRaw(idCopy);
         for (auto& inp : st.req.inputs) {
-            if (inp.resource_id == id) {
+            if (inp.resource_id == idCopy) {
                 inp.auto_added_raw = isNatRaw;
                 break;
             }
@@ -1143,7 +1175,7 @@ bool FactoryNodeEditor::blacklistFromGenerator(
     }
 
     st.undo_banner.visible = true;
-    st.undo_banner.entry = GeneratorBlacklistEntry{kind, id, label, st.req.next_blacklist_seq - 1};
+    st.undo_banner.entry = GeneratorBlacklistEntry{kind, idCopy, label, st.req.next_blacklist_seq - 1};
     if (kind == GeneratorBlacklistKind::Recipe) {
         st.undo_banner.message = "Blacklisted recipe '" + label + "'";
     } else if (kind == GeneratorBlacklistKind::Machine) {
@@ -1166,6 +1198,7 @@ bool FactoryNodeEditor::restoreFromGeneratorBlacklist(
     GeneratorBlacklistKind kind,
     const std::string& id) {
     auto& st = ensureGeneratorState();
+    const std::string idCopy = id;
     auto pruneRedundantAutoRawInputs = [&]() {
         if (!st.req.auto_raw_inputs) return;
         st.req.inputs.erase(
@@ -1180,11 +1213,11 @@ bool FactoryNodeEditor::restoreFromGeneratorBlacklist(
             st.req.inputs.end());
     };
 
-    if (!removeBlacklistEntry(st.req, kind, id)) {
+    if (!removeBlacklistEntry(st.req, kind, idCopy)) {
         return false;
     }
     pruneRedundantAutoRawInputs();
-    if (st.undo_banner.visible && st.undo_banner.entry.kind == kind && st.undo_banner.entry.id == id) {
+    if (st.undo_banner.visible && st.undo_banner.entry.kind == kind && st.undo_banner.entry.id == idCopy) {
         st.undo_banner.visible = false;
     }
     if (st.auto_regenerate && !st.req.targets.empty()) {
@@ -1933,25 +1966,28 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
 
             int removeInputIdx = -1;
+            std::optional<std::pair<std::string, std::string>> pendingDisableInput;
+            std::optional<std::string> pendingRestoreInput;
             size_t visibleExplicitInputs = 0;
             for (size_t ii = 0; ii < st.req.inputs.size(); ++ii) {
                 auto& inp = st.req.inputs[ii];
-                const bool isNatRaw = st.cached_index ? st.cached_index->isNaturalRaw(inp.resource_id) : inp.auto_added_raw;
+                const std::string resId = inp.resource_id;
+                const bool isNatRaw = st.cached_index ? st.cached_index->isNaturalRaw(resId) : inp.auto_added_raw;
                 // Disabled natural raw resources live in the Blacklist tab only; do not clutter Available Inputs.
                 if (!inp.enabled && isNatRaw) {
                     continue;
                 }
                 ++visibleExplicitInputs;
                 ImGui::PushID(static_cast<int>(ii) + 10000);
-                const Resource* res = pkg.findResource(inp.resource_id);
-                const std::string resName = res && !res->name.empty() ? res->name : inp.resource_id;
+                const Resource* res = pkg.findResource(resId);
+                const std::string resName = res && !res->name.empty() ? res->name : resId;
 
                 bool en = inp.enabled;
                 if (ImGui::Checkbox("##inp_en", &en)) {
                     if (!en) {
-                        blacklistFromGenerator(GeneratorBlacklistKind::ResourceInput, inp.resource_id, resName);
+                        pendingDisableInput = {resId, resName};
                     } else {
-                        restoreFromGeneratorBlacklist(GeneratorBlacklistKind::ResourceInput, inp.resource_id);
+                        pendingRestoreInput = resId;
                     }
                 }
                 if (ImGui::IsItemHovered()) {
@@ -2046,15 +2082,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         markMutated();
                     } else if (mres.valid) {
                         if (mres.value <= 1e-12) {
-                            blacklistFromGenerator(GeneratorBlacklistKind::ResourceInput, inp.resource_id, resName);
+                            pendingDisableInput = {resId, resName};
                         } else {
                             inp.enabled = true;
                             inp.unlimited = false;
                             inp.limit_expr = mres.current_text;
                             inp.limit_unit = m_graph->getRateUnit();
                             inp.canonical_limit_per_s = m_graph->fromResourceDisplayRateInUnit(
-                                inp.resource_id, mres.value, inp.limit_unit);
-                            removeBlacklistEntry(st.req, GeneratorBlacklistKind::ResourceInput, inp.resource_id);
+                                resId, mres.value, inp.limit_unit);
+                            removeBlacklistEntry(st.req, GeneratorBlacklistKind::ResourceInput, resId);
                             markMutated();
                         }
                     }
@@ -2069,7 +2105,13 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 }
                 ImGui::PopID();
             }
-            if (removeInputIdx >= 0) {
+            if (pendingDisableInput.has_value()) {
+                blacklistFromGenerator(GeneratorBlacklistKind::ResourceInput,
+                                       pendingDisableInput->first, pendingDisableInput->second);
+            } else if (pendingRestoreInput.has_value()) {
+                restoreFromGeneratorBlacklist(GeneratorBlacklistKind::ResourceInput, *pendingRestoreInput);
+            }
+            if (removeInputIdx >= 0 && static_cast<size_t>(removeInputIdx) < st.req.inputs.size()) {
                 const std::string rmId = st.req.inputs[static_cast<size_t>(removeInputIdx)].resource_id;
                 removeBlacklistEntry(st.req, GeneratorBlacklistKind::ResourceInput, rmId);
                 st.req.inputs.erase(st.req.inputs.begin() + removeInputIdx);
@@ -3786,8 +3828,11 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     const std::string hdr = (sec.title.empty() ? "Machines BOM" : sec.title) +
                                             "###gen_sum_gb_" + std::to_string(si);
                     if (ImGui::CollapsingHeader(hdr.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
-                        for (const auto& g : sec.groups) {
-                            if (const Machine* mach = pkg.findMachine(g.machine_key)) {
+                        for (size_t gi = 0; gi < sec.groups.size(); ++gi) {
+                            const auto& g = sec.groups[gi];
+                            ImGui::PushID(static_cast<int>(si * 10000 + gi));
+                            const Machine* mach = pkg.findMachine(g.machine_key);
+                            if (mach) {
                                 ImTextureID tex = g.variant_icon_id.empty()
                                     ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach)
                                     : IconCache::instance().getMachineIcon(m_iconPackageId, *mach, g.variant_icon_id);
@@ -3807,14 +3852,31 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                                 numfmt::formatNumber(g.rounded_machines, numfmt::DisplayPrecision::Fixed0) +
                                 " (" + numfmt::formatNumber(g.exact_machines, pGraph.getDisplayPrecision()) + ")";
                             const float cntW = calcFontTextSize(mathFont, fontSize, cntStr).x;
+                            const bool canDisableMach = (mach != nullptr && !g.machine_key.empty());
+                            const float disW = canDisableMach ? (ImGui::CalcTextSize("Disable").x + 12.0f) : 0.0f;
+                            const float rightW = cntW + (canDisableMach ? (disW + 10.0f) : 0.0f) + 6.0f;
                             const float rem = ImGui::GetContentRegionAvail().x;
-                            if (rem > cntW + 8.0f) {
-                                ImGui::SameLine(ImGui::GetCursorPosX() + rem - cntW - 4.0f);
+                            if (rem > rightW) {
+                                ImGui::SameLine(ImGui::GetCursorPosX() + rem - rightW);
                             } else {
                                 ImGui::SameLine();
                             }
-                            ScopedFont mf(mathFont);
-                            ImGui::TextUnformatted(cntStr.c_str());
+                            {
+                                ScopedFont mf(mathFont);
+                                ImGui::TextUnformatted(cntStr.c_str());
+                            }
+                            if (canDisableMach) {
+                                ImGui::SameLine(0.0f, 6.0f);
+                                if (ImGui::SmallButton("Disable##sum_dis_mach")) {
+                                    const std::string mLabel = mach->name.empty() ? mach->id : mach->name;
+                                    blacklistFromGenerator(GeneratorBlacklistKind::Machine, g.machine_key, mLabel);
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("Disable machine '%s' in Generator (adds to Blacklist)",
+                                                      mach->name.empty() ? mach->id.c_str() : mach->name.c_str());
+                                }
+                            }
+                            ImGui::PopID();
                         }
                         ImGui::Spacing();
                     }
@@ -3847,6 +3909,103 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             clearGeneratorBlacklist();
         }
         ImGui::EndDisabled();
+
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+ Disable Machine...##gen_bl_add_mach")) {
+            st.open_machine_blacklist_popup = true;
+            st.machine_bl_focus_search = true;
+            st.machine_bl_search[0] = '\0';
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Search and quickly disable/re-enable machines (e.g. out-of-tier multiblocks).");
+        }
+
+        if (st.open_machine_blacklist_popup) {
+            ImGui::OpenPopup("##gen_machine_blacklist_popup");
+            st.open_machine_blacklist_popup = false;
+        }
+        ImGui::SetNextWindowSizeConstraints(ImVec2(340.0f, 160.0f), ImVec2(520.0f, 520.0f));
+        if (ImGui::BeginPopup("##gen_machine_blacklist_popup")) {
+            if (st.machine_bl_focus_search) {
+                ImGui::SetKeyboardFocusHere();
+                st.machine_bl_focus_search = false;
+            }
+            ImGui::SetNextItemWidth(320.0f);
+            ImGui::InputTextWithHint("##gen_mach_bl_search", "Search machines (e.g. mega, industrial)...",
+                                     st.machine_bl_search, sizeof(st.machine_bl_search));
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                ImGui::CloseCurrentPopup();
+            }
+            const std::string qLower = toLowerAsciiLocal(st.machine_bl_search);
+            std::unordered_set<std::string> blMachIds;
+            for (const auto& e : st.req.blacklist) {
+                if (e.kind == GeneratorBlacklistKind::Machine) blMachIds.insert(e.id);
+            }
+            const auto& vis = m_graph->getEntityVisibility();
+            std::vector<uint32_t> matchMachIndices;
+            matchMachIndices.reserve(pkg.machines.size());
+            for (uint32_t mi = 0; mi < pkg.machines.size(); ++mi) {
+                if (!vis.isMachineVisible(mi) && blMachIds.count(pkg.machines[mi].id) == 0) continue;
+                const auto& m = pkg.machines[mi];
+                const std::string mName = m.name.empty() ? m.id : m.name;
+                if (!qLower.empty()) {
+                    if (toLowerAsciiLocal(mName).find(qLower) == std::string::npos &&
+                        toLowerAsciiLocal(m.id).find(qLower) == std::string::npos) {
+                        continue;
+                    }
+                }
+                matchMachIndices.push_back(mi);
+            }
+            std::sort(matchMachIndices.begin(), matchMachIndices.end(), [&](uint32_t a, uint32_t b) {
+                const bool aBl = blMachIds.count(pkg.machines[a].id) > 0;
+                const bool bBl = blMachIds.count(pkg.machines[b].id) > 0;
+                if (aBl != bBl) return aBl > bBl;
+                const std::string& na = pkg.machines[a].name.empty() ? pkg.machines[a].id : pkg.machines[a].name;
+                const std::string& nb = pkg.machines[b].name.empty() ? pkg.machines[b].id : pkg.machines[b].name;
+                return toLowerAsciiLocal(na) < toLowerAsciiLocal(nb);
+            });
+
+            ImGui::TextDisabled("%zu machines · Click toggle to disable/restore", matchMachIndices.size());
+            ImGui::Separator();
+            if (ImGui::BeginChild("##gen_mach_bl_list", ImVec2(324.0f, 260.0f), ImGuiChildFlags_None)) {
+                for (uint32_t mi : matchMachIndices) {
+                    const auto& m = pkg.machines[mi];
+                    const std::string mLabel = m.name.empty() ? m.id : m.name;
+                    const bool isBl = blMachIds.count(m.id) > 0;
+                    ImGui::PushID(static_cast<int>(mi));
+                    if (isBl) {
+                        if (ImGui::SmallButton("Restore")) {
+                            restoreFromGeneratorBlacklist(GeneratorBlacklistKind::Machine, m.id);
+                        }
+                    } else {
+                        if (ImGui::SmallButton("Disable")) {
+                            blacklistFromGenerator(GeneratorBlacklistKind::Machine, m.id, mLabel);
+                        }
+                    }
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImTextureID tex = IconCache::instance().getMachineIcon(m_iconPackageId, m);
+                    if (tex != 0) {
+                        const ImVec2 p = ImGui::GetCursorScreenPos();
+                        const float iy = p.y + (frameH - iconSm) * 0.5f;
+                        ImGui::GetWindowDrawList()->AddImage(tex, ImVec2(p.x, iy), ImVec2(p.x + iconSm, iy + iconSm));
+                        ImGui::Dummy(ImVec2(iconSm, frameH));
+                        ImGui::SameLine(0.0f, 6.0f);
+                    }
+                    ImGui::AlignTextToFramePadding();
+                    if (isBl) {
+                        ImGui::TextDisabled("%s", mLabel.c_str());
+                    } else {
+                        ImGui::TextUnformatted(mLabel.c_str());
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s (%s)", mLabel.c_str(), m.id.c_str());
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::EndPopup();
+        }
 
         ImGui::SameLine();
         ImGui::TextDisabled("|");

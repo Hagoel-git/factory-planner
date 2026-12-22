@@ -1465,60 +1465,14 @@ GeneratorResult ProductionGenerator::generate(
         }
     }
 
-    // Effective available inputs I
+    // Effective available inputs I (populated after checkRecipeEligibility so auto_raw_inputs
+    // respects active picker_filters and machine/recipe blacklists on extractor-backed raws).
     std::vector<uint8_t> availInput(numRes, 0);
     std::vector<uint8_t> inputUnlimited(numRes, 0);
     std::vector<uint8_t> disabledInput(numRes, 0);
     std::vector<double> inputCap(numRes, 0.0);
     std::vector<std::optional<double>> inputCustomWeight(numRes);
     std::vector<const GeneratorInputSpec*> userInputSpec(numRes, nullptr);
-
-    if (req.auto_raw_inputs) {
-        for (uint32_t resIdx : index.m_naturalRawResources) {
-            availInput[resIdx] = 1;
-            inputUnlimited[resIdx] = 1;
-            inputCap[resIdx] = std::numeric_limits<double>::infinity();
-        }
-    }
-
-    for (const auto& inp : req.inputs) {
-        const std::string resolvedId = pkg->resolveResourceId(inp.resource_id);
-        auto it = index.m_resourceIdToIdx.find(resolvedId);
-        if (it == index.m_resourceIdToIdx.end()) {
-            continue;
-        }
-        const uint32_t resIdx = it->second;
-        userInputSpec[resIdx] = &inp;
-
-        double cap = inp.canonical_limit_per_s;
-        if (inp.enabled && !inp.unlimited && (!std::isfinite(cap) || cap <= 0.0) && !inp.limit_expr.empty()) {
-            if (auto parsed = evaluateRateExprToCanonical(*pkg, resolvedId, inp.limit_expr, inp.limit_unit)) {
-                cap = *parsed;
-            }
-        }
-
-        if (!inp.enabled || (!inp.unlimited && (!std::isfinite(cap) || cap <= kZeroEps))) {
-            availInput[resIdx] = 0;
-            inputUnlimited[resIdx] = 0;
-            disabledInput[resIdx] = 1;
-            inputCap[resIdx] = 0.0;
-        } else {
-            availInput[resIdx] = 1;
-            disabledInput[resIdx] = 0;
-            inputUnlimited[resIdx] = inp.unlimited ? 1 : 0;
-            inputCap[resIdx] = inp.unlimited ? std::numeric_limits<double>::infinity() : cap;
-            inputCustomWeight[resIdx] = inp.custom_cost_weight;
-        }
-    }
-
-    for (size_t i = 0; i < numRes; ++i) {
-        if (blacklistedInputs[i]) {
-            availInput[i] = 0;
-            inputUnlimited[i] = 0;
-            disabledInput[i] = 1;
-            inputCap[i] = 0.0;
-        }
-    }
 
     // Preferred machine lookup
     std::unordered_map<std::string, size_t> preferredMachineRank;
@@ -1590,6 +1544,69 @@ GeneratorResult ProductionGenerator::generate(
     auto isRecipeAllowed = [&](uint32_t rIdx) -> bool {
         return checkRecipeEligibility(rIdx) == RecipeRejectReason::Allowed;
     };
+
+    if (req.auto_raw_inputs) {
+        for (uint32_t resIdx : index.m_naturalRawResources) {
+            // If this resource is classified as natural raw via extractor recipes (e.g. bees,
+            // fluid drilling rigs, mob crushers, mass fabricators), require at least one
+            // extractor to pass active picker_filters and machine/recipe blacklists.
+            const auto& exts = index.m_extractorsOf[resIdx];
+            if (!exts.empty()) {
+                bool anyAllowedExt = false;
+                for (uint32_t extIdx : exts) {
+                    if (isRecipeAllowed(extIdx)) {
+                        anyAllowedExt = true;
+                        break;
+                    }
+                }
+                if (!anyAllowedExt) {
+                    continue;
+                }
+            }
+            availInput[resIdx] = 1;
+            inputUnlimited[resIdx] = 1;
+            inputCap[resIdx] = std::numeric_limits<double>::infinity();
+        }
+    }
+
+    for (const auto& inp : req.inputs) {
+        const std::string resolvedId = pkg->resolveResourceId(inp.resource_id);
+        auto it = index.m_resourceIdToIdx.find(resolvedId);
+        if (it == index.m_resourceIdToIdx.end()) {
+            continue;
+        }
+        const uint32_t resIdx = it->second;
+        userInputSpec[resIdx] = &inp;
+
+        double cap = inp.canonical_limit_per_s;
+        if (inp.enabled && !inp.unlimited && (!std::isfinite(cap) || cap <= 0.0) && !inp.limit_expr.empty()) {
+            if (auto parsed = evaluateRateExprToCanonical(*pkg, resolvedId, inp.limit_expr, inp.limit_unit)) {
+                cap = *parsed;
+            }
+        }
+
+        if (!inp.enabled || (!inp.unlimited && (!std::isfinite(cap) || cap <= kZeroEps))) {
+            availInput[resIdx] = 0;
+            inputUnlimited[resIdx] = 0;
+            disabledInput[resIdx] = 1;
+            inputCap[resIdx] = 0.0;
+        } else {
+            availInput[resIdx] = 1;
+            disabledInput[resIdx] = 0;
+            inputUnlimited[resIdx] = inp.unlimited ? 1 : 0;
+            inputCap[resIdx] = inp.unlimited ? std::numeric_limits<double>::infinity() : cap;
+            inputCustomWeight[resIdx] = inp.custom_cost_weight;
+        }
+    }
+
+    for (size_t i = 0; i < numRes; ++i) {
+        if (blacklistedInputs[i]) {
+            availInput[i] = 0;
+            inputUnlimited[i] = 0;
+            disabledInput[i] = 1;
+            inputCap[i] = 0.0;
+        }
+    }
 
     auto isExtractorAllowedFor = [&](uint32_t rIdx, uint32_t resIdx) -> bool {
         if (!req.include_extractor_nodes) return false;
@@ -4969,26 +4986,37 @@ GeneratorResult ProductionGenerator::generate(
         sSol[c] = (sRaw <= kZeroEps) ? 0.0 : sRaw;
     }
 
-    // Strip residual simplex/MIP feasibility dust so degenerate tie-break slack never spawns
-    // phantom 0-machine nodes or 0/s ResourceSource terminals in the synthesized graph.
-    double totalRawMachines = 0.0;
-    for (size_t k = 0; k < numCands; ++k) {
-        if (xSol[k] > 0.0) {
-            totalRawMachines += xSol[k] * candidates[k].craft_time_s;
-        }
-    }
-    const double machDustFloor = 1e-6 * std::max(1.0, totalRawMachines);
+    // Strip only true numerical feasibility dust so degenerate simplex/MIP noise never spawns
+    // phantom 0-machine nodes, while never stripping legitimate trace-rate catalyst/fuel recipes
+    // or ResourceSources that an active recipe still consumes (even when rateScale is large).
     for (size_t k = 0; k < numCands; ++k) {
         if (xSol[k] <= 0.0) continue;
-        const double scaledRate = xSol[k] / rateScale;
         const double mVal = xSol[k] * candidates[k].craft_time_s;
-        if (mVal <= machDustFloor && scaledRate * candMaxPortAmt[k] <= 1e-6) {
+        const double maxFlow = xSol[k] * candMaxPortAmt[k];
+        if (mVal <= kZeroEps && maxFlow <= kZeroEps) {
             xSol[k] = 0.0;
         }
     }
+    std::vector<double> activeNetDemandByCone(numConeRes, 0.0);
     for (size_t c = 0; c < numConeRes; ++c) {
-        if (uSol[c] / rateScale <= 1e-7) uSol[c] = 0.0;
-        if (sSol[c] / rateScale <= 1e-7) sSol[c] = 0.0;
+        activeNetDemandByCone[c] = demandByCone[c];
+    }
+    for (size_t k = 0; k < numCands; ++k) {
+        if (xSol[k] <= 0.0) continue;
+        for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
+            activeNetDemandByCone[static_cast<size_t>(resToConeSlot[resIdx])] += amt * xSol[k];
+        }
+        for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+            activeNetDemandByCone[static_cast<size_t>(resToConeSlot[resIdx])] -= amt * xSol[k];
+        }
+    }
+    for (size_t c = 0; c < numConeRes; ++c) {
+        if (uSol[c] <= 1e-12 || (activeNetDemandByCone[c] <= 1e-12 && uSol[c] / rateScale <= 1e-7)) {
+            uSol[c] = 0.0;
+        }
+        if (sSol[c] <= 1e-12 || sSol[c] / rateScale <= 1e-7) {
+            sSol[c] = 0.0;
+        }
     }
 
     if (isCancelled(cancelFlag)) {
@@ -5078,7 +5106,7 @@ GeneratorResult ProductionGenerator::generate(
     std::vector<ActiveSourceInfo> activeSources;
 
     for (size_t c = 0; c < numConeRes; ++c) {
-        if (uSol[c] <= kZeroEps) continue;
+        if (uSol[c] <= 1e-12) continue;
         const uint32_t resIdx = coneResources[c];
         const std::string& rid = pkg->resources[resIdx].id;
         const uint64_t srcId = previewGraph->addVirtualNode(NodeKind::ResourceSource, rid);
@@ -5153,13 +5181,14 @@ GeneratorResult ProductionGenerator::generate(
     std::unordered_map<uint32_t, std::vector<PortFlowBucket>> supplyByRes;
     std::unordered_map<uint32_t, std::vector<PortFlowBucket>> demandByRes;
 
+    constexpr double kWireFlowEps = 1e-12;
     for (const auto& an : activeNodes) {
         const auto& cand = candidates[an.cand_idx];
         for (const auto& pe : cand.ports) {
             const Port* p = previewGraph->getPortBySlot(an.node_id, pe.slot_key);
             if (!p || !p->active) continue;
             const double rate = pe.amount_per_craft * an.lp_crafts;
-            if (rate <= kZeroEps) continue;
+            if (rate <= kWireFlowEps) continue;
             PortFlowBucket b{p->id, an.node_id, false, rate};
             if (pe.is_input) {
                 demandByRes[pe.res_idx].push_back(b);
@@ -5169,12 +5198,12 @@ GeneratorResult ProductionGenerator::generate(
         }
     }
     for (const auto& as : activeSources) {
-        if (as.port_id != static_cast<uint64_t>(-1) && as.lp_rate > kZeroEps) {
+        if (as.port_id != static_cast<uint64_t>(-1) && as.lp_rate > kWireFlowEps) {
             supplyByRes[as.res_idx].push_back(PortFlowBucket{as.port_id, as.node_id, true, as.lp_rate});
         }
     }
     for (const auto& sk : activeSinks) {
-        if (sk.port_id != static_cast<uint64_t>(-1) && sk.target_rate > kZeroEps) {
+        if (sk.port_id != static_cast<uint64_t>(-1) && sk.target_rate > kWireFlowEps) {
             demandByRes[sk.res_idx].push_back(PortFlowBucket{sk.port_id, sk.node_id, true, sk.target_rate});
         }
     }
@@ -5330,7 +5359,8 @@ GeneratorResult ProductionGenerator::generate(
         const auto [newStatus, newErr, newSat] = evaluatePreviewError();
         ++result.stats.wysiwyg_pin_iterations;
 
-        const bool collapsed = (curSatRatio > 0.5 && newSat < 0.99 * curSatRatio - 1e-4);
+        const bool collapsed = (curSatRatio > 0.5 && newSat < 0.99 * curSatRatio - 1e-4) ||
+                               (curSatRatio <= 0.5 && newSat <= curSatRatio + 1e-4 && newErr >= maxRelErr - 1e-6);
         if (newStatus == FactorySolver::SolverResultStatus::SUCCESS && !collapsed) {
             curStatus = newStatus;
             maxRelErr = newErr;
@@ -5359,7 +5389,8 @@ GeneratorResult ProductionGenerator::generate(
         const auto [newStatus, newErr, newSat] = evaluatePreviewError();
         ++result.stats.wysiwyg_pin_iterations;
 
-        const bool collapsed = (curSatRatio > 0.5 && newSat < 0.99 * curSatRatio - 1e-4);
+        const bool collapsed = (curSatRatio > 0.5 && newSat < 0.99 * curSatRatio - 1e-4) ||
+                               (curSatRatio <= 0.5 && newSat <= curSatRatio + 1e-4 && newErr >= maxRelErr - 1e-6);
         if (newStatus == FactorySolver::SolverResultStatus::SUCCESS && !collapsed) {
             curStatus = newStatus;
             maxRelErr = newErr;

@@ -1488,12 +1488,12 @@ FactorySolver::Terms FactorySolver::buildMachineActivityTerms(
 operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel() {
     MPSolver::ResultStatus status = m_solver->Solve();
     if (status == MPSolver::OPTIMAL ||
-        status == MPSolver::INFEASIBLE ||
         status == MPSolver::UNBOUNDED) {
         return status;
     }
     if (m_problemType == MPSolver::GLOP_LINEAR_PROGRAMMING &&
-        status == MPSolver::ABNORMAL) {
+        (status == MPSolver::ABNORMAL || status == MPSolver::INFEASIBLE)) {
+        const MPSolver::ResultStatus initialStatus = status;
         // Fallback 1: solve from scratch without incremental warm-start basis to clear accumulated basis drift.
         MPSolverParameters scratch_params;
         scratch_params.SetIntegerParam(
@@ -1501,7 +1501,8 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel() {
             MPSolverParameters::INCREMENTALITY_OFF);
         status = m_solver->Solve(scratch_params);
         if (status == MPSolver::OPTIMAL) {
-            VLOG(1) << "GLOP recovered from ABNORMAL using fresh basis (INCREMENTALITY_OFF).";
+            VLOG(1) << "GLOP recovered from status " << static_cast<int>(initialStatus)
+                    << " using fresh basis (INCREMENTALITY_OFF).";
             return status;
         }
         // Fallback 2: bypass GLOP presolve and solve from scratch directly with simplex.
@@ -1510,7 +1511,18 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel() {
             MPSolverParameters::PRESOLVE_OFF);
         status = m_solver->Solve(scratch_params);
         if (status == MPSolver::OPTIMAL) {
-            VLOG(1) << "GLOP recovered from ABNORMAL using fresh basis with PRESOLVE_OFF.";
+            VLOG(1) << "GLOP recovered from status " << static_cast<int>(initialStatus)
+                    << " using fresh basis with PRESOLVE_OFF.";
+            return status;
+        }
+        // Fallback 3: primal simplex without presolve (avoids dual simplex instability on extreme ratio ranges).
+        scratch_params.SetIntegerParam(
+            MPSolverParameters::LP_ALGORITHM,
+            MPSolverParameters::PRIMAL);
+        status = m_solver->Solve(scratch_params);
+        if (status == MPSolver::OPTIMAL) {
+            VLOG(1) << "GLOP recovered from status " << static_cast<int>(initialStatus)
+                    << " using PRIMAL simplex with PRESOLVE_OFF.";
         }
     }
     return status;
