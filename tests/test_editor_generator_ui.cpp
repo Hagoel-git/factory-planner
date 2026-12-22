@@ -908,4 +908,56 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_ProjectGlobalChangeInvalidatesIn
     EXPECT_EQ(edPtr->generatorLastResult()->active_recipes[0].recipe_id, "smelt_t2");
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanelG11MinimizeNodesAndMilpControlsRenderCleanly) {
+    auto pkg = std::make_shared<gamedata::GamePackage>(makeGeneratorUiTestPackage());
+
+    Application app;
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_g11_ui.fpp", "GenG11Ui");
+    FactoryNodeEditor* edPtr = ed.get();
+    edPtr->setGeneratorAsyncEnabled(false);
+    addEditorDirectly(app, std::move(ed));
+
+    GeneratorTargetSpec target;
+    target.resource_id = "ingot";
+    target.rate_expr = "60";
+    target.rate_unit = gamedata::RateUnit::PerMinute;
+    target.canonical_rate_per_s = 1.0;
+    edPtr->generatorRequest().targets.push_back(target);
+
+    // 1. Default MinimizeRawInputs with Simplicity Tolerance = 5%
+    EXPECT_NEAR(edPtr->generatorRequest().simplicity_tolerance,
+                GeneratorRequest::kDefaultSimplicityTolerance, 1e-9);
+    EXPECT_TRUE(edPtr->generatorRequest().enable_milp);
+    edPtr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+    EXPECT_GE(edPtr->generatorLastResult()->total_built_machines, 1.0);
+
+    // Render panel frame with continuous objective (Simplicity Tolerance slider visible)
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(920, 620), ImGuiCond_Always);
+    if (ImGui::Begin("GenG11RawHost")) {
+        edPtr->drawGeneratorPanel();
+    }
+    ImGui::End();
+    ImGui::Render();
+
+    // 2. Switch to MinimizeNodes and render again (slider hidden, MILP active)
+    edPtr->generatorRequest().objective = GeneratorObjectiveKind::MinimizeNodes;
+    edPtr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(edPtr->generatorLastResult(), nullptr);
+    ASSERT_EQ(edPtr->generatorLastResult()->status, GeneratorStatus::Success);
+    EXPECT_EQ(edPtr->generatorLastResult()->stats.milp_status, GeneratorMilpStatus::Optimal);
+
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(920, 620), ImGuiCond_Always);
+    if (ImGui::Begin("GenG11NodesHost")) {
+        edPtr->drawGeneratorPanel();
+    }
+    ImGui::End();
+    ImGui::Render();
+}
+
 

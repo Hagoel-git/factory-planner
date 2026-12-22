@@ -29,11 +29,29 @@ class FactorySolver;
 
 enum class GeneratorObjectiveKind : uint8_t {
     MinimizeRawInputs,   // Default: minimize weighted external/raw input consumption
-    MinimizeMachines,    // Minimize total machine count sum(M_k)
+    MinimizeMachines,    // Minimize discrete built machine count sum(ceil(M_k))
+    MinimizeNodes,       // Minimize distinct active recipe node count sum(y_k)
     MinimizeMetric,      // Minimize gross positive consumption of a pack linear metric (e.g. power, eut)
     MinimizeByproducts,  // Minimize unconsumed excess & disposal waste
     CustomWeighted       // User-configured linear combination in Advanced Weights
 };
+
+enum class GeneratorMilpStatus : uint8_t {
+    Skipped,             // MILP disabled (enable_milp = false) or not run
+    Optimal,             // MILP solved to proven optimality within relative gap
+    FeasibleTimeLimit,   // MILP hit time limit and returned best feasible incumbent
+    FallbackToLp         // MILP unavailable or failed to find feasible solution; fell back to LP
+};
+
+inline const char* generatorMilpStatusToString(GeneratorMilpStatus status) {
+    switch (status) {
+        case GeneratorMilpStatus::Skipped:           return "SKIPPED";
+        case GeneratorMilpStatus::Optimal:           return "OPTIMAL";
+        case GeneratorMilpStatus::FeasibleTimeLimit: return "FEASIBLE_TIME_LIMIT";
+        case GeneratorMilpStatus::FallbackToLp:
+        default:                                     return "FALLBACK_TO_LP";
+    }
+}
 
 enum class GeneratorByproductPolicy : uint8_t {
     AllowWithPenalty,    // Default: excess allowed, minimized in Stage 2 tie-break
@@ -142,6 +160,18 @@ struct GeneratorRequest {
     // Display formatting preferences mirrored onto the preview graph and diagnostic messages
     std::optional<gamedata::RateUnit> display_rate_unit;
     numfmt::DisplayPrecision display_precision = numfmt::DisplayPrecision::Auto;
+
+    // G11: Discrete Simplicity & Node-Count MILP controls (defaults calibrated empirically)
+    static constexpr double kDefaultSimplicityTolerance = 0.05;
+    static constexpr double kDefaultMilpNodeWeight = 4.0;
+    static constexpr int kDefaultMilpTimeLimitMs = 1500;
+    static constexpr double kDefaultMilpRelativeGap = 0.002;
+
+    double simplicity_tolerance = kDefaultSimplicityTolerance; // Fractional primary slack tau in [0, 0.5]
+    bool enable_milp = true;                                   // Discrete built-machine / node-count MILP
+    double milp_node_weight = kDefaultMilpNodeWeight;          // Internal Stage 3 node weight lambda
+    int milp_time_limit_ms = kDefaultMilpTimeLimitMs;          // MILP wall-clock budget (ms)
+    double milp_relative_gap = kDefaultMilpRelativeGap;        // Relative MIP optimality gap
 
     // Optional diagnostic capture for CLI / debugging (--trace-cone). Zero overhead when false.
     bool capture_cone_trace = false;
@@ -264,9 +294,14 @@ struct GeneratorStats {
     double prune_time_ms = 0.0;
     double eval_time_ms = 0.0;
     double lp_time_ms = 0.0;
+    double milp_time_ms = 0.0;
     double synthesize_time_ms = 0.0;
     double layout_time_ms = 0.0;
     double total_time_ms = 0.0;
+
+    GeneratorMilpStatus milp_status = GeneratorMilpStatus::Skipped;
+    std::string milp_solver_name;
+    size_t milp_surviving_candidates = 0;
 };
 
 struct GeneratorResult {
@@ -285,6 +320,8 @@ struct GeneratorResult {
     double total_machines = 0.0;
     double total_built_machines = 0.0;
     double lp_primary_objective = 0.0;
+    double lp_stage1_objective = 0.0;
+    double primary_overhead_pct = 0.0;
     bool wysiwyg_verified = false;
     double wysiwyg_max_rel_error = 0.0;
 

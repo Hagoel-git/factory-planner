@@ -1,6 +1,7 @@
 #ifndef GENERATE_TOOL_GENERATE_CLI_H
 #define GENERATE_TOOL_GENERATE_CLI_H
 
+#include <optional>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -15,8 +16,13 @@ struct Args {
     std::vector<std::string> targets;           // <res>=<rate>[/<unit>]
     std::vector<std::string> inputs;            // <res>[=<limit>[/<unit>]]
     bool strict = false;                        // --strict (auto_raw_inputs = false)
-    std::string objective = "raw";              // raw|machines|byproducts|metric:<id>
+    std::string objective = "raw";              // raw|machines|nodes|byproducts|metric:<id>
     std::string byproduct = "allow";            // allow|strict|forbid
+    std::optional<double> simplicity_tol_pct;   // --simplicity-tol <pct> (0..50)
+    std::optional<double> milp_node_weight;     // --milp-node-weight <lambda>
+    std::optional<int> milp_timeout_ms;         // --milp-timeout-ms <ms>
+    std::optional<double> milp_gap_pct;         // --milp-gap <pct>
+    bool no_milp = false;                       // --no-milp (pure LP baseline)
     std::vector<std::string> globals;           // <id>=<val>
     std::vector<std::string> filters;           // <id>=<val>
     std::vector<std::string> params;            // <id>=<val>

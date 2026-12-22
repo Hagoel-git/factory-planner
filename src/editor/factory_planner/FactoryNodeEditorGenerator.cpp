@@ -2171,11 +2171,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             ImGui::Spacing();
             ImGui::Separator();
 
-            // --- 3. Objective & Byproduct Policy (G3) ---
+            // --- 3. Objective & Byproduct Policy (G3, G11) ---
             std::string objLabel = "Minimize Raw Inputs";
             switch (st.req.objective) {
                 case GeneratorObjectiveKind::MinimizeRawInputs:  objLabel = "Minimize Raw Inputs"; break;
                 case GeneratorObjectiveKind::MinimizeMachines:   objLabel = "Minimize Machines"; break;
+                case GeneratorObjectiveKind::MinimizeNodes:      objLabel = "Minimize Nodes"; break;
                 case GeneratorObjectiveKind::MinimizeByproducts: objLabel = "Minimize Byproducts"; break;
                 case GeneratorObjectiveKind::CustomWeighted:     objLabel = "Custom Weights"; break;
                 case GeneratorObjectiveKind::MinimizeMetric: {
@@ -2209,6 +2210,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 };
                 objItem("Minimize Raw Inputs", GeneratorObjectiveKind::MinimizeRawInputs);
                 objItem("Minimize Machines", GeneratorObjectiveKind::MinimizeMachines);
+                objItem("Minimize Nodes", GeneratorObjectiveKind::MinimizeNodes);
                 for (const auto& lm : st.linear_metrics) {
                     const std::string lbl = "Minimize " + lm.label + "##obj_m_" + lm.metric_id;
                     objItem(lbl.c_str(), GeneratorObjectiveKind::MinimizeMetric, lm.metric_id);
@@ -2236,6 +2238,33 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     if (sel) ImGui::SetItemDefaultFocus();
                 }
                 ImGui::EndCombo();
+            }
+
+            // Simplicity Tolerance slider (G11): shown for continuous objectives (Raw, Metric, Byproducts, Custom)
+            const bool showSimplicitySlider =
+                (st.req.objective != GeneratorObjectiveKind::MinimizeMachines) &&
+                (st.req.objective != GeneratorObjectiveKind::MinimizeNodes);
+            if (showSimplicitySlider) {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Simplicity Tolerance");
+                ImGui::BeginDisabled(!st.req.enable_milp);
+                float tolPct = static_cast<float>(std::clamp(st.req.simplicity_tolerance * 100.0, 0.0, 25.0));
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::SliderFloat("##gen_simplicity_tol", &tolPct, 0.0f, 25.0f, "%.0f%%");
+                if (ImGui::IsItemEdited()) {
+                    st.req.simplicity_tolerance = std::clamp(static_cast<double>(tolPct) / 100.0, 0.0, 0.5);
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    st.req.simplicity_tolerance = std::clamp(static_cast<double>(tolPct) / 100.0, 0.0, 0.5);
+                    markMutated();
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip(
+                        "Allow up to +%.0f%% extra primary cost to choose a cleaner factory with fewer recipe nodes and built machines.\n"
+                        "0%% enforces the strict primary optimum (still removing degenerate splits). Default: 5%%.",
+                        tolPct);
+                }
             }
 
             if (ImGui::Checkbox("Allow Disposal Sinks##gen_sinks", &st.req.allow_disposal_sinks)) {
@@ -2554,12 +2583,68 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 }
             }
 
-            // --- 6. Advanced Weights (collapsed by default, G3) ---
+            // --- 6. Advanced Weights & Solver Overrides (collapsed by default, G3 & G11) ---
             const ImGuiTreeNodeFlags advFlags =
                 (st.req.objective == GeneratorObjectiveKind::CustomWeighted)
                     ? ImGuiTreeNodeFlags_DefaultOpen
                     : ImGuiTreeNodeFlags_None;
-            if (ImGui::TreeNodeEx("Advanced Weights###gen_adv_weights", advFlags)) {
+            if (ImGui::TreeNodeEx("Advanced Weights & Solver###gen_adv_weights", advFlags)) {
+                if (ImGui::Checkbox("Discrete Simplification (MILP)##gen_enable_milp",
+                                    &st.req.enable_milp)) {
+                    markMutated();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Uses integer programming (SCIP/CBC) to minimize discrete recipe nodes and built machines.\nDisable to compare against the pure continuous LP baseline.");
+                }
+
+                ImGui::BeginDisabled(!st.req.enable_milp);
+                {
+                    float lam = static_cast<float>(st.req.milp_node_weight);
+                    ImGui::SetNextItemWidth(100.0f);
+                    ImGui::DragFloat("Node Weight##gen_milp_lam", &lam, 0.1f, 0.0f, 50.0f, "%.2g");
+                    if (ImGui::IsItemEdited()) {
+                        st.req.milp_node_weight = std::clamp(static_cast<double>(lam), 0.0, 1000.0);
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        st.req.milp_node_weight = std::clamp(static_cast<double>(lam), 0.0, 1000.0);
+                        markMutated();
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("How strongly Stage 3 simplification favors fewer distinct recipe nodes over normalized machine count (default: 4).");
+                    }
+
+                    int tMs = st.req.milp_time_limit_ms;
+                    ImGui::SetNextItemWidth(100.0f);
+                    ImGui::DragInt("MILP Time Limit (ms)##gen_milp_ms", &tMs, 50.0f, 100, 10000);
+                    if (ImGui::IsItemEdited()) {
+                        st.req.milp_time_limit_ms = std::clamp(tMs, 50, 60000);
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        st.req.milp_time_limit_ms = std::clamp(tMs, 50, 60000);
+                        markMutated();
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("Maximum wall-clock time spent refining discrete MILP simplification before using the best feasible solution found (default: 1500 ms).");
+                    }
+                }
+                ImGui::EndDisabled();
+
+                const bool hasNonDefaultSolver =
+                    !st.req.enable_milp ||
+                    std::abs(st.req.simplicity_tolerance - GeneratorRequest::kDefaultSimplicityTolerance) > 1e-6 ||
+                    std::abs(st.req.milp_node_weight - GeneratorRequest::kDefaultMilpNodeWeight) > 1e-6 ||
+                    st.req.milp_time_limit_ms != GeneratorRequest::kDefaultMilpTimeLimitMs;
+                if (hasNonDefaultSolver && ImGui::SmallButton("Reset Solver Defaults##gen_reset_milp")) {
+                    st.req.enable_milp = true;
+                    st.req.simplicity_tolerance = GeneratorRequest::kDefaultSimplicityTolerance;
+                    st.req.milp_node_weight = GeneratorRequest::kDefaultMilpNodeWeight;
+                    st.req.milp_time_limit_ms = GeneratorRequest::kDefaultMilpTimeLimitMs;
+                    st.req.milp_relative_gap = GeneratorRequest::kDefaultMilpRelativeGap;
+                    markMutated();
+                }
+
+                ImGui::Separator();
+
                 if (ImGui::Checkbox("Normalize Fluid/Item Scales##gen_norm_kind",
                                     &st.req.weights.normalize_resource_kinds)) {
                     markMutated();
@@ -3915,9 +4000,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             } else if (!st.last_result.has_value()) {
                 ImGui::TextDisabled("Status: Ready");
             } else if (st.last_result->status == GeneratorStatus::Success && st.last_result->preview_graph) {
+                const int64_t builtMachines = static_cast<int64_t>(std::llround(st.last_result->total_built_machines));
+                const size_t recipeCount = st.last_result->active_recipes.size();
                 std::string statusLine =
-                    std::to_string(st.last_result->preview_graph->getNodes().size()) + " nodes · " +
-                    numfmt::formatNumber(st.last_result->total_machines, m_graph->getDisplayPrecision()) + " machines";
+                    std::to_string(recipeCount) + (recipeCount == 1 ? " recipe · " : " recipes · ") +
+                    std::to_string(builtMachines) + " built (" +
+                    numfmt::formatNumber(st.last_result->total_machines, m_graph->getDisplayPrecision()) + " eff.)";
                 if (st.preview_totals_valid) {
                     for (const auto& sec : st.preview_totals.sections) {
                         if (sec.kind != gamedata::PanelBlockKind::MetricsSummary || !sec.visible) continue;
@@ -3936,6 +4024,26 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 std::snprintf(timeBuf, sizeof(timeBuf), " · Solved in %.1f ms", st.last_result->stats.total_time_ms);
                 statusLine += timeBuf;
                 ImGui::TextDisabled("%s", statusLine.c_str());
+
+                const auto milpSt = st.last_result->stats.milp_status;
+                if (milpSt == GeneratorMilpStatus::FeasibleTimeLimit) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::TextColored(pal.statusWarning, "(time-limited)");
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "Discrete MILP (%s) reached its %d ms time limit and returned the best feasible factory found.\n"
+                            "You can raise MILP Time Limit under Advanced Weights & Solver if needed.",
+                            st.last_result->stats.milp_solver_name.c_str(),
+                            st.req.milp_time_limit_ms);
+                    }
+                } else if (milpSt == GeneratorMilpStatus::FallbackToLp) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ImGui::TextColored(pal.statusWarning, "(LP fallback)");
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "Discrete MILP did not find a feasible integer solution within the time limit; showing the continuous LP result.");
+                    }
+                }
             } else if (st.last_result->status == GeneratorStatus::Infeasible) {
                 ImGui::TextColored(pal.statusError, "Status: Infeasible (Tier %d)", st.last_result->infeasibility.tier);
             } else {

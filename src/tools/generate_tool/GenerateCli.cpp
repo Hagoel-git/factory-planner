@@ -295,8 +295,13 @@ void printHelp(std::ostream& out) {
         << "Options:\n"
         << "  --input <res>[=<limit>[/<unit>]]  Available input resource (unlimited if no =limit, 0 disables)\n"
         << "  --strict                          Strict listed-only input mode (disable auto raw inputs)\n"
-        << "  --objective <mode>                raw (default) | machines | byproducts | metric:<id>\n"
+        << "  --objective <mode>                raw (default) | machines | nodes | byproducts | metric:<id>\n"
         << "  --byproduct <policy>              allow (default) | strict | forbid\n"
+        << "  --simplicity-tol <pct>            Simplicity tolerance % for continuous objectives (0..50)\n"
+        << "  --milp-node-weight <lambda>       Override Stage 3 MILP node weight lambda\n"
+        << "  --milp-timeout-ms <ms>            MILP solver wall-clock time limit in ms (default 1500)\n"
+        << "  --milp-gap <pct>                  MILP relative optimality gap % (default 1)\n"
+        << "  --no-milp                         Disable discrete MILP (pure continuous LP baseline)\n"
         << "  --global <id>=<val>               Override project global value (repeatable)\n"
         << "  --filter <id>=<val>               Set recipe_picker filter (repeatable; range: min..max, <=max, >=min)\n"
         << "  --param <id>=<val>                Set generator default node parameter override (repeatable)\n"
@@ -355,6 +360,10 @@ ParseResult parseArgs(const std::vector<std::string>& argv) {
             res.args.no_sinks = true;
             continue;
         }
+        if (raw == "--no-milp") {
+            res.args.no_milp = true;
+            continue;
+        }
         if (raw == "--trace-cone") {
             res.args.trace_cone = true;
             continue;
@@ -394,6 +403,66 @@ ParseResult parseArgs(const std::vector<std::string>& argv) {
         } else if (flagName == "--byproduct") {
             if (!requireValue(i, flagName, inlineVal, val)) return res;
             res.args.byproduct = std::move(val);
+        } else if (flagName == "--simplicity-tol") {
+            if (!requireValue(i, flagName, inlineVal, val)) return res;
+            try {
+                size_t pos = 0;
+                const double pct = std::stod(val, &pos);
+                if (pos != val.size() || !std::isfinite(pct) || pct < 0.0 || pct > 50.0) {
+                    throw std::invalid_argument("range");
+                }
+                res.args.simplicity_tol_pct = pct;
+            } catch (...) {
+                res.ok = false;
+                res.exit_code = 2;
+                res.error = "invalid --simplicity-tol '" + val + "' (expected percentage 0..50)";
+                return res;
+            }
+        } else if (flagName == "--milp-node-weight") {
+            if (!requireValue(i, flagName, inlineVal, val)) return res;
+            try {
+                size_t pos = 0;
+                const double lam = std::stod(val, &pos);
+                if (pos != val.size() || !std::isfinite(lam) || lam < 0.0 || lam > 1000.0) {
+                    throw std::invalid_argument("range");
+                }
+                res.args.milp_node_weight = lam;
+            } catch (...) {
+                res.ok = false;
+                res.exit_code = 2;
+                res.error = "invalid --milp-node-weight '" + val + "' (expected number 0..1000)";
+                return res;
+            }
+        } else if (flagName == "--milp-timeout-ms") {
+            if (!requireValue(i, flagName, inlineVal, val)) return res;
+            try {
+                size_t pos = 0;
+                const int ms = std::stoi(val, &pos);
+                if (pos != val.size() || ms < 50 || ms > 60000) {
+                    throw std::invalid_argument("range");
+                }
+                res.args.milp_timeout_ms = ms;
+            } catch (...) {
+                res.ok = false;
+                res.exit_code = 2;
+                res.error = "invalid --milp-timeout-ms '" + val + "' (expected integer 50..60000)";
+                return res;
+            }
+        } else if (flagName == "--milp-gap") {
+            if (!requireValue(i, flagName, inlineVal, val)) return res;
+            try {
+                size_t pos = 0;
+                const double pct = std::stod(val, &pos);
+                if (pos != val.size() || !std::isfinite(pct) || pct < 0.0 || pct > 50.0) {
+                    throw std::invalid_argument("range");
+                }
+                res.args.milp_gap_pct = pct;
+            } catch (...) {
+                res.ok = false;
+                res.exit_code = 2;
+                res.error = "invalid --milp-gap '" + val + "' (expected percentage 0..50)";
+                return res;
+            }
         } else if (flagName == "--global") {
             if (!requireValue(i, flagName, inlineVal, val)) return res;
             res.args.globals.push_back(std::move(val));
@@ -516,6 +585,19 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
     req.allow_disposal_sinks = !args.no_sinks;
     req.capture_cone_trace = args.trace_cone;
     req.display_rate_unit = pkg->units.default_rate;
+    req.enable_milp = !args.no_milp;
+    if (args.simplicity_tol_pct.has_value()) {
+        req.simplicity_tolerance = *args.simplicity_tol_pct / 100.0;
+    }
+    if (args.milp_node_weight.has_value()) {
+        req.milp_node_weight = *args.milp_node_weight;
+    }
+    if (args.milp_timeout_ms.has_value()) {
+        req.milp_time_limit_ms = *args.milp_timeout_ms;
+    }
+    if (args.milp_gap_pct.has_value()) {
+        req.milp_relative_gap = *args.milp_gap_pct / 100.0;
+    }
 
     // Objective
     {
@@ -524,6 +606,8 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
         } else if (objLower == "machines") {
             req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        } else if (objLower == "nodes") {
+            req.objective = GeneratorObjectiveKind::MinimizeNodes;
         } else if (objLower == "byproducts") {
             req.objective = GeneratorObjectiveKind::MinimizeByproducts;
         } else if (objLower.rfind("metric:", 0) == 0) {
@@ -535,7 +619,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             }
         } else {
             err << "Error: unknown --objective '" << args.objective
-                << "' (expected raw, machines, byproducts, or metric:<id>)\n";
+                << "' (expected raw, machines, nodes, byproducts, or metric:<id>)\n";
             return 2;
         }
     }
@@ -789,6 +873,12 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
         j["total_machines"] = genRes.total_machines;
         j["total_built_machines"] = genRes.total_built_machines;
         j["lp_primary_objective"] = genRes.lp_primary_objective;
+        j["lp_stage1_objective"] = genRes.lp_stage1_objective;
+        j["primary_overhead_pct"] = genRes.primary_overhead_pct;
+        j["simplicity_tolerance"] = req.simplicity_tolerance;
+        j["milp_node_weight"] = req.milp_node_weight;
+        j["milp_solver"] = genRes.stats.milp_solver_name;
+        j["milp_status"] = generatorMilpStatusToString(genRes.stats.milp_status);
         j["wysiwyg_verified"] = genRes.wysiwyg_verified;
         j["wysiwyg_max_rel_error"] = genRes.wysiwyg_max_rel_error;
         if (!savedPathStr.empty()) {
@@ -801,6 +891,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             {"forward_cone_recipes", genRes.stats.forward_cone_recipes},
             {"final_cone_recipes", genRes.stats.final_cone_recipes},
             {"evaluated_candidates", genRes.stats.evaluated_candidates},
+            {"milp_surviving_candidates", genRes.stats.milp_surviving_candidates},
             {"active_recipes", genRes.stats.active_recipes},
             {"large_cone_mode", genRes.stats.large_cone_mode},
             {"wysiwyg_pin_iterations", genRes.stats.wysiwyg_pin_iterations},
@@ -809,6 +900,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             {"prune_time_ms", genRes.stats.prune_time_ms},
             {"eval_time_ms", genRes.stats.eval_time_ms},
             {"lp_time_ms", genRes.stats.lp_time_ms},
+            {"milp_time_ms", genRes.stats.milp_time_ms},
             {"synthesize_time_ms", genRes.stats.synthesize_time_ms},
             {"layout_time_ms", genRes.stats.layout_time_ms},
             {"total_time_ms", genRes.stats.total_time_ms}
@@ -881,16 +973,21 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
         out << "Status: " << generatorStatusToString(genRes.status)
             << " | mode=" << (req.auto_raw_inputs ? "auto_raw" : "strict")
             << " | obj=" << args.objective
-            << " | byp=" << args.byproduct << "\n";
+            << " | byp=" << args.byproduct
+            << " | tol=" << formatDouble(req.simplicity_tolerance * 100.0, 1) << "%"
+            << " | milp=" << (genRes.stats.milp_solver_name.empty() ? "NONE" : genRes.stats.milp_solver_name)
+            << ":" << generatorMilpStatusToString(genRes.stats.milp_status) << "\n";
         out << "Cone: back=" << genRes.stats.backward_cone_recipes
             << " fwd=" << genRes.stats.forward_cone_recipes
             << " final=" << genRes.stats.final_cone_recipes
             << " cand=" << genRes.stats.evaluated_candidates
+            << " milp_cand=" << genRes.stats.milp_surviving_candidates
             << " large_cone=" << (genRes.stats.large_cone_mode ? "yes" : "no") << "\n";
         out << "Timing (ms): idx=" << formatDouble(genRes.stats.index_time_ms, 1)
             << " prune=" << formatDouble(genRes.stats.prune_time_ms, 1)
             << " eval=" << formatDouble(genRes.stats.eval_time_ms, 1)
             << " lp=" << formatDouble(genRes.stats.lp_time_ms, 1)
+            << " milp=" << formatDouble(genRes.stats.milp_time_ms, 1)
             << " synth=" << formatDouble(genRes.stats.synthesize_time_ms, 1)
             << " layout=" << formatDouble(genRes.stats.layout_time_ms, 1)
             << " total=" << formatDouble(genRes.stats.total_time_ms, 1) << "\n";
@@ -899,6 +996,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             out << "Summary: " << genRes.active_recipes.size() << " active recipes | "
                 << static_cast<int64_t>(std::llround(genRes.total_built_machines)) << " built ("
                 << formatDouble(genRes.total_machines, 3) << " eff.) machines | "
+                << "overhead=+" << formatDouble(genRes.primary_overhead_pct, 2) << "% | "
                 << "wysiwyg=" << (genRes.wysiwyg_verified ? "OK" : "MISMATCH")
                 << " (max_err=" << std::scientific << std::setprecision(2)
                 << genRes.wysiwyg_max_rel_error << std::fixed << ")\n";
@@ -940,7 +1038,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
                 out << "\nActive Recipes (" << sorted.size() << "):\n";
                 for (const auto& ar : sorted) {
                     const int64_t built = (ar.machine_count > 1e-9)
-                        ? static_cast<int64_t>(std::ceil(std::max(0.0, ar.machine_count - 1e-9)))
+                        ? static_cast<int64_t>(std::ceil(std::max(0.0, ar.machine_count - 1e-6)))
                         : 0;
                     out << "  " << std::setw(4) << built << " built ("
                         << std::setw(8) << formatDouble(ar.machine_count, 3) << " eff) | "

@@ -173,3 +173,56 @@ TEST(GenerateToolTest, BlacklistInputTriggersInfeasible) {
     EXPECT_TRUE(j.contains("infeasibility"));
     EXPECT_GE(j.at("infeasibility").at("tier").get<int>(), 1);
 }
+
+TEST(GenerateToolTest, MilpFlagsNodesObjectiveAndNoMilpJsonTelemetry) {
+    // 1. --objective nodes with explicit MILP tuning flags
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", satisfactoryFixturePath().string(),
+            "--target", "iron-plate=60/min",
+            "--objective", "nodes",
+            "--simplicity-tol", "10",
+            "--milp-node-weight", "6",
+            "--milp-timeout-ms", "1000",
+            "--milp-gap", "0.5",
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("status").get<std::string>(), "SUCCESS");
+        EXPECT_EQ(j.at("objective").get<std::string>(), "nodes");
+        EXPECT_NEAR(j.at("simplicity_tolerance").get<double>(), 0.10, 1e-9);
+        EXPECT_NEAR(j.at("milp_node_weight").get<double>(), 6.0, 1e-9);
+        EXPECT_NE(j.at("milp_solver").get<std::string>(), "DISABLED");
+        EXPECT_EQ(j.at("milp_status").get<std::string>(), "OPTIMAL");
+        EXPECT_TRUE(j.at("stats").contains("milp_time_ms"));
+        EXPECT_TRUE(j.contains("primary_overhead_pct"));
+    }
+
+    // 2. --no-milp disables MILP cleanly
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", satisfactoryFixturePath().string(),
+            "--target", "iron-plate=60/min",
+            "--no-milp",
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("milp_solver").get<std::string>(), "DISABLED");
+        EXPECT_EQ(j.at("milp_status").get<std::string>(), "SKIPPED");
+    }
+
+    // 3. Invalid MILP flag values return exit code 2
+    {
+        std::ostringstream out, err;
+        EXPECT_EQ(generate_tool::runGenerateCli({
+            "--pack", satisfactoryFixturePath().string(),
+            "--target", "iron-plate=60/min",
+            "--simplicity-tol", "99"
+        }, out, err), 2);
+        EXPECT_NE(err.str().find("--simplicity-tol"), std::string::npos);
+    }
+}

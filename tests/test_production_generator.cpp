@@ -784,6 +784,9 @@ TEST(ProductionGeneratorTest, CatalyticCycleClosedAndLossyMakeup) {
     {
         GeneratorRequest req;
         req.targets.push_back({"chem-prod", "", gamedata::RateUnit::PerSecond, 4.0});
+        // Use 0% simplicity tolerance: with unlimited ready intermediate 'cat' (weight 1e-4),
+        // 5% tolerance intentionally trades extra ready catalyst to drop the regeneration node.
+        req.simplicity_tolerance = 0.0;
         addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "cat-regen-full");
         // cat is not a natural raw since cat-regen outputs it; supply it as ready makeup input
         req.inputs.push_back({"cat", true, true});
@@ -2008,4 +2011,333 @@ TEST(ProductionGeneratorTest, StageFAddNodeWithParamsEvaluatesOnce) {
     ASSERT_NE(pSeq, nullptr);
     EXPECT_NEAR(pBatched->amount_per_craft, pSeq->amount_per_craft, 1e-9);
     EXPECT_NEAR(pBatched->amount_per_craft, 3.0, 1e-9);
+}
+
+// ============================================================================
+// 13. G11 — Discrete Simplicity & Node-Count MILP
+// ============================================================================
+
+TEST(ProductionGeneratorTest, DiscreteMinimizeMachinesAvoidsFragmentationTrap) {
+    // 10 parallel "tiny" routes each capped at 0.1/s (0.1 machine each => 1.0 eff total, 10 built)
+    // vs 1 clean route producing 1.0/s in 3.0 machines (3 built).
+    // Pure continuous LP prefers the 10 x 0.1 trap (1.0 eff < 3.0 eff), whereas discrete
+    // MinimizeMachines MUST choose the 1-node, 3-built route without getting trapped by Stage 1!
+    std::ostringstream oss;
+    oss << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_trap1", "name": "MILP Trap 1" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": { "std": { "craft_time": "recipe.time" } },
+      "resources": [
+        { "id": "raw_clean", "name": "Clean Ore" },
+        { "id": "target_item", "name": "Target" })JSON";
+    for (int i = 0; i < 10; ++i) {
+        oss << ",{\"id\":\"tiny_ore_" << i << "\",\"name\":\"Tiny Ore " << i << "\"}";
+    }
+    oss << R"JSON(
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler", "profile": "std" }
+      ],
+      "recipes": [
+        { "id": "clean_route", "name": "Clean Route", "time": 3.0, "machines": ["asm"],
+          "in": [["raw_clean", 1]], "out": [["target_item", 1]] })JSON";
+    for (int i = 0; i < 10; ++i) {
+        oss << ",{\"id\":\"tiny_route_" << i << "\",\"name\":\"Tiny Route " << i
+            << "\",\"time\":1.0,\"machines\":[\"asm\"],"
+            << "\"in\":[[\"tiny_ore_" << i << "\",1]],\"out\":[[\"target_item\",1]]}";
+    }
+    oss << "]}";
+
+    auto pkg = loadPackageFromJson(oss.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.targets.push_back({"target_item", "1", gamedata::RateUnit::PerSecond, 1.0});
+    for (int i = 0; i < 10; ++i) {
+        req.inputs.push_back({"tiny_ore_" + std::to_string(i), true, false, "0.1", gamedata::RateUnit::PerSecond, 0.1});
+    }
+    req.objective = GeneratorObjectiveKind::MinimizeMachines;
+
+    // Pure LP baseline falls into the 10 x 0.1 trap (10 built, 1.0 eff)
+    GeneratorRequest lpReq = req;
+    lpReq.enable_milp = false;
+    const auto lpRes = ProductionGenerator::generate(pkg, lpReq, index, globals);
+    assertWysiwygAndLayout(lpRes);
+    EXPECT_EQ(lpRes.stats.milp_status, GeneratorMilpStatus::Skipped);
+    EXPECT_EQ(lpRes.stats.milp_solver_name, "DISABLED");
+    EXPECT_EQ(lpRes.active_recipes.size(), 10u);
+    EXPECT_NEAR(lpRes.total_machines, 1.0, 1e-4);
+    EXPECT_NEAR(lpRes.total_built_machines, 10.0, 1e-4);
+
+    // Discrete MILP MinimizeMachines chooses the 1-node, 3-built route
+    const auto milpRes = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(milpRes);
+    EXPECT_EQ(milpRes.stats.milp_status, GeneratorMilpStatus::Optimal);
+    EXPECT_EQ(milpRes.active_recipes.size(), 1u);
+    EXPECT_NEAR(milpRes.total_built_machines, 3.0, 1e-4);
+    EXPECT_NE(findActiveRecipe(milpRes, "clean_route"), nullptr);
+}
+
+TEST(ProductionGeneratorTest, MinimizeNodesPrioritizesNodeCountOverBuiltMachines) {
+    // Route A: 1 node needing 8 built machines (direct slow craft)
+    // Route B: 3-stage chain needing 1 built machine each (3 built machines total, 3 nodes)
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_nodes_vs_mach", "name": "MILP Nodes vs Machines" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": { "std": { "craft_time": "recipe.time" } },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "mid1",  "name": "Mid 1" },
+        { "id": "mid2",  "name": "Mid 2" },
+        { "id": "final", "name": "Final" }
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler", "profile": "std" }
+      ],
+      "recipes": [
+        { "id": "direct_slow", "name": "Direct Slow", "time": 8.0, "machines": ["asm"],
+          "in": [["ore", 1]], "out": [["final", 1]] },
+        { "id": "step_1", "name": "Step 1", "time": 0.9, "machines": ["asm"],
+          "in": [["ore", 1]], "out": [["mid1", 1]] },
+        { "id": "step_2", "name": "Step 2", "time": 0.9, "machines": ["asm"],
+          "in": [["mid1", 1]], "out": [["mid2", 1]] },
+        { "id": "step_3", "name": "Step 3", "time": 0.9, "machines": ["asm"],
+          "in": [["mid2", 1]], "out": [["final", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // MinimizeNodes -> picks 1-node direct_slow (8 built)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeNodes;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.stats.milp_status, GeneratorMilpStatus::Optimal);
+        EXPECT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_NE(findActiveRecipe(res, "direct_slow"), nullptr);
+    }
+
+    // MinimizeMachines -> picks 3-node fast chain (3 built < 8 built)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.stats.milp_status, GeneratorMilpStatus::Optimal);
+        EXPECT_EQ(res.active_recipes.size(), 3u);
+        EXPECT_NEAR(res.total_built_machines, 3.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, SimplicityToleranceParetoAndPolishRecoverExactOverhead) {
+    // Complex 4-node chain uses 100 ore/s (raw-optimal).
+    // Simple 1-node recipe uses 102 ore/s (+2% overhead).
+    // At tau = 0%: must pick 4-node chain (0% overhead).
+    // At tau = 5%: must pick 1-node chain AND post-MILP polish must report exact ~2% overhead (not 5%).
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_pareto", "name": "MILP Pareto" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": { "std": { "craft_time": "recipe.time" } },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "s1",    "name": "Stage 1" },
+        { "id": "s2",    "name": "Stage 2" },
+        { "id": "s3",    "name": "Stage 3" },
+        { "id": "final", "name": "Final" }
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler", "profile": "std" }
+      ],
+      "recipes": [
+        { "id": "simple_direct", "name": "Simple Direct", "time": 2.0, "machines": ["asm"],
+          "in": [["ore", 102]], "out": [["final", 1]] },
+        { "id": "c1", "name": "Complex 1", "time": 0.5, "machines": ["asm"],
+          "in": [["ore", 100]], "out": [["s1", 1]] },
+        { "id": "c2", "name": "Complex 2", "time": 0.5, "machines": ["asm"],
+          "in": [["s1", 1]], "out": [["s2", 1]] },
+        { "id": "c3", "name": "Complex 3", "time": 0.5, "machines": ["asm"],
+          "in": [["s2", 1]], "out": [["s3", 1]] },
+        { "id": "c4", "name": "Complex 4", "time": 0.5, "machines": ["asm"],
+          "in": [["s3", 1]], "out": [["final", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // tau = 0%: strict raw optimum (4 nodes, 100 ore/s, 0% overhead)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        req.simplicity_tolerance = 0.0;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.active_recipes.size(), 4u);
+        EXPECT_NEAR(findUsedInputRate(res, "ore"), 100.0, 1e-4);
+        EXPECT_NEAR(res.primary_overhead_pct, 0.0, 1e-3);
+    }
+
+    // tau = 5%: simplifies to 1-node direct recipe with exact +2.0% raw overhead
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        req.simplicity_tolerance = 0.05;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.stats.milp_status, GeneratorMilpStatus::Optimal);
+        EXPECT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_NE(findActiveRecipe(res, "simple_direct"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "ore"), 102.0, 1e-4);
+        EXPECT_NEAR(res.primary_overhead_pct, 2.0, 1e-2);
+    }
+}
+
+TEST(ProductionGeneratorTest, SimplicityByproductPolicyInteractions) {
+    // Clean 4-node chain: 100 ore -> 1 final (0 byproduct).
+    // Simple 1-node recipe: 102 ore -> 1 final + 0.2 slag (tiny byproduct, +2% raw).
+    // Under AllowWithPenalty + tau=5%: drops Stage 2 hard lock and picks 1-node simple recipe.
+    // Under MinimizeStrict + tau=5%: Stage 1 byproducts locked at 0% slack -> keeps 0-byproduct 4-node chain.
+    // Under ForbidExcess + tau=5%: hard s_c = 0 -> keeps 0-byproduct 4-node chain.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_byp_inter", "name": "MILP Byproduct Interaction" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": { "std": { "craft_time": "recipe.time" } },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "slag",  "name": "Slag" },
+        { "id": "m1",    "name": "M1" },
+        { "id": "m2",    "name": "M2" },
+        { "id": "m3",    "name": "M3" },
+        { "id": "final", "name": "Final" }
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler", "profile": "std" }
+      ],
+      "recipes": [
+        { "id": "simple_slag", "name": "Simple Slag", "time": 2.0, "machines": ["asm"],
+          "in": [["ore", 102]], "out": [["final", 1], ["slag", 0.2]] },
+        { "id": "clean_1", "name": "Clean 1", "time": 0.5, "machines": ["asm"],
+          "in": [["ore", 100]], "out": [["m1", 1]] },
+        { "id": "clean_2", "name": "Clean 2", "time": 0.5, "machines": ["asm"],
+          "in": [["m1", 1]], "out": [["m2", 1]] },
+        { "id": "clean_3", "name": "Clean 3", "time": 0.5, "machines": ["asm"],
+          "in": [["m2", 1]], "out": [["m3", 1]] },
+        { "id": "clean_4", "name": "Clean 4", "time": 0.5, "machines": ["asm"],
+          "in": [["m3", 1]], "out": [["final", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // AllowWithPenalty + tau=5%: picks simple_slag (1 node)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+        req.simplicity_tolerance = 0.05;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_NE(findActiveRecipe(res, "simple_slag"), nullptr);
+    }
+
+    // MinimizeStrict + tau=5%: keeps 0 byproduct (4 nodes)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        req.byproduct_policy = GeneratorByproductPolicy::MinimizeStrict;
+        req.simplicity_tolerance = 0.05;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.active_recipes.size(), 4u);
+        EXPECT_NEAR(findExcessRate(res, "slag"), 0.0, 1e-6);
+    }
+
+    // ForbidExcess + tau=5%: keeps 0 byproduct (4 nodes)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        req.byproduct_policy = GeneratorByproductPolicy::ForbidExcess;
+        req.simplicity_tolerance = 0.05;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.active_recipes.size(), 4u);
+        EXPECT_NEAR(findExcessRate(res, "slag"), 0.0, 1e-6);
+    }
+}
+
+TEST(ProductionGeneratorTest, LosslessReducedCostTighteningPreservesSmallAlternates) {
+    // Target = 100/s main + 1/s side.
+    // main_r uses 100 ore (100/s total raw).
+    // side_cheap uses 3-node chain costing 1 ore/s (total LP raw = 101, 5% budget = 5.05 ore/s).
+    // side_simple uses 1-node costing 4 ore/s (reduced cost = 3 ore/unit, which is > 0,
+    // and total extra cost = 3.0 <= 5.05 budget!).
+    // Naive "rc > budget" pruning is safe here, AND even with large batch amount (100 side per craft,
+    // so rc per craft = 300 >> budget = 5.05!) the recipe runs at 0.01 crafts/s costing only 3.0 <= 5.05!
+    // Lossless bound tightening MUST preserve side_simple_batch and select it!
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_rc_lossless", "name": "MILP Lossless RC" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": { "std": { "craft_time": "recipe.time" } },
+      "resources": [
+        { "id": "ore",  "name": "Ore" },
+        { "id": "main", "name": "Main" },
+        { "id": "sm1",  "name": "SM1" },
+        { "id": "sm2",  "name": "SM2" },
+        { "id": "side", "name": "Side" }
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler", "profile": "std" }
+      ],
+      "recipes": [
+        { "id": "main_r", "name": "Main R", "time": 1.0, "machines": ["asm"],
+          "in": [["ore", 1]], "out": [["main", 1]] },
+        { "id": "side_simple_batch", "name": "Side Simple Batch", "time": 100.0, "machines": ["asm"],
+          "in": [["ore", 400]], "out": [["side", 100]] },
+        { "id": "side_c1", "name": "Side C1", "time": 0.5, "machines": ["asm"],
+          "in": [["ore", 1]], "out": [["sm1", 1]] },
+        { "id": "side_c2", "name": "Side C2", "time": 0.5, "machines": ["asm"],
+          "in": [["sm1", 1]], "out": [["sm2", 1]] },
+        { "id": "side_c3", "name": "Side C3", "time": 0.5, "machines": ["asm"],
+          "in": [["sm2", 1]], "out": [["side", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.targets.push_back({"main", "100", gamedata::RateUnit::PerSecond, 100.0});
+    req.targets.push_back({"side", "1", gamedata::RateUnit::PerSecond, 1.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    req.simplicity_tolerance = 0.05;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_EQ(res.stats.milp_status, GeneratorMilpStatus::Optimal);
+    EXPECT_EQ(res.active_recipes.size(), 2u);
+    EXPECT_NE(findActiveRecipe(res, "main_r"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "side_simple_batch"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "ore"), 104.0, 1e-4);
 }
