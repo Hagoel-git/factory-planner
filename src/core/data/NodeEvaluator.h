@@ -58,7 +58,8 @@ NodeEval evaluateNode(
     std::string_view recipeId,
     const std::unordered_map<std::string, ParamValue>& nodeParams,
     const ResolvedGlobals& globals,
-    std::string_view nodeLabel = {});
+    std::string_view nodeLabel = {},
+    bool collectUi = true);
 
 // Convenience overload that resolves default project globals (`storedGlobals = {}`).
 NodeEval evaluateNode(

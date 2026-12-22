@@ -264,6 +264,8 @@ struct GeneratorConeTraceTargetDist {
 
 struct GeneratorConeTrace {
     bool large_cone_mode = false;
+    size_t widening_tier = 0;
+    size_t blocked_eval_pruned_recipes = 0;
     uint32_t max_target_dist = 0;
     size_t unreached_targets_in_fwd_bfs = 0;
     size_t zero_dist_recipe_count = 0;
@@ -431,8 +433,10 @@ private:
     std::vector<std::vector<uint32_t>> m_recipeStaticInputs;         // All static input resources (fixed + param candidates)
     std::vector<std::vector<uint32_t>> m_recipeMandatoryInputs;      // Unconditionally enabled fixed static inputs
     std::vector<std::vector<uint32_t>> m_recipeStaticOutputs;        // All static output resources (fixed + param candidates)
+    std::vector<std::vector<uint32_t>> m_recipeNetStaticOutputs;     // Static outputs with net positive production (outAmt > uncondIn)
     std::vector<std::vector<uint32_t>> m_recipeNetSelfLoopResources; // Resources where static a_out >= a_in > 0 on this recipe
     std::vector<std::vector<RecipeParamInputGroup>> m_recipeParamInputGroups;
+    std::vector<uint8_t> m_recipeHasResourceParam;                   // 1 if any static in/out port uses resource_param
 
     // Per-recipe extra-port incidence (from default batch eval + extra_port resource_param candidates)
     std::vector<std::vector<ExtraPortIncidence>> m_recipeExtraPorts;

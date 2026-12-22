@@ -2341,3 +2341,356 @@ TEST(ProductionGeneratorTest, LosslessReducedCostTighteningPreservesSmallAlterna
     EXPECT_NE(findActiveRecipe(res, "side_simple_batch"), nullptr);
     EXPECT_NEAR(findUsedInputRate(res, "ore"), 104.0, 1e-4);
 }
+
+// ============================================================================
+// 14. Task 7d.4 — Stage B largeConeMode Hardening, Monotonicity & WYSIWYG
+// ============================================================================
+
+TEST(ProductionGeneratorTest, LargeConeForwardBfsNoSelfLoopOrInitCascadeLeak) {
+    // Regression test for Task 7d.4 RC-1:
+    //  1) Identity self-loops (glass -> glass) must not fabricate resources at dist=1 in strict mode.
+    //  2) Higher-index chained recipes (r0 -> r1 -> r2) must not collapse to dist=1 during init.
+    //  3) A 2-input recipe (raw + missing_item -> target) must not fire via double-decrement on dist=0.
+    std::ostringstream os;
+    os << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "large_cone_bfs_integrity", "name": "Large Cone BFS Integrity" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "raw_berry", "name": "Oil Berry" },
+        { "id": "mid1",      "name": "Mid 1" },
+        { "id": "mid2",      "name": "Mid 2" },
+        { "id": "target",    "name": "Target" },
+        { "id": "glass",     "name": "Glass" },
+        { "id": "missing",   "name": "Missing Item" },
+        { "id": "hub",       "name": "Mega Hub" })JSON";
+    constexpr int kHubCount = 2600;
+    for (int i = 0; i < kHubCount; ++i) {
+        os << ",{\"id\":\"hx_" << i << "\",\"name\":\"HX " << i << "\"}";
+    }
+    os << R"JSON(
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler" }
+      ],
+      "recipes": [
+        { "id": "chisel_glass", "name": "Chisel Glass", "time": 1, "machines": ["asm"],
+          "in": [["glass", 1]], "out": [["glass", 1]] },
+        { "id": "glass_to_target", "name": "Glass Shortcut", "time": 1, "machines": ["asm"],
+          "in": [["glass", 1]], "out": [["target", 10]] },
+        { "id": "fake_two_input", "name": "Fake 2-Input", "time": 1, "machines": ["asm"],
+          "in": [["raw_berry", 1], ["missing", 1]], "out": [["target", 10]] },
+        { "id": "chain_0", "name": "Chain 0", "time": 1, "machines": ["asm"],
+          "in": [["raw_berry", 1]], "out": [["mid1", 1]] },
+        { "id": "chain_1", "name": "Chain 1", "time": 1, "machines": ["asm"],
+          "in": [["mid1", 1]], "out": [["mid2", 1]] },
+        { "id": "chain_2", "name": "Chain 2", "time": 1, "machines": ["asm"],
+          "in": [["mid2", 1]], "out": [["target", 1]] },
+        { "id": "hub_to_target", "name": "Hub To Target", "time": 1, "machines": ["asm"],
+          "in": [["hub", 1]], "out": [["target", 1]] })JSON";
+    for (int i = 0; i < kHubCount; ++i) {
+        os << ",{\"id\":\"hub_prod_" << i << "\",\"name\":\"Hub Prod " << i
+           << "\",\"time\":1,\"machines\":[\"asm\"],\"in\":[[\"hx_" << i
+           << "\",1]],\"out\":[[\"hub\",1]]}";
+    }
+    os << "]}";
+
+    auto pkg = loadPackageFromJson(os.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Strict mode with ONLY raw_berry: must reach target at exact distance 3 via chain_0 -> chain_1 -> chain_2,
+    // with zero_dist_recipe_count == 1 (only chain_0, NOT chisel_glass, NOT chain_1/2, NOT fake_two_input).
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.inputs.push_back({"raw_berry", true, true, {}, gamedata::RateUnit::PerSecond, 0.0});
+    req.targets.push_back({"target", "5", gamedata::RateUnit::PerSecond, 5.0});
+    req.capture_cone_trace = true;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    ASSERT_TRUE(res.stats.large_cone_mode);
+    ASSERT_TRUE(res.cone_trace.has_value());
+    EXPECT_EQ(res.cone_trace->zero_dist_recipe_count, 1u);
+    EXPECT_EQ(res.cone_trace->zero_dist_param_only_recipe_count, 0u);
+    EXPECT_EQ(res.cone_trace->max_target_dist, 3u);
+    EXPECT_NE(findActiveRecipe(res, "chain_0"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "chain_1"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "chain_2"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "chisel_glass"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "glass_to_target"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "fake_two_input"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "raw_berry"), 5.0, 1e-5);
+
+    // Strict mode with NO inputs: chisel_glass must NOT fabricate glass -> target!
+    GeneratorRequest reqEmpty = req;
+    reqEmpty.inputs.clear();
+    const auto resEmpty = ProductionGenerator::generate(pkg, reqEmpty, index, globals);
+    EXPECT_EQ(resEmpty.status, GeneratorStatus::Infeasible);
+    ASSERT_TRUE(resEmpty.cone_trace.has_value());
+    EXPECT_EQ(resEmpty.cone_trace->zero_dist_recipe_count, 0u);
+}
+
+TEST(ProductionGeneratorTest, LargeConeForwardBfsTracksOreDictParamGroupsAndExtraPorts) {
+    // Regression test for Task 7d.4 RC-2:
+    //  1) OreDict-only resource_param recipes must not fire at dist=0 when no candidate is supplied.
+    //  2) Extra-port outputs (boiler -> steam) propagate in forward BFS and wake steam-consuming machines.
+    std::ostringstream os;
+    os << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "large_cone_oredict_ep", "name": "Large Cone OreDict & ExtraPorts" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "parameters": {
+        "ore_choice": {
+          "label": "OreDict Slot",
+          "type": "resource_choice",
+          "tag": "od_fuel"
+        }
+      },
+      "profiles": {
+        "std": { "craft_time": "recipe.time" },
+        "ore_asm": {
+          "params": ["ore_choice"],
+          "craft_time": "recipe.time"
+        },
+        "boiler": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "steam_out", "dir": "out", "resource": "steam", "amount": "10" }
+          ]
+        },
+        "steam_m": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "steam_in", "dir": "in", "resource": "steam", "amount": "5" }
+          ]
+        }
+      },
+      "resources": [
+        { "id": "coal",     "name": "Coal",     "tags": ["od_fuel"] },
+        { "id": "charcoal", "name": "Charcoal", "tags": ["od_fuel"] },
+        { "id": "steam",    "name": "Steam" },
+        { "id": "ash",      "name": "Ash" },
+        { "id": "ingot",    "name": "Ingot" },
+        { "id": "hub",      "name": "Hub" })JSON";
+    constexpr int kHubCount = 2600;
+    for (int i = 0; i < kHubCount; ++i) {
+        os << ",{\"id\":\"ox_" << i << "\",\"name\":\"OX " << i << "\"}";
+    }
+    os << R"JSON(
+      ],
+      "machines": [
+        { "id": "asm",     "name": "Asm",       "profile": "std" },
+        { "id": "ore_m",   "name": "OreAsm",    "profile": "ore_asm" },
+        { "id": "boiler",  "name": "Boiler",    "profile": "boiler" },
+        { "id": "steam_m", "name": "SteamMach", "profile": "steam_m" }
+      ],
+      "recipes": [
+        { "id": "oredict_burn", "name": "OreDict Burn", "time": 1, "machines": ["ore_m"],
+          "in": [{ "resource_param": "ore_choice", "amount": 2 }], "out": [["ash", 1]] },
+        { "id": "boil_ash", "name": "Boil Ash", "time": 1, "machines": ["boiler"],
+          "in": [["ash", 1]], "out": [] },
+        { "id": "steam_forge", "name": "Steam Forge", "time": 1, "machines": ["steam_m"],
+          "in": [["ash", 1]], "out": [["ingot", 1]] },
+        { "id": "hub_to_ingot", "name": "Hub To Ingot", "time": 1, "machines": ["asm"],
+          "in": [["hub", 1]], "out": [["ingot", 1]] })JSON";
+    for (int i = 0; i < kHubCount; ++i) {
+        os << ",{\"id\":\"ohub_" << i << "\",\"name\":\"OHub " << i
+           << "\",\"time\":1,\"machines\":[\"asm\"],\"in\":[[\"ox_" << i
+           << "\",1]],\"out\":[[\"hub\",1]]}";
+    }
+    os << "]}";
+
+    auto pkg = loadPackageFromJson(os.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Strict mode with NO inputs: OreDict-only recipe must NOT leak at dist=0!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.targets.push_back({"ingot", "2", gamedata::RateUnit::PerSecond, 2.0});
+        req.capture_cone_trace = true;
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+        ASSERT_TRUE(res.stats.large_cone_mode);
+        ASSERT_TRUE(res.cone_trace.has_value());
+        EXPECT_EQ(res.cone_trace->zero_dist_recipe_count, 0u);
+        EXPECT_EQ(res.cone_trace->zero_dist_param_only_recipe_count, 0u);
+    }
+
+    // Strict mode with charcoal (2nd OreDict candidate): oredict_burn fires -> boil_ash produces steam
+    // via extra_port -> steam_forge wakes up and produces ingot cleanly!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"charcoal", true, true, {}, gamedata::RateUnit::PerSecond, 0.0});
+        req.targets.push_back({"ingot", "2", gamedata::RateUnit::PerSecond, 2.0});
+        req.capture_cone_trace = true;
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        ASSERT_TRUE(res.stats.large_cone_mode);
+        EXPECT_NE(findActiveRecipe(res, "oredict_burn"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "boil_ash"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "steam_forge"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "charcoal"), 6.0, 1e-4); // 2 ash for forge + 1 ash for boiler = 3 ash = 6 charcoal
+    }
+}
+
+TEST(ProductionGeneratorTest, LargeConeMonotonicityAddingInputNeverTurnsFeasibleInfeasible) {
+    // Regression test for Task 7d.4 RC-3 (mirrors Strict: Oil Berry vs Strict: Oil Berry + Nitrogen):
+    //  - A 4-hop working path from oil_berry reaches target cleanly.
+    //  - Adding nitrogen unlocks 24 shorter (dist=1) producers of `mid_n2` whose machine `requires`
+    //    returns BLOCKED in Stage C, crowding out Tier 0's per-resource fanout cap (4 spine / 16 alt).
+    //  - Also tests adding a FINITELY CAPPED input (nitrogen=1/s) where oil_berry must supply the rest.
+    // Monotonic iterative widening + capped-input union must keep every superset input query FEASIBLE
+    // with non-increasing primary raw cost!
+    std::ostringstream os;
+    os << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "large_cone_monotonic", "name": "Large Cone Monotonicity" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "recipe": { "blocked_flag": { "type": "bool", "default": false } }
+      },
+      "profiles": {
+        "gated": {
+          "craft_time": "recipe.time",
+          "requires": [{ "expr": "!recipe.blocked_flag", "message": "Requires higher coil heat" }]
+        }
+      },
+      "resources": [
+        { "id": "oil_berry", "name": "Oil Berry" },
+        { "id": "nitrogen",  "name": "Nitrogen" },
+        { "id": "b1",        "name": "Berry Step 1" },
+        { "id": "b2",        "name": "Berry Step 2" },
+        { "id": "mid_n2",    "name": "Nitrous Mid" },
+        { "id": "target",    "name": "HOG Target" },
+        { "id": "hub",       "name": "Hub" })JSON";
+    constexpr int kHubCount = 2600;
+    for (int i = 0; i < kHubCount; ++i) {
+        os << ",{\"id\":\"mx_" << i << "\",\"name\":\"MX " << i << "\"}";
+    }
+    os << R"JSON(
+      ],
+      "machines": [
+        { "id": "chem", "name": "Chem", "profile": "gated" }
+      ],
+      "recipes": [
+        { "id": "berry_to_b1", "name": "Berry->B1", "time": 1, "machines": ["chem"],
+          "in": [["oil_berry", 2]], "out": [["b1", 1]] },
+        { "id": "b1_to_b2", "name": "B1->B2", "time": 1, "machines": ["chem"],
+          "in": [["b1", 1]], "out": [["b2", 1]] },
+        { "id": "b2_to_mid", "name": "B2->Mid", "time": 1, "machines": ["chem"],
+          "in": [["b2", 1]], "out": [["mid_n2", 1]] },
+        { "id": "mid_to_target", "name": "Mid->Target", "time": 1, "machines": ["chem"],
+          "in": [["mid_n2", 1]], "out": [["target", 1]] },
+        { "id": "n2_direct_working", "name": "N2 Direct", "time": 1, "machines": ["chem"],
+          "in": [["nitrogen", 1]], "out": [["mid_n2", 1]] },
+        { "id": "hub_to_target", "name": "Hub->Target", "time": 1, "machines": ["chem"],
+          "in": [["hub", 1]], "out": [["target", 1]] })JSON";
+    // 24 shorter (dist=1) Stage-C-BLOCKED Nitrogen recipes ranked ahead of b2_to_mid (dist=3)
+    for (int i = 0; i < 24; ++i) {
+        os << ",{\"id\":\"n2_blocked_" << i << "\",\"name\":\"N2 Blocked " << i
+           << "\",\"time\":1,\"machines\":[\"chem\"],\"in\":[[\"nitrogen\",1]],"
+           << "\"out\":[[\"mid_n2\",1]],\"attrs\":{\"blocked_flag\":true}}";
+    }
+    for (int i = 0; i < kHubCount; ++i) {
+        os << ",{\"id\":\"mhub_" << i << "\",\"name\":\"MHub " << i
+           << "\",\"time\":1,\"machines\":[\"chem\"],\"in\":[[\"mx_" << i
+           << "\",1]],\"out\":[[\"hub\",1]]}";
+    }
+    os << "]}";
+
+    auto pkg = loadPackageFromJson(os.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1) Baseline: Strict Oil Berry alone -> feasible (10/s target needs 20/s oil_berry)
+    GeneratorRequest reqBase;
+    reqBase.auto_raw_inputs = false;
+    reqBase.inputs.push_back({"oil_berry", true, true, {}, gamedata::RateUnit::PerSecond, 0.0});
+    reqBase.targets.push_back({"target", "10", gamedata::RateUnit::PerSecond, 10.0});
+    reqBase.capture_cone_trace = true;
+    const auto resBase = ProductionGenerator::generate(pkg, reqBase, index, globals);
+    assertWysiwygAndLayout(resBase);
+    ASSERT_TRUE(resBase.stats.large_cone_mode);
+    EXPECT_NEAR(findUsedInputRate(resBase, "oil_berry"), 20.0, 1e-4);
+
+    // 2) Add unlimited Nitrogen: MUST stay feasible (widening excludes BLOCKED evictors) and cheaper!
+    GeneratorRequest reqPlusN2 = reqBase;
+    reqPlusN2.inputs.push_back({"nitrogen", true, true, {}, gamedata::RateUnit::PerSecond, 0.0});
+    const auto resPlusN2 = ProductionGenerator::generate(pkg, reqPlusN2, index, globals);
+    assertWysiwygAndLayout(resPlusN2);
+    EXPECT_LE(resPlusN2.lp_stage1_objective, resBase.lp_stage1_objective + 1e-6);
+
+    // 3) Add FINITELY CAPPED Nitrogen (2/s for 10/s target): MUST stay feasible via capped-input union
+    //    using 2/s Nitrogen + 16/s Oil Berry!
+    GeneratorRequest reqCappedN2 = reqBase;
+    reqCappedN2.inputs.push_back({"nitrogen", true, false, "2", gamedata::RateUnit::PerSecond, 2.0});
+    const auto resCappedN2 = ProductionGenerator::generate(pkg, reqCappedN2, index, globals);
+    assertWysiwygAndLayout(resCappedN2);
+    EXPECT_NEAR(findUsedInputRate(resCappedN2, "nitrogen"), 2.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(resCappedN2, "oil_berry"), 16.0, 1e-4);
+    EXPECT_LE(resCappedN2.lp_stage1_objective, resBase.lp_stage1_objective + 1e-6);
+}
+
+TEST(ProductionGeneratorTest, Pass3bByproductClosureHandlesVectorGrowthAndWysiwygSourceTargetPin) {
+    // Regression test for two Task 7d.4 bugs caught during Rung 2/5:
+    //  1) Pass 3b mutating byproductResources inside a range-based for loop (iterator invalidation).
+    //  2) WYSIWYG Priority 1 pinning an under-utilized ResourceSource with TARGET (not PUSH) when
+    //     downstream nodes have unavoidable excess byproducts (PUSH locks no_overflow_ports!).
+    std::ostringstream os;
+    os << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "byp_growth_wysiwyg", "name": "Byproduct Growth & WYSIWYG" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "raw_a",   "name": "Raw A" },
+        { "id": "acid",    "name": "Acid" },
+        { "id": "waste",   "name": "Unavoidable Waste" },
+        { "id": "target",  "name": "Target" })JSON";
+    for (int i = 0; i < 25; ++i) {
+        os << ",{\"id\":\"byp_" << i << "\",\"name\":\"Byp " << i << "\"}";
+    }
+    os << R"JSON(
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler" }
+      ],
+      "recipes": [
+        { "id": "main_craft", "name": "Main Craft", "time": 2.0, "machines": ["asm"],
+          "in": [["raw_a", 1], ["acid", 2]], "out": [["target", 1], ["waste", 3], ["byp_0", 1]] },
+        { "id": "acid_from_raw", "name": "Acid From Raw", "time": 0.5, "machines": ["asm"],
+          "in": [["raw_a", 10]], "out": [["acid", 2]] })JSON";
+    // Chain of 24 multi-output recycling recipes that feed back into `raw_a` while appending new
+    // byproducts `byp_1..byp_24`, forcing multiple std::vector reallocations in Pass 3b!
+    for (int i = 0; i < 24; ++i) {
+        os << ",{\"id\":\"rec_" << i << "\",\"name\":\"Recycle " << i
+           << "\",\"time\":1.0,\"machines\":[\"asm\"],\"in\":[[\"byp_" << i
+           << "\",10]],\"out\":[[\"raw_a\",1],[\"byp_" << (i + 1) << "\",1]]}";
+    }
+    os << "]}";
+
+    auto pkg = loadPackageFromJson(os.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Ready intermediate `acid` capped at 4/s (target=5/s needs 10/s acid -> 4/s ready + 6/s crafted)
+    // alongside unavoidable `waste` byproduct: WYSIWYG must pin acid source via TARGET cleanly!
+    GeneratorRequest req;
+    req.targets.push_back({"target", "5", gamedata::RateUnit::PerSecond, 5.0});
+    req.inputs.push_back({"raw_a", true, true, {}, gamedata::RateUnit::PerSecond, 0.0});
+    req.inputs.push_back({"acid", true, false, "4", gamedata::RateUnit::PerSecond, 4.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    req.simplicity_tolerance = 0.0;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-6);
+    EXPECT_NEAR(findUsedInputRate(res, "acid"), 4.0, 1e-4);
+    EXPECT_GT(findExcessRate(res, "waste"), 1.0);
+}

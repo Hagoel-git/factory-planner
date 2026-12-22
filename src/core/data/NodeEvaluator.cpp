@@ -1087,7 +1087,8 @@ NodeEval evaluateNode(
     std::string_view recipeId,
     const std::unordered_map<std::string, ParamValue>& nodeParams,
     const ResolvedGlobals& globals,
-    std::string_view nodeLabel) {
+    std::string_view nodeLabel,
+    bool collectUi) {
     NodeEval nodeEval;
 
     const Machine* machine = pkg.findMachine(machineId);
@@ -1250,7 +1251,7 @@ NodeEval evaluateNode(
         SingleParamResolution pres = resolveSingleParamOrGlobal(
             pkg, *pdef, false, recipe, nodeParams,
             globals, warnedGlobalsOnNode, env, effectiveNodeLabel, recipe->id,
-            &failedParamIds);
+            &failedParamIds, collectUi);
 
         for (auto& m : pres.messages) {
             nodeEval.messages.push_back(std::move(m));

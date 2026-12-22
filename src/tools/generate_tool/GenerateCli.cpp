@@ -239,6 +239,8 @@ bool savePreviewProjectFpp(const std::filesystem::path& path, const FactoryGraph
 json coneTraceToJson(const GeneratorConeTrace& trace) {
     json j;
     j["large_cone_mode"] = trace.large_cone_mode;
+    j["widening_tier"] = trace.widening_tier;
+    j["blocked_eval_pruned_recipes"] = trace.blocked_eval_pruned_recipes;
     j["max_target_dist"] = trace.max_target_dist;
     j["unreached_targets_in_fwd_bfs"] = trace.unreached_targets_in_fwd_bfs;
     j["zero_dist_recipe_count"] = trace.zero_dist_recipe_count;
