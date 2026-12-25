@@ -1069,7 +1069,8 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
                         auto it = idx.m_resourceIdToIdx.find(ep.resource_id);
                         if (it == idx.m_resourceIdToIdx.end()) continue;
                         const uint32_t resIdx = it->second;
-                        idx.m_recipeExtraPorts[rIdx].push_back(ExtraPortIncidence{resIdx, mIdx, ep.is_input});
+                        idx.m_recipeExtraPorts[rIdx].push_back(
+                            ExtraPortIncidence{resIdx, mIdx, ep.is_input, /*from_default_eval=*/true});
                         if (ep.is_input) {
                             idx.m_consumersOf[resIdx].push_back(rIdx);
                             idx.m_recipeHasAnyExtraInput[rIdx] = 1;
@@ -1100,7 +1101,8 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
                     }
                     for (uint32_t rIdx : extraPortMachineRecipes[mi]) {
                         for (uint32_t resIdx : candResIndices) {
-                            idx.m_recipeExtraPorts[rIdx].push_back(ExtraPortIncidence{resIdx, mIdx, isInput});
+                            idx.m_recipeExtraPorts[rIdx].push_back(
+                                ExtraPortIncidence{resIdx, mIdx, isInput, /*from_default_eval=*/false});
                             if (isInput) {
                                 idx.m_consumersOf[resIdx].push_back(rIdx);
                                 idx.m_recipeHasAnyExtraInput[rIdx] = 1;
@@ -1366,6 +1368,7 @@ GeneratorResult ProductionGenerator::generate(
 
     auto objectiveLabel = [&]() -> std::string {
         switch (req.objective) {
+            case GeneratorObjectiveKind::Balanced:           return "balanced";
             case GeneratorObjectiveKind::MinimizeRawInputs:  return "raw";
             case GeneratorObjectiveKind::MinimizeMachines:   return "machines";
             case GeneratorObjectiveKind::MinimizeNodes:      return "nodes";
@@ -1929,13 +1932,17 @@ GeneratorResult ProductionGenerator::generate(
         }
     }
 
-    // Check whether all allowed machines of rIdx unconditionally require an extra-port input
-    // that is currently unavailable according to `resAvailFn(resIdx)`.
+    // Check whether all allowed machines of rIdx require an active non-energy (or any, when
+    // !ignoreRateInvariant) extra-port input that is currently unavailable according to `resAvailFn`.
+    // Uses default-evaluated extra_ports (catching conditional defaults like GTNH Crop Manager
+    // water or EOH H/He) plus unconditional profile extra_ports.
     auto allMachinesBlockedByExtraInputsPred = [&](uint32_t rIdx,
                                                    const auto& resAvailFn,
-                                                   std::vector<uint32_t>* outMissingExtra) -> bool {
+                                                   std::vector<uint32_t>* outMissingExtra,
+                                                   bool ignoreRateInvariant = true) -> bool {
         if (!index.m_recipeHasAnyExtraInput[rIdx]) return false;
         const gamedata::Recipe& rec = pkg->recipes[rIdx];
+        const auto& eps = index.m_recipeExtraPorts[rIdx];
         bool anyMachineSurvives = false;
         std::vector<uint32_t> localMissing;
         for (const std::string& mid : rec.compatible_machine_ids) {
@@ -1953,40 +1960,60 @@ GeneratorResult ProductionGenerator::generate(
                 break;
             }
             bool machineBlocked = false;
-            for (const auto& epDef : prof->extra_ports) {
-                if (epDef.dir == "out") continue;
-                if (!boolOrExprIsUnconditionallyTrue(epDef.enabled)) continue;
-                if (epDef.resource.has_value()) {
-                    auto rit = index.m_resourceIdToIdx.find(*epDef.resource);
-                    if (rit != index.m_resourceIdToIdx.end() && !resAvailFn(rit->second)) {
-                        machineBlocked = true;
-                        if (outMissingExtra != nullptr) {
-                            localMissing.push_back(rit->second);
-                        }
-                        break;
+            // 1. Check default-evaluated active extra_port inputs (handles conditional defaults
+            //    such as GTNH Crop Manager hydration water and Eye of Harmony H/He).
+            for (const auto& ep : eps) {
+                if (!ep.is_input || !ep.from_default_eval || ep.machine_idx != mIdx) continue;
+                if (ignoreRateInvariant && index.isRateInvariant(ep.res_idx)) continue;
+                if (!resAvailFn(ep.res_idx)) {
+                    machineBlocked = true;
+                    if (outMissingExtra != nullptr) {
+                        localMissing.push_back(ep.res_idx);
                     }
-                } else if (epDef.resource_param.has_value()) {
-                    const gamedata::ParameterDef* pdef = pkg->findParameter(*epDef.resource_param);
-                    if (pdef != nullptr && !pdef->allow_none && !pdef->candidate_resources.empty()) {
-                        bool anyCandProd = false;
-                        for (const std::string& cid : pdef->candidate_resources) {
-                            auto rit = index.m_resourceIdToIdx.find(cid);
-                            if (rit != index.m_resourceIdToIdx.end() && resAvailFn(rit->second)) {
-                                anyCandProd = true;
-                                break;
-                            }
-                        }
-                        if (!anyCandProd) {
+                    break;
+                }
+            }
+            // 2. Also check unconditional profile extra_port inputs (covers resource_param choices)
+            if (!machineBlocked) {
+                for (const auto& epDef : prof->extra_ports) {
+                    if (epDef.dir == "out") continue;
+                    if (!boolOrExprIsUnconditionallyTrue(epDef.enabled)) continue;
+                    if (epDef.resource.has_value()) {
+                        auto rit = index.m_resourceIdToIdx.find(*epDef.resource);
+                        if (rit != index.m_resourceIdToIdx.end() &&
+                            !(ignoreRateInvariant && index.isRateInvariant(rit->second)) &&
+                            !resAvailFn(rit->second)) {
                             machineBlocked = true;
                             if (outMissingExtra != nullptr) {
-                                for (const std::string& cid : pdef->candidate_resources) {
-                                    auto rit = index.m_resourceIdToIdx.find(cid);
-                                    if (rit != index.m_resourceIdToIdx.end()) {
-                                        localMissing.push_back(rit->second);
-                                    }
-                                }
+                                localMissing.push_back(rit->second);
                             }
                             break;
+                        }
+                    } else if (epDef.resource_param.has_value()) {
+                        const gamedata::ParameterDef* pdef = pkg->findParameter(*epDef.resource_param);
+                        if (pdef != nullptr && !pdef->allow_none && !pdef->candidate_resources.empty()) {
+                            bool anyCandProd = false;
+                            for (const std::string& cid : pdef->candidate_resources) {
+                                auto rit = index.m_resourceIdToIdx.find(cid);
+                                if (rit != index.m_resourceIdToIdx.end() &&
+                                    ((ignoreRateInvariant && index.isRateInvariant(rit->second)) ||
+                                     resAvailFn(rit->second))) {
+                                    anyCandProd = true;
+                                    break;
+                                }
+                            }
+                            if (!anyCandProd) {
+                                machineBlocked = true;
+                                if (outMissingExtra != nullptr) {
+                                    for (const std::string& cid : pdef->candidate_resources) {
+                                        auto rit = index.m_resourceIdToIdx.find(cid);
+                                        if (rit != index.m_resourceIdToIdx.end()) {
+                                            localMissing.push_back(rit->second);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -2001,6 +2028,21 @@ GeneratorResult ProductionGenerator::generate(
             *outMissingExtra = std::move(localMissing);
         }
         return !anyMachineSurvives;
+    };
+
+    // In Strict mode (!req.auto_raw_inputs), every recipe must be bootstrapped from listed inputs.
+    // Returns true if rIdx consumes at least one mandatory static/param input or requires an active
+    // non-energy extra_port input on every allowed machine (so zero-input freebies like Solar Panel,
+    // Geothermal Generator, or Botania Daybloom cannot fire out of thin air in Strict mode).
+    auto recipeHasBootstrapInputForStrict = [&](uint32_t rIdx) -> bool {
+        if (!index.m_recipeMandatoryInputs[rIdx].empty()) return true;
+        for (const auto& grp : index.m_recipeParamInputGroups[rIdx]) {
+            if (!grp.allow_none && !grp.candidate_res_indices.empty()) return true;
+        }
+        if (!index.m_recipeHasAnyExtraInput[rIdx]) return false;
+        // True iff every allowed machine has at least one active non-energy extra_port input
+        const auto neverAvail = [](uint32_t) { return false; };
+        return allMachinesBlockedByExtraInputsPred(rIdx, neverAvail, nullptr, /*ignoreRateInvariant=*/true);
     };
 
     // Exact 2-phase level-synchronous Horn-clause forward BFS over CatalogIncidenceIndex:
@@ -2124,8 +2166,11 @@ GeneratorResult ProductionGenerator::generate(
             recUnmet[rIdx] = unmet;
 
             if (unmet == 0 && isRecipeAllowed(rIdx)) {
+                if (!req.auto_raw_inputs && !recipeHasBootstrapInputForStrict(rIdx)) {
+                    continue;
+                }
                 missingExtra.clear();
-                if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra)) {
+                if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra, /*ignoreRateInvariant=*/true)) {
                     for (uint32_t mRes : missingExtra) {
                         waitingOnExtraInput[mRes].push_back(rIdx);
                     }
@@ -2190,7 +2235,7 @@ GeneratorResult ProductionGenerator::generate(
                     if (out.recReachable[rIdx]) continue;
                     out.recMaxInDist[rIdx] = std::max(out.recMaxInDist[rIdx], d);
                     missingExtra.clear();
-                    if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra)) {
+                    if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra, /*ignoreRateInvariant=*/true)) {
                         for (uint32_t mRes : missingExtra) {
                             waitingOnExtraInput[mRes].push_back(rIdx);
                         }
@@ -2228,7 +2273,7 @@ GeneratorResult ProductionGenerator::generate(
                 if (recUnmet[rIdx] == 0) {
                     if (!isRecipeAllowed(rIdx)) continue;
                     missingExtra.clear();
-                    if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra)) {
+                    if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra, /*ignoreRateInvariant=*/true)) {
                         for (uint32_t mRes : missingExtra) {
                             waitingOnExtraInput[mRes].push_back(rIdx);
                         }
@@ -2837,6 +2882,147 @@ GeneratorResult ProductionGenerator::generate(
             forwardConeRecipes.push_back(rIdx);
         }
     }
+
+    // Pass 2b (Strict-Mode Zero-Input Loop Guard):
+    // When auto_raw_inputs is OFF (Strict listed-only mode), Pass 2's greatest-fixed-point
+    // pruning can still preserve disconnected zero-input perpetual-motion islands (e.g.
+    // Botania mana/coal conjuration, GTNH fertilia->water->fertilia crop loops, or free
+    // Solar/Geothermal generators). Run forward-bootstrap reachability strictly from the
+    // user's listed external inputs (preserving self-loops like Kovarex and self-powered
+    // energy loops like Oil Berry -> Fuel -> EU) and prune any unbootstrapped island recipes.
+    size_t strictPrunedRecipes = 0;
+    if (!req.auto_raw_inputs && !forwardConeRecipes.empty()) {
+        std::vector<uint8_t> bootRes(numRes, 0);
+        std::vector<uint8_t> bootRec(numRec, 0);
+        std::queue<uint32_t> bootQ;
+        for (uint32_t resIdx : backConeResources) {
+            if (hasExternalSupply(resIdx)) {
+                bootRes[resIdx] = 1;
+            }
+        }
+        auto bootResPred = [&](uint32_t ri) -> bool { return bootRes[ri] != 0; };
+        auto isStrictBootReady = [&](uint32_t rIdx) -> bool {
+            if (!recipeHasBootstrapInputForStrict(rIdx)) {
+                // Allow explicit extractors only if user enabled include_extractor_nodes AND
+                // listed the extracted resource as an available input.
+                if (req.include_extractor_nodes && index.m_isExtractorRecipe[rIdx]) {
+                    bool anyListedOut = false;
+                    recipeOutputsForCone(rIdx, tmpOuts);
+                    for (uint32_t outRes : tmpOuts) {
+                        if (hasExternalSupply(outRes)) {
+                            anyListedOut = true;
+                            break;
+                        }
+                    }
+                    if (!anyListedOut) return false;
+                } else {
+                    return false;
+                }
+            }
+            for (uint32_t inRes : index.m_recipeMandatoryInputs[rIdx]) {
+                if (!bootRes[inRes]) return false;
+            }
+            for (const auto& grp : index.m_recipeParamInputGroups[rIdx]) {
+                if (grp.allow_none) continue;
+                bool anyOk = false;
+                for (uint32_t candRes : grp.candidate_res_indices) {
+                    if (bootRes[candRes]) {
+                        anyOk = true;
+                        break;
+                    }
+                }
+                if (!anyOk) return false;
+            }
+            if (allMachinesBlockedByExtraInputsPred(rIdx, bootResPred, nullptr, /*ignoreRateInvariant=*/true)) {
+                return false;
+            }
+            return true;
+        };
+
+        auto fireStrictBoot = [&](uint32_t rIdx) {
+            if (bootRec[rIdx]) return;
+            bootRec[rIdx] = 1;
+            recipeOutputsForCone(rIdx, tmpOuts);
+            for (uint32_t outRes : tmpOuts) {
+                if (!bootRes[outRes]) {
+                    bootRes[outRes] = 1;
+                    bootQ.push(outRes);
+                }
+            }
+        };
+
+        for (uint32_t rIdx : forwardConeRecipes) {
+            if (isStrictBootReady(rIdx)) {
+                fireStrictBoot(rIdx);
+            }
+        }
+        while (!bootQ.empty()) {
+            const uint32_t ri = bootQ.front();
+            bootQ.pop();
+            auto cit = coneConsumers.find(ri);
+            if (cit == coneConsumers.end()) continue;
+            for (uint32_t rIdx : cit->second) {
+                if (!aliveRec[rIdx] || bootRec[rIdx]) continue;
+                if (isStrictBootReady(rIdx)) {
+                    fireStrictBoot(rIdx);
+                }
+            }
+        }
+
+        std::vector<uint32_t> strictKept;
+        strictKept.reserve(forwardConeRecipes.size());
+        for (uint32_t rIdx : forwardConeRecipes) {
+            if (bootRec[rIdx]) {
+                strictKept.push_back(rIdx);
+            } else {
+                aliveRec[rIdx] = 0;
+                ++strictPrunedRecipes;
+            }
+        }
+        if (strictPrunedRecipes > 0) {
+            forwardConeRecipes = std::move(strictKept);
+            std::fill(producible.begin(), producible.end(), 0);
+            for (uint32_t resIdx : backConeResources) {
+                if (hasExternalSupply(resIdx)) producible[resIdx] = 1;
+            }
+            for (uint32_t rIdx : forwardConeRecipes) {
+                recipeOutputsForCone(rIdx, tmpOuts);
+                for (uint32_t outRes : tmpOuts) {
+                    producible[outRes] = 1;
+                }
+            }
+            // Re-verify unconditional extra_ports (including energy like power/eu) after pruning
+            // disconnected zero-input islands so e.g. Strict [iron-ore] with power_mode=resource
+            // still detects missing power cleanly.
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (uint32_t rIdx : forwardConeRecipes) {
+                    if (!aliveRec[rIdx]) continue;
+                    if (allMachinesBlockedByExtraInputs(rIdx)) {
+                        aliveRec[rIdx] = 0;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    std::vector<uint32_t> cleaned;
+                    cleaned.reserve(forwardConeRecipes.size());
+                    std::fill(producible.begin(), producible.end(), 0);
+                    for (uint32_t resIdx : backConeResources) {
+                        if (hasExternalSupply(resIdx)) producible[resIdx] = 1;
+                    }
+                    for (uint32_t rIdx : forwardConeRecipes) {
+                        if (!aliveRec[rIdx]) continue;
+                        cleaned.push_back(rIdx);
+                        recipeOutputsForCone(rIdx, tmpOuts);
+                        for (uint32_t outRes : tmpOuts) producible[outRes] = 1;
+                    }
+                    forwardConeRecipes = std::move(cleaned);
+                }
+            }
+        }
+    }
+    result.stats.strict_pruned_recipes = strictPrunedRecipes;
     result.stats.forward_cone_recipes = forwardConeRecipes.size();
 
     // Helper: Build Tier 1 Structural Reachability Diagnostics
@@ -4141,6 +4327,7 @@ GeneratorResult ProductionGenerator::generate(
 
     costPrimary = LinearCost(numCands, numConeRes);
     switch (req.objective) {
+        case GeneratorObjectiveKind::Balanced:
         case GeneratorObjectiveKind::MinimizeRawInputs:
             costPrimary = costRaw;
             break;
@@ -4246,6 +4433,58 @@ GeneratorResult ProductionGenerator::generate(
                         uVars[c]->SetUB(0.0);
                     }
                 }
+            }
+        }
+    }
+
+    // Stage 0b (Balanced Objective Scale Calibration):
+    // Calibrate machine regularization weight `alpha` from the minimum-machine LP baseline
+    // (tie-broken by raw input cost) so `costBalanced = costRaw + alpha * costMach` is invariant
+    // to target rate scaling and pack fluid/item/time unit scales: ~8% of the min-machine raw
+    // cost per machine rejects huge slow zero-raw exploits (e.g. 134k Gleba bacteria or 1.77M
+    // Crop Managers) while preserving genuinely economical raw-saving alternates.
+    if (req.objective == GeneratorObjectiveKind::Balanced && st1 != MPSolver::INFEASIBLE) {
+        LinearCost calProbeCost = costMach;
+        const double machMaxC = std::max(1e-30, costMach.maxAbsCoeff());
+        const double rawMaxC = costRaw.maxAbsCoeff();
+        if (rawMaxC > 1e-30) {
+            calProbeCost.addScaled(costRaw, 1e-5 * (machMaxC / rawMaxC));
+        }
+        const LpTerms calTerms = bindLinearCost(calProbeCost, xVars, uVars, sVars);
+        double calObj = 0.0;
+        const MPSolver::ResultStatus stCal = solveMinimizeStage(*solver, calTerms, calObj);
+        if (stCal == MPSolver::INFEASIBLE) {
+            st1 = MPSolver::INFEASIBLE;
+        } else {
+            double balancedAlpha = 0.05;
+            if (stCal == MPSolver::OPTIMAL) {
+                auto readCalVal = [&](const MPVariable* v) -> double {
+                    if (v == nullptr) return 0.0;
+                    const double val = v->solution_value();
+                    return (std::isfinite(val) && val > kScaledZeroEps) ? val : 0.0;
+                };
+                std::vector<double> xCal(numCands, 0.0);
+                std::vector<double> uCal(numConeRes, 0.0);
+                std::vector<double> sCal(numConeRes, 0.0);
+                for (size_t k = 0; k < numCands; ++k) xCal[k] = readCalVal(xVars[k]);
+                for (size_t c = 0; c < numConeRes; ++c) {
+                    uCal[c] = readCalVal(uVars[c]);
+                    sCal[c] = readCalVal(sVars[c]);
+                }
+                const double mStar = costMach.evaluate(xCal, uCal, sCal);
+                const double rAtMStar = costRaw.evaluate(xCal, uCal, sCal);
+                if (mStar > 1e-12 && rAtMStar > 1e-12) {
+                    balancedAlpha = std::clamp(0.08 * (rAtMStar / mStar), 1e-4, 100.0);
+                }
+            }
+            costPrimary = costRaw;
+            costPrimary.addScaled(costMach, balancedAlpha);
+            if (isStrictByproductStage1) {
+                costStage2 = costPrimary;
+                stage2Terms = bindLinearCost(costStage2, xVars, uVars, sVars);
+            } else {
+                costStage1 = costPrimary;
+                stage1Terms = bindLinearCost(costStage1, xVars, uVars, sVars);
             }
         }
     }

@@ -297,7 +297,7 @@ void printHelp(std::ostream& out) {
         << "Options:\n"
         << "  --input <res>[=<limit>[/<unit>]]  Available input resource (unlimited if no =limit, 0 disables)\n"
         << "  --strict                          Strict listed-only input mode (disable auto raw inputs)\n"
-        << "  --objective <mode>                raw (default) | machines | nodes | byproducts | metric:<id>\n"
+        << "  --objective <mode>                balanced (default) | raw | machines | nodes | byproducts | metric:<id>\n"
         << "  --byproduct <policy>              allow (default) | strict | forbid\n"
         << "  --simplicity-tol <pct>            Simplicity tolerance % for continuous objectives (0..50)\n"
         << "  --milp-node-weight <lambda>       Override Stage 3 MILP node weight lambda\n"
@@ -604,7 +604,9 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
     // Objective
     {
         const std::string objLower = toLowerCopy(args.objective);
-        if (objLower == "raw" || objLower == "raw_inputs") {
+        if (objLower == "balanced") {
+            req.objective = GeneratorObjectiveKind::Balanced;
+        } else if (objLower == "raw" || objLower == "raw_inputs") {
             req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
         } else if (objLower == "machines") {
             req.objective = GeneratorObjectiveKind::MinimizeMachines;
@@ -621,7 +623,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             }
         } else {
             err << "Error: unknown --objective '" << args.objective
-                << "' (expected raw, machines, nodes, byproducts, or metric:<id>)\n";
+                << "' (expected balanced, raw, machines, nodes, byproducts, or metric:<id>)\n";
             return 2;
         }
     }
@@ -895,6 +897,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             {"evaluated_candidates", genRes.stats.evaluated_candidates},
             {"milp_surviving_candidates", genRes.stats.milp_surviving_candidates},
             {"active_recipes", genRes.stats.active_recipes},
+            {"strict_pruned_recipes", genRes.stats.strict_pruned_recipes},
             {"large_cone_mode", genRes.stats.large_cone_mode},
             {"wysiwyg_pin_iterations", genRes.stats.wysiwyg_pin_iterations},
             {"wysiwyg_pins_added", genRes.stats.wysiwyg_pins_added},

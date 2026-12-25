@@ -200,7 +200,7 @@ TEST(GenerateToolTest, MilpFlagsNodesObjectiveAndNoMilpJsonTelemetry) {
         EXPECT_TRUE(j.contains("primary_overhead_pct"));
     }
 
-    // 2. --no-milp disables MILP cleanly
+    // 2. --no-milp disables MILP cleanly and defaults to balanced objective
     {
         std::ostringstream out, err;
         const int rc = generate_tool::runGenerateCli({
@@ -211,8 +211,25 @@ TEST(GenerateToolTest, MilpFlagsNodesObjectiveAndNoMilpJsonTelemetry) {
         }, out, err);
         ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
         const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("objective").get<std::string>(), "balanced");
+        EXPECT_TRUE(j.at("stats").contains("strict_pruned_recipes"));
         EXPECT_EQ(j.at("milp_solver").get<std::string>(), "DISABLED");
         EXPECT_EQ(j.at("milp_status").get<std::string>(), "SKIPPED");
+    }
+
+    // 2b. Explicit --objective raw still works alongside default balanced
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", satisfactoryFixturePath().string(),
+            "--target", "iron-plate=60/min",
+            "--objective", "raw",
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("status").get<std::string>(), "SUCCESS");
+        EXPECT_EQ(j.at("objective").get<std::string>(), "raw");
     }
 
     // 3. Invalid MILP flag values return exit code 2

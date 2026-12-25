@@ -16,7 +16,7 @@ struct Args {
     std::vector<std::string> targets;           // <res>=<rate>[/<unit>]
     std::vector<std::string> inputs;            // <res>[=<limit>[/<unit>]]
     bool strict = false;                        // --strict (auto_raw_inputs = false)
-    std::string objective = "raw";              // raw|machines|nodes|byproducts|metric:<id>
+    std::string objective = "balanced";         // balanced|raw|machines|nodes|byproducts|metric:<id>
     std::string byproduct = "allow";            // allow|strict|forbid
     std::optional<double> simplicity_tol_pct;   // --simplicity-tol <pct> (0..50)
     std::optional<double> milp_node_weight;     // --milp-node-weight <lambda>

@@ -435,7 +435,7 @@ void FactoryNodeEditor::GeneratorPanelState::ensurePackMetaFresh(const FactoryGr
                 }
             }
             if (!found) {
-                st.req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+                st.req.objective = GeneratorObjectiveKind::Balanced;
                 st.req.objective_metric_id.clear();
             }
         }
@@ -2066,11 +2066,25 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(
                     "ON: Natural raw resources are available unlimited until capped or disabled (0).\n"
-                    "OFF: Strict whitelist mode — only explicitly listed inputs below are available.");
+                    "OFF: Strict whitelist mode — only explicitly listed inputs below are available,\n"
+                    "and disconnected zero-input loops (e.g. free crop/solar/magic islands) are pruned.");
             }
             if (!st.req.auto_raw_inputs) {
                 ImGui::SameLine();
                 drawStatusPill("Strict: Listed Only", pal.statusInfo);
+                if (ImGui::IsItemHovered()) {
+                    const size_t pruned = st.last_result ? st.last_result->stats.strict_pruned_recipes : 0;
+                    if (pruned > 0) {
+                        ImGui::SetTooltip(
+                            "Strict mode restricts recipes to chains bootstrapped from your listed inputs.\n"
+                            "Pruned %zu disconnected zero-input recipe(s) in the last solve.",
+                            pruned);
+                    } else {
+                        ImGui::SetTooltip(
+                            "Strict mode restricts recipes to chains bootstrapped from your listed inputs\n"
+                            "and prunes disconnected zero-input loops.");
+                    }
+                }
             }
 
             // Collect explicitly configured inputs + auto-used raw inputs from last_result
@@ -2329,8 +2343,9 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             ImGui::Separator();
 
             // --- 3. Objective & Byproduct Policy (G3, G11) ---
-            std::string objLabel = "Minimize Raw Inputs";
+            std::string objLabel = "Balanced (Raw + Machines)";
             switch (st.req.objective) {
+                case GeneratorObjectiveKind::Balanced:           objLabel = "Balanced (Raw + Machines)"; break;
                 case GeneratorObjectiveKind::MinimizeRawInputs:  objLabel = "Minimize Raw Inputs"; break;
                 case GeneratorObjectiveKind::MinimizeMachines:   objLabel = "Minimize Machines"; break;
                 case GeneratorObjectiveKind::MinimizeNodes:      objLabel = "Minimize Nodes"; break;
@@ -2365,6 +2380,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     }
                     if (sel) ImGui::SetItemDefaultFocus();
                 };
+                objItem("Balanced (Raw + Machines)", GeneratorObjectiveKind::Balanced);
                 objItem("Minimize Raw Inputs", GeneratorObjectiveKind::MinimizeRawInputs);
                 objItem("Minimize Machines", GeneratorObjectiveKind::MinimizeMachines);
                 objItem("Minimize Nodes", GeneratorObjectiveKind::MinimizeNodes);
@@ -2375,6 +2391,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 objItem("Minimize Byproducts", GeneratorObjectiveKind::MinimizeByproducts);
                 objItem("Custom Weights", GeneratorObjectiveKind::CustomWeighted);
                 ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Balanced (default): Minimizes raw inputs with scale-calibrated machine regularization\n"
+                    "so huge slow zero-raw exploits lose to practical production lines.\n"
+                    "Minimize Raw Inputs: Strictly minimizes raw resources regardless of machine count.");
             }
 
             ImGui::AlignTextToFramePadding();

@@ -249,7 +249,9 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_AsyncGenerateBlacklistUndoBanner
     FactoryNodeEditor* edPtr = ed.get();
     addEditorDirectly(app, std::move(ed));
 
-    // 1. Add target and generate asynchronously
+    // 1. Add target and generate asynchronously (explicit MinimizeRawInputs to test Stage 2 byproduct tie-break)
+    EXPECT_EQ(edPtr->generatorRequest().objective, GeneratorObjectiveKind::Balanced);
+    edPtr->generatorRequest().objective = GeneratorObjectiveKind::MinimizeRawInputs;
     edPtr->setGeneratorAsyncEnabled(true);
     addPlateTarget(*edPtr, 60.0);
     edPtr->triggerGeneratorRegenerate(/*synchronous=*/false);

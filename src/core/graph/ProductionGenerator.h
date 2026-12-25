@@ -28,7 +28,8 @@ class FactorySolver;
 // ============================================================================
 
 enum class GeneratorObjectiveKind : uint8_t {
-    MinimizeRawInputs,   // Default: minimize weighted external/raw input consumption
+    Balanced,            // Default: minimize raw inputs with scale-calibrated machine regularization
+    MinimizeRawInputs,   // Strictly minimize weighted external/raw input consumption
     MinimizeMachines,    // Minimize discrete built machine count sum(ceil(M_k))
     MinimizeNodes,       // Minimize distinct active recipe node count sum(y_k)
     MinimizeMetric,      // Minimize gross positive consumption of a pack linear metric (e.g. power, eut)
@@ -138,7 +139,7 @@ struct GeneratorRequest {
     std::vector<GeneratorBlacklistEntry> blacklist;
     uint64_t next_blacklist_seq = 1;
 
-    GeneratorObjectiveKind objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    GeneratorObjectiveKind objective = GeneratorObjectiveKind::Balanced;
     std::string objective_metric_id;               // Used when objective == MinimizeMetric or CustomWeighted
     GeneratorByproductPolicy byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
     GeneratorAdvancedWeights weights;
@@ -288,6 +289,7 @@ struct GeneratorStats {
     size_t final_cone_recipes = 0;
     size_t evaluated_candidates = 0;
     size_t active_recipes = 0;
+    size_t strict_pruned_recipes = 0;
     size_t wysiwyg_pin_iterations = 0;
     size_t wysiwyg_pins_added = 0;
     bool large_cone_mode = false;
@@ -402,6 +404,7 @@ private:
         uint32_t res_idx = 0;
         uint32_t machine_idx = 0;
         bool is_input = true;
+        bool from_default_eval = true;
     };
 
     struct RecipeParamInputGroup {

@@ -784,8 +784,10 @@ TEST(ProductionGeneratorTest, CatalyticCycleClosedAndLossyMakeup) {
     {
         GeneratorRequest req;
         req.targets.push_back({"chem-prod", "", gamedata::RateUnit::PerSecond, 4.0});
-        // Use 0% simplicity tolerance: with unlimited ready intermediate 'cat' (weight 1e-4),
-        // 5% tolerance intentionally trades extra ready catalyst to drop the regeneration node.
+        // Use MinimizeRawInputs + 0% simplicity tolerance: with unlimited ready intermediate
+        // 'cat' (weight 1e-4), Balanced or 5% tolerance intentionally trades extra cheap ready
+        // catalyst to drop the 2 extra regeneration machines.
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
         req.simplicity_tolerance = 0.0;
         addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "cat-regen-full");
         // cat is not a natural raw since cat-regen outputs it; supply it as ready makeup input
@@ -3441,4 +3443,176 @@ TEST(ProductionGeneratorTest, ScaleInvariantByproductTradeoffAndZeroDustDisposal
     assertWysiwygAndLayout(res);
     EXPECT_NE(findActiveRecipe(res, "side_simple"), nullptr);
     EXPECT_EQ(findActiveRecipe(res, "side_c1"), nullptr);
+}
+
+TEST(ProductionGeneratorTest, BalancedObjectiveRejectsZeroRawMachineExploitsAndKeepsEcoAlternates) {
+    // PR 2 regression test:
+    // - Balanced is the default objective on GeneratorRequest.
+    // - Rejects massive slow zero-raw exploits (100 machines, 0 raw) in favor of normal
+    //   raw-consuming production (1 machine, 10 raw).
+    // - Still chooses genuinely economical raw-saving alternates (50% raw savings at 2x machines)
+    //   over wasteful fast recipes (10 raw, 1 machine).
+    // - Trade-off decision is strictly invariant to target rate scaling (1/s vs 1000/s).
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "balanced_obj_test", "name": "Balanced Objective Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "seed",  "name": "Seed" },
+        { "id": "goods", "name": "Goods" }
+      ],
+      "machines": [
+        { "id": "miner", "name": "Miner" },
+        { "id": "asm",   "name": "Assembler" },
+        { "id": "farm",  "name": "Slow Farm" }
+      ],
+      "recipes": [
+        { "id": "ext_ore",    "name": "Mine Ore",       "time": 1.0,   "machines": ["miner"], "in": [], "out": [["ore", 10]] },
+        { "id": "fast_waste", "name": "Fast Wasteful",  "time": 1.0,   "machines": ["asm"],   "in": [["ore", 10]], "out": [["goods", 1]] },
+        { "id": "eco_good",   "name": "Eco Alternate",  "time": 2.0,   "machines": ["asm"],   "in": [["ore", 5]],  "out": [["goods", 1]] },
+        { "id": "zero_raw_a", "name": "Zero-Raw Seed",  "time": 50.0,  "machines": ["farm"],  "in": [["seed", 1]], "out": [["seed", 2]] },
+        { "id": "zero_raw_b", "name": "Zero-Raw Goods", "time": 100.0, "machines": ["farm"],  "in": [["seed", 1]], "out": [["goods", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Default objective is Balanced
+    GeneratorRequest defaultReq;
+    EXPECT_EQ(defaultReq.objective, GeneratorObjectiveKind::Balanced);
+
+    // 1. Pure MinimizeRawInputs falls for the 150-machine zero-raw farm exploit
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"goods", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "zero_raw_b"), nullptr);
+    }
+
+    // 2. Balanced (default) rejects the 150-machine zero-raw exploit AND picks eco_good over fast_waste
+    for (double rate : {1.0, 1000.0}) {
+        GeneratorRequest req;
+        req.targets.push_back({"goods", "", gamedata::RateUnit::PerSecond, rate});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "eco_good"), nullptr) << "rate=" << rate;
+        EXPECT_EQ(findActiveRecipe(res, "zero_raw_b"), nullptr) << "rate=" << rate;
+        EXPECT_EQ(findActiveRecipe(res, "fast_waste"), nullptr) << "rate=" << rate;
+        EXPECT_NEAR(findUsedInputRate(res, "ore"), 5.0 * rate, 1e-4 * rate);
+    }
+}
+
+TEST(ProductionGeneratorTest, StrictModePrunesDisconnectedZeroInputLoopsAndPreservesSelfPoweredChains) {
+    // PR 2 Strict-mode zero-input loop guard test:
+    // - Disconnected 2-recipe perpetual-motion island (mana <-> coal -> eu) is pruned in Strict mode.
+    // - Zero-input freebie generator (solar-panel -> eu) is pruned in Strict mode.
+    // - Conditional-default extra_port crop loop (fertilia + water -> fertilia -> water) is pruned
+    //   when water is not listed.
+    // - Legitimate self-powered chain bootstrapped from listed feedstock (oil-berry + eu_in -> oil
+    //   + eu_in -> fuel -> eu) succeeds cleanly with net positive EU.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "strict_loop_guard", "name": "Strict Loop Guard Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",   "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L",  "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU", "display_scale": 1, "rate_invariant": true }
+      },
+      "option_sets": {
+        "hydration": {
+          "options": [
+            { "key": "water", "label": "Water" },
+            { "key": "none",  "label": "None" }
+          ]
+        }
+      },
+      "parameters": {
+        "cm_hydration": { "type": "enum", "option_set": "hydration", "default": "water" }
+      },
+      "profiles": {
+        "plain": { "craft_time": "recipe.time" },
+        "elec": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "eu_in", "dir": "in", "resource": "eu", "amount": "10.0 * craft_time" }
+          ]
+        },
+        "crop_mgr": {
+          "craft_time": "recipe.time",
+          "params": ["cm_hydration"],
+          "extra_ports": [
+            { "id": "cm_water", "dir": "in", "resource": "water", "amount": "5.0",
+              "enabled": "param.cm_hydration == 'water'" }
+          ]
+        }
+      },
+      "resources": [
+        { "id": "oil_berry", "name": "Oil Berry", "kind": "item" },
+        { "id": "oil",       "name": "Oil",       "kind": "fluid" },
+        { "id": "fuel",      "name": "Fuel",      "kind": "fluid" },
+        { "id": "eu",        "name": "EU",        "kind": "power" },
+        { "id": "water",     "name": "Water",     "kind": "fluid" },
+        { "id": "fertilia",  "name": "Fertilia",  "kind": "item" },
+        { "id": "mana",      "name": "Mana",      "kind": "fluid" },
+        { "id": "mcoal",     "name": "Magic Coal","kind": "item" }
+      ],
+      "machines": [
+        { "id": "solar",   "name": "Solar",     "profile": "plain" },
+        { "id": "gen",     "name": "Generator", "profile": "plain" },
+        { "id": "elec_m",  "name": "Electric",  "profile": "elec" },
+        { "id": "crop_m",  "name": "Crop Mgr",  "profile": "crop_mgr" },
+        { "id": "magic_m", "name": "Magic",     "profile": "plain" }
+      ],
+      "recipes": [
+        { "id": "solar_eu",     "name": "Solar EU",       "time": 1, "machines": ["solar"],   "in": [], "out": [["eu", 100]] },
+        { "id": "mana_to_coal", "name": "Mana Conjure",   "time": 1, "machines": ["magic_m"], "in": [["mana", 1]], "out": [["mcoal", 2]] },
+        { "id": "coal_to_mana", "name": "Coal Burn Mana", "time": 1, "machines": ["magic_m"], "in": [["mcoal", 1]], "out": [["mana", 2], ["eu", 100]] },
+        { "id": "grow_fert",    "name": "Grow Fertilia",  "time": 1, "machines": ["crop_m"],  "in": [], "out": [["fertilia", 2]] },
+        { "id": "fert_water",   "name": "Fert to Water",  "time": 1, "machines": ["magic_m"], "in": [["fertilia", 1]], "out": [["water", 10], ["eu", 100]] },
+        { "id": "berry_to_oil", "name": "Extract Oil",    "time": 1, "machines": ["elec_m"],  "in": [["oil_berry", 1]], "out": [["oil", 10]] },
+        { "id": "oil_to_fuel",  "name": "Distill Fuel",   "time": 1, "machines": ["elec_m"],  "in": [["oil", 10]], "out": [["fuel", 10]] },
+        { "id": "burn_fuel",    "name": "Burn Fuel",      "time": 1, "machines": ["gen"],     "in": [["fuel", 10]], "out": [["eu", 200]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1. Strict mode with only oil_berry listed: prunes solar, mana<->coal, and fertilia<->water;
+    //    synthesizes self-powered oil_berry -> oil -> fuel -> eu!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"oil_berry", true, true});
+        req.targets.push_back({"eu", "180", gamedata::RateUnit::PerSecond, 180.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+
+        EXPECT_GE(res.stats.strict_pruned_recipes, 5u);
+        EXPECT_NE(findActiveRecipe(res, "berry_to_oil"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "oil_to_fuel"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "burn_fuel"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "solar_eu"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "mana_to_coal"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "grow_fert"), nullptr);
+        // 1 craft/s of berry_to_oil (10 EU) + oil_to_fuel (10 EU) + 180 EU target = 200 EU from 1 oil_berry/s
+        EXPECT_NEAR(findUsedInputRate(res, "oil_berry"), 1.0, 1e-4);
+    }
+
+    // 2. Strict mode with NO listed inputs: cannot conjure EU from solar or zero-input loops
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.targets.push_back({"eu", "100", gamedata::RateUnit::PerSecond, 100.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_GE(res.stats.strict_pruned_recipes, 5u);
+    }
 }
