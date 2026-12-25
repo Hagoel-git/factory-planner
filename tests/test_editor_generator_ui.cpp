@@ -1020,4 +1020,117 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_MachineBlacklistCoalescedAsyncAn
     }
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_SavedMachineBlacklistPresetsPerPackPersistenceAndApplyMerge) {
+    // Save & restore app settings cleanly so this test never mutates user settings on disk.
+    const AppSettings savedSettings = SettingsManager::instance().getSettings();
+    struct SettingsRestorer {
+        AppSettings prev;
+        ~SettingsRestorer() {
+            SettingsManager::instance().setSettings(prev);
+            SettingsManager::instance().save();
+        }
+    } restoreGuard{savedSettings};
+
+    {
+        AppSettings clean = savedSettings;
+        clean.generatorBlacklistPresets.clear();
+        SettingsManager::instance().setSettings(clean);
+        SettingsManager::instance().save();
+    }
+
+    auto pkgAlpha = makeGeneratorUiTestPackage();
+    pkgAlpha.game.id = "gen_preset_alpha";
+    auto pkgBeta = makeGeneratorUiTestPackage();
+    pkgBeta.game.id = "gen_preset_beta";
+
+    Application app;
+    auto edA = std::make_unique<FactoryNodeEditor>(pkgAlpha, dirA / "preset_a.fpp", "PresetA");
+    auto edB = std::make_unique<FactoryNodeEditor>(pkgBeta, dirB / "preset_b.fpp", "PresetB");
+    FactoryNodeEditor* ptrA = edA.get();
+    FactoryNodeEditor* ptrB = edB.get();
+    ptrA->setGeneratorAsyncEnabled(false);
+    ptrB->setGeneratorAsyncEnabled(false);
+    addEditorDirectly(app, std::move(edA));
+    addEditorDirectly(app, std::move(edB));
+
+    addPlateTarget(*ptrA, 60.0);
+    ptrA->triggerGeneratorRegenerate(/*synchronous=*/true);
+
+    // 1) Cannot save empty preset
+    EXPECT_FALSE(ptrA->saveGeneratorMachineBlacklistPreset("Empty", /*persist=*/true));
+
+    // 2) Disable Eco Smelter and save "EV Standard" for pack alpha
+    ASSERT_TRUE(ptrA->blacklistFromGenerator(GeneratorBlacklistKind::Machine, "smelter_eco", "Eco Smelter"));
+    ASSERT_TRUE(ptrA->saveGeneratorMachineBlacklistPreset("EV Standard", /*persist=*/true));
+
+    // Strict per-pack isolation: pack beta sees 0 presets
+    EXPECT_EQ(SettingsManager::instance().getGeneratorBlacklistPresets("gen_preset_alpha").size(), 1u);
+    EXPECT_TRUE(SettingsManager::instance().getGeneratorBlacklistPresets("gen_preset_beta").empty());
+
+    // 3) Disable Void Bin too and save "No Eco/Void"
+    ASSERT_TRUE(ptrA->blacklistFromGenerator(GeneratorBlacklistKind::Machine, "void_bin", "Void Bin"));
+    ASSERT_TRUE(ptrA->saveGeneratorMachineBlacklistPreset("No Eco/Void", /*persist=*/true));
+    ASSERT_EQ(SettingsManager::instance().getGeneratorBlacklistPresets("gen_preset_alpha").size(), 2u);
+
+    // 4) Disk round-trip via SettingsManager::load()
+    {
+        AppSettings wiped = SettingsManager::instance().getSettings();
+        wiped.generatorBlacklistPresets.clear();
+        SettingsManager::instance().setSettings(wiped);
+        ASSERT_TRUE(SettingsManager::instance().getGeneratorBlacklistPresets("gen_preset_alpha").empty());
+
+        SettingsManager::instance().load();
+        const auto& reloaded = SettingsManager::instance().getGeneratorBlacklistPresets("gen_preset_alpha");
+        ASSERT_EQ(reloaded.size(), 2u);
+        EXPECT_EQ(reloaded[0].name, "EV Standard");
+        EXPECT_EQ(reloaded[0].machine_ids, (std::vector<std::string>{"smelter_eco"}));
+        EXPECT_EQ(reloaded[1].name, "No Eco/Void");
+        EXPECT_EQ(reloaded[1].machine_ids, (std::vector<std::string>{"smelter_eco", "void_bin"}));
+    }
+
+    // 5) Apply (replace) preserves non-machine blacklist entries (e.g. Recipe) and replaces only machines
+    ASSERT_TRUE(ptrA->blacklistFromGenerator(GeneratorBlacklistKind::Recipe, "smelt_alt_coal", "Blast Smelt Iron"));
+    ASSERT_TRUE(ptrA->applyGeneratorMachineBlacklistPreset("EV Standard", /*merge=*/false));
+    EXPECT_EQ(ptrA->getCurrentGeneratorBlacklistedMachines(), (std::vector<std::string>{"smelter_eco"}));
+    bool hasRecipeBl = false;
+    for (const auto& e : ptrA->generatorRequest().blacklist) {
+        if (e.kind == GeneratorBlacklistKind::Recipe && e.id == "smelt_alt_coal") {
+            hasRecipeBl = true;
+        }
+    }
+    EXPECT_TRUE(hasRecipeBl);
+    ASSERT_NE(ptrA->generatorLastResult(), nullptr);
+    ASSERT_EQ(ptrA->generatorLastResult()->status, GeneratorStatus::Success);
+    for (const auto& ar : ptrA->generatorLastResult()->active_recipes) {
+        EXPECT_NE(ar.machine_id, "smelter_eco");
+    }
+
+    // 6) Merge (+Add) keeps existing disabled machines and adds the preset's machines
+    ASSERT_TRUE(ptrA->clearGeneratorMachineBlacklist());
+    EXPECT_TRUE(ptrA->getCurrentGeneratorBlacklistedMachines().empty());
+    ASSERT_TRUE(ptrA->blacklistFromGenerator(GeneratorBlacklistKind::Machine, "press", "Plate Press"));
+    ASSERT_TRUE(ptrA->applyGeneratorMachineBlacklistPreset("No Eco/Void", /*merge=*/true));
+    EXPECT_EQ(ptrA->getCurrentGeneratorBlacklistedMachines(),
+              (std::vector<std::string>{"press", "smelter_eco", "void_bin"}));
+
+    // 7) Render Generator panel frames with Preset combo + Presets popup cleanly
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(960, 640), ImGuiCond_Always);
+        if (ImGui::Begin("GenPresetUiHost")) {
+            if (f == 1) ImGui::OpenPopup("##gen_blacklist_presets_popup");
+            ptrA->drawGeneratorPanel();
+        }
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    // 8) Delete preset removes it cleanly
+    ASSERT_TRUE(ptrA->deleteGeneratorMachineBlacklistPreset("EV Standard", /*persist=*/true));
+    const auto& afterDel = SettingsManager::instance().getGeneratorBlacklistPresets("gen_preset_alpha");
+    ASSERT_EQ(afterDel.size(), 1u);
+    EXPECT_EQ(afterDel[0].name, "No Eco/Void");
+}
+
 

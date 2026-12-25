@@ -1,6 +1,7 @@
 #ifndef SETTINGSMANAGER_H
 #define SETTINGSMANAGER_H
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -111,6 +112,13 @@ struct IconFallbackSettings {
     bool operator==(const IconFallbackSettings&) const = default;
 };
 
+struct GeneratorBlacklistPreset {
+    std::string name;                        // User-chosen preset name (e.g. "EV Standard")
+    std::vector<std::string> machine_ids;    // Deduplicated, sorted machine IDs
+
+    bool operator==(const GeneratorBlacklistPreset&) const = default;
+};
+
 // Reconciles a saved fallback game-ID priority list against currently scanned packages:
 // preserves saved relative priority for installed games, removes deleted/uninstalled games,
 // and appends newly scanned game IDs in scan order.
@@ -145,6 +153,9 @@ struct AppSettings {
     bool windowMaximized = false;
 
     IconFallbackSettings iconFallback;
+
+    // Per-pack saved Production Generator machine blacklist presets, keyed by game.id (e.g. "gtnh")
+    std::map<std::string, std::vector<GeneratorBlacklistPreset>> generatorBlacklistPresets;
 };
 
 class SettingsManager {
@@ -157,6 +168,16 @@ public:
     const AppSettings& getSettings() const;
 
     void setSettings(const AppSettings& settings);
+
+    // Per-pack Production Generator machine blacklist presets (keyed by game.id)
+    const std::vector<GeneratorBlacklistPreset>& getGeneratorBlacklistPresets(const std::string& gameId) const;
+    bool saveGeneratorBlacklistPreset(const std::string& gameId,
+                                      const std::string& presetName,
+                                      const std::vector<std::string>& machineIds,
+                                      bool persist = true);
+    bool deleteGeneratorBlacklistPreset(const std::string& gameId,
+                                        const std::string& presetName,
+                                        bool persist = true);
 
     // Session-only override (e.g. from --game_data_dir CLI flag). Applies to
     // getSettings().gameDataPath without overwriting app_settings.json on save.

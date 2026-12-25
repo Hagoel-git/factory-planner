@@ -301,11 +301,14 @@ struct FactoryNodeEditor::GeneratorPanelState {
     };
     UndoBanner undo_banner;
 
-    // Blacklist tab filter (0=All, 1=Recipes, 2=Machines, 3=Inputs) & quick machine disable picker
+    // Blacklist tab filter (0=All, 1=Recipes, 2=Machines, 3=Inputs), quick machine picker & presets
     int blacklist_filter = 0;
     bool open_machine_blacklist_popup = false;
     bool machine_bl_focus_search = false;
     char machine_bl_search[128] = "";
+    bool open_blacklist_presets_popup = false;
+    bool preset_name_focus = false;
+    char preset_name_buf[128] = "";
 
     // Cursor Ghost Stamp state (G6)
     bool stamp_active = false;
@@ -1288,6 +1291,118 @@ void FactoryNodeEditor::clearGeneratorBlacklist() {
             triggerGeneratorRegenerate(/*synchronous=*/false);
         }
     }
+}
+
+std::vector<std::string> FactoryNodeEditor::getCurrentGeneratorBlacklistedMachines() const {
+    std::vector<std::string> out;
+    if (!m_generator) return out;
+    for (const auto& entry : m_generator->req.blacklist) {
+        if (entry.kind == GeneratorBlacklistKind::Machine && !entry.id.empty()) {
+            out.push_back(entry.id);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+bool FactoryNodeEditor::saveGeneratorMachineBlacklistPreset(const std::string& presetName, bool persist) {
+    if (!m_graph) return false;
+    const std::string& gameId = m_graph->getGameData().game.id;
+    if (gameId.empty()) return false;
+    const std::vector<std::string> machines = getCurrentGeneratorBlacklistedMachines();
+    if (machines.empty()) return false;
+    return SettingsManager::instance().saveGeneratorBlacklistPreset(gameId, presetName, machines, persist);
+}
+
+bool FactoryNodeEditor::applyGeneratorMachineBlacklistPreset(const std::string& presetName, bool merge) {
+    if (!m_graph) return false;
+    const auto& pkg = m_graph->getGameData();
+    const std::string& gameId = pkg.game.id;
+    if (gameId.empty()) return false;
+
+    const auto& presets = SettingsManager::instance().getGeneratorBlacklistPresets(gameId);
+    const std::string targetLower = toLowerAsciiLocal(presetName);
+    const GeneratorBlacklistPreset* found = nullptr;
+    for (const auto& p : presets) {
+        if (toLowerAsciiLocal(p.name) == targetLower) {
+            found = &p;
+            break;
+        }
+    }
+    if (!found) return false;
+
+    auto& st = ensureGeneratorState();
+    bool changed = false;
+
+    if (!merge) {
+        const size_t oldSize = st.req.blacklist.size();
+        st.req.blacklist.erase(
+            std::remove_if(st.req.blacklist.begin(), st.req.blacklist.end(),
+                           [](const GeneratorBlacklistEntry& e) {
+                               return e.kind == GeneratorBlacklistKind::Machine;
+                           }),
+            st.req.blacklist.end());
+        if (st.req.blacklist.size() != oldSize) {
+            changed = true;
+        }
+        if (st.undo_banner.visible && st.undo_banner.entry.kind == GeneratorBlacklistKind::Machine) {
+            st.undo_banner.visible = false;
+        }
+    }
+
+    size_t appliedCount = 0;
+    for (const std::string& rawMid : found->machine_ids) {
+        const std::string resolvedMid = pkg.resolveMachineId(rawMid);
+        const Machine* mach = pkg.findMachine(resolvedMid);
+        if (!mach) continue;
+        const std::string label = mach->name.empty() ? mach->id : mach->name;
+        if (addBlacklistEntry(st.req, GeneratorBlacklistKind::Machine, resolvedMid, label)) {
+            changed = true;
+            ++appliedCount;
+        }
+    }
+
+    if (changed && st.auto_regenerate && !st.req.targets.empty()) {
+        if (st.in_panel_draw) {
+            st.pending_draw_regen = true;
+        } else {
+            triggerGeneratorRegenerate(/*synchronous=*/false);
+        }
+    }
+    return true;
+}
+
+bool FactoryNodeEditor::deleteGeneratorMachineBlacklistPreset(const std::string& presetName, bool persist) {
+    if (!m_graph) return false;
+    const std::string& gameId = m_graph->getGameData().game.id;
+    if (gameId.empty()) return false;
+    return SettingsManager::instance().deleteGeneratorBlacklistPreset(gameId, presetName, persist);
+}
+
+bool FactoryNodeEditor::clearGeneratorMachineBlacklist() {
+    auto& st = ensureGeneratorState();
+    const size_t oldSize = st.req.blacklist.size();
+    st.req.blacklist.erase(
+        std::remove_if(st.req.blacklist.begin(), st.req.blacklist.end(),
+                       [](const GeneratorBlacklistEntry& e) {
+                           return e.kind == GeneratorBlacklistKind::Machine;
+                       }),
+        st.req.blacklist.end());
+    if (st.req.blacklist.size() == oldSize) {
+        return false;
+    }
+    if (st.undo_banner.visible && st.undo_banner.entry.kind == GeneratorBlacklistKind::Machine) {
+        st.undo_banner.visible = false;
+    }
+    if (st.auto_regenerate && !st.req.targets.empty()) {
+        if (st.in_panel_draw) {
+            st.pending_draw_regen = true;
+        } else {
+            triggerGeneratorRegenerate(/*synchronous=*/false);
+        }
+    }
+    return true;
 }
 
 bool FactoryNodeEditor::applyGeneratorFix(const GeneratorFixAction& fix) {
@@ -2326,6 +2441,79 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Restrict multi-machine recipes to your starred preferred machines when available.");
+            }
+
+            // Quick Machine Blacklist Preset selector (shown when pack has saved presets or disabled machines)
+            if (!pkg.game.id.empty()) {
+                const auto& packPresets = SettingsManager::instance().getGeneratorBlacklistPresets(pkg.game.id);
+                const std::vector<std::string> curDisabledMachines = getCurrentGeneratorBlacklistedMachines();
+                if (!packPresets.empty() || !curDisabledMachines.empty()) {
+                    std::string activePresetLabel = "None";
+                    if (!curDisabledMachines.empty()) {
+                        bool matchedPreset = false;
+                        for (const auto& p : packPresets) {
+                            std::vector<std::string> resolved;
+                            resolved.reserve(p.machine_ids.size());
+                            for (const auto& mid : p.machine_ids) {
+                                const std::string r = pkg.resolveMachineId(mid);
+                                if (pkg.findMachine(r)) resolved.push_back(r);
+                            }
+                            std::sort(resolved.begin(), resolved.end());
+                            resolved.erase(std::unique(resolved.begin(), resolved.end()), resolved.end());
+                            if (resolved == curDisabledMachines) {
+                                activePresetLabel = p.name + " (" + std::to_string(curDisabledMachines.size()) + ")";
+                                matchedPreset = true;
+                                break;
+                            }
+                        }
+                        if (!matchedPreset) {
+                            activePresetLabel = "Custom (" + std::to_string(curDisabledMachines.size()) + " disabled)";
+                        }
+                    }
+
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted("Machine Blacklist Preset");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::BeginCombo("##gen_mach_preset_combo", activePresetLabel.c_str())) {
+                        const bool isNone = curDisabledMachines.empty();
+                        if (ImGui::Selectable("None (Allow All Machines)##gp_none", isNone) && !isNone) {
+                            clearGeneratorMachineBlacklist();
+                        }
+                        if (!packPresets.empty()) {
+                            ImGui::Separator();
+                            for (size_t pi = 0; pi < packPresets.size(); ++pi) {
+                                const auto& p = packPresets[pi];
+                                ImGui::PushID(static_cast<int>(pi));
+                                std::string itemLbl = p.name + " (" + std::to_string(p.machine_ids.size()) + ")";
+                                const bool sel = (activePresetLabel == itemLbl);
+                                if (ImGui::Selectable(itemLbl.c_str(), sel)) {
+                                    applyGeneratorMachineBlacklistPreset(p.name, /*merge=*/false);
+                                }
+                                if (ImGui::IsItemHovered() && !p.machine_ids.empty()) {
+                                    std::string tip = "Replaces disabled machines with:\n";
+                                    const size_t showN = std::min<size_t>(p.machine_ids.size(), 12);
+                                    for (size_t mi = 0; mi < showN; ++mi) {
+                                        const std::string r = pkg.resolveMachineId(p.machine_ids[mi]);
+                                        const Machine* m = pkg.findMachine(r);
+                                        tip += "  - " + ((m && !m->name.empty()) ? m->name : r) + "\n";
+                                    }
+                                    if (p.machine_ids.size() > showN) {
+                                        tip += "  ... +" + std::to_string(p.machine_ids.size() - showN) + " more";
+                                    }
+                                    ImGui::SetTooltip("%s", tip.c_str());
+                                }
+                                ImGui::PopID();
+                            }
+                        }
+                        ImGui::Separator();
+                        if (ImGui::Selectable("Manage / Save Presets...##gp_manage", false)) {
+                            st.open_blacklist_presets_popup = true;
+                            st.preset_name_focus = true;
+                            st.preset_name_buf[0] = '\0';
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
             }
 
             // --- 4. Pack Filters (recipe_picker.filters, G8) ---
@@ -3920,6 +4108,27 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             ImGui::SetTooltip("Search and quickly disable/re-enable machines (e.g. out-of-tier multiblocks).");
         }
 
+        if (!pkg.game.id.empty()) {
+            const size_t presetCount =
+                SettingsManager::instance().getGeneratorBlacklistPresets(pkg.game.id).size();
+            char presetBtnLbl[64];
+            if (presetCount > 0) {
+                std::snprintf(presetBtnLbl, sizeof(presetBtnLbl), "Presets (%zu)##gen_bl_presets", presetCount);
+            } else {
+                std::snprintf(presetBtnLbl, sizeof(presetBtnLbl), "Presets##gen_bl_presets");
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(presetBtnLbl)) {
+                st.open_blacklist_presets_popup = true;
+                st.preset_name_focus = true;
+                st.preset_name_buf[0] = '\0';
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Save, apply, merge, or delete reusable machine blacklist presets for %s.",
+                                  pkg.game.name.empty() ? pkg.game.id.c_str() : pkg.game.name.c_str());
+            }
+        }
+
         if (st.open_machine_blacklist_popup) {
             ImGui::OpenPopup("##gen_machine_blacklist_popup");
             st.open_machine_blacklist_popup = false;
@@ -4328,6 +4537,171 @@ void FactoryNodeEditor::drawGeneratorPanel() {
     }
 
     drawResourcePickerPopup();
+
+    // Saved Machine Blacklist Presets Popup (per pack, keyed by game.id)
+    if (st.open_blacklist_presets_popup) {
+        ImGui::OpenPopup("##gen_blacklist_presets_popup");
+        st.open_blacklist_presets_popup = false;
+    }
+    ImGui::SetNextWindowSizeConstraints(ImVec2(380.0f, 180.0f), ImVec2(560.0f, 520.0f));
+    if (ImGui::BeginPopup("##gen_blacklist_presets_popup")) {
+        const std::string packTitle = pkg.game.name.empty() ? pkg.game.id : pkg.game.name;
+        const std::vector<std::string> curDisabledMachines = getCurrentGeneratorBlacklistedMachines();
+        const auto presetsCopy = SettingsManager::instance().getGeneratorBlacklistPresets(pkg.game.id);
+
+        ImGui::TextColored(pal.accent, "Machine Blacklist Presets");
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", packTitle.c_str());
+        ImGui::Separator();
+
+        // Save current disabled machines as a named preset
+        if (curDisabledMachines.empty()) {
+            ImGui::TextDisabled("Current: 0 disabled machines (disable machines first to save a preset).");
+        } else {
+            ImGui::TextDisabled("Current: %zu disabled %s",
+                                curDisabledMachines.size(),
+                                curDisabledMachines.size() == 1 ? "machine" : "machines");
+        }
+
+        if (st.preset_name_focus) {
+            ImGui::SetKeyboardFocusHere();
+            st.preset_name_focus = false;
+        }
+        const std::string typedNameLower = toLowerAsciiLocal(st.preset_name_buf);
+        bool matchesExistingName = false;
+        if (!typedNameLower.empty()) {
+            for (const auto& p : presetsCopy) {
+                if (toLowerAsciiLocal(p.name) == typedNameLower) {
+                    matchesExistingName = true;
+                    break;
+                }
+            }
+        }
+        const bool hasNonSpaceName = std::any_of(
+            st.preset_name_buf, st.preset_name_buf + std::strlen(st.preset_name_buf),
+            [](char ch) { return !std::isspace(static_cast<unsigned char>(ch)); });
+        const bool canSavePreset = !curDisabledMachines.empty() && hasNonSpaceName && !pkg.game.id.empty();
+
+        ImGui::SetNextItemWidth(250.0f);
+        const bool enterSave = ImGui::InputTextWithHint(
+            "##gen_preset_name", "Preset name (e.g. EV Standard)...",
+            st.preset_name_buf, sizeof(st.preset_name_buf),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::BeginDisabled(!canSavePreset);
+        const bool clickSave = ImGui::Button(matchesExistingName ? "Overwrite##gen_psave" : "Save##gen_psave",
+                                             ImVec2(88.0f, 0.0f));
+        ImGui::EndDisabled();
+        if ((enterSave || clickSave) && canSavePreset) {
+            const std::string savedName(st.preset_name_buf);
+            if (saveGeneratorMachineBlacklistPreset(savedName, /*persist=*/true)) {
+                NotificationManager::instance().addToast(
+                    "Blacklist Preset Saved",
+                    "Saved '" + savedName + "' (" + std::to_string(curDisabledMachines.size()) + " machines)",
+                    NotificationType::Success,
+                    3.0f);
+                st.preset_name_buf[0] = '\0';
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+
+        if (presetsCopy.empty()) {
+            ImGui::TextDisabled("No saved presets for this pack yet.");
+        } else {
+            const float listH = std::min(240.0f, std::max(72.0f, static_cast<float>(presetsCopy.size()) * (frameH + 6.0f) + 8.0f));
+            if (ImGui::BeginChild("##gen_presets_list", ImVec2(364.0f, listH), ImGuiChildFlags_None)) {
+                for (size_t pi = 0; pi < presetsCopy.size(); ++pi) {
+                    const auto& p = presetsCopy[pi];
+                    ImGui::PushID(static_cast<int>(pi));
+
+                    std::vector<std::string> resolvedMids;
+                    resolvedMids.reserve(p.machine_ids.size());
+                    for (const auto& mid : p.machine_ids) {
+                        const std::string r = pkg.resolveMachineId(mid);
+                        if (pkg.findMachine(r)) resolvedMids.push_back(r);
+                    }
+                    std::sort(resolvedMids.begin(), resolvedMids.end());
+                    resolvedMids.erase(std::unique(resolvedMids.begin(), resolvedMids.end()), resolvedMids.end());
+                    const bool isActiveMatch = !curDisabledMachines.empty() && (resolvedMids == curDisabledMachines);
+
+                    ImGui::AlignTextToFramePadding();
+                    if (isActiveMatch) {
+                        ImGui::TextColored(pal.accent, "%s", p.name.c_str());
+                    } else {
+                        ImGui::TextUnformatted(p.name.c_str());
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::TextDisabled("(%zu)", p.machine_ids.size());
+                    if (ImGui::IsItemHovered() && !p.machine_ids.empty()) {
+                        std::string tip;
+                        const size_t showN = std::min<size_t>(p.machine_ids.size(), 15);
+                        for (size_t mi = 0; mi < showN; ++mi) {
+                            const std::string r = pkg.resolveMachineId(p.machine_ids[mi]);
+                            const Machine* m = pkg.findMachine(r);
+                            tip += ((m && !m->name.empty()) ? m->name : r);
+                            if (mi + 1 < showN) tip += "\n";
+                        }
+                        if (p.machine_ids.size() > showN) {
+                            tip += "\n... +" + std::to_string(p.machine_ids.size() - showN) + " more";
+                        }
+                        ImGui::SetTooltip("%s", tip.c_str());
+                    }
+
+                    const float applyW = ImGui::CalcTextSize("Apply").x + 12.0f;
+                    const float mergeW = ImGui::CalcTextSize("+").x + 12.0f;
+                    const float updW = ImGui::CalcTextSize("Update").x + 12.0f;
+                    const float delW = frameH;
+                    const float rightW = applyW + mergeW + updW + delW + 16.0f;
+                    const float rem = ImGui::GetContentRegionAvail().x;
+                    if (rem > rightW) {
+                        ImGui::SameLine(ImGui::GetCursorPosX() + rem - rightW);
+                    } else {
+                        ImGui::SameLine();
+                    }
+
+                    if (ImGui::SmallButton("Apply##p_apply")) {
+                        applyGeneratorMachineBlacklistPreset(p.name, /*merge=*/false);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Replace current disabled machines with '%s'", p.name.c_str());
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("+##p_merge")) {
+                        applyGeneratorMachineBlacklistPreset(p.name, /*merge=*/true);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Merge '%s' into current disabled machines (keeps existing)", p.name.c_str());
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::BeginDisabled(curDisabledMachines.empty() || isActiveMatch);
+                    if (ImGui::SmallButton("Update##p_upd")) {
+                        saveGeneratorMachineBlacklistPreset(p.name, /*persist=*/true);
+                    }
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("Overwrite '%s' with the currently disabled machines", p.name.c_str());
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ui_icons::closeIconButton("##p_del", frameH, toU32Alpha(pal.textMuted))) {
+                        deleteGeneratorMachineBlacklistPreset(p.name, /*persist=*/true);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Delete preset '%s'", p.name.c_str());
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+        }
+        ImGui::EndPopup();
+    }
 
     st.in_panel_draw = false;
     const bool wantRegen = st.pending_draw_regen || (requestMutated && st.auto_regenerate);

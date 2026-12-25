@@ -2926,3 +2926,215 @@ TEST(ProductionGeneratorTest, MachineRightSizingPrefersCloserToOneWhenUnderOneMa
         EXPECT_NEAR(res.active_recipes[0].machine_count, 1e-5, 1e-8);
     }
 }
+
+TEST(ProductionGeneratorTest, OrphanNonExtractableRawPenalizedUnderNodesPowerAndMachines) {
+    // Pack has an extractor for `oil`, while `plastic_can` and `unobtainable_ore` have zero
+    // producers and zero extractors (orphan non-extractable raws).
+    // - `pe_sheet` can be made via 1-node low-power orphan shortcut (`plastic_can -> pe_sheet`)
+    //   OR via a 3-node higher-power extractable chain (`oil -> ethylene -> molten_pe -> pe_sheet`).
+    // - `relic` can ONLY be made from `unobtainable_ore` (two recipes: 1 slow/cheap-raw, 1 fast/high-raw).
+    const std::string json = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "orphan_guard_test", "name": "Orphan Guard Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "machine": { "base_power": { "type": "number", "default": 100.0 } }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "powered": {
+          "craft_time": "recipe.time",
+          "metrics": {
+            "power": { "per_machine": "machine.base_power" }
+          }
+        }
+      },
+      "resources": [
+        { "id": "oil",              "name": "Oil" },
+        { "id": "ethylene",         "name": "Ethylene" },
+        { "id": "molten_pe",        "name": "Molten PE" },
+        { "id": "pe_sheet",         "name": "PE Sheet" },
+        { "id": "plastic_can",      "name": "Plastic Fuel Can" },
+        { "id": "unobtainable_ore", "name": "Unobtainable Ore" },
+        { "id": "relic",            "name": "Relic" }
+      ],
+      "machines": [
+        { "id": "pump",    "name": "Pump",       "profile": "powered", "attrs": { "base_power": 20.0 } },
+        { "id": "chem",    "name": "Chem Plant", "profile": "powered", "attrs": { "base_power": 100.0 } },
+        { "id": "fext",    "name": "Fluid Ext",  "profile": "powered", "attrs": { "base_power": 10.0 } }
+      ],
+      "recipes": [
+        { "id": "ext_oil",     "name": "Pump Oil",      "time": 1.0, "machines": ["pump"], "in": [],                     "out": [["oil", 10.0]] },
+        { "id": "crack_oil",   "name": "Crack Oil",     "time": 1.0, "machines": ["chem"], "in": [["oil", 2.0]],         "out": [["ethylene", 1.0]] },
+        { "id": "poly_eth",    "name": "Polymerize",    "time": 1.0, "machines": ["chem"], "in": [["ethylene", 1.0]],    "out": [["molten_pe", 1.0]] },
+        { "id": "mold_pe",     "name": "Mold PE",       "time": 1.0, "machines": ["chem"], "in": [["molten_pe", 1.0]],   "out": [["pe_sheet", 1.0]] },
+        { "id": "orphan_melt", "name": "Melt Fuel Can", "time": 0.5, "machines": ["fext"], "in": [["plastic_can", 1.0]], "out": [["pe_sheet", 1.0]] },
+        { "id": "relic_slow",  "name": "Relic Slow",    "time": 4.0, "machines": ["chem"], "in": [["unobtainable_ore", 1.0]], "out": [["relic", 1.0]] },
+        { "id": "relic_fast",  "name": "Relic Fast",    "time": 0.5, "machines": ["chem"], "in": [["unobtainable_ore", 5.0]], "out": [["relic", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(json);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+    ASSERT_TRUE(index.packHasExtractors());
+    ASSERT_TRUE(index.isNaturalRaw("plastic_can"));
+    ASSERT_TRUE(index.extractorsOf(pkg->resource_index.at("plastic_can")).empty());
+
+    // 1) MinimizeNodes avoids orphan plastic_can and uses extractable oil chain
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"pe_sheet", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeNodes;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "plastic_can"), 0.0, 1e-6);
+        EXPECT_GT(findUsedInputRate(res, "oil"), 1.0);
+        EXPECT_EQ(findActiveRecipe(res, "orphan_melt"), nullptr);
+    }
+
+    // 2) MinimizeMetric("power") avoids orphan plastic_can despite 10 W vs 300 W
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"pe_sheet", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMetric;
+        req.objective_metric_id = "power";
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "plastic_can"), 0.0, 1e-6);
+        EXPECT_GT(findUsedInputRate(res, "oil"), 1.0);
+        EXPECT_EQ(findActiveRecipe(res, "orphan_melt"), nullptr);
+    }
+
+    // 3) MinimizeMachines avoids orphan plastic_can despite 0.5 vs 3.0 machines
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"pe_sheet", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "plastic_can"), 0.0, 1e-6);
+        EXPECT_GT(findUsedInputRate(res, "oil"), 1.0);
+    }
+
+    // 4) Explicitly listing plastic_can as a user input (auto_added_raw = false) allows it!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"pe_sheet", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeNodes;
+        GeneratorInputSpec explicitCan;
+        explicitCan.resource_id = "plastic_can";
+        explicitCan.enabled = true;
+        explicitCan.unlimited = true;
+        explicitCan.auto_added_raw = false;
+        req.inputs.push_back(explicitCan);
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "plastic_can"), 1.0, 1e-4);
+        EXPECT_NE(findActiveRecipe(res, "orphan_melt"), nullptr);
+    }
+
+    // 5) Unavoidable orphan target (`relic`) stays feasible and MinimizeMachines picks relic_fast
+    //    (proving Stage 0 does NOT cap the rate of an unavoidable non-extractable raw)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"relic", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "relic_fast"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "unobtainable_ore"), 5.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, TwoStageMilpPruningLargeConeProvesOptimalAndSimplifies) {
+    // Build a synthetic > 320-candidate cone where:
+    //  - LP raw-optimal route for `final_prod` takes a 5-step chain costing 1.00 raw/s.
+    //  - A clean 2-step direct shortcut costs 1.03 raw/s (within default 5% simplicity tolerance).
+    //  - 320+ decoy parallel/noisy alternative recipes inflate the surviving MILP cone above the
+    //    250-candidate two-stage threshold.
+    // Verify two-stage MILP pre-narrowing prunes the binary space, proves OPTIMAL in < 500 ms,
+    // and selects the cleaner 2-node shortcut over the 5-node LP chain!
+    std::ostringstream oss;
+    oss << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "two_stage_milp_test", "name": "Two Stage MILP Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "raw_a", "name": "Raw A" },
+        { "id": "raw_b", "name": "Raw B" },
+        { "id": "mid_1", "name": "Mid 1" },
+        { "id": "mid_2", "name": "Mid 2" },
+        { "id": "mid_3", "name": "Mid 3" },
+        { "id": "mid_4", "name": "Mid 4" },
+        { "id": "short_mid", "name": "Short Mid" },
+        { "id": "final_prod", "name": "Final Product" })JSON";
+    for (int i = 0; i < 60; ++i) {
+        oss << ",{\"id\":\"decoy_r_" << i << "\",\"name\":\"Decoy " << i << "\"}";
+    }
+    oss << R"JSON(
+      ],
+      "machines": [
+        { "id": "m1", "name": "Machine 1" }
+      ],
+      "recipes": [
+        { "id": "chain_1", "name": "Chain 1", "time": 1.0, "machines": ["m1"], "in": [["raw_a", 1.00]], "out": [["mid_1", 1.0]] },
+        { "id": "chain_2", "name": "Chain 2", "time": 1.0, "machines": ["m1"], "in": [["mid_1", 1.00]], "out": [["mid_2", 1.0]] },
+        { "id": "chain_3", "name": "Chain 3", "time": 1.0, "machines": ["m1"], "in": [["mid_2", 1.00]], "out": [["mid_3", 1.0]] },
+        { "id": "chain_4", "name": "Chain 4", "time": 1.0, "machines": ["m1"], "in": [["mid_3", 1.00]], "out": [["mid_4", 1.0]] },
+        { "id": "chain_5", "name": "Chain 5", "time": 1.0, "machines": ["m1"], "in": [["mid_4", 1.00]], "out": [["final_prod", 1.0]] },
+        { "id": "short_1", "name": "Short 1", "time": 1.0, "machines": ["m1"], "in": [["raw_a", 1.03]], "out": [["short_mid", 1.0]] },
+        { "id": "short_2", "name": "Short 2", "time": 1.0, "machines": ["m1"], "in": [["short_mid", 1.00]], "out": [["final_prod", 1.0]] })JSON";
+
+    // Add 320 slightly worse alternatives (1.04..1.045 raw cost, so they survive 5% RC tightening!)
+    for (int i = 0; i < 60; ++i) {
+        const double cost = 1.04 + 0.0001 * i;
+        oss << ",{\"id\":\"decoy_in_" << i << "\",\"name\":\"Decoy In " << i
+            << "\",\"time\":1.0,\"machines\":[\"m1\"],\"in\":[[\"raw_a\"," << cost
+            << "]],\"out\":[[\"decoy_r_" << i << "\",1.0]]}";
+        oss << ",{\"id\":\"decoy_out_" << i << "\",\"name\":\"Decoy Out " << i
+            << "\",\"time\":1.0,\"machines\":[\"m1\"],\"in\":[[\"decoy_r_" << i
+            << "\",1.0]],\"out\":[[\"final_prod\",1.0]]}";
+        // Multiple decoy alternatives per chain intermediate
+        oss << ",{\"id\":\"decoy_m1_" << i << "\",\"name\":\"Decoy M1 " << i
+            << "\",\"time\":1.0,\"machines\":[\"m1\"],\"in\":[[\"raw_a\"," << cost
+            << "],[\"raw_b\",0.001]],\"out\":[[\"mid_1\",1.0]]}";
+        oss << ",{\"id\":\"decoy_m2_" << i << "\",\"name\":\"Decoy M2 " << i
+            << "\",\"time\":1.0,\"machines\":[\"m1\"],\"in\":[[\"mid_1\",1.0],[\"raw_b\",0.001]],\"out\":[[\"mid_2\",1.0]]}";
+        oss << ",{\"id\":\"decoy_m3_" << i << "\",\"name\":\"Decoy M3 " << i
+            << "\",\"time\":1.0,\"machines\":[\"m1\"],\"in\":[[\"mid_2\",1.0],[\"raw_b\",0.001]],\"out\":[[\"mid_3\",1.0]]}";
+        oss << ",{\"id\":\"decoy_m4_" << i << "\",\"name\":\"Decoy M4 " << i
+            << "\",\"time\":1.0,\"machines\":[\"m1\"],\"in\":[[\"mid_3\",1.0],[\"raw_b\",0.001]],\"out\":[[\"mid_4\",1.0]]}";
+    }
+    oss << "]}";
+
+    auto pkg = loadPackageFromJson(oss.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Pure LP baseline picks the 5-node chain (1.00 raw/s)
+    GeneratorRequest reqLp;
+    reqLp.targets.push_back({"final_prod", "1", gamedata::RateUnit::PerSecond, 1.0});
+    reqLp.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    reqLp.enable_milp = false;
+    const auto resLp = ProductionGenerator::generate(pkg, reqLp, index, globals);
+    assertWysiwygAndLayout(resLp);
+    EXPECT_EQ(resLp.active_recipes.size(), 5u);
+
+    // Two-stage MILP with default 5% tolerance prunes > 360 candidates, proves OPTIMAL quickly,
+    // and picks the simpler 2-node shortcut (short_1 + short_2)!
+    GeneratorRequest reqMilp = reqLp;
+    reqMilp.enable_milp = true;
+    reqMilp.simplicity_tolerance = 0.05;
+    const auto resMilp = ProductionGenerator::generate(pkg, reqMilp, index, globals);
+    assertWysiwygAndLayout(resMilp);
+    EXPECT_GT(resMilp.stats.evaluated_candidates, 300u);
+    EXPECT_LT(resMilp.stats.milp_surviving_candidates, resMilp.stats.evaluated_candidates);
+    EXPECT_EQ(resMilp.stats.milp_status, GeneratorMilpStatus::Optimal);
+    EXPECT_LT(resMilp.stats.milp_time_ms, 500.0);
+    EXPECT_EQ(resMilp.active_recipes.size(), 2u);
+    EXPECT_NE(findActiveRecipe(resMilp, "short_1"), nullptr);
+    EXPECT_NE(findActiveRecipe(resMilp, "short_2"), nullptr);
+}

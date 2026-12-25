@@ -2,11 +2,46 @@
 
 #include <fstream>
 #include <algorithm>
+#include <cctype>
 #include <unordered_set>
 #include <absl/log/log.h>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
+
+namespace {
+
+std::string trimPresetName(std::string_view s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return std::string(s.substr(b, e - b));
+}
+
+std::string toLowerAsciiPreset(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+std::vector<std::string> normalizePresetMachineIds(const std::vector<std::string>& raw) {
+    std::vector<std::string> out;
+    out.reserve(raw.size());
+    for (const auto& id : raw) {
+        if (!id.empty()) {
+            out.push_back(id);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+} // namespace
 
 std::vector<std::string> mergeIconFallbackOrder(
     const std::vector<std::string>& savedOrder,
@@ -102,6 +137,76 @@ void SettingsManager::setGameDataPathOverride(std::optional<std::filesystem::pat
             m_gameDataPathOverride.reset();
         }
     }
+}
+
+const std::vector<GeneratorBlacklistPreset>& SettingsManager::getGeneratorBlacklistPresets(
+    const std::string& gameId) const {
+    static const std::vector<GeneratorBlacklistPreset> kEmpty;
+    if (gameId.empty()) return kEmpty;
+    auto it = m_settings.generatorBlacklistPresets.find(gameId);
+    return (it != m_settings.generatorBlacklistPresets.end()) ? it->second : kEmpty;
+}
+
+bool SettingsManager::saveGeneratorBlacklistPreset(
+    const std::string& gameId,
+    const std::string& presetName,
+    const std::vector<std::string>& machineIds,
+    bool persist) {
+    const std::string trimmedName = trimPresetName(presetName);
+    if (gameId.empty() || trimmedName.empty()) {
+        return false;
+    }
+    auto normalized = normalizePresetMachineIds(machineIds);
+    const std::string targetLower = toLowerAsciiPreset(trimmedName);
+    auto& list = m_settings.generatorBlacklistPresets[gameId];
+    bool updated = false;
+    for (auto& existing : list) {
+        if (toLowerAsciiPreset(existing.name) == targetLower) {
+            existing.name = trimmedName;
+            existing.machine_ids = std::move(normalized);
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        list.push_back(GeneratorBlacklistPreset{trimmedName, std::move(normalized)});
+    }
+    if (persist) {
+        saveAppSettings();
+    }
+    return true;
+}
+
+bool SettingsManager::deleteGeneratorBlacklistPreset(
+    const std::string& gameId,
+    const std::string& presetName,
+    bool persist) {
+    const std::string trimmedName = trimPresetName(presetName);
+    if (gameId.empty() || trimmedName.empty()) {
+        return false;
+    }
+    auto mapIt = m_settings.generatorBlacklistPresets.find(gameId);
+    if (mapIt == m_settings.generatorBlacklistPresets.end()) {
+        return false;
+    }
+    const std::string targetLower = toLowerAsciiPreset(trimmedName);
+    auto& list = mapIt->second;
+    const auto oldSize = list.size();
+    list.erase(
+        std::remove_if(list.begin(), list.end(), [&](const GeneratorBlacklistPreset& p) {
+            return toLowerAsciiPreset(p.name) == targetLower;
+        }),
+        list.end());
+    if (list.size() == oldSize) {
+        return false;
+    }
+    if (list.empty()) {
+        m_settings.generatorBlacklistPresets.erase(mapIt);
+    }
+    if (persist) {
+        saveAppSettings();
+    }
+    return true;
 }
 
 SettingsManager::SettingsManager() = default;
@@ -216,6 +321,38 @@ void SettingsManager::loadAppSettings() {
                 }
             }
         }
+        if (j.contains("generator_blacklist_presets") && j["generator_blacklist_presets"].is_object()) {
+            m_settings.generatorBlacklistPresets.clear();
+            for (const auto& [gameId, arr] : j["generator_blacklist_presets"].items()) {
+                if (gameId.empty() || !arr.is_array()) continue;
+                std::vector<GeneratorBlacklistPreset> loaded;
+                std::unordered_set<std::string> seenNames;
+                for (const auto& entry : arr) {
+                    if (!entry.is_object()) continue;
+                    if (!entry.contains("name") || !entry["name"].is_string()) continue;
+                    std::string pname = trimPresetName(entry["name"].get<std::string>());
+                    if (pname.empty()) continue;
+                    const std::string lowerName = toLowerAsciiPreset(pname);
+                    if (!seenNames.insert(lowerName).second) continue;
+
+                    std::vector<std::string> mids;
+                    if (entry.contains("machines") && entry["machines"].is_array()) {
+                        for (const auto& m : entry["machines"]) {
+                            if (m.is_string()) {
+                                mids.push_back(m.get<std::string>());
+                            }
+                        }
+                    }
+                    loaded.push_back(GeneratorBlacklistPreset{
+                        std::move(pname),
+                        normalizePresetMachineIds(mids)
+                    });
+                }
+                if (!loaded.empty()) {
+                    m_settings.generatorBlacklistPresets.emplace(gameId, std::move(loaded));
+                }
+            }
+        }
 
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to parse settings file: " << e.what();
@@ -259,6 +396,22 @@ void SettingsManager::saveAppSettings() const {
         {"enabled", m_settings.iconFallback.enabled},
         {"order", m_settings.iconFallback.order}
     };
+    json presetsObj = json::object();
+    for (const auto& [gameId, presets] : m_settings.generatorBlacklistPresets) {
+        if (gameId.empty() || presets.empty()) continue;
+        json arr = json::array();
+        for (const auto& p : presets) {
+            if (p.name.empty()) continue;
+            arr.push_back({
+                {"name", p.name},
+                {"machines", p.machine_ids}
+            });
+        }
+        if (!arr.empty()) {
+            presetsObj[gameId] = std::move(arr);
+        }
+    }
+    j["generator_blacklist_presets"] = std::move(presetsObj);
     const auto path = getExecutableDirectory().value_or(std::filesystem::current_path()) / "app_settings.json";
     std::filesystem::path tmp = path;
     tmp += ".tmp";

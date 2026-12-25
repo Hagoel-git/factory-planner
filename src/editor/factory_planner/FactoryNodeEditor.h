@@ -184,6 +184,11 @@ public:
     bool restoreFromGeneratorBlacklist(GeneratorBlacklistKind kind, const std::string& id);
     bool undoLastGeneratorBlacklist();
     void clearGeneratorBlacklist();
+    std::vector<std::string> getCurrentGeneratorBlacklistedMachines() const;
+    bool saveGeneratorMachineBlacklistPreset(const std::string& presetName, bool persist = true);
+    bool applyGeneratorMachineBlacklistPreset(const std::string& presetName, bool merge = false);
+    bool deleteGeneratorMachineBlacklistPreset(const std::string& presetName, bool persist = true);
+    bool clearGeneratorMachineBlacklist();
     bool applyGeneratorFix(const GeneratorFixAction& fix);
     bool isGeneratorUndoBannerVisible() const;
     bool clickGeneratorUndoBanner();
