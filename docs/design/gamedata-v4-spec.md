@@ -156,10 +156,10 @@ Attributes are typed key–value data on entities. They must be declared once, s
 ### 2.6 Resources
 
 ```json
-{ "id": "iron-ore", "name": "Iron Ore", "kind": "item", "tags": ["ore"], "attrs": {} }
+{ "id": "iron-ore", "name": "Iron Ore", "kind": "item", "tags": ["ore"], "attrs": {}, "raw": true }
 ```
 
-`id` (required), `name` (default: `id`), `kind` (default `"item"`), `tags` (used by `resource_choice`), `attrs`, `notes`.
+`id` (required), `name` (default: `id`), `kind` (default `"item"`), `tags` (used by `resource_choice`), `attrs`, `raw` (optional `bool`: when omitted, the Production Generator auto-classifies natural raw resources from extractor/producer topology; `true` explicitly declares an ambient/base raw input without requiring an extractor or incurring orphan-raw penalties; `false` explicitly marks the resource non-raw so it is never conjured as a free auto-raw input), `notes`.
 
 ### 2.7 Machines
 

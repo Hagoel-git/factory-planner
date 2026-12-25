@@ -208,7 +208,7 @@ Built-in `"default"` profile (implicitly inherited by every profile unless `exte
 
 ### 2.7 Resources, machines & recipes
 
-- **Resource:** `{ "id", "name", "kind": "item", "tags": [], "attrs": {}, "notes" }`.
+- **Resource:** `{ "id", "name", "kind": "item", "tags": [], "attrs": {}, "raw"?, "notes" }`. Optional `"raw"` (`bool`): when omitted, the Production Generator auto-classifies natural raw resources from extractor/producer topology; `"raw": true` explicitly marks an ambient/base raw resource (e.g. Water, Air, Wood) as a natural raw input with no orphan penalty even without an extractor, while `"raw": false` prevents uncraftable or gated items from ever being treated as free auto-raw inputs.
 - **Machine:** `{ "id", "name", "profile": "default", "categories": [], "speed": 1.0, "attrs": {}, "visible_if": true, "icon_param"?, "icon_badge"?, "notes" }`. `speed > 0`. Optional `icon_param` and `icon_badge` override (or clear with `null`) the machine profile's dynamic icon settings (§2.9).
 - **Recipe:**
   ```json

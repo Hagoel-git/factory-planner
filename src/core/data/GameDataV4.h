@@ -651,6 +651,7 @@ struct Resource {
     std::vector<std::string> tags;
     std::unordered_set<std::string> tag_set;
     std::unordered_map<std::string, expr::EvalValue> attrs;
+    std::optional<bool> raw; // Optional explicit raw-resource classification override (true = raw, false = non-raw, nullopt = auto-infer)
     std::string notes;
 };
 

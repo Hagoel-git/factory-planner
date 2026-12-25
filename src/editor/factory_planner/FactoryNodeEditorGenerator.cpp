@@ -156,6 +156,107 @@ const char* blacklistKindLabel(GeneratorBlacklistKind k) {
     return "Item";
 }
 
+const char* milpStatusDisplayLabel(GeneratorMilpStatus st) {
+    switch (st) {
+        case GeneratorMilpStatus::Optimal:           return "Optimal";
+        case GeneratorMilpStatus::FeasibleTimeLimit: return "Feasible (time-limited)";
+        case GeneratorMilpStatus::FallbackToLp:      return "LP fallback";
+        case GeneratorMilpStatus::Skipped:           return "Continuous LP";
+    }
+    return "Unknown";
+}
+
+// Collect concise visible parameter summary for Preview Graph tooltips/popovers:
+// shows all visible Enum parameters (e.g. auto-selected voltage tiers) plus any
+// visible non-default parameters so Pareto tier selection & overrides are transparent.
+std::vector<std::pair<std::string, std::string>> collectPreviewNodeParamSummary(
+    const GameData& pkg,
+    const FactoryGraph& pGraph,
+    const Node& node) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (node.isVirtualTerminal()) return out;
+    const Machine* mach = pkg.findMachine(node.machine_key);
+    if (!mach) return out;
+    const gamedata::Profile* prof = pkg.findProfile(mach->profile);
+    if (!prof || prof->params.empty()) return out;
+    const gamedata::NodeEval* eval = pGraph.getNodeEval(node.id);
+    if (!eval) return out;
+
+    for (const std::string& pid : prof->params) {
+        if (out.size() >= 6) break;
+        auto visIt = eval->param_visible.find(pid);
+        if (visIt != eval->param_visible.end() && !visIt->second) continue;
+        const gamedata::ParameterDef* pdef = pkg.findParameter(pid);
+        if (!pdef) continue;
+        auto valIt = eval->resolved_params.find(pid);
+        if (valIt == eval->resolved_params.end()) continue;
+        const gamedata::ParamValue& pv = valIt->second;
+        const std::string pLabel = pdef->label.empty() ? pdef->id : pdef->label;
+
+        switch (pdef->type) {
+            case gamedata::ParameterType::Enum: {
+                if (!pv.isString() || pv.asString().empty()) break;
+                const gamedata::OptionSet* oset = pkg.findOptionSet(pdef->option_set);
+                const gamedata::OptionDef* opt = oset ? oset->findOption(pv.asString()) : nullptr;
+                const std::string valLbl = (opt && !opt->label.empty()) ? opt->label : pv.asString();
+                out.emplace_back(pLabel, valLbl);
+                break;
+            }
+            case gamedata::ParameterType::Bool: {
+                if (!pv.isBool()) break;
+                const bool defB = pdef->has_default && pdef->default_value.isBool()
+                    ? pdef->default_value.asBool()
+                    : false;
+                if (pv.asBool() != defB) {
+                    out.emplace_back(pLabel, pv.asBool() ? "On" : "Off");
+                }
+                break;
+            }
+            case gamedata::ParameterType::Number:
+            case gamedata::ParameterType::Int: {
+                if (!pv.isNumber()) break;
+                const double defN = pdef->has_default && pdef->default_value.isNumber()
+                    ? pdef->default_value.asNumber()
+                    : 0.0;
+                if (std::abs(pv.asNumber() - defN) > 1e-6) {
+                    std::string numStr = numfmt::formatNumber(pv.asNumber(), pGraph.getDisplayPrecision());
+                    if (!pdef->unit.empty()) numStr += " " + pdef->unit;
+                    out.emplace_back(pLabel, std::move(numStr));
+                }
+                break;
+            }
+            case gamedata::ParameterType::ResourceChoice: {
+                if (!pv.isString() || pv.asString().empty()) break;
+                const std::string defR = pdef->has_default && pdef->default_value.isString()
+                    ? pdef->default_value.asString()
+                    : std::string{};
+                if (pv.asString() != defR) {
+                    const Resource* r = pkg.findResource(pv.asString());
+                    out.emplace_back(pLabel, (r && !r->name.empty()) ? r->name : pv.asString());
+                }
+                break;
+            }
+            case gamedata::ParameterType::Slots: {
+                if (!pv.isSlots()) break;
+                std::string joined;
+                const gamedata::OptionSet* oset = pkg.findOptionSet(pdef->option_set);
+                for (const auto& sl : pv.asSlots()) {
+                    if (!sl.has_value() || sl->empty()) continue;
+                    const gamedata::OptionDef* opt = oset ? oset->findOption(*sl) : nullptr;
+                    const std::string lbl = (opt && !opt->label.empty()) ? opt->label : *sl;
+                    if (!joined.empty()) joined += ", ";
+                    joined += lbl;
+                }
+                if (!joined.empty()) {
+                    out.emplace_back(pLabel, std::move(joined));
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 // ============================================================================
@@ -204,6 +305,7 @@ struct FactoryNodeEditor::GeneratorPanelState {
     char res_picker_search[160] = "";
     int res_picker_filter_mode = 0;
     int res_picker_highlight = 0;
+    bool res_picker_scroll_to_highlight = false;
     bool res_picker_focus_search = false;
     bool res_picker_for_target = true;
 
@@ -1831,16 +1933,36 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
         const int totalMatches = static_cast<int>(st.filtered_res_indices.size());
         if (totalMatches > 0) {
+            constexpr int kPageStep = 10;
             if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
                 st.res_picker_highlight = std::min(totalMatches - 1, st.res_picker_highlight + 1);
+                st.res_picker_scroll_to_highlight = true;
             } else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
                 st.res_picker_highlight = std::max(0, st.res_picker_highlight - 1);
+                st.res_picker_scroll_to_highlight = true;
+            } else if (ImGui::IsKeyPressed(ImGuiKey_PageDown)) {
+                st.res_picker_highlight = std::min(totalMatches - 1, st.res_picker_highlight + kPageStep);
+                st.res_picker_scroll_to_highlight = true;
+            } else if (ImGui::IsKeyPressed(ImGuiKey_PageUp)) {
+                st.res_picker_highlight = std::max(0, st.res_picker_highlight - kPageStep);
+                st.res_picker_scroll_to_highlight = true;
             }
             st.res_picker_highlight = std::clamp(st.res_picker_highlight, 0, totalMatches - 1);
         }
 
         ImGui::TextDisabled("%d %s", totalMatches, totalMatches == 1 ? "resource" : "resources");
         ImGui::Separator();
+
+        std::unordered_set<std::string> alreadyAddedIds;
+        if (st.res_picker_for_target) {
+            alreadyAddedIds.reserve(st.req.targets.size());
+            for (const auto& t : st.req.targets) alreadyAddedIds.insert(t.resource_id);
+        } else {
+            alreadyAddedIds.reserve(st.req.inputs.size());
+            for (const auto& inp : st.req.inputs) {
+                if (inp.enabled) alreadyAddedIds.insert(inp.resource_id);
+            }
+        }
 
         auto chooseEntry = [&](uint32_t entryIdx) {
             const auto& entry = st.all_resources[entryIdx];
@@ -1862,6 +1984,17 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
         const float rowH = std::max(24.0f, fontSize + 8.0f);
         if (ImGui::BeginChild("##gen_res_picker_list", ImVec2(kPickerWidth - 16.0f, kPickerListHeight), ImGuiChildFlags_None)) {
+            if (st.res_picker_scroll_to_highlight && totalMatches > 0) {
+                const float targetY = static_cast<float>(st.res_picker_highlight) * rowH;
+                const float scrollY = ImGui::GetScrollY();
+                const float winH = ImGui::GetWindowHeight();
+                if (targetY < scrollY) {
+                    ImGui::SetScrollY(targetY);
+                } else if (targetY + rowH > scrollY + winH) {
+                    ImGui::SetScrollY(std::max(0.0f, targetY + rowH - winH));
+                }
+                st.res_picker_scroll_to_highlight = false;
+            }
             ImGuiListClipper clipper;
             clipper.Begin(totalMatches, rowH);
             while (clipper.Step()) {
@@ -1870,6 +2003,9 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     const auto& entry = st.all_resources[entryIdx];
                     const Resource& res = pkg.resources[entry.res_idx];
                     const bool isHi = (row == st.res_picker_highlight);
+                    const bool isRaw = st.cached_index && st.cached_index->isNaturalRaw(entry.res_idx);
+                    const bool isExplicitPackRaw = st.cached_index && st.cached_index->isExplicitRaw(entry.res_idx);
+                    const bool isAdded = alreadyAddedIds.count(entry.id) > 0;
 
                     ImGui::PushID(static_cast<int>(entry.res_idx));
                     const ImVec2 rMin = ImGui::GetCursorScreenPos();
@@ -1879,7 +2015,13 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     }
                     if (ImGui::IsItemHovered()) {
                         st.res_picker_highlight = row;
-                        ImGui::SetTooltip("%s\nID: %s", entry.name.c_str(), entry.id.c_str());
+                        if (isExplicitPackRaw) {
+                            ImGui::SetTooltip("%s\nID: %s\nPack-declared raw resource", entry.name.c_str(), entry.id.c_str());
+                        } else if (isRaw) {
+                            ImGui::SetTooltip("%s\nID: %s\nNatural raw resource", entry.name.c_str(), entry.id.c_str());
+                        } else {
+                            ImGui::SetTooltip("%s\nID: %s", entry.name.c_str(), entry.id.c_str());
+                        }
                     }
 
                     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1890,19 +2032,26 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     x += iconSm + 6.0f;
 
                     float rightEdge = rMin.x + availW - 4.0f;
-                    if (st.cached_index && st.cached_index->isNaturalRaw(entry.res_idx)) {
-                        const char* rawTag = "Raw";
-                        const ImVec2 tSz = calcFontTextSize(uiFont, fontSize * 0.82f, rawTag);
+                    auto drawRightTag = [&](const char* tagStr, const ImVec4& bg, const ImVec4& fg) {
+                        const ImVec2 tSz = calcFontTextSize(uiFont, fontSize * 0.82f, tagStr);
                         const float pw = tSz.x + 8.0f;
                         const float ph = tSz.y + 2.0f;
                         rightEdge -= pw;
                         dl->AddRectFilled(ImVec2(rightEdge, midY - ph * 0.5f),
                                           ImVec2(rightEdge + pw, midY + ph * 0.5f),
-                                          toU32Alpha(pal.frameBg), 3.0f);
+                                          toU32Alpha(bg), 3.0f);
                         dl->AddText(uiFont, fontSize * 0.82f,
                                     ImVec2(rightEdge + 4.0f, midY - tSz.y * 0.5f),
-                                    toU32Alpha(pal.textMuted), rawTag);
-                        rightEdge -= 6.0f;
+                                    toU32Alpha(fg), tagStr);
+                        rightEdge -= 5.0f;
+                    };
+                    if (isRaw) {
+                        drawRightTag("Raw", pal.frameBg, pal.textMuted);
+                    }
+                    if (isAdded) {
+                        drawRightTag("Added",
+                                     ImVec4(pal.accent.x, pal.accent.y, pal.accent.z, pal.isDark ? 0.28f : 0.18f),
+                                     pal.accent);
                     }
 
                     const std::string truncName = truncateForFontSize(
@@ -2150,10 +2299,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     ImGui::TextUnformatted(truncName.c_str());
                 }
                 if (ImGui::IsItemHovered()) {
+                    const bool isPackRaw = st.cached_index && st.cached_index->isExplicitRaw(resId);
                     ImGui::SetTooltip("%s (%s)\n%s",
                                       resName.c_str(), inp.resource_id.c_str(),
-                                      isNatRaw ? "Natural raw resource"
-                                               : "Ready intermediate (prioritized over upstream crafting)");
+                                      isPackRaw ? "Natural raw resource (declared raw by pack)"
+                                                : (isNatRaw ? "Natural raw resource"
+                                                            : "Ready intermediate (prioritized over upstream crafting)"));
                 }
 
                 ImGui::SameLine();
@@ -2284,21 +2435,24 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     }
 
                     const float availW = ImGui::GetContentRegionAvail().x;
+                    const float closeSpacerW = frameH;
                     const float mathW = std::clamp(availW * 0.34f, 58.0f, 96.0f);
                     const float tagW = ImGui::CalcTextSize("Auto").x + 8.0f;
-                    const float nameMaxW = std::max(36.0f, availW - mathW - tagW - 14.0f);
+                    const float nameMaxW = std::max(36.0f, availW - mathW - tagW - closeSpacerW - 18.0f);
 
                     const std::string truncName = truncateForFontSize(uiFont, fontSize, resName, nameMaxW);
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextUnformatted(truncName.c_str());
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("%s (Auto raw)\nUsed: %s\nType a number to cap, or 0 to disable.",
+                        const bool isPackRaw = st.cached_index && st.cached_index->isExplicitRaw(ui.resource_id);
+                        ImGui::SetTooltip("%s (%s)\nUsed: %s\nType a number to cap, or 0 to disable.",
                                           resName.c_str(),
+                                          isPackRaw ? "Pack-declared raw" : "Auto raw",
                                           formatResourceDisplayRateWithUnit(*m_graph, ui.resource_id, ui.rate_per_s).c_str());
                     }
 
                     ImGui::SameLine();
-                    const float rightGroupW = tagW + mathW + 6.0f;
+                    const float rightGroupW = tagW + mathW + closeSpacerW + 10.0f;
                     const float rem = ImGui::GetContentRegionAvail().x;
                     if (rem > rightGroupW) {
                         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - rightGroupW);
@@ -2329,6 +2483,8 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                                              capCanon, mres.current_text);
                         }
                     }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::Dummy(ImVec2(closeSpacerW, 0.0f));
                     ImGui::PopID();
                 }
             }
@@ -3152,9 +3308,17 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         }
                         if (!diag.fixes.empty()) {
                             ImGui::Spacing();
+                            const float cardRightX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
                             for (size_t fi = 0; fi < diag.fixes.size(); ++fi) {
                                 const auto& fix = diag.fixes[fi];
-                                if (fi > 0) ImGui::SameLine(0.0f, 6.0f);
+                                const float btnW = ImGui::CalcTextSize(fix.label.c_str()).x +
+                                                   ImGui::GetStyle().FramePadding.x * 2.0f;
+                                if (fi > 0) {
+                                    const float nextX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + 6.0f;
+                                    if (nextX + btnW <= cardRightX) {
+                                        ImGui::SameLine(0.0f, 6.0f);
+                                    }
+                                }
                                 ImGui::PushID(static_cast<int>(fi));
                                 ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
                                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentHover);
@@ -3192,10 +3356,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 ImGui::Dummy(ImVec2(18.0f, 1.0f));
                 ImGui::SameLine(0.0f, 4.0f);
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(st.undo_banner.message.c_str());
-                ImGui::SameLine();
                 const float undoW = ImGui::CalcTextSize("Undo").x + 14.0f;
                 const float closeW = frameH;
+                const float msgMaxW = std::max(40.0f, ImGui::GetContentRegionAvail().x - undoW - closeW - 14.0f);
+                const std::string truncMsg = truncateForFontSize(uiFont, fontSize, st.undo_banner.message, msgMaxW);
+                ImGui::TextUnformatted(truncMsg.c_str());
+                if (truncMsg != st.undo_banner.message && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", st.undo_banner.message.c_str());
+                }
+                ImGui::SameLine();
                 const float rem = ImGui::GetContentRegionAvail().x;
                 if (rem > undoW + closeW + 8.0f) {
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - undoW - closeW - 8.0f);
@@ -3621,16 +3790,65 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 dl->AddRect(nMin, nMax, toU32Alpha(isHov ? pal.nodeHoverBorder : pal.nodeBorder),
                             rounding, 0, isHov ? 2.0f : 1.1f);
 
-                // Machine icon + count + subtitle
+                // Machine icon + corner icon_badge(s) + count + subtitle
                 if (z >= 0.20f) {
                     if (const Machine* mach = pkg.findMachine(node->machine_key)) {
+                        const ImVec2 machMin = worldToScreen(origin + pn.layout.machineIconRect.min);
+                        const ImVec2 machMax = worldToScreen(origin + pn.layout.machineIconRect.max);
                         ImTextureID mTex = (pn.has_resolved_icon && !pn.resolved_icon.icon_id.empty() &&
                                             pn.resolved_icon.icon_id != mach->id)
                             ? IconCache::instance().getMachineIcon(m_iconPackageId, *mach, pn.resolved_icon.icon_id)
                             : IconCache::instance().getMachineIcon(m_iconPackageId, *mach);
-                        dl->AddImage(mTex,
-                                     worldToScreen(origin + pn.layout.machineIconRect.min),
-                                     worldToScreen(origin + pn.layout.machineIconRect.max));
+                        dl->AddImage(mTex, machMin, machMax);
+
+                        // Corner icon_badge(s) (e.g. auto-selected voltage tier pills)
+                        if (z >= 0.30f && pn.has_resolved_icon && !pn.resolved_icon.badges.empty()) {
+                            auto anchorCorner = [&](gamedata::IconBadgePosition pos, float bw, float bh) -> ImVec2 {
+                                const float pad = 2.0f * z;
+                                switch (pos) {
+                                    case gamedata::IconBadgePosition::TopLeft:
+                                        return ImVec2(machMin.x - pad, machMin.y - pad);
+                                    case gamedata::IconBadgePosition::TopRight:
+                                        return ImVec2(machMax.x - bw + pad, machMin.y - pad);
+                                    case gamedata::IconBadgePosition::BottomLeft:
+                                        return ImVec2(machMin.x - pad, machMax.y - bh + pad);
+                                    case gamedata::IconBadgePosition::BottomRight:
+                                    default:
+                                        return ImVec2(machMax.x - bw + pad, machMax.y - bh + pad);
+                                }
+                            };
+                            const ImU32 cardFillU32 = toU32Alpha(pal.nodeBg);
+                            for (const auto& b : pn.resolved_icon.badges) {
+                                const ImTextureID badgeTex = (!b.option_set.empty() && !b.option_key.empty())
+                                    ? IconCache::instance().getOptionIconIfReady(
+                                          m_iconPackageId, b.option_set, b.option_key)
+                                    : 0;
+                                if (badgeTex != 0) {
+                                    const float bSz = std::max(8.0f, 15.0f * z);
+                                    const ImVec2 bMin = anchorCorner(b.position, bSz, bSz);
+                                    dl->AddImage(badgeTex, bMin, ImVec2(bMin.x + bSz, bMin.y + bSz));
+                                } else if (!b.icon_only && !b.label.empty()) {
+                                    const float badgeFont = std::max(6.5f, 10.5f * z);
+                                    const ImVec2 tSz = calcFontTextSize(uiFont, badgeFont, b.label);
+                                    const float bw = std::min(38.0f * z, tSz.x + 6.0f * z);
+                                    const float bh = std::max(9.0f, 14.0f * z);
+                                    const ImVec2 bMin = anchorCorner(b.position, bw, bh);
+                                    const ImVec2 bMax(bMin.x + bw, bMin.y + bh);
+                                    ImVec4 bgCol = pal.accent;
+                                    if (!b.color.empty()) {
+                                        ui_icons::parseHexColor(b.color, bgCol);
+                                    }
+                                    const ImVec4 fgCol = ui_icons::contrastingTextColor(bgCol);
+                                    dl->AddRectFilled(bMin, bMax, toU32Alpha(bgCol), 2.5f * z);
+                                    dl->AddRect(bMin, bMax, cardFillU32, 2.5f * z, 0, 1.0f);
+                                    const std::string bLbl = truncateForFontSize(uiFont, badgeFont, b.label, std::max(4.0f, bw - 3.0f * z));
+                                    const ImVec2 btSz = calcFontTextSize(uiFont, badgeFont, bLbl);
+                                    dl->AddText(uiFont, badgeFont,
+                                                ImVec2(bMin.x + (bw - btSz.x) * 0.5f, bMin.y + (bh - btSz.y) * 0.5f),
+                                                toU32Alpha(fgCol), bLbl.c_str());
+                                }
+                            }
+                        }
                     }
                 }
                 if (z >= 0.35f) {
@@ -3661,17 +3879,46 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
         }
 
-        // Bottom-left hint bar
+        // Bottom-right clickable Zoom % pill (click to Fit)
+        ImVec2 zoomPillMin{};
+        ImVec2 zoomPillMax{};
+        bool hoveredZoomPill = false;
         {
-            const char* hint = (canvasSize.x >= 440.0f)
-                ? "Pan: RMB/MMB drag · Zoom: Wheel · Click node: Actions · Shift+Click: Blacklist Recipe"
-                : "RMB/MMB: Pan · Wheel: Zoom · Click: Node · Shift+Click: Blacklist";
-            const ImVec2 hSz = calcFontTextSize(uiFont, std::max(10.0f, fontSize * 0.82f), hint);
+            char zBuf[24];
+            std::snprintf(zBuf, sizeof(zBuf), "%d%%", static_cast<int>(std::lround(st.preview_zoom * 100.0f)));
+            const float zFontSz = std::max(10.0f, fontSize * 0.82f);
+            const ImVec2 zSz = calcFontTextSize(mathFont, zFontSz, zBuf);
+            zoomPillMax = ImVec2(canvasMax.x - 8.0f, canvasMax.y - 6.0f);
+            zoomPillMin = ImVec2(zoomPillMax.x - zSz.x - 10.0f, zoomPillMax.y - zSz.y - 4.0f);
+            hoveredZoomPill = hovered &&
+                              io.MousePos.x >= zoomPillMin.x && io.MousePos.x <= zoomPillMax.x &&
+                              io.MousePos.y >= zoomPillMin.y && io.MousePos.y <= zoomPillMax.y;
+            dl->AddRectFilled(zoomPillMin, zoomPillMax,
+                              toU32Alpha(hoveredZoomPill ? pal.frameBg : pal.panelBg, 0.86f), 3.0f);
+            dl->AddRect(zoomPillMin, zoomPillMax,
+                        toU32Alpha(hoveredZoomPill ? pal.accent : pal.border, 0.8f), 3.0f, 0, 1.0f);
+            dl->AddText(mathFont, zFontSz,
+                        ImVec2(zoomPillMin.x + 5.0f, zoomPillMin.y + 2.0f),
+                        toU32Alpha(hoveredZoomPill ? pal.textPrimary : pal.textMuted), zBuf);
+        }
+
+        // Bottom-left hint bar (kept clear of zoom pill)
+        {
+            const float hintFontSz = std::max(10.0f, fontSize * 0.82f);
+            const float hintMaxW = std::max(40.0f, (zoomPillMin.x - canvasMin.x) - 20.0f);
+            const char* fullHint =
+                "Pan: Drag · Zoom: Wheel · Dbl-Click: Fit · Click node: Actions · Shift+Click: Blacklist";
+            const char* shortHint = "Drag: Pan · Wheel: Zoom · Click: Node · Shift+Click: Blacklist";
+            const char* hint = (calcFontTextSize(uiFont, hintFontSz, fullHint).x <= hintMaxW)
+                ? fullHint
+                : shortHint;
+            const std::string truncHint = truncateForFontSize(uiFont, hintFontSz, hint, hintMaxW);
+            const ImVec2 hSz = calcFontTextSize(uiFont, hintFontSz, truncHint);
             const ImVec2 hPos(canvasMin.x + 8.0f, canvasMax.y - hSz.y - 6.0f);
             dl->AddRectFilled(ImVec2(hPos.x - 4.0f, hPos.y - 2.0f),
                               ImVec2(hPos.x + hSz.x + 4.0f, hPos.y + hSz.y + 2.0f),
                               toU32Alpha(pal.panelBg, 0.78f), 3.0f);
-            dl->AddText(uiFont, std::max(10.0f, fontSize * 0.82f), hPos, toU32Alpha(pal.textMuted), hint);
+            dl->AddText(uiFont, hintFontSz, hPos, toU32Alpha(pal.textMuted), truncHint.c_str());
         }
 
         // Non-blocking busy spinner pill when regenerating over existing preview
@@ -3701,7 +3948,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             st.preview_rmb_dragged = false;
         }
 
-        if ((cleanLmbClick || cleanRmbClick) && hoveredNodeId != static_cast<uint64_t>(-1)) {
+        if (cleanLmbClick && hoveredZoomPill) {
+            st.preview_fit_requested = true;
+        } else if (hovered && hoveredNodeId == static_cast<uint64_t>(-1) &&
+                   ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            st.preview_fit_requested = true;
+        } else if ((cleanLmbClick || cleanRmbClick) && hoveredNodeId != static_cast<uint64_t>(-1)) {
             if (const Node* clickedNode = pGraph.getNode(hoveredNodeId)) {
                 if (cleanLmbClick && io.KeyShift && !clickedNode->isVirtualTerminal()) {
                     // Shift+Click: instant 1-click Disable Recipe!
@@ -3717,15 +3969,25 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
         }
 
-        // Hover tooltips for preview nodes & wires
+        // Hover tooltips for preview nodes, wires & zoom pill
         if (hovered && !ImGui::IsPopupOpen("##gen_preview_node_popover")) {
-            if (hoveredNodeId != static_cast<uint64_t>(-1)) {
+            if (hoveredZoomPill) {
+                ImGui::SetTooltip("Preview zoom: %d%%\nClick to fit preview graph to view.",
+                                  static_cast<int>(std::lround(st.preview_zoom * 100.0f)));
+            } else if (hoveredNodeId != static_cast<uint64_t>(-1)) {
                 if (const Node* hn = pGraph.getNode(hoveredNodeId)) {
                     ImGui::BeginTooltip();
                     if (hn->isVirtualTerminal()) {
                         const std::string rName = getResourceDisplayName(pkg, hn->virtual_resource_key);
-                        ImGui::Text("%s (%s)", rName.c_str(),
-                                    hn->kind == NodeKind::ResourceSource ? "Input Source" : "Desired Output");
+                        const char* termKindLabel = "Desired Output";
+                        if (hn->kind == NodeKind::ResourceSource) {
+                            const bool isPackRaw = st.cached_index && st.cached_index->isExplicitRaw(hn->virtual_resource_key);
+                            const bool isNatRaw = st.cached_index && st.cached_index->isNaturalRaw(hn->virtual_resource_key);
+                            termKindLabel = isPackRaw ? "Input Source · Pack Raw"
+                                                      : (isNatRaw ? "Input Source · Auto Raw"
+                                                                  : "Input Source · Ready");
+                        }
+                        ImGui::Text("%s (%s)", rName.c_str(), termKindLabel);
                         if (!hn->output_ports.empty()) {
                             if (const Port* p = pGraph.getPort(hn->output_ports.front())) {
                                 ScopedFont mf(mathFont);
@@ -3748,6 +4010,10 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                             ImGui::TextDisabled("%s × %s",
                                                 mach->name.c_str(),
                                                 numfmt::formatNumber(hn->machine_count, pGraph.getDisplayPrecision()).c_str());
+                        }
+                        const auto paramSummary = collectPreviewNodeParamSummary(pkg, pGraph, *hn);
+                        for (const auto& [pLbl, pVal] : paramSummary) {
+                            ImGui::Text("%s: %s", pLbl.c_str(), pVal.c_str());
                         }
                         if (const auto* nm = pSolver.getNodeMetrics(hn->id)) {
                             for (const auto& mval : nm->metrics) {
@@ -3866,6 +4132,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 ImGui::TextDisabled("%s × %s",
                                     machName.c_str(),
                                     numfmt::formatNumber(targetNode->machine_count, pGraph.getDisplayPrecision()).c_str());
+                const auto popParams = collectPreviewNodeParamSummary(pkg, pGraph, *targetNode);
+                if (!popParams.empty()) {
+                    std::string pLine;
+                    for (size_t pi = 0; pi < popParams.size(); ++pi) {
+                        if (pi > 0) pLine += " · ";
+                        pLine += popParams[pi].first + ": " + popParams[pi].second;
+                    }
+                    ImGui::TextDisabled("%s", pLine.c_str());
+                }
                 ImGui::Separator();
 
                 if (ImGui::MenuItem(("Disable Recipe \"" + recName + "\"").c_str())) {
@@ -3988,16 +4263,28 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         ImGui::Dummy(ImVec2(iconSm, frameH));
                         ImGui::SameLine(0.0f, 6.0f);
                     }
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted(rName.c_str());
-                    ImGui::SameLine();
-                    ImGui::TextDisabled(ui.is_natural_raw ? "(Raw)" : "(Ready)");
-
                     const std::string rateStr = formatResourceDisplayRateWithUnit(pGraph, ui.resource_id, ui.rate_per_s);
                     const float rateW = calcFontTextSize(mathFont, fontSize, rateStr).x;
                     const float capW = ImGui::CalcTextSize("Cap").x + 12.0f;
                     const float disW = ImGui::CalcTextSize("Disable").x + 12.0f;
                     const float rightW = rateW + capW + disW + 18.0f;
+                    const char* rawTag = ui.is_natural_raw ? "(Raw)" : "(Ready)";
+                    const float tagW = ImGui::CalcTextSize(rawTag).x + 8.0f;
+                    const float nameMaxW = std::max(44.0f, ImGui::GetContentRegionAvail().x - rightW - tagW - 8.0f);
+                    const std::string truncName = truncateForFontSize(uiFont, fontSize, rName, nameMaxW);
+
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(truncName.c_str());
+                    if (ImGui::IsItemHovered()) {
+                        const bool isPackRaw = st.cached_index && st.cached_index->isExplicitRaw(ui.resource_id);
+                        ImGui::SetTooltip("%s (%s)\n%s",
+                                          rName.c_str(), ui.resource_id.c_str(),
+                                          isPackRaw ? "Pack-declared raw resource"
+                                                    : (ui.is_natural_raw ? "Natural raw resource" : "Ready input"));
+                    }
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", rawTag);
+
                     const float rem = ImGui::GetContentRegionAvail().x;
                     if (rem > rightW) {
                         ImGui::SameLine(ImGui::GetCursorPosX() + rem - rightW);
@@ -4038,10 +4325,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     ImGui::Dummy(ImVec2(iconSm, frameH));
                     ImGui::SameLine(0.0f, 6.0f);
                 }
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(rName.c_str());
                 const std::string rateStr = formatResourceDisplayRateWithUnit(pGraph, pt.resource_id, pt.rate_per_s);
                 const float rateW = calcFontTextSize(mathFont, fontSize, rateStr).x;
+                const float nameMaxW = std::max(48.0f, ImGui::GetContentRegionAvail().x - rateW - 14.0f);
+                const std::string truncName = truncateForFontSize(uiFont, fontSize, rName, nameMaxW);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(truncName.c_str());
+                if (truncName != rName && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s (%s)", rName.c_str(), pt.resource_id.c_str());
+                }
                 const float rem = ImGui::GetContentRegionAvail().x;
                 if (rem > rateW + 8.0f) {
                     ImGui::SameLine(ImGui::GetCursorPosX() + rem - rateW - 4.0f);
@@ -4070,10 +4362,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         ImGui::Dummy(ImVec2(iconSm, frameH));
                         ImGui::SameLine(0.0f, 6.0f);
                     }
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextUnformatted(rName.c_str());
                     const std::string rateStr = "+" + formatResourceDisplayRateWithUnit(pGraph, bx.resource_id, bx.rate_per_s);
                     const float rateW = calcFontTextSize(mathFont, fontSize, rateStr).x;
+                    const float nameMaxW = std::max(48.0f, ImGui::GetContentRegionAvail().x - rateW - 14.0f);
+                    const std::string truncName = truncateForFontSize(uiFont, fontSize, rName, nameMaxW);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(truncName.c_str());
+                    if (truncName != rName && ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s (%s)", rName.c_str(), bx.resource_id.c_str());
+                    }
                     const float rem = ImGui::GetContentRegionAvail().x;
                     if (rem > rateW + 8.0f) {
                         ImGui::SameLine(ImGui::GetCursorPosX() + rem - rateW - 4.0f);
@@ -4123,12 +4420,6 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                                 ImGui::Dummy(ImVec2(iconSm, frameH));
                                 ImGui::SameLine(0.0f, 6.0f);
                             }
-                            ImGui::AlignTextToFramePadding();
-                            ImGui::TextUnformatted(g.label.c_str());
-                            if (!g.badge_text.empty()) {
-                                ImGui::SameLine(0.0f, 4.0f);
-                                ImGui::TextDisabled("[%s]", g.badge_text.c_str());
-                            }
                             const std::string cntStr =
                                 numfmt::formatNumber(g.rounded_machines, numfmt::DisplayPrecision::Fixed0) +
                                 " (" + numfmt::formatNumber(g.exact_machines, pGraph.getDisplayPrecision()) + ")";
@@ -4136,6 +4427,21 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                             const bool canDisableMach = (mach != nullptr && !g.machine_key.empty());
                             const float disW = canDisableMach ? (ImGui::CalcTextSize("Disable").x + 12.0f) : 0.0f;
                             const float rightW = cntW + (canDisableMach ? (disW + 10.0f) : 0.0f) + 6.0f;
+                            const float badgeW = g.badge_text.empty()
+                                ? 0.0f
+                                : (ImGui::CalcTextSize(g.badge_text.c_str()).x + ImGui::CalcTextSize("[]").x + 8.0f);
+                            const float lblMaxW = std::max(44.0f, ImGui::GetContentRegionAvail().x - rightW - badgeW - 8.0f);
+                            const std::string truncLbl = truncateForFontSize(uiFont, fontSize, g.label, lblMaxW);
+
+                            ImGui::AlignTextToFramePadding();
+                            ImGui::TextUnformatted(truncLbl.c_str());
+                            if (truncLbl != g.label && ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s", g.label.c_str());
+                            }
+                            if (!g.badge_text.empty()) {
+                                ImGui::SameLine(0.0f, 4.0f);
+                                ImGui::TextDisabled("[%s]", g.badge_text.c_str());
+                            }
                             const float rem = ImGui::GetContentRegionAvail().x;
                             if (rem > rightW) {
                                 ImGui::SameLine(ImGui::GetCursorPosX() + rem - rightW);
@@ -4382,13 +4688,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     ImGui::SameLine(0.0f, 6.0f);
                 }
 
+                const float restoreW = ImGui::CalcTextSize("Restore").x + 14.0f;
+                const float entryMaxW = std::max(44.0f, ImGui::GetContentRegionAvail().x - restoreW - 10.0f);
+                const std::string truncEntry = truncateForFontSize(uiFont, fontSize, entry.display_name, entryMaxW);
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(entry.display_name.c_str());
+                ImGui::TextUnformatted(truncEntry.c_str());
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("%s (%s)", entry.display_name.c_str(), entry.id.c_str());
                 }
 
-                const float restoreW = ImGui::CalcTextSize("Restore").x + 14.0f;
                 const float rem = ImGui::GetContentRegionAvail().x;
                 if (rem > restoreW + 6.0f) {
                     ImGui::SameLine(ImGui::GetCursorPosX() + rem - restoreW);
@@ -4423,8 +4731,11 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 const bool showFit = st.last_result.has_value() &&
                                      st.last_result->status == GeneratorStatus::Success &&
                                      st.last_result->preview_graph != nullptr;
-                if (showFit && ImGui::TabItemButton("Fit##gen_fit_btn", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) {
+                if (showFit && ImGui::TabItemButton("Fit##gen_fit_btn", ImGuiTabItemFlags_Trailing)) {
                     st.preview_fit_requested = true;
+                }
+                if (showFit && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Fit preview graph to view (or double-click empty preview canvas)");
                 }
 
                 if (ImGui::BeginTabItem("Preview Graph###gen_tab_preview")) {
@@ -4484,9 +4795,39 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 char timeBuf[48];
                 std::snprintf(timeBuf, sizeof(timeBuf), " · Solved in %.1f ms", st.last_result->stats.total_time_ms);
                 statusLine += timeBuf;
-                ImGui::TextDisabled("%s", statusLine.c_str());
-
                 const auto milpSt = st.last_result->stats.milp_status;
+                const float warnReserveW = (milpSt == GeneratorMilpStatus::FeasibleTimeLimit ||
+                                            milpSt == GeneratorMilpStatus::FallbackToLp)
+                    ? 100.0f
+                    : 0.0f;
+                const std::string truncStatus = truncateForFontSize(
+                    mathFont, fontSize, statusLine, std::max(80.0f, ImGui::GetContentRegionAvail().x - warnReserveW));
+                ImGui::TextDisabled("%s", truncStatus.c_str());
+                if (ImGui::IsItemHovered()) {
+                    const auto& sr = *st.last_result;
+                    const auto& gs = sr.stats;
+                    ImGui::BeginTooltip();
+                    ImGui::Text("%s", statusLine.c_str());
+                    ImGui::Separator();
+                    if (gs.milp_status != GeneratorMilpStatus::Skipped && !gs.milp_solver_name.empty()) {
+                        ImGui::Text("Solver: %s (%s)", gs.milp_solver_name.c_str(), milpStatusDisplayLabel(gs.milp_status));
+                    } else {
+                        ImGui::Text("Solver: %s", milpStatusDisplayLabel(gs.milp_status));
+                    }
+                    if (sr.primary_overhead_pct > 0.01) {
+                        ImGui::Text("Simplicity overhead: +%.2f%% vs. LP optimum", sr.primary_overhead_pct);
+                    }
+                    ImGui::Text("Cone: %zu / %zu recipes%s · %zu candidates",
+                                gs.final_cone_recipes, gs.total_pack_recipes,
+                                gs.large_cone_mode ? " (large-cone)" : "",
+                                gs.evaluated_candidates);
+                    ImGui::TextDisabled("Timings: prune %.1f · eval %.1f · LP %.1f · MILP %.1f · layout %.1f ms",
+                                        gs.prune_time_ms, gs.eval_time_ms, gs.lp_time_ms,
+                                        gs.milp_time_ms, gs.layout_time_ms);
+                    ImGui::TextDisabled("WYSIWYG verified: %s", sr.wysiwyg_verified ? "Yes" : "No");
+                    ImGui::EndTooltip();
+                }
+
                 if (milpSt == GeneratorMilpStatus::FeasibleTimeLimit) {
                     ImGui::SameLine(0.0f, 6.0f);
                     ImGui::TextColored(pal.statusWarning, "(time-limited)");

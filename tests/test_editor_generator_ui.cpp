@@ -1170,4 +1170,110 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_EnumAutoParetoAndPackDefaultPara
     EXPECT_EQ(ptr->generatorLastResult()->status, GeneratorStatus::Success);
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_PreviewBadgesExplicitRawAndNarrowLayoutRenderCleanly) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "gen_ui_polish_test", "name": "Generator UI Polish Test" },
+      "units": { "recipe_time": "s", "default_rate": "min" },
+      "option_sets": {
+        "tier": {
+          "options": [
+            { "key": "lv", "label": "Low Voltage", "badge_label": "LV", "badge_color": "#AAAAAA" },
+            { "key": "hv", "label": "High Voltage", "badge_label": "HV", "badge_color": "#FFD700" }
+          ]
+        }
+      },
+      "parameters": {
+        "voltage": {
+          "label": "Voltage Tier",
+          "type": "enum",
+          "option_set": "tier",
+          "default": "hv"
+        }
+      },
+      "profiles": {
+        "badged": {
+          "params": ["voltage"],
+          "icon_badge": [
+            { "param": "voltage", "position": "top_right" }
+          ]
+        }
+      },
+      "resources": [
+        { "id": "ambient_water", "name": "Ambient Infinite Spring Water Supply", "raw": true },
+        { "id": "refined_steam", "name": "Superheated High-Pressure Industrial Steam" },
+        { "id": "locked_relic",  "name": "Locked Quest Relic", "raw": false }
+      ],
+      "machines": [
+        { "id": "big_boiler", "name": "Superheated Industrial High-Pressure Boiler Mk II", "profile": "badged" }
+      ],
+      "recipes": [
+        {
+          "id": "boil_ambient",
+          "name": "Superheated High-Pressure Steam Generation Recipe",
+          "time": 1.0,
+          "machines": ["big_boiler"],
+          "in": [["ambient_water", 2.0]],
+          "out": [["refined_steam", 1.0]]
+        }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    ASSERT_EQ(pkg.findResource("ambient_water")->raw, std::optional<bool>(true));
+    ASSERT_EQ(pkg.findResource("locked_relic")->raw, std::optional<bool>(false));
+
+    Application app;
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_polish.fpp", "GenPolish");
+    FactoryNodeEditor* ptr = ed.get();
+    ptr->setGeneratorAsyncEnabled(false);
+    addEditorDirectly(app, std::move(ed));
+
+    GeneratorTargetSpec t;
+    t.resource_id = "refined_steam";
+    t.rate_unit = gamedata::RateUnit::PerMinute;
+    t.rate_expr = "60";
+    t.canonical_rate_per_s = 1.0;
+    ptr->generatorRequest().targets.push_back(t);
+    ptr->triggerGeneratorRegenerate(/*synchronous=*/true);
+
+    const GeneratorResult* res = ptr->generatorLastResult();
+    ASSERT_NE(res, nullptr);
+    ASSERT_EQ(res->status, GeneratorStatus::Success);
+    ASSERT_NE(res->preview_graph, nullptr);
+
+    // Verify preview graph has our badged machine node with resolved HV icon badge
+    bool foundBadgedNode = false;
+    for (const Node& n : res->preview_graph->getNodes()) {
+        if (n.isVirtualTerminal()) continue;
+        const gamedata::NodeEval* ev = res->preview_graph->getNodeEval(n.id);
+        ASSERT_NE(ev, nullptr);
+        const auto resolved = gamedata::resolveNodeIcon(
+            pkg, n.machine_key, *ev, n.selected_recipe_key, &res->preview_graph->getResolvedGlobals());
+        ASSERT_EQ(resolved.badges.size(), 1u);
+        EXPECT_EQ(resolved.badges[0].label, "HV");
+        foundBadgedNode = true;
+    }
+    EXPECT_TRUE(foundBadgedNode);
+
+    // Render across wide (2-column) and narrow (stacked) viewport sizes + Resource Picker popup
+    const ImVec2 sizes[] = { ImVec2(960, 640), ImVec2(480, 620) };
+    for (const ImVec2& sz : sizes) {
+        for (int f = 0; f < 3; ++f) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(sz, ImGuiCond_Always);
+            if (ImGui::Begin("GenPolishHost")) {
+                if (f == 1) ImGui::OpenPopup("##gen_resource_picker_popup");
+                ptr->drawGeneratorPanel();
+            }
+            ImGui::End();
+            ImGui::Render();
+        }
+    }
+}
+
 

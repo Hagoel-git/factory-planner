@@ -4392,5 +4392,64 @@ TEST(GameDataV4LoadingTest, MetadataOnlyLoadSkipsRecipesInManifestAndShards) {
     EXPECT_TRUE(pkg.recipes.empty());
 }
 
+TEST(GameDataV4LoadingTest, OptionalResourceRawFlagParsesAndValidates) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "res_raw_flag_test", "name": "Resource Raw Flag Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "water", "name": "Water", "raw": true },
+        { "id": "quest-item", "name": "Quest Item", "raw": false },
+        { "id": "iron-ore", "name": "Iron Ore" }
+      ],
+      "machines": [{ "id": "m1", "name": "M1" }],
+      "recipes": [
+        { "id": "r1", "machines": ["m1"], "time": 1, "in": [["water", 1], ["iron-ore", 1]], "out": [["quest-item", 1]] }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    EXPECT_TRUE(report.warnings.empty());
+
+    const Resource* water = pkg.findResource("water");
+    const Resource* quest = pkg.findResource("quest-item");
+    const Resource* ore = pkg.findResource("iron-ore");
+    ASSERT_NE(water, nullptr);
+    ASSERT_NE(quest, nullptr);
+    ASSERT_NE(ore, nullptr);
+    EXPECT_EQ(water->raw, std::optional<bool>(true));
+    EXPECT_EQ(quest->raw, std::optional<bool>(false));
+    EXPECT_EQ(ore->raw, std::nullopt);
+
+    // Non-bool "raw" values must fail with V-STRUCT-2
+    const std::string badManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "res_raw_bad_test", "name": "Resource Raw Bad Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "bad-str", "name": "Bad Str", "raw": "yes" },
+        { "id": "bad-num", "name": "Bad Num", "raw": 1 },
+        { "id": "bad-null", "name": "Bad Null", "raw": null }
+      ]
+    })JSON";
+
+    GamePackage badPkg;
+    LoadReport badReport;
+    EXPECT_FALSE(loadGamePackageFromMemory(badManifest, {}, badPkg, badReport));
+    EXPECT_FALSE(badReport.fatal);
+    auto hasDiag = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : badReport.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(hasDiag("V-STRUCT-2", "/resources/0/raw"));
+    EXPECT_TRUE(hasDiag("V-STRUCT-2", "/resources/1/raw"));
+    EXPECT_TRUE(hasDiag("V-STRUCT-2", "/resources/2/raw"));
+}
+
 } // namespace
 } // namespace gamedata

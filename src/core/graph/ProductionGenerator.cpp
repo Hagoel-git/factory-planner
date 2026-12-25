@@ -1042,6 +1042,7 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
     idx.m_extractorsOf.resize(numRes);
     idx.m_disposalByRes.resize(numRes);
     idx.m_isNaturalRaw.assign(numRes, 0);
+    idx.m_isExplicitRaw.assign(numRes, 0);
     idx.m_isRateInvariantRes.assign(numRes, 0);
 
     idx.m_isExtractorRecipe.assign(numRec, 0);
@@ -1460,12 +1461,23 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
     }
 
     // 7. Natural Raw Resource Classification (Rule R1, §2.2)
+    // Optional explicit resource.raw (true/false) overrides Rule R1 directly so packs can
+    // mark ambient resources (e.g. Water, Air, Wood) as raw without extractors or prevent
+    // uncraftable quest/non-raw items from becoming free auto-raw inputs.
     // Non-extractor producers are checked across all pack recipes (ignoring visibility) so hiding
     // an endgame recipe via Project Globals never promotes its output into a free raw resource.
     // Rate-invariant energy resources (e.g. power, heat) that have producers are never natural
     // raws, so targeting power or enabling power_mode=resource synthesizes real power plants.
     for (size_t i = 0; i < numRes; ++i) {
         const uint32_t resIdx = static_cast<uint32_t>(i);
+        if (pkg.resources[resIdx].raw.has_value()) {
+            if (*pkg.resources[resIdx].raw) {
+                idx.m_isNaturalRaw[resIdx] = 1;
+                idx.m_isExplicitRaw[resIdx] = 1;
+                idx.m_naturalRawResources.push_back(resIdx);
+            }
+            continue;
+        }
         if (idx.m_isRateInvariantRes[resIdx] && !idx.m_producersOf[resIdx].empty()) {
             continue;
         }
@@ -1541,6 +1553,11 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
 bool CatalogIncidenceIndex::isNaturalRaw(std::string_view resId) const {
     auto it = m_resourceIdToIdx.find(std::string(resId));
     return (it != m_resourceIdToIdx.end()) && isNaturalRaw(it->second);
+}
+
+bool CatalogIncidenceIndex::isExplicitRaw(std::string_view resId) const {
+    auto it = m_resourceIdToIdx.find(std::string(resId));
+    return (it != m_resourceIdToIdx.end()) && isExplicitRaw(it->second);
 }
 
 const std::vector<uint32_t>& CatalogIncidenceIndex::producersOf(uint32_t resIdx) const {
@@ -1948,9 +1965,11 @@ GeneratorResult ProductionGenerator::generate(
             // If this resource is classified as natural raw via extractor recipes (e.g. bees,
             // fluid drilling rigs, mob crushers, mass fabricators), require at least one
             // extractor to pass active picker_filters and machine/recipe blacklists with an
-            // allowed zero-input extractor machine.
+            // allowed zero-input extractor machine. Skip this gate for pack-declared "raw": true
+            // resources (e.g. Water, Air) which are inherently ambient raw inputs even when
+            // higher-tier extractor machines are hidden or blacklisted.
             const auto& exts = index.m_extractorsOf[resIdx];
-            if (!exts.empty()) {
+            if (!exts.empty() && !index.isExplicitRaw(resIdx)) {
                 bool anyAllowedExt = false;
                 for (uint32_t extIdx : exts) {
                     if (hasAllowedZeroInputExtractorMachine(extIdx)) {
@@ -2045,6 +2064,7 @@ GeneratorResult ProductionGenerator::generate(
         if (!req.auto_raw_inputs) return false;
         if (!index.packHasExtractors()) return false;
         if (!index.isNaturalRaw(resIdx)) return false;
+        if (index.isExplicitRaw(resIdx)) return false;
         if (!index.extractorsOf(resIdx).empty()) return false;
         if (inputCustomWeight[resIdx].has_value()) return false;
         if (userInputSpec[resIdx] != nullptr && userInputSpec[resIdx]->enabled &&
@@ -2063,7 +2083,7 @@ GeneratorResult ProductionGenerator::generate(
         if (!index.isNaturalRaw(resIdx)) {
             return kReadyIntermediateWeightScale * wNorm;
         }
-        if (index.packHasExtractors() && index.extractorsOf(resIdx).empty()) {
+        if (index.packHasExtractors() && index.extractorsOf(resIdx).empty() && !index.isExplicitRaw(resIdx)) {
             return kNonExtractableRawPenalty * wNorm;
         }
         return wNorm;
@@ -2830,7 +2850,8 @@ GeneratorResult ProductionGenerator::generate(
                     uint8_t nonExt = 0;
                     for (uint32_t inR : index.m_recipeStaticInputs[rIdx]) {
                         if (dists[inR] < kInfDist) sumD += dists[inR];
-                        if (index.isNaturalRaw(inR) && index.packHasExtractors() && index.extractorsOf(inR).empty()) {
+                        if (index.isNaturalRaw(inR) && !index.isExplicitRaw(inR) &&
+                            index.packHasExtractors() && index.extractorsOf(inR).empty()) {
                             nonExt = 1;
                         }
                     }

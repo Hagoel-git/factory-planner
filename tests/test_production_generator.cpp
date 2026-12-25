@@ -4055,3 +4055,129 @@ TEST(ProductionGeneratorTest, ParetoAutoTierEnumExpansionRespectsTierCapUnlocksB
         EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "voltage_tier"), "lv");
     }
 }
+
+TEST(ProductionGeneratorTest, ExplicitRawResourceFlagOverridesAutoClassificationAndOrphanGuard) {
+    // Tests optional GameData v4 resource "raw": true | false:
+    //  - `water` has "raw": true, a crafting route (`melt_ice: ice -> water`), and a gated
+    //    `hv_water_drill` extractor. Even when `hv_water_drill` is blacklisted, `water` stays
+    //    a legitimate natural raw with zero orphan penalty.
+    //  - `steam_via_water` vs `steam_via_oil` verifies `water` ("raw": true) competes fairly
+    //    with extractor-backed `oil` (no 500x kNonExtractableRawPenalty or Stage 0 orphan block).
+    //  - `orphan_can` (raw omitted, 0 producers/extractors) still triggers orphan guard.
+    //  - `quest_relic` ("raw": false, 0 producers) is NEVER auto-supplied under auto_raw_inputs.
+    //  - `gated_ore` ("raw": false, has extractor) is also excluded from natural raws.
+    const std::string json = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "explicit_raw_flag_gen", "name": "Explicit Raw Flag Gen" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "oil",         "name": "Oil" },
+        { "id": "ice",         "name": "Ice" },
+        { "id": "water",       "name": "Water",       "raw": true },
+        { "id": "steam",       "name": "Steam" },
+        { "id": "orphan_can",  "name": "Orphan Can" },
+        { "id": "quest_relic", "name": "Quest Relic", "raw": false },
+        { "id": "relic_gear",  "name": "Relic Gear" },
+        { "id": "gated_ore",   "name": "Gated Ore",   "raw": false }
+      ],
+      "machines": [
+        { "id": "oil_pump",      "name": "Oil Pump" },
+        { "id": "hv_water_drill","name": "HV Water Drill" },
+        { "id": "ore_miner",     "name": "Ore Miner" },
+        { "id": "boiler",        "name": "Boiler" },
+        { "id": "melter",        "name": "Melter" },
+        { "id": "assembler",     "name": "Assembler" }
+      ],
+      "recipes": [
+        { "id": "pump_oil",   "name": "Pump Oil",   "time": 1.0, "machines": ["oil_pump"],       "in": [],                    "out": [["oil", 10.0]] },
+        { "id": "mine_ice",   "name": "Mine Ice",   "time": 1.0, "machines": ["oil_pump"],       "in": [],                    "out": [["ice", 10.0]] },
+        { "id": "drill_water","name": "Drill Water","time": 1.0, "machines": ["hv_water_drill"], "in": [],                    "out": [["water", 10.0]] },
+        { "id": "mine_gated", "name": "Mine Gated", "time": 1.0, "machines": ["ore_miner"],      "in": [],                    "out": [["gated_ore", 1.0]] },
+        { "id": "melt_ice",   "name": "Melt Ice",   "time": 1.0, "machines": ["melter"],         "in": [["ice", 2.0]],        "out": [["water", 1.0]] },
+        { "id": "boil_water", "name": "Boil Water", "time": 1.0, "machines": ["boiler"],         "in": [["water", 1.0]],      "out": [["steam", 1.0]] },
+        { "id": "burn_oil",   "name": "Burn Oil",   "time": 1.0, "machines": ["boiler"],         "in": [["oil", 4.0]],        "out": [["steam", 1.0]] },
+        { "id": "orphan_boil","name": "Orphan Boil","time": 0.5, "machines": ["boiler"],         "in": [["orphan_can", 0.5]], "out": [["steam", 1.0]] },
+        { "id": "craft_relic","name": "Craft Relic","time": 1.0, "machines": ["assembler"],      "in": [["quest_relic", 1.0]],"out": [["relic_gear", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(json);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    ASSERT_TRUE(index.packHasExtractors());
+    EXPECT_TRUE(index.isNaturalRaw("water"));
+    EXPECT_TRUE(index.isExplicitRaw("water"));
+    EXPECT_TRUE(index.isNaturalRaw("oil"));
+    EXPECT_FALSE(index.isExplicitRaw("oil"));
+    EXPECT_TRUE(index.isNaturalRaw("orphan_can"));
+    EXPECT_FALSE(index.isExplicitRaw("orphan_can"));
+    EXPECT_FALSE(index.isNaturalRaw("quest_relic"));
+    EXPECT_FALSE(index.isExplicitRaw("quest_relic"));
+    EXPECT_FALSE(index.isNaturalRaw("gated_ore"));
+    EXPECT_FALSE(index.isExplicitRaw("gated_ore"));
+
+    // 1. Even with hv_water_drill blacklisted, water ("raw": true) stays available as auto-raw
+    //    with normal cost (beats 4x oil AND avoids orphan_can) across Balanced & MinimizeNodes!
+    for (auto obj : {GeneratorObjectiveKind::Balanced,
+                     GeneratorObjectiveKind::MinimizeRawInputs,
+                     GeneratorObjectiveKind::MinimizeNodes}) {
+        GeneratorRequest req;
+        req.targets.push_back({"steam", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = obj;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "hv_water_drill", "HV Water Drill");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "boil_water"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "melt_ice"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "orphan_boil"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "water"), 10.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "oil"), 0.0, 1e-6);
+        EXPECT_NEAR(findUsedInputRate(res, "orphan_can"), 0.0, 1e-6);
+    }
+
+    // 2. Disabling water input (limit 0) falls back cleanly to crafting water from ice or oil
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"steam", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "hv_water_drill", "HV Water Drill");
+        addBlacklistEntry(req, GeneratorBlacklistKind::ResourceInput, "water", "Water");
+        addBlacklistEntry(req, GeneratorBlacklistKind::Recipe, "burn_oil", "Burn Oil");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "water"), 0.0, 1e-6);
+        EXPECT_NE(findActiveRecipe(res, "melt_ice"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "ice"), 20.0, 1e-4);
+    }
+
+    // 3. Strict mode (auto_raw_inputs = false) does NOT auto-supply "raw": true water
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.targets.push_back({"steam", "10", gamedata::RateUnit::PerSecond, 10.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+    }
+
+    // 4. "raw": false prevents zero-producer quest_relic from becoming a free auto-raw input
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"relic_gear", "1", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+    }
+
+    // 5. Explicitly supplying quest_relic ("raw": false) in req.inputs makes relic_gear feasible!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"relic_gear", "2", gamedata::RateUnit::PerSecond, 2.0});
+        req.inputs.push_back({"quest_relic", true, true, {}, gamedata::RateUnit::PerSecond, 0.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "craft_relic"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "quest_relic"), 2.0, 1e-4);
+    }
+}

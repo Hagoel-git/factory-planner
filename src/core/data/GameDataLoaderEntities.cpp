@@ -494,7 +494,7 @@ bool PackageLoader::validateEntityAttrs(
 
 void PackageLoader::runStage2() {
     static const std::vector<std::string> kResourceKeys = {
-        "attrs", "id", "kind", "name", "notes", "tags"
+        "attrs", "id", "kind", "name", "notes", "raw", "tags"
     };
     std::unordered_map<std::string, size_t> first_seen_res;
     first_seen_res.reserve(m_rawResources.size());
@@ -517,6 +517,7 @@ void PackageLoader::runStage2() {
         const json* j_kind = nullptr;
         const json* j_tags = nullptr;
         const json* j_attrs = nullptr;
+        const json* j_raw = nullptr;
         const json* j_notes = nullptr;
         std::vector<std::string_view> unknown_keys;
 
@@ -532,6 +533,8 @@ void PackageLoader::runStage2() {
                 j_tags = &it.value();
             } else if (k == "attrs") {
                 j_attrs = &it.value();
+            } else if (k == "raw") {
+                j_raw = &it.value();
             } else if (k == "notes") {
                 j_notes = &it.value();
             } else {
@@ -654,6 +657,16 @@ void PackageLoader::runStage2() {
                         }
                     }
                 }
+            }
+        }
+
+        if (j_raw != nullptr) {
+            if (!j_raw->is_boolean()) {
+                addError("V-STRUCT-2", item.file, item.json_pointer + "/raw",
+                         "expected bool for 'raw', got " + jsonTypeName(*j_raw));
+                ok = false;
+            } else {
+                res.raw = j_raw->get<bool>();
             }
         }
 

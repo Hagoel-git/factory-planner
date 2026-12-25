@@ -383,6 +383,10 @@ public:
         return resIdx < m_isNaturalRaw.size() && m_isNaturalRaw[resIdx] != 0;
     }
     bool isNaturalRaw(std::string_view resId) const;
+    bool isExplicitRaw(uint32_t resIdx) const {
+        return resIdx < m_isExplicitRaw.size() && m_isExplicitRaw[resIdx] != 0;
+    }
+    bool isExplicitRaw(std::string_view resId) const;
     bool isRateInvariant(uint32_t resIdx) const {
         return resIdx < m_isRateInvariantRes.size() && m_isRateInvariantRes[resIdx] != 0;
     }
@@ -436,6 +440,7 @@ private:
 
     std::unordered_map<std::string, uint32_t> m_resourceIdToIdx;
     std::vector<uint8_t> m_isNaturalRaw;
+    std::vector<uint8_t> m_isExplicitRaw;
     std::vector<uint8_t> m_isRateInvariantRes;
     std::vector<uint32_t> m_naturalRawResources;
 
