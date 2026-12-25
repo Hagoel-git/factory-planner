@@ -2660,9 +2660,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 }
             }
 
-            // --- 5. Node Parameter Defaults (default_param_overrides, G8) ---
+            // --- 5. Node Parameter Defaults (default_param_overrides + Pareto (Auto) enums, G8) ---
             if (!pkg.parameters.empty()) {
-                const size_t ovCount = st.req.default_param_overrides.size();
+                const size_t ovCount =
+                    st.req.default_param_overrides.size() +
+                    st.req.auto_enum_params.size() +
+                    st.req.fixed_default_enum_params.size();
                 char hdr[96];
                 if (ovCount > 0) {
                     std::snprintf(hdr, sizeof(hdr), "Node Parameter Defaults (%zu)###gen_param_defs", ovCount);
@@ -2672,21 +2675,46 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 if (ImGui::TreeNode(hdr)) {
                     if (ovCount > 0 && ImGui::SmallButton("Reset All Defaults##gen_reset_pdefs")) {
                         st.req.default_param_overrides.clear();
+                        st.req.auto_enum_params.clear();
+                        st.req.fixed_default_enum_params.clear();
                         st.param_math_sessions.clear();
                         markMutated();
                     }
+                    const gamedata::ResolvedGlobals& activeGlobals = m_graph->getResolvedGlobals();
                     for (const auto& pdef : pkg.parameters) {
                         ImGui::PushID(pdef.id.c_str());
                         auto ovIt = st.req.default_param_overrides.find(pdef.id);
-                        bool overridden = (ovIt != st.req.default_param_overrides.end());
+                        const bool inFixedOv = (ovIt != st.req.default_param_overrides.end());
+                        const bool inAutoSet =
+                            (pdef.type == gamedata::ParameterType::Enum) &&
+                            (st.req.auto_enum_params.count(pdef.id) > 0);
+                        const bool inPackDefSet =
+                            (pdef.type == gamedata::ParameterType::Enum) &&
+                            (st.req.fixed_default_enum_params.count(pdef.id) > 0);
+                        const bool isAutoTierEnum =
+                            (pdef.type == gamedata::ParameterType::Enum) &&
+                            isPackAutoTierEnumParam(pkg, pdef, activeGlobals);
+
+                        bool overridden = inFixedOv || inAutoSet || inPackDefSet;
                         const std::string pLabel = pdef.label.empty() ? pdef.id : pdef.label;
 
                         if (ImGui::Checkbox(("##ov_" + pdef.id).c_str(), &overridden)) {
                             if (overridden) {
-                                st.req.default_param_overrides[pdef.id] = defaultFallbackParamValue(pdef);
-                                ovIt = st.req.default_param_overrides.find(pdef.id);
+                                if (pdef.type == gamedata::ParameterType::Enum && !isAutoTierEnum) {
+                                    st.req.auto_enum_params.insert(pdef.id);
+                                    st.req.default_param_overrides.erase(pdef.id);
+                                    st.req.fixed_default_enum_params.erase(pdef.id);
+                                    ovIt = st.req.default_param_overrides.end();
+                                } else {
+                                    st.req.default_param_overrides[pdef.id] = defaultFallbackParamValue(pdef);
+                                    st.req.auto_enum_params.erase(pdef.id);
+                                    st.req.fixed_default_enum_params.erase(pdef.id);
+                                    ovIt = st.req.default_param_overrides.find(pdef.id);
+                                }
                             } else {
                                 st.req.default_param_overrides.erase(pdef.id);
+                                st.req.auto_enum_params.erase(pdef.id);
+                                st.req.fixed_default_enum_params.erase(pdef.id);
                                 st.param_math_sessions.erase(pdef.id);
                                 ovIt = st.req.default_param_overrides.end();
                             }
@@ -2694,7 +2722,70 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         }
                         ImGui::SameLine(0.0f, 4.0f);
                         if (!overridden) {
-                            ImGui::TextDisabled("%s (pack default)", pLabel.c_str());
+                            if (isAutoTierEnum && st.req.auto_expand_tier_enums) {
+                                ImGui::TextDisabled("%s (Auto — Pareto)", pLabel.c_str());
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip(
+                                        "Automatically explores allowed tiers up to the active progression tier cap,\n"
+                                        "preserving Pareto tradeoffs (speed, power, tier-gated byproducts) and\n"
+                                        "right-sizing <1 built machines down to the lowest fitting tier.\n"
+                                        "Check the box to pin a fixed tier or force Pack Default.");
+                                }
+                            } else {
+                                ImGui::TextDisabled("%s (pack default)", pLabel.c_str());
+                            }
+                        } else if (pdef.type == gamedata::ParameterType::Enum) {
+                            const gamedata::OptionSet* oset = pkg.findOptionSet(pdef.option_set);
+                            const bool curAuto = (st.req.auto_enum_params.count(pdef.id) > 0);
+                            const bool curPackDef = (st.req.fixed_default_enum_params.count(pdef.id) > 0);
+                            std::string curKey;
+                            if (!curAuto && !curPackDef && ovIt != st.req.default_param_overrides.end() &&
+                                ovIt->second.isString()) {
+                                curKey = ovIt->second.asString();
+                            }
+                            std::string preview;
+                            if (curAuto) {
+                                preview = "(Auto — Optimize)";
+                            } else if (curPackDef) {
+                                preview = "(Pack Default)";
+                            } else {
+                                preview = curKey.empty()
+                                    ? "(None)"
+                                    : getOptionDisplayLabel(oset, curKey);
+                            }
+                            ImGui::TextUnformatted(pLabel.c_str());
+                            ImGui::Indent(20.0f);
+                            ImGui::SetNextItemWidth(-1.0f);
+                            if (ImGui::BeginCombo("##pe", preview.c_str())) {
+                                if (ImGui::Selectable("(Auto — Optimize)", curAuto) && !curAuto) {
+                                    st.req.auto_enum_params.insert(pdef.id);
+                                    st.req.default_param_overrides.erase(pdef.id);
+                                    st.req.fixed_default_enum_params.erase(pdef.id);
+                                    markMutated();
+                                }
+                                if (ImGui::Selectable("(Pack Default)", curPackDef) && !curPackDef) {
+                                    st.req.fixed_default_enum_params.insert(pdef.id);
+                                    st.req.default_param_overrides.erase(pdef.id);
+                                    st.req.auto_enum_params.erase(pdef.id);
+                                    markMutated();
+                                }
+                                if (oset && !oset->options.empty()) {
+                                    ImGui::Separator();
+                                    for (const auto& opt : oset->options) {
+                                        const bool isSel = (!curAuto && !curPackDef && curKey == opt.key);
+                                        const std::string& lbl = opt.label.empty() ? opt.key : opt.label;
+                                        if (ImGui::Selectable(lbl.c_str(), isSel) && !isSel) {
+                                            st.req.default_param_overrides[pdef.id] =
+                                                gamedata::ParamValue::string(opt.key);
+                                            st.req.auto_enum_params.erase(pdef.id);
+                                            st.req.fixed_default_enum_params.erase(pdef.id);
+                                            markMutated();
+                                        }
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+                            ImGui::Unindent(20.0f);
                         } else if (ovIt != st.req.default_param_overrides.end()) {
                             gamedata::ParamValue& val = ovIt->second;
                             ImGui::TextUnformatted(pLabel.c_str());
@@ -2734,28 +2825,8 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                                     }
                                     break;
                                 }
-                                case gamedata::ParameterType::Enum: {
-                                    const gamedata::OptionSet* oset = pkg.findOptionSet(pdef.option_set);
-                                    std::string curKey = val.isString() ? val.asString() : std::string{};
-                                    std::string preview = curKey.empty()
-                                        ? "(None)"
-                                        : getOptionDisplayLabel(oset, curKey);
-                                    ImGui::SetNextItemWidth(-1.0f);
-                                    if (ImGui::BeginCombo("##pe", preview.c_str())) {
-                                        if (oset) {
-                                            for (const auto& opt : oset->options) {
-                                                const bool isSel = (curKey == opt.key);
-                                                const std::string& lbl = opt.label.empty() ? opt.key : opt.label;
-                                                if (ImGui::Selectable(lbl.c_str(), isSel) && !isSel) {
-                                                    val = gamedata::ParamValue::string(opt.key);
-                                                    markMutated();
-                                                }
-                                            }
-                                        }
-                                        ImGui::EndCombo();
-                                    }
+                                case gamedata::ParameterType::Enum:
                                     break;
-                                }
                                 case gamedata::ParameterType::ResourceChoice: {
                                     std::string curRes = val.isString() ? val.asString() : std::string{};
                                     std::string preview = curRes.empty()

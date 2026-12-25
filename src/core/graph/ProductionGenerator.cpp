@@ -39,10 +39,19 @@ constexpr double kDisposalSinkBypWeight = 0.1;
 constexpr size_t kMaxRecyclingRecipes = 2000;
 constexpr size_t kMaxRecyclingRecipesLarge = 200;
 constexpr size_t kUnconstrainedConeThreshold = 2500;
-constexpr size_t kLargeConeAlternateBudget = 1200;
-constexpr size_t kLargeConeSpineFanout = 4;
-constexpr size_t kLargeConePerResFanout = 16;
+constexpr size_t kLargeConeAlternateBudget = 1600;
+constexpr size_t kLargeConeSpineFanout = 6;
+constexpr size_t kLargeConePerResFanout = 20;
 constexpr size_t kMaxWysiwygIterations = 32;
+
+uint64_t fnv1aHash64(std::string_view s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 inline bool isCancelled(const std::atomic<bool>* cancelFlag) {
     return cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed);
@@ -670,59 +679,301 @@ struct EvaluatedCandidate {
     bool is_disposal = false;
     bool is_preferred_machine = false;
     bool is_alternate = false;
+    uint32_t variant_order = 0; // Monotonic deterministic tie-breaker for Pareto dominance
 };
 
-bool stoichiometriesEqual(
-    const std::map<uint32_t, double>& a,
-    const std::map<uint32_t, double>& b) {
-    if (a.size() != b.size()) return false;
-    auto itA = a.begin();
-    auto itB = b.begin();
-    while (itA != a.end()) {
-        if (itA->first != itB->first) return false;
-        if (std::abs(itA->second - itB->second) > 1e-9 * std::max(1.0, std::abs(itA->second))) {
-            return false;
-        }
-        ++itA;
-        ++itB;
+bool checkProportionalCandidateStoich(
+    const EvaluatedCandidate& a,
+    const EvaluatedCandidate& b,
+    double& outAlpha) {
+    // Returns true iff a's stoichiometry equals alpha * b's stoichiometry for some alpha > 0
+    // (a_amt == alpha * b_amt for every input and output port).
+    if (a.is_extractor != b.is_extractor || a.is_disposal != b.is_disposal) return false;
+    if (a.in_amounts.size() != b.in_amounts.size() ||
+        a.out_amounts.size() != b.out_amounts.size()) {
+        return false;
     }
+    double alpha = -1.0;
+    auto matchMap = [&](const std::map<uint32_t, double>& mapA,
+                        const std::map<uint32_t, double>& mapB) -> bool {
+        auto itA = mapA.begin();
+        auto itB = mapB.begin();
+        while (itA != mapA.end()) {
+            if (itA->first != itB->first) return false;
+            if (itA->second <= kZeroEps || itB->second <= kZeroEps) return false;
+            const double ratio = itA->second / itB->second;
+            if (!std::isfinite(ratio) || ratio <= kZeroEps) return false;
+            if (alpha < 0.0) {
+                alpha = ratio;
+            } else if (std::abs(itB->second * alpha - itA->second) > 1e-6 * std::max(1.0, itA->second)) {
+                return false;
+            }
+            ++itA;
+            ++itB;
+        }
+        return true;
+    };
+    if (!matchMap(a.out_amounts, b.out_amounts)) return false;
+    if (!matchMap(a.in_amounts, b.in_amounts)) return false;
+    if (alpha <= 0.0) return false;
+    outAlpha = alpha;
     return true;
 }
 
 bool candidateDominates(
     const EvaluatedCandidate& a,
     const EvaluatedCandidate& b,
-    const std::vector<LinearMetricInfo>& linearMetrics) {
+    const std::vector<std::string>& objectiveMetrics,
+    const std::vector<LinearMetricInfo>& allLinearMetrics) {
     if (a.recipe_idx != b.recipe_idx) return false;
-    if (!stoichiometriesEqual(a.in_amounts, b.in_amounts)) return false;
-    if (!stoichiometriesEqual(a.out_amounts, b.out_amounts)) return false;
-    if (a.craft_time_s > b.craft_time_s + 1e-12) return false;
+    double alpha = 1.0;
+    if (!checkProportionalCandidateStoich(a, b, alpha)) return false;
     if (!a.is_preferred_machine && b.is_preferred_machine) return false;
 
-    bool strictlyBetter = (a.craft_time_s < b.craft_time_s - 1e-12) ||
+    const double timeA = a.craft_time_s / alpha;
+    const double timeB = b.craft_time_s;
+    const double timeTol = 1e-9 * std::max(1.0, std::max(timeA, timeB));
+    if (timeA > timeB + timeTol) return false;
+
+    bool strictlyBetter = (timeA < timeB - timeTol) ||
                           (a.is_preferred_machine && !b.is_preferred_machine);
 
-    for (const auto& lm : linearMetrics) {
-        auto itA = a.metric_per_craft.find(lm.metric_id);
-        auto itB = b.metric_per_craft.find(lm.metric_id);
-        const double valA = (itA != a.metric_per_craft.end()) ? std::max(0.0, itA->second) : 0.0;
-        const double valB = (itB != b.metric_per_craft.end()) ? std::max(0.0, itB->second) : 0.0;
-        if (valA > valB + 1e-12) {
+    auto getNormMetric = [](const EvaluatedCandidate& c, const std::string& mid, double div) -> double {
+        auto it = c.metric_per_craft.find(mid);
+        return (it != c.metric_per_craft.end() && std::isfinite(it->second))
+            ? (std::max(0.0, it->second) / div)
+            : 0.0;
+    };
+
+    for (const std::string& mid : objectiveMetrics) {
+        const double valA = getNormMetric(a, mid, alpha);
+        const double valB = getNormMetric(b, mid, 1.0);
+        const double mTol = 1e-9 * std::max(1.0, std::max(valA, valB));
+        if (valA > valB + mTol) {
             return false;
         }
-        if (valA < valB - 1e-12) {
+        if (valA < valB - mTol) {
             strictlyBetter = true;
         }
     }
 
-    // Identical stoichiometry, speed, metrics, and preference: deterministic tie-break by machine_idx
-    if (!strictlyBetter) {
+    if (strictlyBetter) {
+        return true;
+    }
+
+    // Identical proportional stoichiometry, speed, preference, and active objective metrics:
+    // break ties by preferring lower values across all pack linear metrics (e.g. lower power
+    // on a 1-tick overclock plateau), then lower machine_idx, then lower variant_order.
+    bool anyMetricBetter = false;
+    for (const auto& lm : allLinearMetrics) {
+        const double valA = getNormMetric(a, lm.metric_id, alpha);
+        const double valB = getNormMetric(b, lm.metric_id, 1.0);
+        const double mTol = 1e-9 * std::max(1.0, std::max(valA, valB));
+        if (valA > valB + mTol) {
+            return false;
+        }
+        if (valA < valB - mTol) {
+            anyMetricBetter = true;
+        }
+    }
+    if (anyMetricBetter) {
+        return true;
+    }
+    if (a.machine_idx != b.machine_idx) {
         return a.machine_idx < b.machine_idx;
     }
-    return true;
+    return a.variant_order < b.variant_order;
+}
+
+// ============================================================================
+// Pack-Generic Progression Tier Cap Detection & Auto-Enum Eligibility
+// ============================================================================
+
+struct ProgressionTierCap {
+    std::string global_id;
+    std::string attr_name; // e.g. "t" or "tier"
+    double cap_value = std::numeric_limits<double>::infinity();
+    std::unordered_set<std::string> option_keys;
+    bool is_enum_global = false;
+};
+
+struct ParamTierCap {
+    std::string attr_name;
+    double cap_value = std::numeric_limits<double>::infinity();
+};
+
+std::optional<std::string> findNumericTierAttr(const gamedata::OptionSet& oset) {
+    auto isValidNumericAttr = [&](const std::string& name) -> bool {
+        auto it = oset.attrs.find(name);
+        if (it == oset.attrs.end() || it->second.type != expr::AttrType::Number) {
+            return false;
+        }
+        bool hasFirst = false;
+        double firstVal = 0.0;
+        for (const auto& opt : oset.options) {
+            auto ait = opt.attrs.find(name);
+            double v = it->second.default_value.isNumber() ? it->second.default_value.asNumber() : 0.0;
+            if (ait != opt.attrs.end() && ait->second.isNumber()) {
+                v = ait->second.asNumber();
+            }
+            if (!std::isfinite(v)) continue;
+            if (!hasFirst) {
+                hasFirst = true;
+                firstVal = v;
+            } else if (std::abs(v - firstVal) > 1e-9) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (isValidNumericAttr("t")) return std::string("t");
+    if (isValidNumericAttr("tier")) return std::string("tier");
+    if (isValidNumericAttr("level")) return std::string("level");
+    return std::nullopt;
+}
+
+std::optional<double> optionNumericAttr(
+    const gamedata::OptionSet& oset,
+    const gamedata::OptionDef& opt,
+    const std::string& attrName) {
+    if (auto ait = opt.attrs.find(attrName); ait != opt.attrs.end() && ait->second.isNumber()) {
+        const double v = ait->second.asNumber();
+        return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+    }
+    if (auto dit = oset.attrs.find(attrName);
+        dit != oset.attrs.end() && dit->second.default_value.isNumber()) {
+        const double v = dit->second.default_value.asNumber();
+        return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+std::vector<ProgressionTierCap> detectProgressionTierCaps(
+    const gamedata::GamePackage& pkg,
+    const gamedata::ResolvedGlobals& globals) {
+    std::vector<ProgressionTierCap> caps;
+    if (pkg.globals.empty()) return caps;
+
+    std::unordered_set<std::string> visGlobals;
+    auto collectRefs = [&](const gamedata::BoolOrExpr& be) {
+        if (!be.is_present || be.is_literal) return;
+        for (const std::string& g : be.compiled_expr.referenced_globals) {
+            visGlobals.insert(g);
+        }
+    };
+    for (const auto& prof : pkg.profiles) {
+        collectRefs(prof.visible_if);
+        collectRefs(prof.recipe_visible_if);
+    }
+    for (const auto& mach : pkg.machines) {
+        collectRefs(mach.visible_if);
+    }
+
+    for (const auto& gdef : pkg.globals) {
+        if (visGlobals.count(gdef.id) == 0) continue;
+        auto rvIt = globals.resolved_values.find(gdef.id);
+        if (rvIt == globals.resolved_values.end()) continue;
+
+        if (gdef.type == gamedata::ParameterType::Enum && rvIt->second.isString()) {
+            const gamedata::OptionSet* oset = pkg.findOptionSet(gdef.option_set);
+            if (oset == nullptr || oset->options.size() < 2) continue;
+            const auto tierAttr = findNumericTierAttr(*oset);
+            if (!tierAttr.has_value()) continue;
+            const gamedata::OptionDef* selOpt = oset->findOption(rvIt->second.asString());
+            if (selOpt == nullptr) continue;
+            const auto capVal = optionNumericAttr(*oset, *selOpt, *tierAttr);
+            if (!capVal.has_value()) continue;
+
+            ProgressionTierCap cap;
+            cap.global_id = gdef.id;
+            cap.attr_name = *tierAttr;
+            cap.cap_value = *capVal;
+            cap.is_enum_global = true;
+            cap.option_keys.reserve(oset->options.size());
+            for (const auto& opt : oset->options) {
+                cap.option_keys.insert(opt.key);
+            }
+            caps.push_back(std::move(cap));
+        } else if ((gdef.type == gamedata::ParameterType::Int ||
+                    gdef.type == gamedata::ParameterType::Number) &&
+                   rvIt->second.isNumber() && std::isfinite(rvIt->second.asNumber())) {
+            const std::string lowId = toAsciiLower(gdef.id);
+            if (lowId.find("tier") == std::string::npos &&
+                lowId.find("level") == std::string::npos &&
+                lowId.find("max_") == std::string::npos) {
+                continue;
+            }
+            ProgressionTierCap cap;
+            cap.global_id = gdef.id;
+            cap.cap_value = rvIt->second.asNumber();
+            cap.is_enum_global = false;
+            caps.push_back(std::move(cap));
+        }
+    }
+    return caps;
+}
+
+std::optional<ParamTierCap> matchParamTierCap(
+    const gamedata::ParameterDef& pdef,
+    const gamedata::OptionSet* oset,
+    const std::vector<ProgressionTierCap>& caps) {
+    if (pdef.type != gamedata::ParameterType::Enum || oset == nullptr || oset->options.size() < 2) {
+        return std::nullopt;
+    }
+    for (const auto& cap : caps) {
+        if (cap.is_enum_global) {
+            std::string matchedAttr;
+            if (auto it = oset->attrs.find(cap.attr_name);
+                it != oset->attrs.end() && it->second.type == expr::AttrType::Number) {
+                matchedAttr = cap.attr_name;
+            } else if (auto fallback = findNumericTierAttr(*oset); fallback.has_value()) {
+                matchedAttr = *fallback;
+            } else {
+                continue;
+            }
+            size_t keyOverlap = 0;
+            for (const auto& opt : oset->options) {
+                if (cap.option_keys.count(opt.key) > 0) {
+                    ++keyOverlap;
+                }
+            }
+            if (keyOverlap >= 2) {
+                return ParamTierCap{matchedAttr, cap.cap_value};
+            }
+        } else {
+            if (!pdef.allowed_if.is_present) continue;
+            if (auto tierAttr = findNumericTierAttr(*oset); tierAttr.has_value()) {
+                return ParamTierCap{*tierAttr, cap.cap_value};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool isAutoTierEnumParamWithCaps(
+    const gamedata::GamePackage& pkg,
+    const gamedata::ParameterDef& pdef,
+    const std::vector<ProgressionTierCap>& caps) {
+    if (pdef.type != gamedata::ParameterType::Enum) return false;
+    if (pdef.has_default || !pdef.allowed_if.is_present) return false;
+    const gamedata::OptionSet* oset = pkg.findOptionSet(pdef.option_set);
+    if (oset == nullptr || oset->options.size() < 2) return false;
+    if (!caps.empty()) {
+        return matchParamTierCap(pdef, oset, caps).has_value();
+    }
+    return findNumericTierAttr(*oset).has_value();
 }
 
 } // namespace
+
+bool isPackAutoTierEnumParam(
+    const gamedata::GamePackage& pkg,
+    const gamedata::ParameterDef& pdef,
+    const gamedata::ResolvedGlobals& globals) {
+    const auto caps = detectProgressionTierCaps(pkg, globals);
+    return isAutoTierEnumParamWithCaps(pkg, pdef, caps);
+}
 
 // ============================================================================
 // CatalogIncidenceIndex Implementation
@@ -2309,9 +2560,9 @@ GeneratorResult ProductionGenerator::generate(
         uint32_t altDistSlack = 0; // Phase B allows producers with maxInDist <= myD + altDistSlack
     };
     static constexpr LargeConeTierConfig kLargeConeTiers[] = {
-        {kLargeConeSpineFanout, kLargeConePerResFanout, kLargeConeAlternateBudget, 4, 0},
-        {12, 48, 4000, kInfDist, 1},
-        {32, 128, 10000, kInfDist, 2},
+        {kLargeConeSpineFanout, kLargeConePerResFanout, kLargeConeAlternateBudget, 4, 1},
+        {12, 48, 4000, kInfDist, 2},
+        {32, 128, 10000, kInfDist, 3},
     };
     const size_t maxWidenTiers = largeConeMode ? 3 : 1;
 
@@ -2341,6 +2592,62 @@ GeneratorResult ProductionGenerator::generate(
     size_t totalBlockedEvalPruned = 0;
     bool priorTierFailedInLp = false;
     std::unordered_map<uint32_t, std::vector<EvaluatedCandidate>> stableEvalCache;
+
+    // Precompute progression tier caps, objective-active linear metrics, and per-profile
+    // Pareto (Auto) enum expansion descriptors once per generate() call.
+    const std::vector<ProgressionTierCap> progressionTierCaps =
+        detectProgressionTierCaps(*pkg, globals);
+
+    std::vector<std::string> objectiveMetrics;
+    if (!req.objective_metric_id.empty() &&
+        (req.objective == GeneratorObjectiveKind::MinimizeMetric ||
+         (req.objective == GeneratorObjectiveKind::CustomWeighted && req.weights.metric_weight > 0.0))) {
+        objectiveMetrics.push_back(req.objective_metric_id);
+    }
+
+    struct ProfileAutoEnumParam {
+        std::string param_id;
+        const gamedata::ParameterDef* pdef = nullptr;
+        const gamedata::OptionSet* oset = nullptr;
+        std::optional<ParamTierCap> tier_cap;
+    };
+    std::unordered_map<std::string, std::vector<ProfileAutoEnumParam>> profAutoEnumParams;
+    std::unordered_map<std::string, bool> profHasCondPorts;
+    profAutoEnumParams.reserve(pkg->profiles.size());
+    profHasCondPorts.reserve(pkg->profiles.size());
+    for (const auto& prof : pkg->profiles) {
+        const bool condPorts =
+            !boolOrExprIsUnconditionallyTrue(prof.port_enabled) ||
+            !boolOrExprIsUnconditionallyTrue(prof.input_enabled) ||
+            !boolOrExprIsUnconditionallyTrue(prof.output_enabled);
+        profHasCondPorts.emplace(prof.id, condPorts);
+
+        std::vector<ProfileAutoEnumParam> list;
+        for (const std::string& pid : prof.params) {
+            if (req.default_param_overrides.count(pid) > 0) continue;
+            if (req.fixed_default_enum_params.count(pid) > 0) continue;
+            const gamedata::ParameterDef* pdef = pkg->findParameter(pid);
+            if (pdef == nullptr || pdef->type != gamedata::ParameterType::Enum) continue;
+            const gamedata::OptionSet* oset = pkg->findOptionSet(pdef->option_set);
+            if (oset == nullptr || oset->options.size() < 2) continue;
+
+            const bool explicitAuto = (req.auto_enum_params.count(pid) > 0);
+            const bool tierAuto =
+                req.auto_expand_tier_enums &&
+                isAutoTierEnumParamWithCaps(*pkg, *pdef, progressionTierCaps);
+            if (!explicitAuto && !tierAuto) continue;
+
+            list.push_back(ProfileAutoEnumParam{
+                pid,
+                pdef,
+                oset,
+                matchParamTierCap(*pdef, oset, progressionTierCaps)
+            });
+        }
+        if (!list.empty()) {
+            profAutoEnumParams.emplace(prof.id, std::move(list));
+        }
+    }
 
     std::vector<uint32_t> finalConeRecipes;
     std::vector<EvaluatedCandidate> candidates;
@@ -2427,37 +2734,98 @@ GeneratorResult ProductionGenerator::generate(
 
             if (result.cone_trace.has_value()) {
                 result.cone_trace->widening_tier = widenTier;
+                result.cone_trace->stratified_hub_resources = 0;
                 result.cone_trace->blocked_eval_pruned_recipes = totalBlockedEvalPruned;
             }
 
-            // Reset backward cone containers and run 2-phase guided hub-capped expansion
+            // Reset backward cone containers and run 2-phase guided stratified hub expansion
             std::fill(inBackRes.begin(), inBackRes.end(), 0);
             std::fill(inBackRec.begin(), inBackRec.end(), 0);
             backConeResources.clear();
             backConeRecipes.clear();
 
             std::vector<uint8_t> expandedRes(numRes, 0);
+            std::unordered_map<uint32_t, uint64_t> recipeFamilyCache;
+            recipeFamilyCache.reserve(1024);
+            size_t stratifiedHubResources = 0;
+
+            auto getRecipeFamilyKey = [&](uint32_t rIdx) -> uint64_t {
+                if (auto it = recipeFamilyCache.find(rIdx); it != recipeFamilyCache.end()) {
+                    return it->second;
+                }
+                const gamedata::Recipe& rec = pkg->recipes[rIdx];
+                uint64_t key = 0;
+                if (rec.category.has_value() && !rec.category->empty()) {
+                    key = (1ULL << 63) | fnv1aHash64(*rec.category);
+                } else {
+                    for (const std::string& mid : rec.compatible_machine_ids) {
+                        auto mit = pkg->machine_index.find(mid);
+                        if (mit == pkg->machine_index.end() || blacklistedMachines[mit->second]) {
+                            continue;
+                        }
+                        if (!gamedata::isMachineVisibleForRecipe(
+                                *pkg, index.m_visibility, globals, mid, rec.id)) {
+                            continue;
+                        }
+                        key = static_cast<uint64_t>(mit->second) + 1ULL;
+                        break;
+                    }
+                }
+                recipeFamilyCache.emplace(rIdx, key);
+                return key;
+            };
 
             struct RankedProd {
                 uint32_t rIdx = 0;
+                uint64_t familyKey = 0;
+                uint32_t primaryInRes = std::numeric_limits<uint32_t>::max();
                 uint32_t maxInDist = 0;
                 uint32_t sumInDist = 0;
+                double yieldScore = 0.0;
+                double speedScore = 0.0;
+                int16_t yieldBucket = -32000;
+                uint8_t distBucket = 0;
+                uint8_t isPrimaryOut = 1;
                 uint8_t nonExtRaw = 0;
                 uint8_t multiOut = 0;
                 uint8_t inCount = 0;
             };
 
-            auto collectRankedProducers = [&](uint32_t resIdx, uint32_t maxAllowedInDist,
-                                              size_t cap, const std::vector<uint32_t>& dists,
+            auto qualityCmp = [](const RankedProd& a, const RankedProd& b) {
+                if (a.nonExtRaw != b.nonExtRaw) return a.nonExtRaw < b.nonExtRaw;
+                if (a.isPrimaryOut != b.isPrimaryOut) return a.isPrimaryOut > b.isPrimaryOut;
+                if (a.distBucket != b.distBucket) return a.distBucket < b.distBucket;
+                if (a.maxInDist != b.maxInDist) return a.maxInDist < b.maxInDist;
+                if (a.yieldBucket != b.yieldBucket) return a.yieldBucket > b.yieldBucket;
+                if (a.inCount != b.inCount) return a.inCount < b.inCount;
+                if (a.sumInDist != b.sumInDist) return a.sumInDist < b.sumInDist;
+                return a.rIdx < b.rIdx;
+            };
+
+            auto collectRankedProducers = [&](uint32_t resIdx,
+                                              uint32_t myD,
+                                              uint32_t maxAllowedInDist,
+                                              size_t cap,
+                                              const std::vector<uint32_t>& dists,
                                               const std::vector<uint32_t>& maxInDists,
                                               const std::vector<uint8_t>& reachFlags,
                                               std::vector<RankedProd>& out,
-                                              bool skipExisting = true) {
+                                              bool skipExisting = true,
+                                              bool stratified = true) {
                 out.clear();
-                for (uint32_t rIdx : index.m_producersOf[resIdx]) {
+                if (cap == 0) return;
+
+                std::vector<RankedProd> pool;
+                const auto& prods = index.m_producersOf[resIdx];
+                pool.reserve(std::min<size_t>(prods.size(), 256));
+
+                const double targetResNorm = resourceNormWeight(resIdx);
+                for (uint32_t rIdx : prods) {
                     if ((skipExisting && inBackRec[rIdx]) || index.m_isExtractorRecipe[rIdx]) continue;
                     if (!reachFlags[rIdx]) continue;
-                    if (maxInDists[rIdx] > maxAllowedInDist) continue;
+                    const uint32_t mInD = maxInDists[rIdx];
+                    if (mInD > maxAllowedInDist) continue;
+
                     uint32_t sumD = 0;
                     uint8_t nonExt = 0;
                     for (uint32_t inR : index.m_recipeStaticInputs[rIdx]) {
@@ -2466,28 +2834,236 @@ GeneratorResult ProductionGenerator::generate(
                             nonExt = 1;
                         }
                     }
-                    out.push_back(RankedProd{
+
+                    const gamedata::Recipe& rec = pkg->recipes[rIdx];
+                    double outAmtNorm = 0.0;
+                    double totalOutNorm = 0.0;
+                    for (const auto& p : rec.out) {
+                        if (!p.res.has_value()) continue;
+                        auto oit = index.m_resourceIdToIdx.find(*p.res);
+                        if (oit == index.m_resourceIdToIdx.end()) continue;
+                        const double amt = p.amount * p.chance;
+                        if (amt <= kZeroEps || !std::isfinite(amt)) continue;
+                        const double w = amt * resourceNormWeight(oit->second);
+                        totalOutNorm += w;
+                        if (oit->second == resIdx) {
+                            outAmtNorm += amt * targetResNorm;
+                        }
+                    }
+
+                    double totalInNorm = 0.0;
+                    double bestInMass = -1.0;
+                    uint32_t primaryIn = std::numeric_limits<uint32_t>::max();
+                    for (const auto& p : rec.in) {
+                        if (!p.res.has_value()) continue;
+                        auto iit = index.m_resourceIdToIdx.find(*p.res);
+                        if (iit == index.m_resourceIdToIdx.end()) continue;
+                        const double amt = p.amount * p.chance;
+                        if (amt <= kZeroEps || !std::isfinite(amt)) continue;
+                        const double w = amt * resourceNormWeight(iit->second);
+                        totalInNorm += w;
+                        if (w > bestInMass) {
+                            bestInMass = w;
+                            primaryIn = iit->second;
+                        }
+                    }
+
+                    const bool isExtraOrParamOut = (outAmtNorm <= kZeroEps);
+                    const double outShare = (!isExtraOrParamOut && totalOutNorm > kZeroEps)
+                        ? (outAmtNorm / totalOutNorm)
+                        : 0.5;
+                    const uint8_t isPrimOut = (isExtraOrParamOut || outShare >= 0.15) ? 1 : 0;
+                    const double yScore = !isExtraOrParamOut
+                        ? (outAmtNorm / std::max(1e-6, totalInNorm))
+                        : 0.0;
+                    const double sScore = !isExtraOrParamOut
+                        ? (outAmtNorm / std::max(1e-3, rec.time_raw))
+                        : 0.0;
+                    const int16_t yBucket = (yScore > 1e-12 && std::isfinite(yScore))
+                        ? static_cast<int16_t>(std::clamp(std::floor(std::log2(yScore) * 2.0), -1000.0, 1000.0))
+                        : static_cast<int16_t>(-32000);
+                    const uint8_t dBucket = (mInD < myD) ? 0 : ((mInD == myD) ? 1 : 2);
+
+                    pool.push_back(RankedProd{
                         rIdx,
-                        maxInDists[rIdx],
+                        getRecipeFamilyKey(rIdx),
+                        primaryIn,
+                        mInD,
                         sumD,
+                        yScore,
+                        sScore,
+                        yBucket,
+                        dBucket,
+                        isPrimOut,
                         nonExt,
                         static_cast<uint8_t>(index.m_recipeNetStaticOutputs[rIdx].size() > 1 ? 1 : 0),
                         static_cast<uint8_t>(std::min<size_t>(255, index.m_recipeStaticInputs[rIdx].size()))
                     });
                 }
-                auto cmp = [](const RankedProd& a, const RankedProd& b) {
-                    if (a.maxInDist != b.maxInDist) return a.maxInDist < b.maxInDist;
-                    if (a.nonExtRaw != b.nonExtRaw) return a.nonExtRaw < b.nonExtRaw;
-                    if (a.multiOut != b.multiOut) return a.multiOut < b.multiOut;
-                    if (a.inCount != b.inCount) return a.inCount < b.inCount;
-                    if (a.sumInDist != b.sumInDist) return a.sumInDist < b.sumInDist;
-                    return a.rIdx < b.rIdx;
+
+                if (pool.size() <= cap) {
+                    std::sort(pool.begin(), pool.end(), qualityCmp);
+                    out = std::move(pool);
+                    return;
+                }
+
+                if (!stratified || cap <= 1) {
+                    std::partial_sort(pool.begin(), pool.begin() + cap, pool.end(), qualityCmp);
+                    pool.resize(cap);
+                    out = std::move(pool);
+                    return;
+                }
+
+                // Stratified hub selection: prevents a single machine family, single-output set,
+                // or shallow 1-hop shortcuts from crowding out industrial chains (e.g. Distillation
+                // Tower, Oil Cracker, Electrolysis, EBF) on high-fanout GTNH hub resources.
+                ++stratifiedHubResources;
+                std::vector<uint8_t> picked(pool.size(), 0);
+                out.reserve(cap);
+
+                auto pickIdx = [&](size_t idx) {
+                    if (idx < pool.size() && !picked[idx] && out.size() < cap) {
+                        picked[idx] = 1;
+                        out.push_back(pool[idx]);
+                    }
                 };
-                if (out.size() > cap) {
-                    std::partial_sort(out.begin(), out.begin() + cap, out.end(), cmp);
-                    out.resize(cap);
-                } else {
-                    std::sort(out.begin(), out.end(), cmp);
+
+                // 1. Reserve deduplicated Global Champion slots (extractable routes only)
+                if (cap >= 4) {
+                    // Yield champion (highest target-per-input ratio among primary producers)
+                    size_t bestYield = pool.size();
+                    for (size_t i = 0; i < pool.size(); ++i) {
+                        const auto& c = pool[i];
+                        if (c.nonExtRaw != 0 || !c.isPrimaryOut || c.yieldScore <= 0.0) continue;
+                        if (bestYield == pool.size() ||
+                            c.yieldScore > pool[bestYield].yieldScore * (1.0 + 1e-6) ||
+                            (std::abs(c.yieldScore - pool[bestYield].yieldScore) <= 1e-6 * std::max(1.0, c.yieldScore) &&
+                             qualityCmp(c, pool[bestYield]))) {
+                            bestYield = i;
+                        }
+                    }
+                    pickIdx(bestYield);
+
+                    // Speed champion (highest static target throughput per second)
+                    size_t bestSpeed = pool.size();
+                    for (size_t i = 0; i < pool.size(); ++i) {
+                        if (picked[i]) continue;
+                        const auto& c = pool[i];
+                        if (c.nonExtRaw != 0 || !c.isPrimaryOut || c.speedScore <= 0.0) continue;
+                        if (bestSpeed == pool.size() ||
+                            c.speedScore > pool[bestSpeed].speedScore * (1.0 + 1e-6) ||
+                            (std::abs(c.speedScore - pool[bestSpeed].speedScore) <= 1e-6 * std::max(1.0, c.speedScore) &&
+                             qualityCmp(c, pool[bestSpeed]))) {
+                            bestSpeed = i;
+                        }
+                    }
+                    pickIdx(bestSpeed);
+
+                    // Multi-output champion (guarantees distillation / cracking / electrolysis representation)
+                    size_t bestMulti = pool.size();
+                    for (size_t i = 0; i < pool.size(); ++i) {
+                        if (picked[i]) continue;
+                        const auto& c = pool[i];
+                        if (c.nonExtRaw != 0 || c.multiOut == 0) continue;
+                        if (bestMulti == pool.size() || qualityCmp(c, pool[bestMulti])) {
+                            bestMulti = i;
+                        }
+                    }
+                    pickIdx(bestMulti);
+
+                    // Deeper-chain champion (guarantees >=myD industrial chains survive shallow shortcuts)
+                    if (maxAllowedInDist >= myD) {
+                        size_t bestDeep = pool.size();
+                        for (size_t i = 0; i < pool.size(); ++i) {
+                            if (picked[i]) continue;
+                            const auto& c = pool[i];
+                            if (c.nonExtRaw != 0 || c.distBucket == 0 || !c.isPrimaryOut) continue;
+                            if (bestDeep == pool.size() ||
+                                c.yieldScore > pool[bestDeep].yieldScore * (1.0 + 1e-6) ||
+                                (std::abs(c.yieldScore - pool[bestDeep].yieldScore) <= 1e-6 * std::max(1.0, c.yieldScore) &&
+                                 qualityCmp(c, pool[bestDeep]))) {
+                                bestDeep = i;
+                            }
+                        }
+                        pickIdx(bestDeep);
+                    }
+                }
+
+                // 2. Partition remaining candidates into (nonExtRaw, familyKey, multiOut) strata
+                //    and round-robin with within-stratum primary-input diversity.
+                struct Stratum {
+                    uint8_t nonExtRaw = 0;
+                    uint64_t familyKey = 0;
+                    uint8_t multiOut = 0;
+                    std::vector<size_t> members;
+                    std::unordered_set<uint32_t> usedPrimaryIns;
+                    size_t cursor = 0;
+                };
+                std::map<std::tuple<uint8_t, uint64_t, uint8_t>, size_t> stratumMap;
+                std::vector<Stratum> strata;
+                for (size_t i = 0; i < pool.size(); ++i) {
+                    if (picked[i]) continue;
+                    const auto skey = std::make_tuple(pool[i].nonExtRaw, pool[i].familyKey, pool[i].multiOut);
+                    auto [it, inserted] = stratumMap.emplace(skey, strata.size());
+                    if (inserted) {
+                        Stratum s;
+                        s.nonExtRaw = pool[i].nonExtRaw;
+                        s.familyKey = pool[i].familyKey;
+                        s.multiOut = pool[i].multiOut;
+                        strata.push_back(std::move(s));
+                    }
+                    strata[it->second].members.push_back(i);
+                }
+
+                for (auto& st : strata) {
+                    std::sort(st.members.begin(), st.members.end(), [&](size_t a, size_t b) {
+                        return qualityCmp(pool[a], pool[b]);
+                    });
+                }
+                std::sort(strata.begin(), strata.end(), [&](const Stratum& a, const Stratum& b) {
+                    if (a.nonExtRaw != b.nonExtRaw) return a.nonExtRaw < b.nonExtRaw;
+                    return qualityCmp(pool[a.members.front()], pool[b.members.front()]);
+                });
+
+                // Round-robin extractable strata first, then orphan-raw strata if slots remain
+                for (uint8_t passNonExt = 0; passNonExt <= 1 && out.size() < cap; ++passNonExt) {
+                    bool progress = true;
+                    while (progress && out.size() < cap) {
+                        progress = false;
+                        for (auto& st : strata) {
+                            if (out.size() >= cap) break;
+                            if (st.nonExtRaw != passNonExt) continue;
+                            while (st.cursor < st.members.size() && picked[st.members[st.cursor]]) {
+                                ++st.cursor;
+                            }
+                            if (st.cursor >= st.members.size()) continue;
+
+                            // Prefer the highest-ranked unpicked member with a fresh primary input
+                            size_t chosenPos = st.members.size();
+                            for (size_t pos = st.cursor; pos < st.members.size(); ++pos) {
+                                const size_t idx = st.members[pos];
+                                if (picked[idx]) continue;
+                                const uint32_t pIn = pool[idx].primaryInRes;
+                                if (pIn == std::numeric_limits<uint32_t>::max() ||
+                                    st.usedPrimaryIns.count(pIn) == 0) {
+                                    chosenPos = pos;
+                                    break;
+                                }
+                            }
+                            if (chosenPos == st.members.size()) {
+                                chosenPos = st.cursor;
+                            }
+                            const size_t chosenIdx = st.members[chosenPos];
+                            pickIdx(chosenIdx);
+                            if (pool[chosenIdx].primaryInRes != std::numeric_limits<uint32_t>::max()) {
+                                st.usedPrimaryIns.insert(pool[chosenIdx].primaryInRes);
+                            }
+                            if (chosenPos == st.cursor) {
+                                ++st.cursor;
+                            }
+                            progress = true;
+                        }
+                    }
                 }
             };
 
@@ -2529,7 +3105,7 @@ GeneratorResult ProductionGenerator::generate(
                 const uint32_t myD = resDist[resIdx];
                 if (myD == 0 || myD == kInfDist) continue;
 
-                collectRankedProducers(resIdx, myD - 1, tierCfg.spineFanout,
+                collectRankedProducers(resIdx, myD, myD - 1, tierCfg.spineFanout,
                                        resDist, recMaxInDist, recReachable, ranked);
                 for (const auto& rp : ranked) {
                     if (inBackRec[rp.rIdx]) continue;
@@ -2547,11 +3123,15 @@ GeneratorResult ProductionGenerator::generate(
             }
 
             // Phase B: Bounded alternate expansion (allows tierCfg.altDistSlack depth slack)
+            // Seed with all Phase A spine resources (targets first in BFS order) so intermediate
+            // hub resources are expanded even when the target itself has <= spineFanout recipes.
             std::vector<uint8_t> altExpanded(numRes, 0);
             std::queue<uint32_t> altQ;
-            for (const auto& t : targets) {
-                altExpanded[t.res_idx] = 1;
-                altQ.push(t.res_idx);
+            for (uint32_t resIdx : backConeResources) {
+                if (!altExpanded[resIdx]) {
+                    altExpanded[resIdx] = 1;
+                    altQ.push(resIdx);
+                }
             }
             while (!altQ.empty() && backConeRecipes.size() < tierCfg.altBudget) {
                 if (isCancelled(cancelFlag)) {
@@ -2568,7 +3148,7 @@ GeneratorResult ProductionGenerator::generate(
                 const uint32_t altMaxD = (myD <= kInfDist - tierCfg.altDistSlack)
                     ? (myD + tierCfg.altDistSlack)
                     : kInfDist;
-                collectRankedProducers(resIdx, altMaxD, tierCfg.perResFanout,
+                collectRankedProducers(resIdx, myD, altMaxD, tierCfg.perResFanout,
                                        resDist, recMaxInDist, recReachable, ranked);
                 for (const auto& rp : ranked) {
                     if (backConeRecipes.size() >= tierCfg.altBudget) break;
@@ -2616,8 +3196,9 @@ GeneratorResult ProductionGenerator::generate(
                 const uint32_t myD = resDist[resIdx];
                 if (myD == 0 || myD == kInfDist) continue;
 
-                collectRankedProducers(resIdx, myD - 1, /*cap=*/1,
-                                       resDist, recMaxInDist, recReachable, ranked);
+                collectRankedProducers(resIdx, myD, myD - 1, /*cap=*/1,
+                                       resDist, recMaxInDist, recReachable, ranked,
+                                       /*skipExisting=*/true, /*stratified=*/false);
                 for (const auto& rp : ranked) {
                     if (inBackRec[rp.rIdx]) continue;
                     inBackRec[rp.rIdx] = 1;
@@ -2672,9 +3253,10 @@ GeneratorResult ProductionGenerator::generate(
                     if (shouldStopExpansionAt(resIdx)) continue;
                     const uint32_t myD = unlimFwd.resDist[resIdx];
                     if (myD == 0 || myD == kInfDist) continue;
-                    collectRankedProducers(resIdx, myD - 1, tierCfg.spineFanout,
+                    collectRankedProducers(resIdx, myD, myD - 1, tierCfg.spineFanout,
                                            unlimFwd.resDist, unlimFwd.recMaxInDist,
-                                           unlimFwd.recReachable, ranked, /*skipExisting=*/false);
+                                           unlimFwd.recReachable, ranked, /*skipExisting=*/false,
+                                           /*stratified=*/true);
                     for (const auto& rp : ranked) {
                         if (!inBackRec[rp.rIdx]) {
                             inBackRec[rp.rIdx] = 1;
@@ -2690,6 +3272,10 @@ GeneratorResult ProductionGenerator::generate(
                         }
                     }
                 }
+            }
+
+            if (result.cone_trace.has_value()) {
+                result.cone_trace->stratified_hub_resources = stratifiedHubResources;
             }
 
             // Attach allowed extractors for any natural raw resources in the cone when requested
@@ -3661,9 +4247,190 @@ GeneratorResult ProductionGenerator::generate(
             }
         }
 
+        cand.variant_order = static_cast<uint32_t>(outList.size());
         outList.push_back(std::move(cand));
     };
 
+    auto pruneParetoCandidates = [&](std::vector<EvaluatedCandidate>& list) {
+        if (list.size() <= 1) return;
+        std::vector<EvaluatedCandidate> kept;
+        kept.reserve(list.size());
+        for (size_t i = 0; i < list.size(); ++i) {
+            bool dominated = false;
+            for (size_t j = 0; j < list.size(); ++j) {
+                if (i == j) continue;
+                if (candidateDominates(list[j], list[i], objectiveMetrics, index.m_linearMetrics)) {
+                    dominated = true;
+                    break;
+                }
+            }
+            if (!dominated) {
+                kept.push_back(std::move(list[i]));
+            }
+        }
+        list = std::move(kept);
+    };
+
+    auto expandAutoEnumForSeed = [&](uint32_t rIdx,
+                                     uint32_t mIdx,
+                                     const std::string& machId,
+                                     const gamedata::Profile* prof,
+                                     const std::unordered_map<std::string, gamedata::ParamValue>& seedParams,
+                                     const gamedata::NodeEval& seedEval,
+                                     bool isPreferred,
+                                     bool isAlt,
+                                     std::vector<EvaluatedCandidate>& outList) {
+        const size_t beforeCount = outList.size();
+        extractCandidate(rIdx, mIdx, machId, seedParams, seedEval, isPreferred, isAlt, outList);
+        if (prof == nullptr) return;
+        auto aepIt = profAutoEnumParams.find(prof->id);
+        if (aepIt == profAutoEnumParams.end() || aepIt->second.empty()) return;
+
+        const gamedata::Recipe& rec = pkg->recipes[rIdx];
+        const bool recipeHasCondPorts =
+            profHasCondPorts[prof->id] ||
+            !boolOrExprIsUnconditionallyTrue(rec.overrides.port_enabled) ||
+            !boolOrExprIsUnconditionallyTrue(rec.overrides.input_enabled) ||
+            !boolOrExprIsUnconditionallyTrue(rec.overrides.output_enabled);
+
+        struct SeedState {
+            std::unordered_map<std::string, gamedata::ParamValue> explicit_params;
+            std::unordered_map<std::string, gamedata::ParamValue> resolved_params;
+            std::unordered_map<std::string, bool> param_visible;
+        };
+        std::vector<SeedState> frontier;
+        frontier.push_back(SeedState{seedParams, seedEval.resolved_params, seedEval.param_visible});
+
+        std::vector<EvaluatedCandidate> machCands;
+        if (outList.size() > beforeCount) {
+            machCands.push_back(outList.back());
+            outList.pop_back();
+        }
+
+        for (const auto& aep : aepIt->second) {
+            std::vector<SeedState> nextFrontier;
+            for (const auto& state : frontier) {
+                auto visIt = state.param_visible.find(aep.param_id);
+                if (visIt != state.param_visible.end() && !visIt->second) {
+                    nextFrontier.push_back(state);
+                    continue;
+                }
+                std::string baseKey;
+                if (auto rkIt = state.resolved_params.find(aep.param_id);
+                    rkIt != state.resolved_params.end() && rkIt->second.isString()) {
+                    baseKey = rkIt->second.asString();
+                }
+
+                // Collect tier-capped candidate option keys (always preserving baseKey via baseline)
+                std::vector<std::string> probeKeys;
+                probeKeys.reserve(std::min(aep.oset->options.size(), kMaxAutoEnumOptionsPerParam));
+
+                size_t startIdx = 0;
+                if (!aep.pdef->has_default && !baseKey.empty()) {
+                    if (auto bIdxIt = aep.oset->option_index_by_key.find(baseKey);
+                        bIdxIt != aep.oset->option_index_by_key.end()) {
+                        startIdx = bIdxIt->second + 1;
+                    }
+                }
+                for (size_t oi = startIdx; oi < aep.oset->options.size(); ++oi) {
+                    if (probeKeys.size() >= kMaxAutoEnumOptionsPerParam) break;
+                    const auto& opt = aep.oset->options[oi];
+                    if (opt.key == baseKey) continue;
+                    if (aep.tier_cap.has_value()) {
+                        const auto val = optionNumericAttr(*aep.oset, opt, aep.tier_cap->attr_name);
+                        if (val.has_value() && *val > aep.tier_cap->cap_value + 1e-9) {
+                            continue;
+                        }
+                    }
+                    probeKeys.push_back(opt.key);
+                }
+
+                nextFrontier.push_back(state);
+                if (probeKeys.empty()) continue;
+
+                // Track plateau on speed-per-unit-output to skip redundant higher tiers on 1-tick caps
+                double prevTimePerUnit = std::numeric_limits<double>::infinity();
+                if (!machCands.empty()) {
+                    const auto& ref = machCands.back();
+                    double maxOut = 0.0;
+                    for (const auto& [_, amt] : ref.out_amounts) maxOut = std::max(maxOut, amt);
+                    if (maxOut > kZeroEps) {
+                        prevTimePerUnit = ref.craft_time_s / maxOut;
+                    }
+                }
+                size_t plateauStreak = 0;
+
+                for (const std::string& optKey : probeKeys) {
+                    if (machCands.size() >= kMaxAutoEnumVariantsPerMachine &&
+                        nextFrontier.size() >= kMaxAutoEnumVariantsPerMachine) {
+                        break;
+                    }
+                    if ((++evalCounter & 255u) == 0 && isCancelled(cancelFlag)) {
+                        return;
+                    }
+                    auto trialParams = state.explicit_params;
+                    trialParams[aep.param_id] = gamedata::ParamValue::string(optKey);
+
+                    const gamedata::NodeEval trialEval = gamedata::evaluateNode(
+                        *pkg, machId, rec.id, trialParams, globals, {}, /*collectUi=*/false);
+                    if (trialEval.status == gamedata::EvalStatus::BLOCKED ||
+                        trialEval.status == gamedata::EvalStatus::ERROR) {
+                        continue;
+                    }
+                    auto rkIt = trialEval.resolved_params.find(aep.param_id);
+                    if (rkIt == trialEval.resolved_params.end() ||
+                        !rkIt->second.isString() ||
+                        rkIt->second.asString() != optKey) {
+                        // Option failed allowed_if and fell back; skip without emitting duplicate
+                        continue;
+                    }
+
+                    const size_t prevSz = machCands.size();
+                    extractCandidate(rIdx, mIdx, machId, trialParams, trialEval, isPreferred, isAlt, machCands);
+                    if (machCands.size() > prevSz) {
+                        if (nextFrontier.size() < kMaxAutoEnumVariantsPerMachine) {
+                            nextFrontier.push_back(SeedState{
+                                std::move(trialParams),
+                                trialEval.resolved_params,
+                                trialEval.param_visible
+                            });
+                        }
+                        if (!recipeHasCondPorts && machCands.size() >= 2) {
+                            const auto& curC = machCands.back();
+                            const auto& prevC = machCands[machCands.size() - 2];
+                            double alpha = 1.0;
+                            double curMaxOut = 0.0;
+                            for (const auto& [_, amt] : curC.out_amounts) curMaxOut = std::max(curMaxOut, amt);
+                            const double curTpu = (curMaxOut > kZeroEps) ? (curC.craft_time_s / curMaxOut) : prevTimePerUnit;
+                            if (checkProportionalCandidateStoich(curC, prevC, alpha) &&
+                                curTpu >= prevTimePerUnit * (1.0 - 1e-6)) {
+                                ++plateauStreak;
+                                if (plateauStreak >= 2) {
+                                    break;
+                                }
+                            } else {
+                                plateauStreak = 0;
+                                prevTimePerUnit = std::min(prevTimePerUnit, curTpu);
+                            }
+                        }
+                    }
+                }
+            }
+
+            pruneParetoCandidates(machCands);
+            if (nextFrontier.size() > kMaxAutoEnumVariantsPerMachine) {
+                nextFrontier.resize(kMaxAutoEnumVariantsPerMachine);
+            }
+            frontier = std::move(nextFrontier);
+        }
+
+        for (auto& c : machCands) {
+            c.variant_order = static_cast<uint32_t>(outList.size());
+            outList.push_back(std::move(c));
+        }
+    };
+
+    size_t enumExpandedCandidates = 0;
     for (uint32_t rIdx : finalConeRecipes) {
         const gamedata::Recipe& rec = pkg->recipes[rIdx];
         const bool isAlt = isAlternateRecipe(rec);
@@ -3727,6 +4494,7 @@ GeneratorResult ProductionGenerator::generate(
 
         std::vector<EvaluatedCandidate> recipeCands;
         recipeCands.reserve(candidateMachines.size());
+        size_t baseMachineCandSlots = 0;
 
         for (const std::string& machId : candidateMachines) {
             if ((++evalCounter & 255u) == 0 && isCancelled(cancelFlag)) {
@@ -3741,6 +4509,8 @@ GeneratorResult ProductionGenerator::generate(
             const gamedata::Machine& mach = pkg->machines[mIdx];
             const gamedata::Profile* prof = pkg->findProfile(mach.profile);
             const bool isPreferred = (preferredMachineRank.count(machId) > 0);
+            const bool hasAutoEnum =
+                (prof != nullptr && profAutoEnumParams.find(prof->id) != profAutoEnumParams.end());
 
             const bool needsUi =
                 !req.default_param_overrides.empty() ||
@@ -3751,11 +4521,19 @@ GeneratorResult ProductionGenerator::generate(
                 static const std::unordered_map<std::string, gamedata::ParamValue> kEmptyParams;
                 gamedata::NodeEval fastEval = gamedata::evaluateNode(
                     *pkg, machId, rec.id, kEmptyParams, globals, {}, /*collectUi=*/false);
-                extractCandidate(rIdx, mIdx, machId, kEmptyParams, fastEval, isPreferred, isAlt, recipeCands);
+                const size_t beforeMach = recipeCands.size();
+                if (hasAutoEnum) {
+                    expandAutoEnumForSeed(rIdx, mIdx, machId, prof, kEmptyParams, fastEval,
+                                          isPreferred, isAlt, recipeCands);
+                } else {
+                    extractCandidate(rIdx, mIdx, machId, kEmptyParams, fastEval, isPreferred, isAlt, recipeCands);
+                }
+                if (recipeCands.size() > beforeMach) ++baseMachineCandSlots;
                 continue;
             }
 
             auto params = gamedata::resolveInitialNodeParams(*pkg, machId, rec.id, &globals);
+            std::unordered_map<std::string, gamedata::ParamValue> explicitOverrides;
             gamedata::NodeEval baseEval = gamedata::evaluateNode(*pkg, machId, rec.id, params, globals);
 
             // Overlay matching default_param_overrides safely using EvaluatedParamUi
@@ -3789,23 +4567,27 @@ GeneratorResult ProductionGenerator::generate(
                                 }
                             }
                             params[pid] = gamedata::ParamValue::number(v);
+                            explicitOverrides[pid] = params[pid];
                             anyChanged = true;
                             break;
                         }
                         case gamedata::ParameterType::Bool: {
                             if (!ov.isBool()) break;
                             params[pid] = ov;
+                            explicitOverrides[pid] = ov;
                             anyChanged = true;
                             break;
                         }
                         case gamedata::ParameterType::Enum: {
                             if (ov.isNull() && pdef->allow_none) {
                                 params[pid] = gamedata::ParamValue::null();
+                                explicitOverrides[pid] = params[pid];
                                 anyChanged = true;
                             } else if (ov.isString() && uiIt != baseEval.param_ui.end()) {
                                 const auto& allowed = uiIt->second.allowed_options;
                                 if (std::find(allowed.begin(), allowed.end(), ov.asString()) != allowed.end()) {
                                     params[pid] = ov;
+                                    explicitOverrides[pid] = ov;
                                     anyChanged = true;
                                 }
                             }
@@ -3814,11 +4596,13 @@ GeneratorResult ProductionGenerator::generate(
                         case gamedata::ParameterType::ResourceChoice: {
                             if (ov.isNull() && pdef->allow_none) {
                                 params[pid] = gamedata::ParamValue::null();
+                                explicitOverrides[pid] = params[pid];
                                 anyChanged = true;
                             } else if (ov.isString() && uiIt != baseEval.param_ui.end()) {
                                 const auto& allowed = uiIt->second.allowed_resources;
                                 if (std::find(allowed.begin(), allowed.end(), ov.asString()) != allowed.end()) {
                                     params[pid] = ov;
+                                    explicitOverrides[pid] = ov;
                                     anyChanged = true;
                                 }
                             }
@@ -3841,6 +4625,7 @@ GeneratorResult ProductionGenerator::generate(
                                     }
                                 }
                                 params[pid] = gamedata::ParamValue::slots(std::move(sanitized));
+                                explicitOverrides[pid] = params[pid];
                                 anyChanged = true;
                             }
                             break;
@@ -3885,11 +4670,20 @@ GeneratorResult ProductionGenerator::generate(
             }
 
             if (choiceParams.empty()) {
-                extractCandidate(rIdx, mIdx, machId, params, baseEval, isPreferred, isAlt, recipeCands);
+                const size_t beforeMach = recipeCands.size();
+                if (hasAutoEnum) {
+                    expandAutoEnumForSeed(rIdx, mIdx, machId, prof, explicitOverrides, baseEval,
+                                          isPreferred, isAlt, recipeCands);
+                } else {
+                    extractCandidate(rIdx, mIdx, machId, params, baseEval, isPreferred, isAlt, recipeCands);
+                }
+                if (recipeCands.size() > beforeMach) ++baseMachineCandSlots;
             } else {
                 // Build bounded list of valid resource_choice parameter assignments (<= kMaxResourceChoiceVariants)
                 std::vector<std::unordered_map<std::string, gamedata::ParamValue>> paramVariants;
+                std::vector<std::unordered_map<std::string, gamedata::ParamValue>> explicitVariants;
                 paramVariants.push_back(params);
+                explicitVariants.push_back(explicitOverrides);
 
                 for (const auto& [pid, isOutOnly] : choiceParams) {
                     const auto& allowed = baseEval.param_ui.at(pid).allowed_resources;
@@ -3928,57 +4722,59 @@ GeneratorResult ProductionGenerator::generate(
                     }
 
                     std::vector<std::unordered_map<std::string, gamedata::ParamValue>> nextVariants;
-                    for (const auto& baseP : paramVariants) {
+                    std::vector<std::unordered_map<std::string, gamedata::ParamValue>> nextExplicit;
+                    for (size_t bi = 0; bi < paramVariants.size(); ++bi) {
                         for (const std::string& rid : filtered) {
                             if (nextVariants.size() >= kMaxResourceChoiceVariants) break;
-                            auto copy = baseP;
+                            auto copy = paramVariants[bi];
                             copy[pid] = gamedata::ParamValue::string(rid);
                             nextVariants.push_back(std::move(copy));
+                            auto expCopy = explicitVariants[bi];
+                            expCopy[pid] = gamedata::ParamValue::string(rid);
+                            nextExplicit.push_back(std::move(expCopy));
                         }
                         if (nextVariants.size() >= kMaxResourceChoiceVariants) break;
                     }
                     if (!nextVariants.empty()) {
                         paramVariants = std::move(nextVariants);
+                        explicitVariants = std::move(nextExplicit);
                     }
                 }
 
                 for (size_t vi = 0; vi < paramVariants.size(); ++vi) {
                     const gamedata::NodeEval variantEval = (vi == 0 && paramVariants[vi] == params)
                         ? baseEval
-                        : gamedata::evaluateNode(*pkg, machId, rec.id, paramVariants[vi], globals);
-                    extractCandidate(rIdx, mIdx, machId, paramVariants[vi], variantEval, isPreferred, isAlt, recipeCands);
+                        : gamedata::evaluateNode(*pkg, machId, rec.id, paramVariants[vi], globals, {}, /*collectUi=*/false);
+                    const size_t beforeMach = recipeCands.size();
+                    if (hasAutoEnum) {
+                        expandAutoEnumForSeed(rIdx, mIdx, machId, prof, explicitVariants[vi], variantEval,
+                                              isPreferred, isAlt, recipeCands);
+                    } else {
+                        extractCandidate(rIdx, mIdx, machId, paramVariants[vi], variantEval, isPreferred, isAlt, recipeCands);
+                    }
+                    if (recipeCands.size() > beforeMach) ++baseMachineCandSlots;
                 }
             }
         }
 
-        // Safe dominance pruning within the same recipe
-        std::vector<EvaluatedCandidate> nonDominated;
-        nonDominated.reserve(recipeCands.size());
-        for (size_t i = 0; i < recipeCands.size(); ++i) {
-            bool dominated = false;
-            for (size_t j = 0; j < recipeCands.size(); ++j) {
-                if (i == j) continue;
-                if (candidateDominates(recipeCands[j], recipeCands[i], index.m_linearMetrics)) {
-                    dominated = true;
-                    break;
-                }
-            }
-            if (!dominated) {
-                nonDominated.push_back(std::move(recipeCands[i]));
-            }
+        // Safe objective-aware proportional Pareto dominance pruning within the same recipe
+        pruneParetoCandidates(recipeCands);
+        if (recipeCands.size() > baseMachineCandSlots) {
+            enumExpandedCandidates += (recipeCands.size() - baseMachineCandSlots);
         }
-        if (nonDominated.empty()) {
+        if (recipeCands.empty()) {
             evalBlockedRecipesThisTier.push_back(rIdx);
         }
         if (canCacheRecipeEval) {
-            stableEvalCache.emplace(rIdx, nonDominated);
+            stableEvalCache.emplace(rIdx, recipeCands);
         }
-        for (auto& c : nonDominated) {
+        for (auto& c : recipeCands) {
             candidates.push_back(std::move(c));
         }
     }
 
     result.stats.evaluated_candidates = candidates.size();
+    result.stats.enum_expanded_candidates = enumExpandedCandidates;
     accumEvalMs += absl::ToDoubleMilliseconds(absl::Now() - tEvalStart);
     result.stats.eval_time_ms = accumEvalMs;
 
@@ -5566,7 +6362,9 @@ GeneratorResult ProductionGenerator::generate(
                 }
             }
 
-            // Pick best 1 machine per recipe (or 2 if metric-minimizing: lowest metric + fastest)
+            // Pick best 1 machine/variant per (recipe, proportional-stoichiometry class)
+            // (or 2 if metric-minimizing: lowest metric + fastest) so tier-gated byproduct
+            // variants and power_mode=resource EU variants stay intact during MILP narrowing.
             const bool metricSensitive =
                 !req.objective_metric_id.empty() &&
                 (req.objective == GeneratorObjectiveKind::MinimizeMetric ||
@@ -5583,25 +6381,42 @@ GeneratorResult ProductionGenerator::generate(
             std::vector<uint8_t> candBestPerRecipe(numCands, 0);
             for (const auto& [_, rCands] : candsByRecipe) {
                 if (rCands.empty()) continue;
-                auto bestSpeedIt = std::min_element(rCands.begin(), rCands.end(), [&](size_t a, size_t b) {
-                    const double fa = candMachFactor[a];
-                    const double fb = candMachFactor[b];
-                    if (std::abs(fa - fb) > 1e-12 * std::max(1.0, std::max(fa, fb))) return fa < fb;
-                    if (candidates[a].is_preferred_machine != candidates[b].is_preferred_machine) {
-                        return candidates[a].is_preferred_machine > candidates[b].is_preferred_machine;
+                std::vector<std::vector<size_t>> stoichGroups;
+                for (size_t k : rCands) {
+                    bool matched = false;
+                    for (auto& grp : stoichGroups) {
+                        double alpha = 1.0;
+                        if (checkProportionalCandidateStoich(candidates[k], candidates[grp.front()], alpha)) {
+                            grp.push_back(k);
+                            matched = true;
+                            break;
+                        }
                     }
-                    return a < b;
-                });
-                candBestPerRecipe[*bestSpeedIt] = 1;
-
-                if (metricSensitive) {
-                    auto bestMetIt = std::min_element(rCands.begin(), rCands.end(), [&](size_t a, size_t b) {
-                        const double ma = costMetric.x[a];
-                        const double mb = costMetric.x[b];
-                        if (std::abs(ma - mb) > 1e-12 * std::max(1.0, std::max(ma, mb))) return ma < mb;
-                        return candMachFactor[a] < candMachFactor[b];
+                    if (!matched) {
+                        stoichGroups.push_back({k});
+                    }
+                }
+                for (const auto& grp : stoichGroups) {
+                    auto bestSpeedIt = std::min_element(grp.begin(), grp.end(), [&](size_t a, size_t b) {
+                        const double fa = candMachFactor[a];
+                        const double fb = candMachFactor[b];
+                        if (std::abs(fa - fb) > 1e-12 * std::max(1.0, std::max(fa, fb))) return fa < fb;
+                        if (candidates[a].is_preferred_machine != candidates[b].is_preferred_machine) {
+                            return candidates[a].is_preferred_machine > candidates[b].is_preferred_machine;
+                        }
+                        return a < b;
                     });
-                    candBestPerRecipe[*bestMetIt] = 1;
+                    candBestPerRecipe[*bestSpeedIt] = 1;
+
+                    if (metricSensitive) {
+                        auto bestMetIt = std::min_element(grp.begin(), grp.end(), [&](size_t a, size_t b) {
+                            const double ma = costMetric.x[a];
+                            const double mb = costMetric.x[b];
+                            if (std::abs(ma - mb) > 1e-12 * std::max(1.0, std::max(ma, mb))) return ma < mb;
+                            return candMachFactor[a] < candMachFactor[b];
+                        });
+                        candBestPerRecipe[*bestMetIt] = 1;
+                    }
                 }
             }
 
@@ -6639,6 +7454,17 @@ GeneratorResult ProductionGenerator::generate(
                 : 0.0;
         };
 
+        auto totalLinearMetricPerSec = [&](const EvaluatedCandidate& c, double craftsPerS) -> double {
+            double sum = 0.0;
+            for (const auto& lm : index.m_linearMetrics) {
+                auto it = c.metric_per_craft.find(lm.metric_id);
+                if (it != c.metric_per_craft.end() && std::isfinite(it->second)) {
+                    sum += std::max(0.0, it->second) * craftsPerS;
+                }
+            }
+            return sum;
+        };
+
         for (size_t k = 0; k < numCands; ++k) {
             if (xSol[k] <= 0.0) continue;
             const EvaluatedCandidate& cur = candidates[k];
@@ -6646,7 +7472,6 @@ GeneratorResult ProductionGenerator::generate(
             if (curMach >= 1.0 - 1e-6) continue;
 
             const gamedata::Recipe& rec = pkg->recipes[cur.recipe_idx];
-            if (rec.compatible_machine_ids.size() <= 1) continue;
 
             std::vector<std::string> compatMachines;
             compatMachines.reserve(rec.compatible_machine_ids.size());
@@ -6660,27 +7485,74 @@ GeneratorResult ProductionGenerator::generate(
                 }
                 compatMachines.push_back(mid);
             }
-            if (compatMachines.size() <= 1) continue;
 
+            const gamedata::Profile* curProf = pkg->findProfile(pkg->machines[cur.machine_idx].profile);
+            const bool curHasAutoEnum =
+                (curProf != nullptr && profAutoEnumParams.find(curProf->id) != profAutoEnumParams.end());
+            if (compatMachines.size() <= 1 && !curHasAutoEnum) continue;
+
+            bool pinToCurMachine = false;
             if (req.preferred_machines_only && !preferredMachineRank.empty()) {
-                bool anyPref = false;
                 for (const std::string& mid : compatMachines) {
                     if (preferredMachineRank.count(mid) > 0) {
-                        anyPref = true;
+                        pinToCurMachine = true;
                         break;
                     }
                 }
-                if (anyPref) continue; // preferred_machines_only already pinned to single best preferred machine
+                if (pinToCurMachine && !curHasAutoEnum) continue;
             }
 
             const double curMetPerS = enforceMetricCap ? metricPerSec(cur, xSol[k]) : 0.0;
             double bestMach = curMach;
+            double bestLinearMet = totalLinearMetricPerSec(cur, xSol[k]);
             bool bestPref = cur.is_preferred_machine;
             std::optional<EvaluatedCandidate> bestAlt;
             double bestAltX = xSol[k];
 
+            auto tryRightSizeEval = [&](uint32_t altMIdx,
+                                        const std::string& altMid,
+                                        bool altPref,
+                                        const std::unordered_map<std::string, gamedata::ParamValue>& altParams,
+                                        const gamedata::NodeEval& altEval) {
+                EvaluatedCandidate altCand;
+                if (!buildRightSizeCandidate(cur.recipe_idx, altMIdx, altMid, altParams, altEval,
+                                             altPref, cur.is_alternate, altCand)) {
+                    return;
+                }
+                double alpha = 1.0;
+                if (!checkProportionalStoich(cur, altCand, alpha)) return;
+
+                const double altX = xSol[k] * alpha;
+                const double altMachCnt = altX * altCand.craft_time_s;
+                // Must still fit inside 1 built machine (<= 1.0)
+                if (!std::isfinite(altMachCnt) || altMachCnt <= kZeroEps || altMachCnt > 1.0 + 1e-6) {
+                    return;
+                }
+                if (enforceMetricCap) {
+                    const double altMetPerS = metricPerSec(altCand, altX);
+                    if (altMetPerS > curMetPerS * (1.0 + 1e-6) + 1e-9) {
+                        return;
+                    }
+                }
+
+                const double altLinearMet = totalLinearMetricPerSec(altCand, altX);
+                const bool sameUtil =
+                    std::abs(altMachCnt - bestMach) <= 1e-6 * std::max(1.0, bestMach);
+                const bool strictlyBetter =
+                    (altPref && !bestPref) ||
+                    (altPref == bestPref && altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12) ||
+                    (altPref == bestPref && sameUtil && altLinearMet < bestLinearMet * (1.0 - 1e-6) - 1e-12);
+                if (strictlyBetter) {
+                    bestMach = altMachCnt;
+                    bestLinearMet = altLinearMet;
+                    bestPref = altPref;
+                    bestAlt = std::move(altCand);
+                    bestAltX = altX;
+                }
+            };
+
             for (const std::string& altMid : compatMachines) {
-                if (altMid == cur.machine_id) continue;
+                if (pinToCurMachine && altMid != cur.machine_id) continue;
                 const auto mit = pkg->machine_index.find(altMid);
                 if (mit == pkg->machine_index.end()) continue;
                 const uint32_t altMIdx = static_cast<uint32_t>(mit->second);
@@ -6690,66 +7562,93 @@ GeneratorResult ProductionGenerator::generate(
 
                 const gamedata::Machine& altMach = pkg->machines[altMIdx];
                 const gamedata::Profile* altProf = pkg->findProfile(altMach.profile);
+                auto aepIt = (altProf != nullptr) ? profAutoEnumParams.find(altProf->id) : profAutoEnumParams.end();
+                const bool altHasAutoEnum = (aepIt != profAutoEnumParams.end() && !aepIt->second.empty());
 
-                std::unordered_map<std::string, gamedata::ParamValue> altParams;
-                const bool needsAltUi =
+                if (altMid == cur.machine_id && !altHasAutoEnum) continue;
+
+                std::unordered_map<std::string, gamedata::ParamValue> baseExplicitParams;
+                const bool hasCustomOrChoice =
                     !req.default_param_overrides.empty() ||
                     index.m_recipeHasResourceParam[cur.recipe_idx] != 0 ||
                     machineHasExtraResourceParam[altMIdx] != 0;
 
-                gamedata::NodeEval altEval;
-                if (!needsAltUi) {
-                    static const std::unordered_map<std::string, gamedata::ParamValue> kEmptyAltParams;
-                    altEval = gamedata::evaluateNode(
-                        *pkg, altMid, rec.id, kEmptyAltParams, globals, {}, /*collectUi=*/false);
-                } else {
-                    altParams = gamedata::resolveInitialNodeParams(*pkg, altMid, rec.id, &globals);
-                    // Preserve any matching user overrides & dynamic resource_choice selections from cur
-                    if (altProf != nullptr) {
-                        for (const std::string& pid : altProf->params) {
-                            if (auto ovIt = req.default_param_overrides.find(pid);
-                                ovIt != req.default_param_overrides.end()) {
-                                altParams[pid] = ovIt->second;
-                            } else if (const auto* pdef = pkg->findParameter(pid);
-                                       pdef != nullptr && pdef->type == gamedata::ParameterType::ResourceChoice) {
-                                if (auto curIt = cur.params.find(pid); curIt != cur.params.end()) {
-                                    altParams[pid] = curIt->second;
-                                }
+                if (hasCustomOrChoice && altProf != nullptr) {
+                    for (const std::string& pid : altProf->params) {
+                        if (auto ovIt = req.default_param_overrides.find(pid);
+                            ovIt != req.default_param_overrides.end()) {
+                            baseExplicitParams[pid] = ovIt->second;
+                        } else if (const auto* pdef = pkg->findParameter(pid);
+                                   pdef != nullptr && pdef->type == gamedata::ParameterType::ResourceChoice) {
+                            if (auto curIt = cur.params.find(pid); curIt != cur.params.end()) {
+                                baseExplicitParams[pid] = curIt->second;
                             }
                         }
                     }
-                    altEval = gamedata::evaluateNode(*pkg, altMid, rec.id, altParams, globals, {}, /*collectUi=*/false);
                 }
 
-                EvaluatedCandidate altCand;
-                if (!buildRightSizeCandidate(cur.recipe_idx, altMIdx, altMid, altParams, altEval,
-                                             altPref, cur.is_alternate, altCand)) {
-                    continue;
-                }
-                double alpha = 1.0;
-                if (!checkProportionalStoich(cur, altCand, alpha)) continue;
+                // 1. Probe baseline (lowest allowed tier / pack default) for altMid
+                const gamedata::NodeEval baseAltEval = gamedata::evaluateNode(
+                    *pkg, altMid, rec.id, baseExplicitParams, globals, {}, /*collectUi=*/false);
+                tryRightSizeEval(altMIdx, altMid, altPref, baseExplicitParams, baseAltEval);
 
-                const double altX = xSol[k] * alpha;
-                const double altMachCnt = altX * altCand.craft_time_s;
-                // Must still fit inside 1 built machine (<= 1.0)
-                if (!std::isfinite(altMachCnt) || altMachCnt <= kZeroEps || altMachCnt > 1.0 + 1e-6) {
-                    continue;
-                }
-                if (enforceMetricCap) {
-                    const double altMetPerS = metricPerSec(altCand, altX);
-                    if (altMetPerS > curMetPerS * (1.0 + 1e-6) + 1e-9) {
-                        continue;
+                // 2. If altMid has (Auto) enum parameter(s), probe tier-capped options so e.g.
+                //    0.12 EV downsizes to 0.96 LV or 0.48 MV (closest to 1.0 utilization <= 1.0)
+                if (altHasAutoEnum &&
+                    baseAltEval.status != gamedata::EvalStatus::BLOCKED &&
+                    baseAltEval.status != gamedata::EvalStatus::ERROR) {
+                    for (const auto& aep : aepIt->second) {
+                        auto visIt = baseAltEval.param_visible.find(aep.param_id);
+                        if (visIt != baseAltEval.param_visible.end() && !visIt->second) continue;
+
+                        std::string baseKey;
+                        if (auto rkIt = baseAltEval.resolved_params.find(aep.param_id);
+                            rkIt != baseAltEval.resolved_params.end() && rkIt->second.isString()) {
+                            baseKey = rkIt->second.asString();
+                        }
+                        std::string curKey;
+                        if (altMid == cur.machine_id) {
+                            if (auto ckIt = cur.params.find(aep.param_id);
+                                ckIt != cur.params.end() && ckIt->second.isString()) {
+                                curKey = ckIt->second.asString();
+                            }
+                        }
+
+                        size_t startIdx = 0;
+                        if (!aep.pdef->has_default && !baseKey.empty()) {
+                            if (auto bIdxIt = aep.oset->option_index_by_key.find(baseKey);
+                                bIdxIt != aep.oset->option_index_by_key.end()) {
+                                startIdx = bIdxIt->second + 1;
+                            }
+                        }
+                        size_t probed = 0;
+                        for (size_t oi = startIdx; oi < aep.oset->options.size() && probed < kMaxAutoEnumOptionsPerParam; ++oi) {
+                            const auto& opt = aep.oset->options[oi];
+                            if (opt.key == baseKey || opt.key == curKey) continue;
+                            if (aep.tier_cap.has_value()) {
+                                const auto val = optionNumericAttr(*aep.oset, opt, aep.tier_cap->attr_name);
+                                if (val.has_value() && *val > aep.tier_cap->cap_value + 1e-9) {
+                                    continue;
+                                }
+                            }
+                            ++probed;
+                            auto trialParams = baseExplicitParams;
+                            trialParams[aep.param_id] = gamedata::ParamValue::string(opt.key);
+                            const gamedata::NodeEval trialEval = gamedata::evaluateNode(
+                                *pkg, altMid, rec.id, trialParams, globals, {}, /*collectUi=*/false);
+                            if (trialEval.status == gamedata::EvalStatus::BLOCKED ||
+                                trialEval.status == gamedata::EvalStatus::ERROR) {
+                                continue;
+                            }
+                            auto rkIt = trialEval.resolved_params.find(aep.param_id);
+                            if (rkIt == trialEval.resolved_params.end() ||
+                                !rkIt->second.isString() ||
+                                rkIt->second.asString() != opt.key) {
+                                continue;
+                            }
+                            tryRightSizeEval(altMIdx, altMid, altPref, trialParams, trialEval);
+                        }
                     }
-                }
-
-                const bool strictlyBetter =
-                    (altPref && !bestPref) ||
-                    (altPref == bestPref && altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12);
-                if (strictlyBetter) {
-                    bestMach = altMachCnt;
-                    bestPref = altPref;
-                    bestAlt = std::move(altCand);
-                    bestAltX = altX;
                 }
             }
 

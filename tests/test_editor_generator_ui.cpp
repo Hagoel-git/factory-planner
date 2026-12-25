@@ -1135,4 +1135,39 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_SavedMachineBlacklistPresetsPerP
     EXPECT_EQ(afterDel[0].name, "No Eco/Void");
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_EnumAutoParetoAndPackDefaultParamStatesRenderCleanly) {
+    Application app;
+    const auto pkg = makeGeneratorUiTestPackage();
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_enum_auto.fpp", "GenEnumAuto");
+    FactoryNodeEditor* ptr = ed.get();
+    ptr->setGeneratorAsyncEnabled(false);
+    addEditorDirectly(app, std::move(ed));
+
+    addPlateTarget(*ptr, 60.0);
+
+    // 1. Explicit (Auto) enum param state renders and generates cleanly
+    ptr->generatorRequest().auto_enum_params.insert("voltage");
+    ptr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(ptr->generatorLastResult(), nullptr);
+    EXPECT_EQ(ptr->generatorLastResult()->status, GeneratorStatus::Success);
+
+    for (int f = 0; f < 2; ++f) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(960, 640), ImGuiCond_Always);
+        if (ImGui::Begin("GenEnumAutoHost")) {
+            ptr->drawGeneratorPanel();
+        }
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    // 2. Switching to explicit (Pack Default) opt-out renders and generates cleanly
+    ptr->generatorRequest().auto_enum_params.clear();
+    ptr->generatorRequest().fixed_default_enum_params.insert("voltage");
+    ptr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(ptr->generatorLastResult(), nullptr);
+    EXPECT_EQ(ptr->generatorLastResult()->status, GeneratorStatus::Success);
+}
+
 

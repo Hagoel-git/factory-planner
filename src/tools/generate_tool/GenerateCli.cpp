@@ -240,6 +240,7 @@ json coneTraceToJson(const GeneratorConeTrace& trace) {
     json j;
     j["large_cone_mode"] = trace.large_cone_mode;
     j["widening_tier"] = trace.widening_tier;
+    j["stratified_hub_resources"] = trace.stratified_hub_resources;
     j["blocked_eval_pruned_recipes"] = trace.blocked_eval_pruned_recipes;
     j["max_target_dist"] = trace.max_target_dist;
     j["unreached_targets_in_fwd_bfs"] = trace.unreached_targets_in_fwd_bfs;
@@ -304,9 +305,10 @@ void printHelp(std::ostream& out) {
         << "  --milp-timeout-ms <ms>            MILP solver wall-clock time limit in ms (default 1500)\n"
         << "  --milp-gap <pct>                  MILP relative optimality gap % (default 1)\n"
         << "  --no-milp                         Disable discrete MILP (pure continuous LP baseline)\n"
+        << "  --no-auto-enum                    Disable automatic Pareto tier-aware enum expansion\n"
         << "  --global <id>=<val>               Override project global value (repeatable)\n"
         << "  --filter <id>=<val>               Set recipe_picker filter (repeatable; range: min..max, <=max, >=min)\n"
-        << "  --param <id>=<val>                Set generator default node parameter override (repeatable)\n"
+        << "  --param <id>=<val>                Set node param override (for enums: 'auto' = Pareto, 'default' = pack default)\n"
         << "  --blacklist-recipe <id>           Blacklist a recipe ID (repeatable)\n"
         << "  --blacklist-machine <id>          Blacklist a machine ID (repeatable)\n"
         << "  --blacklist-input <id>            Disable an input resource ID (repeatable)\n"
@@ -364,6 +366,10 @@ ParseResult parseArgs(const std::vector<std::string>& argv) {
         }
         if (raw == "--no-milp") {
             res.args.no_milp = true;
+            continue;
+        }
+        if (raw == "--no-auto-enum") {
+            res.args.no_auto_enum = true;
             continue;
         }
         if (raw == "--trace-cone") {
@@ -588,6 +594,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
     req.capture_cone_trace = args.trace_cone;
     req.display_rate_unit = pkg->units.default_rate;
     req.enable_milp = !args.no_milp;
+    req.auto_expand_tier_enums = !args.no_auto_enum;
     if (args.simplicity_tol_pct.has_value()) {
         req.simplicity_tolerance = *args.simplicity_tol_pct / 100.0;
     }
@@ -807,12 +814,30 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
         }
     }
 
-    // Default node parameter overrides
+    // Default node parameter overrides (with enum 'auto' / 'default' mode shorthands)
     for (const std::string& spec : args.params) {
         std::string paramId, valStr;
         if (!splitKeyValue(spec, paramId, valStr)) {
             err << "Error: invalid --param '" << spec << "' (expected <id>=<val>)\n";
             return 2;
+        }
+        if (const gamedata::ParameterDef* pdef = pkg->findParameter(paramId);
+            pdef != nullptr && pdef->type == gamedata::ParameterType::Enum) {
+            const gamedata::OptionSet* oset = pkg->findOptionSet(pdef->option_set);
+            const std::string lowVal = toLowerCopy(valStr);
+            const bool literalOpt = (oset != nullptr && oset->findOption(valStr) != nullptr);
+            if (!literalOpt && lowVal == "auto") {
+                req.auto_enum_params.insert(paramId);
+                req.default_param_overrides.erase(paramId);
+                req.fixed_default_enum_params.erase(paramId);
+                continue;
+            }
+            if (!literalOpt && (lowVal == "default" || lowVal == "pack_default")) {
+                req.fixed_default_enum_params.insert(paramId);
+                req.default_param_overrides.erase(paramId);
+                req.auto_enum_params.erase(paramId);
+                continue;
+            }
         }
         gamedata::ParamValue pv;
         std::string parseErr;
@@ -821,6 +846,8 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             return 2;
         }
         req.default_param_overrides[paramId] = std::move(pv);
+        req.auto_enum_params.erase(paramId);
+        req.fixed_default_enum_params.erase(paramId);
     }
 
     // Blacklists
@@ -895,6 +922,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             {"forward_cone_recipes", genRes.stats.forward_cone_recipes},
             {"final_cone_recipes", genRes.stats.final_cone_recipes},
             {"evaluated_candidates", genRes.stats.evaluated_candidates},
+            {"enum_expanded_candidates", genRes.stats.enum_expanded_candidates},
             {"milp_surviving_candidates", genRes.stats.milp_surviving_candidates},
             {"active_recipes", genRes.stats.active_recipes},
             {"strict_pruned_recipes", genRes.stats.strict_pruned_recipes},
@@ -933,13 +961,25 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             const double built = (ar.machine_count > 1e-9)
                 ? std::ceil(std::max(0.0, ar.machine_count - 1e-9))
                 : 0.0;
-            activeArr.push_back({
+            json recObj = {
                 {"recipe_id", ar.recipe_id},
                 {"machine_id", ar.machine_id},
                 {"crafts_per_s", ar.crafts_per_s},
                 {"machine_count", ar.machine_count},
                 {"built_machines", built}
-            });
+            };
+            if (genRes.preview_graph) {
+                if (const Node* node = genRes.preview_graph->getNode(ar.graph_node_id)) {
+                    if (!node->params.empty()) {
+                        json paramsJson = json::object();
+                        for (const auto& [pk, pv] : node->params) {
+                            paramsJson[pk] = pv.toJson();
+                        }
+                        recObj["params"] = std::move(paramsJson);
+                    }
+                }
+            }
+            activeArr.push_back(std::move(recObj));
         }
         j["active_recipes"] = std::move(activeArr);
 
@@ -1047,7 +1087,29 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
                         : 0;
                     out << "  " << std::setw(4) << built << " built ("
                         << std::setw(8) << formatDouble(ar.machine_count, 3) << " eff) | "
-                        << ar.recipe_id << "  [" << ar.machine_id << "]\n";
+                        << ar.recipe_id << "  [" << ar.machine_id;
+                    if (genRes.preview_graph) {
+                        if (const Node* node = genRes.preview_graph->getNode(ar.graph_node_id)) {
+                            const gamedata::Machine* mach = pkg->findMachine(ar.machine_id);
+                            const gamedata::Profile* prof = mach ? pkg->findProfile(mach->profile) : nullptr;
+                            if (prof != nullptr) {
+                                for (const std::string& pid : prof->params) {
+                                    const gamedata::ParameterDef* pdef = pkg->findParameter(pid);
+                                    if (!pdef || pdef->type != gamedata::ParameterType::Enum) continue;
+                                    const bool showParam =
+                                        req.auto_enum_params.count(pid) > 0 ||
+                                        req.default_param_overrides.count(pid) > 0 ||
+                                        isPackAutoTierEnumParam(*pkg, *pdef, resolvedGlobals);
+                                    if (!showParam) continue;
+                                    auto pit = node->params.find(pid);
+                                    if (pit != node->params.end() && pit->second.isString()) {
+                                        out << " | " << pid << "=" << pit->second.asString();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out << "]\n";
                 }
             }
 
@@ -1075,6 +1137,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             const auto& ct = *genRes.cone_trace;
             out << "\nCone Trace:\n";
             out << "  large_cone_mode=" << (ct.large_cone_mode ? "true" : "false")
+                << " stratified_hubs=" << ct.stratified_hub_resources
                 << " max_target_dist=" << ct.max_target_dist
                 << " unreached_targets_in_fwd_bfs=" << ct.unreached_targets_in_fwd_bfs << "\n";
             out << "  zero_dist_recipes=" << ct.zero_dist_recipe_count

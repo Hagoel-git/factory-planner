@@ -3616,3 +3616,442 @@ TEST(ProductionGeneratorTest, StrictModePrunesDisconnectedZeroInputLoopsAndPrese
         EXPECT_GE(res.stats.strict_pruned_recipes, 5u);
     }
 }
+
+TEST(ProductionGeneratorTest, StratifiedHubConePreservesDiverseFamiliesMultiOutAndDeeperYield) {
+    // PR 3 Part 1: Verify stratified hub selection in largeConeMode prevents a single
+    // machine family of shallow wasteful recipes from crowding out multi-output routes
+    // (e.g. Distillation Tower) and deeper high-yield industrial chains (dist = myD + 1).
+    nlohmann::json j = {
+        {"schema_version", 4},
+        {"game", {{"id", "stratified_hub_test"}, {"name", "Stratified Hub Test"}}},
+        {"units", {{"recipe_time", "s"}, {"default_rate", "s"}}},
+        {"resources", nlohmann::json::array({
+            {{"id", "raw_oil"}, {"name", "Raw Oil"}},
+            {{"id", "cracked_inter"}, {"name", "Cracked Intermediate"}},
+            {{"id", "hub_mat"}, {"name", "Hub Material"}},
+            {{"id", "coprod"}, {"name", "Co-Product"}},
+            {{"id", "final_prod"}, {"name", "Final Product"}}
+        })},
+        {"machines", nlohmann::json::array({
+            {{"id", "oil_rig"}, {"name", "Oil Rig"}},
+            {{"id", "fam_junk"}, {"name", "Junk Mill"}},
+            {{"id", "fam_distill"}, {"name", "Distillation Tower"}},
+            {{"id", "fam_chem"}, {"name", "Chemical Plant"}},
+            {{"id", "fam_asm"}, {"name", "Assembler"}}
+        })},
+        {"recipes", nlohmann::json::array()}
+    };
+
+    auto& recs = j["recipes"];
+    auto onePort = [](const std::string& r, double amt) {
+        return nlohmann::json::array({nlohmann::json::array({r, amt})});
+    };
+    // Extractor makes raw_oil extractable
+    recs.push_back({
+        {"id", "ext_oil"}, {"name", "Pump Oil"}, {"time", 1.0},
+        {"machines", {"oil_rig"}}, {"in", nlohmann::json::array()}, {"out", onePort("raw_oil", 10.0)}
+    });
+
+    // 45 shallow dist=1 single-output wasteful recipes in fam_junk with lowest rIdx
+    for (int i = 0; i < 45; ++i) {
+        const std::string rid = "a_junk_hub_" + std::to_string(i);
+        recs.push_back({
+            {"id", rid}, {"name", "Junk Hub " + std::to_string(i)}, {"time", 1.0},
+            {"machines", {"fam_junk"}},
+            {"in", onePort("raw_oil", 50.0 + i)},
+            {"out", onePort("hub_mat", 1.0)}
+        });
+    }
+
+    // 2600 dummy downstream recipes producing final_prod via a chain that pushes unconstrained
+    // backward BFS past kUnconstrainedConeThreshold (2500) so largeConeMode activates.
+    for (int i = 0; i < 2600; ++i) {
+        const std::string dRes = "dummy_res_" + std::to_string(i);
+        j["resources"].push_back({{"id", dRes}, {"name", dRes}});
+        recs.push_back({
+            {"id", "dummy_chain_" + std::to_string(i)},
+            {"name", "Dummy Chain " + std::to_string(i)},
+            {"time", 10.0},
+            {"machines", {"fam_junk"}},
+            {"in", nlohmann::json::array({nlohmann::json::array({"raw_oil", 100.0}), nlohmann::json::array({dRes, 1.0})})},
+            {"out", onePort("final_prod", 1.0)}
+        });
+    }
+
+    // High-rIdx multi-output distillation route (4 raw -> 1 hub_mat + 1 coprod)
+    recs.push_back({
+        {"id", "z_distill_hub"}, {"name", "Distill Hub"}, {"time", 1.0},
+        {"machines", {"fam_distill"}},
+        {"in", onePort("raw_oil", 4.0)},
+        {"out", nlohmann::json::array({nlohmann::json::array({"hub_mat", 1.0}), nlohmann::json::array({"coprod", 1.0})})}
+    });
+
+    // High-rIdx deeper 2-step high-yield industrial chain (dist=2 > myD=1 for hub_mat):
+    // 1 raw_oil -> 1 cracked_inter -> 1 hub_mat (50x better raw yield than fam_junk!)
+    recs.push_back({
+        {"id", "z_crack_oil"}, {"name", "Crack Oil"}, {"time", 1.0},
+        {"machines", {"fam_chem"}},
+        {"in", onePort("raw_oil", 1.0)},
+        {"out", onePort("cracked_inter", 1.0)}
+    });
+    recs.push_back({
+        {"id", "z_chem_hub"}, {"name", "Synth Hub"}, {"time", 1.0},
+        {"machines", {"fam_chem"}},
+        {"in", onePort("cracked_inter", 1.0)},
+        {"out", onePort("hub_mat", 1.0)}
+    });
+
+    // Final assembly: 1 hub_mat -> 1 final_prod
+    recs.push_back({
+        {"id", "z_make_final"}, {"name", "Make Final"}, {"time", 1.0},
+        {"machines", {"fam_asm"}},
+        {"in", onePort("hub_mat", 1.0)},
+        {"out", onePort("final_prod", 1.0)}
+    });
+
+    auto pkg = loadPackageFromJson(j.dump());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1. Default Balanced/Raw discovers the deeper 2-step z_chem_hub route despite 45 shallow fam_junk recipes
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final_prod", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.capture_cone_trace = true;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_TRUE(res.stats.large_cone_mode);
+        ASSERT_TRUE(res.cone_trace.has_value());
+        EXPECT_GT(res.cone_trace->stratified_hub_resources, 0u);
+        EXPECT_NE(findActiveRecipe(res, "z_chem_hub"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "z_crack_oil"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "raw_oil"), 1.0, 1e-4);
+    }
+
+    // 2. Blacklisting fam_chem falls back to the multi-output fam_distill route (4 raw, not 50 raw)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"final_prod", "1", gamedata::RateUnit::PerSecond, 1.0});
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "fam_chem", "Chemical Plant");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_TRUE(res.stats.large_cone_mode);
+        EXPECT_NE(findActiveRecipe(res, "z_distill_hub"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "raw_oil"), 4.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, ParetoAutoTierEnumExpansionRespectsTierCapUnlocksByproductsAndRightSizes) {
+    // PR 3 Part 2: Verifies pack-generic Pareto (Auto) tier-aware enum expansion:
+    // - Auto-detects no-default progression-tier enums (voltage_tier, multi_tier) while leaving
+    //   explicit-default enums (quality) at pack default unless explicitly opted into (Auto).
+    // - Enforces active global progression cap (max_unlocked_tier).
+    // - Keeps (speed, power) Pareto tradeoff so MinimizeMetric(power) chooses LV while
+    //   Balanced/MinimizeMachines overclocks heavy bottlenecks up to the unlocked cap.
+    // - Automatically unlocks tier-gated byproducts (Macerator HV slot) when needed.
+    // - Right-sizes <1 built machines back to the lowest fitting tier without dropping byproducts.
+    // - Handles proportional multiblock parallel scaling and power_mode=resource EU tradeoffs.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "pareto_enum_test", "name": "Pareto Enum Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",   "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU", "display_scale": 1, "rate_invariant": true }
+      },
+      "attributes": {
+        "machine": {
+          "min_tier": { "type": "number", "default": 1 },
+          "max_tier": { "type": "number", "default": 5 },
+          "tier_gate_out": { "type": "bool", "default": false },
+          "parallel_per_tier": { "type": "number", "default": 0 }
+        },
+        "recipe": {
+          "min_tier": { "type": "number", "default": 1 },
+          "eut": { "type": "number", "default": 32 }
+        },
+        "port": {
+          "min_tier": { "type": "number", "default": 0 }
+        }
+      },
+      "option_sets": {
+        "tier_cap_set": {
+          "attrs": { "t": { "type": "number", "default": 99 } },
+          "options": [
+            { "key": "all", "label": "All", "attrs": { "t": 99 } },
+            { "key": "lv",  "label": "LV",  "attrs": { "t": 1 } },
+            { "key": "mv",  "label": "MV",  "attrs": { "t": 2 } },
+            { "key": "hv",  "label": "HV",  "attrs": { "t": 3 } },
+            { "key": "ev",  "label": "EV",  "attrs": { "t": 4 } },
+            { "key": "iv",  "label": "IV",  "attrs": { "t": 5 } }
+          ]
+        },
+        "gt_tiers": {
+          "attrs": {
+            "t": { "type": "number", "default": 1 },
+            "v": { "type": "number", "default": 32 }
+          },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "t": 1, "v": 32 } },
+            { "key": "mv", "label": "MV", "attrs": { "t": 2, "v": 128 } },
+            { "key": "hv", "label": "HV", "attrs": { "t": 3, "v": 512 } },
+            { "key": "ev", "label": "EV", "attrs": { "t": 4, "v": 2048 } },
+            { "key": "iv", "label": "IV", "attrs": { "t": 5, "v": 8192 } }
+          ]
+        },
+        "qualities": {
+          "attrs": { "spd": { "type": "number", "default": 1.0 } },
+          "options": [
+            { "key": "normal", "label": "Normal", "attrs": { "spd": 1.0 } },
+            { "key": "epic",   "label": "Epic",   "attrs": { "spd": 2.0 } }
+          ]
+        },
+        "power_modes": {
+          "options": [
+            { "key": "metric",   "label": "Metric" },
+            { "key": "resource", "label": "Resource" }
+          ]
+        }
+      },
+      "globals": {
+        "max_unlocked_tier": {
+          "type": "enum",
+          "option_set": "tier_cap_set",
+          "default": "hv"
+        },
+        "power_mode": {
+          "type": "enum",
+          "option_set": "power_modes",
+          "default": "metric"
+        }
+      },
+      "parameters": {
+        "voltage_tier": {
+          "label": "Voltage Tier",
+          "type": "enum",
+          "option_set": "gt_tiers",
+          "allowed_if": "option.t >= machine.min_tier && option.t <= machine.max_tier && option.v >= recipe.eut"
+        },
+        "quality": {
+          "label": "Quality",
+          "type": "enum",
+          "option_set": "qualities",
+          "default": "normal"
+        }
+      },
+      "metrics": {
+        "power": {
+          "label": "Power",
+          "unit": "EU/t",
+          "display": ["tooltip", "totals"],
+          "aggregate": "sum"
+        }
+      },
+      "profiles": {
+        "gt_single": {
+          "visible_if": "machine.min_tier <= global.max_unlocked_tier.t",
+          "recipe_visible_if": "recipe.min_tier <= global.max_unlocked_tier.t",
+          "params": ["voltage_tier", "quality"],
+          "let": {
+            "oc": "max(0, param.voltage_tier.t - recipe.min_tier)",
+            "eu_use": "recipe.eut * (4 ^ oc)",
+            "p": "if(machine.parallel_per_tier > 0, machine.parallel_per_tier * param.voltage_tier.t, 1)"
+          },
+          "craft_time": "recipe.time / ((2 ^ oc) * param.quality.spd)",
+          "input_amount": "port.amount * p",
+          "output_amount": "port.amount * p",
+          "output_enabled": "!machine.tier_gate_out || port.min_tier <= param.voltage_tier.t",
+          "extra_ports": [
+            {
+              "id": "eu_in", "dir": "in", "resource": "eu",
+              "amount": "eu_use * craft_time",
+              "enabled": "global.power_mode == 'resource'"
+            }
+          ],
+          "metrics": {
+            "power": {
+              "enabled": "global.power_mode == 'metric'",
+              "per_machine": "eu_use"
+            }
+          }
+        },
+        "gen_prof": {
+          "craft_time": "recipe.time"
+        }
+      },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "fuel",  "name": "Fuel" },
+        { "id": "dust",  "name": "Dust" },
+        { "id": "rare",  "name": "Rare Byproduct" },
+        { "id": "ingot", "name": "Ingot" },
+        { "id": "eu",    "name": "EU", "kind": "power" }
+      ],
+      "machines": [
+        { "id": "macerator", "name": "Macerator", "profile": "gt_single",
+          "attrs": { "min_tier": 1, "max_tier": 5, "tier_gate_out": true } },
+        { "id": "smelter", "name": "Smelter", "profile": "gt_single",
+          "attrs": { "min_tier": 1, "max_tier": 5 } },
+        { "id": "multi_smelter", "name": "Multi Smelter", "profile": "gt_single",
+          "attrs": { "min_tier": 1, "max_tier": 5, "parallel_per_tier": 2 } },
+        { "id": "power_gen", "name": "Power Gen", "profile": "gen_prof" }
+      ],
+      "recipes": [
+        {
+          "id": "macerate_ore", "name": "Macerate Ore", "time": 4.0,
+          "machines": ["macerator"],
+          "attrs": { "min_tier": 1, "eut": 32 },
+          "in": [["ore", 1]],
+          "out": [
+            { "res": "dust", "amount": 2, "attrs": { "min_tier": 0 } },
+            { "res": "rare", "amount": 1, "attrs": { "min_tier": 3 } }
+          ]
+        },
+        {
+          "id": "smelt_dust", "name": "Smelt Dust", "time": 4.0,
+          "machines": ["smelter"],
+          "attrs": { "min_tier": 1, "eut": 32 },
+          "in": [["dust", 1]],
+          "out": [["ingot", 1]]
+        },
+        {
+          "id": "multi_smelt_ore", "name": "Multi Smelt", "time": 8.0,
+          "machines": ["multi_smelter"],
+          "attrs": { "min_tier": 1, "eut": 32 },
+          "in": [["ore", 2]],
+          "out": [["ingot", 2]]
+        },
+        {
+          "id": "burn_fuel", "name": "Burn Fuel", "time": 1.0,
+          "machines": ["power_gen"],
+          "in": [["fuel", 1]],
+          "out": [["eu", 1000]]
+        }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto hvGlobals = gamedata::resolveProjectGlobals(*pkg); // default max_unlocked_tier=hv
+    const auto hvIndex = CatalogIncidenceIndex::build(*pkg, hvGlobals);
+
+    // 1. Pack auto-tier detection: voltage_tier = true, quality = false (explicit default)
+    ASSERT_NE(pkg->findParameter("voltage_tier"), nullptr);
+    ASSERT_NE(pkg->findParameter("quality"), nullptr);
+    EXPECT_TRUE(isPackAutoTierEnumParam(*pkg, *pkg->findParameter("voltage_tier"), hvGlobals));
+    EXPECT_FALSE(isPackAutoTierEnumParam(*pkg, *pkg->findParameter("quality"), hvGlobals));
+
+    auto getNodeParamStr = [](const GeneratorResult& r, std::string_view recId, std::string_view paramId) -> std::string {
+        const auto* ar = findActiveRecipe(r, recId);
+        if (!ar || !r.preview_graph) return {};
+        const Node* n = r.preview_graph->getNode(ar->graph_node_id);
+        if (!n) return {};
+        auto it = n->params.find(std::string(paramId));
+        return (it != n->params.end() && it->second.isString()) ? it->second.asString() : std::string{};
+    };
+
+    // 2. Heavy demand under MinimizeMachines with max_unlocked_tier=hv:
+    //    picks voltage_tier=hv (never ev/iv!) and keeps quality=normal (explicit default).
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"ingot", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "multi_smelter");
+        const auto res = ProductionGenerator::generate(pkg, req, hvIndex, hvGlobals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "voltage_tier"), "hv");
+        EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "quality"), "normal");
+        // At HV (2 OCs => 4x speed, craft_time=1s), 10 ingots/s needs 10 smelters (vs 40 at LV)
+        const auto* sm = findActiveRecipe(res, "smelt_dust");
+        ASSERT_NE(sm, nullptr);
+        EXPECT_NEAR(sm->machine_count, 10.0, 1e-4);
+    }
+
+    // 3. MinimizeMetric(power) chooses voltage_tier=lv (lowest power/craft!)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"ingot", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMetric;
+        req.objective_metric_id = "power";
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "multi_smelter");
+        const auto res = ProductionGenerator::generate(pkg, req, hvIndex, hvGlobals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "voltage_tier"), "lv");
+        EXPECT_GT(res.stats.enum_expanded_candidates, 0u);
+    }
+
+    // 4. Tier-gated byproduct (rare, min_tier=3):
+    //    - Unlocked automatically at HV under max_unlocked_tier=hv (even at light rate 0.1/s,
+    //      Right-Sizing MUST NOT downgrade below HV because LV/MV drop the rare output!)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"rare", "0.1", gamedata::RateUnit::PerSecond, 0.1});
+        const auto res = ProductionGenerator::generate(pkg, req, hvIndex, hvGlobals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(getNodeParamStr(res, "macerate_ore", "voltage_tier"), "hv");
+    }
+    //    - With max_unlocked_tier=mv (t=2), rare is infeasible (tier cap blocks HV!)
+    {
+        std::unordered_map<std::string, gamedata::ParamValue> mvStored = {
+            {"max_unlocked_tier", gamedata::ParamValue::string("mv")}
+        };
+        const auto mvGlobals = gamedata::resolveProjectGlobals(*pkg, mvStored);
+        const auto mvIndex = CatalogIncidenceIndex::build(*pkg, mvGlobals);
+        GeneratorRequest req;
+        req.targets.push_back({"rare", "0.1", gamedata::RateUnit::PerSecond, 0.1});
+        const auto res = ProductionGenerator::generate(pkg, req, mvIndex, mvGlobals, {}, &mvStored);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+    }
+
+    // 5. Stage 3c Right-Sizing on <1 built machine:
+    //    Light demand on smelt_dust (0.2/s ingot -> 0.8 LV smelters vs 0.2 HV smelters,
+    //    identical stoichiometry across tiers) downsizes back to LV (0.8 eff, 1 built, lowest power)!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"ingot", "0.2", gamedata::RateUnit::PerSecond, 0.2});
+        req.inputs.push_back({"dust", true, true});
+        req.objective = GeneratorObjectiveKind::Balanced;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "multi_smelter");
+        const auto res = ProductionGenerator::generate(pkg, req, hvIndex, hvGlobals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "voltage_tier"), "lv");
+        const auto* sm = findActiveRecipe(res, "smelt_dust");
+        ASSERT_NE(sm, nullptr);
+        EXPECT_NEAR(sm->machine_count, 0.8, 1e-4);
+    }
+
+    // 6. Explicit (Auto) opt-in on quality upgrades to epic; fixed_default_enum_params pins voltage_tier to lv
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"ingot", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "multi_smelter");
+        req.auto_enum_params.insert("quality");
+        req.fixed_default_enum_params.insert("voltage_tier");
+        const auto res = ProductionGenerator::generate(pkg, req, hvIndex, hvGlobals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "voltage_tier"), "lv");
+        EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "quality"), "epic");
+        // LV (4s) / epic (2x) = 2s => 20 machines for 10/s
+        const auto* sm = findActiveRecipe(res, "smelt_dust");
+        ASSERT_NE(sm, nullptr);
+        EXPECT_NEAR(sm->machine_count, 20.0, 1e-4);
+    }
+
+    // 7. power_mode=resource: LV consumes 1x EU/craft while HV consumes 4x EU/craft ->
+    //    MinimizeRawInputs prefers LV to minimize fuel consumption!
+    {
+        std::unordered_map<std::string, gamedata::ParamValue> resPwrStored = {
+            {"max_unlocked_tier", gamedata::ParamValue::string("hv")},
+            {"power_mode", gamedata::ParamValue::string("resource")}
+        };
+        const auto resPwrGlobals = gamedata::resolveProjectGlobals(*pkg, resPwrStored);
+        const auto resPwrIndex = CatalogIncidenceIndex::build(*pkg, resPwrGlobals);
+        GeneratorRequest req;
+        req.targets.push_back({"ingot", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        addBlacklistEntry(req, GeneratorBlacklistKind::Machine, "multi_smelter");
+        const auto res = ProductionGenerator::generate(pkg, req, resPwrIndex, resPwrGlobals, {}, &resPwrStored);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(getNodeParamStr(res, "smelt_dust", "voltage_tier"), "lv");
+    }
+}

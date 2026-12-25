@@ -155,6 +155,17 @@ struct GeneratorRequest {
     // Optional generator-wide default node parameter overrides (e.g. voltage_tier="hv", clock=100)
     std::unordered_map<std::string, gamedata::ParamValue> default_param_overrides;
 
+    // Pareto (Auto) tier-aware enum parameter expansion:
+    // - When auto_expand_tier_enums is true, un-overridden progression-tier enum parameters
+    //   without a fixed pack default (e.g. GTNH voltage_tier / multi_voltage_tier) automatically
+    //   expand across allowed options capped by any active progression-tier global.
+    // - auto_enum_params explicitly opts any Enum parameter into Pareto (Auto) expansion.
+    // - fixed_default_enum_params explicitly pins an auto-eligible Enum parameter to its single
+    //   pack default (resolveInitialNodeParams) without fixing a specific option key.
+    bool auto_expand_tier_enums = true;
+    std::unordered_set<std::string> auto_enum_params;
+    std::unordered_set<std::string> fixed_default_enum_params;
+
     // Layout options used to arrange the preview graph immediately (anchored at (0, 0))
     AutoLayoutOptions layout_options;
 
@@ -266,6 +277,7 @@ struct GeneratorConeTraceTargetDist {
 struct GeneratorConeTrace {
     bool large_cone_mode = false;
     size_t widening_tier = 0;
+    size_t stratified_hub_resources = 0;
     size_t blocked_eval_pruned_recipes = 0;
     uint32_t max_target_dist = 0;
     size_t unreached_targets_in_fwd_bfs = 0;
@@ -288,6 +300,7 @@ struct GeneratorStats {
     size_t forward_cone_recipes = 0;
     size_t final_cone_recipes = 0;
     size_t evaluated_candidates = 0;
+    size_t enum_expanded_candidates = 0;
     size_t active_recipes = 0;
     size_t strict_pruned_recipes = 0;
     size_t wysiwyg_pin_iterations = 0;
@@ -467,6 +480,8 @@ private:
 class ProductionGenerator {
 public:
     static constexpr size_t kMaxResourceChoiceVariants = 8;
+    static constexpr size_t kMaxAutoEnumOptionsPerParam = 16;
+    static constexpr size_t kMaxAutoEnumVariantsPerMachine = 16;
 
     static GeneratorResult generate(
         std::shared_ptr<const gamedata::GamePackage> pkg,
@@ -519,6 +534,15 @@ bool applyGeneratorFixAction(
     GeneratorRequest& req,
     const GeneratorFixAction& fix,
     const gamedata::GamePackage& pkg);
+
+// Returns true iff `pdef` is an Enum parameter that automatically expands under
+// `GeneratorRequest::auto_expand_tier_enums` (no fixed pack default, dynamic `allowed_if`,
+// and either matches a pack progression-tier global scale or uses a numeric `t`/`tier`
+// progression option set).
+bool isPackAutoTierEnumParam(
+    const gamedata::GamePackage& pkg,
+    const gamedata::ParameterDef& pdef,
+    const gamedata::ResolvedGlobals& globals);
 
 // Computes a clean, non-overlapping top-left anchor on `targetSubgraphId` for placing a
 // generated graph (or wrapped Subgraph Card) beside existing items.

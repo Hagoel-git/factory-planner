@@ -213,8 +213,78 @@ TEST(GenerateToolTest, MilpFlagsNodesObjectiveAndNoMilpJsonTelemetry) {
         const auto j = nlohmann::json::parse(out.str());
         EXPECT_EQ(j.at("objective").get<std::string>(), "balanced");
         EXPECT_TRUE(j.at("stats").contains("strict_pruned_recipes"));
+        EXPECT_TRUE(j.at("stats").contains("enum_expanded_candidates"));
         EXPECT_EQ(j.at("milp_solver").get<std::string>(), "DISABLED");
         EXPECT_EQ(j.at("milp_status").get<std::string>(), "SKIPPED");
+    }
+
+    // 2c. --no-auto-enum and --param <enum>=auto / default shorthands parse and run cleanly
+    {
+        const auto tmpDir = std::filesystem::temp_directory_path() / "fp_generate_tool_enum_test";
+        std::filesystem::create_directories(tmpDir);
+        const auto tmpManifest = tmpDir / "game.json";
+        {
+            std::ofstream ofs(tmpManifest);
+            ofs << R"JSON({
+              "schema_version": 4,
+              "game": { "id": "cli_enum_test", "name": "CLI Enum Test" },
+              "units": { "recipe_time": "s", "default_rate": "s" },
+              "option_sets": {
+                "purities": {
+                  "attrs": { "spd": { "type": "number", "default": 1.0 } },
+                  "options": [
+                    { "key": "normal", "label": "Normal", "attrs": { "spd": 1.0 } },
+                    { "key": "pure",   "label": "Pure",   "attrs": { "spd": 2.0 } }
+                  ]
+                }
+              },
+              "parameters": {
+                "purity": { "type": "enum", "option_set": "purities", "default": "normal" }
+              },
+              "profiles": {
+                "miner_prof": {
+                  "params": ["purity"],
+                  "craft_time": "recipe.time / param.purity.spd"
+                }
+              },
+              "resources": [{ "id": "iron_ore", "name": "Iron Ore" }],
+              "machines": [{ "id": "miner", "name": "Miner", "profile": "miner_prof" }],
+              "recipes": [{
+                "id": "mine_iron", "name": "Mine Iron", "time": 2.0,
+                "machines": ["miner"], "in": [], "out": [["iron_ore", 1]]
+              }]
+            })JSON";
+        }
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } cleanup{tmpDir};
+
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", tmpManifest.string(),
+            "--target", "iron_ore=2/s",
+            "--include-extractors",
+            "--objective", "machines",
+            "--param", "purity=auto",
+            "--no-auto-enum",
+            "--trace-cone",
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("status").get<std::string>(), "SUCCESS");
+        EXPECT_TRUE(j.at("cone_trace").contains("stratified_hub_resources"));
+        ASSERT_FALSE(j.at("active_recipes").empty());
+        // With purity=auto under MinimizeMachines, Miner picks pure (2x speed => 2 machines vs 4)
+        bool foundPure = false;
+        for (const auto& ar : j.at("active_recipes")) {
+            if (ar.contains("params") && ar.at("params").contains("purity") &&
+                ar.at("params").at("purity").get<std::string>() == "pure") {
+                foundPure = true;
+            }
+        }
+        EXPECT_TRUE(foundPure);
     }
 
     // 2b. Explicit --objective raw still works alongside default balanced
