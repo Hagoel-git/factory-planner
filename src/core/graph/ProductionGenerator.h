@@ -279,6 +279,7 @@ struct GeneratorConeTrace {
     size_t widening_tier = 0;
     size_t stratified_hub_resources = 0;
     size_t blocked_eval_pruned_recipes = 0;
+    size_t recycling_enrichment_recipes = 0;
     uint32_t max_target_dist = 0;
     size_t unreached_targets_in_fwd_bfs = 0;
     size_t zero_dist_recipe_count = 0;
@@ -303,6 +304,7 @@ struct GeneratorStats {
     size_t enum_expanded_candidates = 0;
     size_t active_recipes = 0;
     size_t strict_pruned_recipes = 0;
+    size_t recycling_enrichment_recipes = 0;
     size_t wysiwyg_pin_iterations = 0;
     size_t wysiwyg_pins_added = 0;
     bool large_cone_mode = false;

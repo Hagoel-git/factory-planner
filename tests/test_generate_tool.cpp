@@ -214,6 +214,7 @@ TEST(GenerateToolTest, MilpFlagsNodesObjectiveAndNoMilpJsonTelemetry) {
         EXPECT_EQ(j.at("objective").get<std::string>(), "balanced");
         EXPECT_TRUE(j.at("stats").contains("strict_pruned_recipes"));
         EXPECT_TRUE(j.at("stats").contains("enum_expanded_candidates"));
+        EXPECT_TRUE(j.at("stats").contains("recycling_enrichment_recipes"));
         EXPECT_EQ(j.at("milp_solver").get<std::string>(), "DISABLED");
         EXPECT_EQ(j.at("milp_status").get<std::string>(), "SKIPPED");
     }

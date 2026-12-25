@@ -4181,3 +4181,319 @@ TEST(ProductionGeneratorTest, ExplicitRawResourceFlagOverridesAutoClassification
         EXPECT_NEAR(findUsedInputRate(res, "quest_relic"), 2.0, 1e-4);
     }
 }
+
+TEST(ProductionGeneratorTest, ActiveByproductMultiHopRecyclingClosureUnderLargeCone) {
+    // Regression test for GTNH Platline-style multi-hop byproduct recycling:
+    // - Triggers largeConeMode (> 2,500 recipes) and adds > 200 unrelated 1-hop recycling noise
+    //   recipes so pre-LP Pass 3b cannot hold everything by itself.
+    // - Main process turns 10 feed -> 2 product + 8 salt_byp, where feed is an unlimited
+    //   user-supplied intermediate (non-raw).
+    // - A 3-hop recovery loop (salt_byp -> mid1 (0.95x) -> mid2 -> feed) reduces net feed
+    //   consumption from 10.0/s down to 2.4/s (10 - 8 * 0.95 = 2.4).
+    // - Verifies Post-LP Active-Byproduct Multi-Hop Recycling Enrichment discovers the 3-hop chain
+    //   and both default Balanced and MinimizeRawInputs adopt it with WYSIWYG parity.
+    auto port = [](const std::string& r, double amt) {
+        return nlohmann::json::array({r, amt});
+    };
+    auto ports1 = [&](const std::string& r, double amt) {
+        return nlohmann::json::array({port(r, amt)});
+    };
+    nlohmann::json j = {
+        {"schema_version", 4},
+        {"game", {{"id", "multihop_recycle_test"}, {"name", "Multi-Hop Recycling Test"}}},
+        {"units", {{"recipe_time", "s"}, {"default_rate", "s"}}},
+        {"resources", nlohmann::json::array({
+            {{"id", "raw_base"},   {"name", "Raw Base"}},
+            {{"id", "feed"},       {"name", "Metallic Powder"}},
+            {{"id", "product"},    {"name", "Final Ingot"}},
+            {{"id", "salt_byp"},   {"name", "Salt Byproduct"}},
+            {{"id", "mid1"},       {"name", "Refined Salt"}},
+            {{"id", "mid2"},       {"name", "Roasted Salt"}},
+            {{"id", "noise_hub"},  {"name", "Noise Hub"}},
+            {{"id", "noise_byp"},  {"name", "Noise Byproduct"}}
+        })},
+        {"machines", nlohmann::json::array({
+            {{"id", "miner"},   {"name", "Miner"}},
+            {{"id", "reactor"}, {"name", "Reactor"}},
+            {{"id", "sifter"},  {"name", "Sifter"}},
+            {{"id", "roaster"}, {"name", "Roaster"}},
+            {{"id", "ebf"},     {"name", "Blast Furnace"}}
+        })},
+        {"recipes", nlohmann::json::array({
+            {{"id", "mine_base"}, {"name", "Mine Base"}, {"time", 1.0}, {"machines", {"miner"}},
+             {"in", nlohmann::json::array()}, {"out", ports1("raw_base", 10)}},
+            // Upstream producer of feed (so feed is a non-raw intermediate)
+            {{"id", "make_feed_slow"}, {"name", "Make Feed"}, {"time", 5.0}, {"machines", {"reactor"}},
+             {"in", ports1("raw_base", 20)}, {"out", ports1("feed", 1)}},
+            // Primary target chain with unavoidable salt_byp
+            {{"id", "main_process"}, {"name", "Main Process"}, {"time", 2.0}, {"machines", {"reactor"}},
+             {"in", ports1("feed", 10)}, {"out", nlohmann::json::array({
+                 port("product", 2), port("salt_byp", 8), port("noise_byp", 1)
+             })}},
+            // 3-hop recycling chain: salt_byp -> mid1 (0.95) -> mid2 -> feed
+            {{"id", "recycle_hop1"}, {"name", "Sift Salt"}, {"time", 1.0}, {"machines", {"sifter"}},
+             {"in", ports1("salt_byp", 1)}, {"out", nlohmann::json::array({
+                 nlohmann::json::array({"mid1", 8, 0.1}),
+                 nlohmann::json::array({"mid1", 1, 0.15})
+             })}},
+            {{"id", "recycle_hop2"}, {"name", "Roast Salt"}, {"time", 1.0}, {"machines", {"roaster"}},
+             {"in", ports1("mid1", 1)}, {"out", ports1("mid2", 1)}},
+            {{"id", "recycle_hop3"}, {"name", "Smelt Salt"}, {"time", 1.0}, {"machines", {"ebf"}},
+             {"in", ports1("mid2", 1)}, {"out", ports1("feed", 1)}}
+        })}
+    };
+
+    // Add 2,600 dummy recipes attached to product/noise_hub to trigger largeConeMode (> 2,500)
+    // plus 220 1-hop recycling noise recipes on noise_byp to saturate Pass 3b Hop 1.
+    for (int i = 0; i < 2600; ++i) {
+        const std::string rid = "noise_res_" + std::to_string(i);
+        j["resources"].push_back({{"id", rid}, {"name", rid}});
+        j["recipes"].push_back({
+            {"id", "noise_make_" + std::to_string(i)},
+            {"name", "Noise Make " + std::to_string(i)},
+            {"time", 10.0},
+            {"machines", {"reactor"}},
+            {"in", ports1("raw_base", 50)},
+            {"out", nlohmann::json::array({port(rid, 1), port("noise_hub", 1)})}
+        });
+    }
+    j["recipes"].push_back({
+        {"id", "noise_to_product"},
+        {"name", "Noise To Product"},
+        {"time", 10.0},
+        {"machines", {"reactor"}},
+        {"in", ports1("noise_hub", 100)},
+        {"out", ports1("product", 1)}
+    });
+    for (int i = 0; i < 220; ++i) {
+        j["recipes"].push_back({
+            {"id", "churn_1hop_" + std::to_string(i)},
+            {"name", "Churn 1-Hop " + std::to_string(i)},
+            {"time", 50.0},
+            {"machines", {"reactor"}},
+            {"in", ports1("noise_byp", 10)},
+            {"out", ports1("raw_base", 0.01)}
+        });
+    }
+
+    auto pkg = loadPackageFromJson(j.dump());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+    EXPECT_FALSE(index.isNaturalRaw("feed"));
+
+    for (auto obj : {GeneratorObjectiveKind::Balanced, GeneratorObjectiveKind::MinimizeRawInputs}) {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false; // Strict mode with unlimited feed
+        req.inputs.push_back({"feed", true, true});
+        req.targets.push_back({"product", "2", gamedata::RateUnit::PerSecond, 2.0});
+        req.objective = obj;
+        req.capture_cone_trace = true;
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_TRUE(res.stats.large_cone_mode);
+        EXPECT_GE(res.stats.recycling_enrichment_recipes, 3u);
+        ASSERT_TRUE(res.cone_trace.has_value());
+        EXPECT_GE(res.cone_trace->recycling_enrichment_recipes, 3u);
+        EXPECT_NE(findActiveRecipe(res, "main_process"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "recycle_hop1"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "recycle_hop2"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "recycle_hop3"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "feed"), 2.4, 1e-4);
+        EXPECT_NEAR(findExcessRate(res, "salt_byp"), 0.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, InputWeightingStrictParityAmbientRawAndBalancedRecycling) {
+    // Regression test for input weight symmetry:
+    // - Explicit ambient "raw": true fluids (water) are priced lower (0.1x) than primary feedstocks
+    //   so the solver does not build excessive water-saving loops.
+    // - Non-raw user-supplied feedstocks (ore_conc) are NOT crushed to 1e-4 in Strict or Auto-Raw
+    //   unlimited mode, so default Balanced still recycles byproducts back into ore_conc.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "input_weight_parity", "name": "Input Weight Parity Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",  "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L", "display_scale": 1 }
+      },
+      "resources": [
+        { "id": "raw_rock", "name": "Raw Rock",  "kind": "item" },
+        { "id": "water",    "name": "Water",     "kind": "fluid", "raw": true },
+        { "id": "ore_conc", "name": "Ore Conc",  "kind": "item" },
+        { "id": "salt_byp", "name": "Salt Byp",  "kind": "item" },
+        { "id": "ingot",    "name": "Ingot",     "kind": "item" }
+      ],
+      "machines": [
+        { "id": "miner",   "name": "Miner" },
+        { "id": "reactor", "name": "Reactor" },
+        { "id": "sifter",  "name": "Sifter" }
+      ],
+      "recipes": [
+        { "id": "mine_rock",  "name": "Mine Rock",  "time": 1.0,  "machines": ["miner"],   "in": [],                                      "out": [["raw_rock", 10]] },
+        { "id": "make_conc",  "name": "Make Conc",  "time": 4.0,  "machines": ["reactor"], "in": [["raw_rock", 10]],                      "out": [["ore_conc", 1]] },
+        { "id": "process",    "name": "Process",    "time": 1.0,  "machines": ["reactor"], "in": [["ore_conc", 10], ["water", 1000]],     "out": [["ingot", 1], ["salt_byp", 8]] },
+        { "id": "recycle",    "name": "Recycle",    "time": 1.0,  "machines": ["sifter"],  "in": [["salt_byp", 1]],                       "out": [["ore_conc", 0.95]] },
+        { "id": "dry_slow",   "name": "Dry Slow",   "time": 40.0, "machines": ["reactor"], "in": [["ore_conc", 10]],                      "out": [["ingot", 1], ["salt_byp", 8]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+    EXPECT_TRUE(index.isExplicitRaw("water"));
+    EXPECT_FALSE(index.isNaturalRaw("ore_conc"));
+
+    // 1. Strict mode (default Balanced): recycles salt_byp -> ore_conc (2.4/s vs 10.0/s)
+    //    AND uses cheap ambient water instead of 40-machine dry_slow!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"ore_conc", true, true});
+        req.inputs.push_back({"water", true, true});
+        req.targets.push_back({"ingot", "1", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "process"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "recycle"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "dry_slow"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "ore_conc"), 2.4, 1e-4);
+    }
+
+    // 2. Auto-Raw mode with unlimited ore_conc (default Balanced): STILL recycles salt_byp -> ore_conc!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.inputs.push_back({"ore_conc", true, true});
+        req.targets.push_back({"ingot", "1", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "process"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "recycle"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "ore_conc"), 2.4, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, StrictModeDrivenCatalyticCyclesBootstrapWithoutFakeCatalystInputs) {
+    // Regression test for GTNH Platline strict-mode catalytic cycles:
+    // - Two chained 2-recipe closed catalytic cycles (Empty Cell <-> Acid Cell making Acid Mix,
+    //   and Calcium <-> CaCl2 making Metal Dust) must bootstrap in Strict mode from ONLY the
+    //   true steady-state external inputs (feed_dust + acid_base + reagent), without listing
+    //   empty_cell or calcium as fake external inputs.
+    // - Disconnected zero-input perpetual-motion islands (mana <-> coal) and exact reverse no-op
+    //   loops (reagent + empty_cell <-> reagent_cell) must remain rejected/unused.
+    // - Verified under BOTH normal (small-cone) AND largeConeMode (> 2,500 recipes).
+    auto makeManifest = [](bool largeCone) {
+        auto port = [](const std::string& r, double amt) {
+            return nlohmann::json::array({r, amt});
+        };
+        auto ports1 = [&](const std::string& r, double amt) {
+            return nlohmann::json::array({port(r, amt)});
+        };
+        auto ports2 = [&](const std::string& r1, double a1, const std::string& r2, double a2) {
+            return nlohmann::json::array({port(r1, a1), port(r2, a2)});
+        };
+        nlohmann::json j = {
+            {"schema_version", 4},
+            {"game", {{"id", largeCone ? "strict_cat_large" : "strict_cat_small"}, {"name", "Strict Catalytic Test"}}},
+            {"units", {{"recipe_time", "s"}, {"default_rate", "s"}}},
+            {"resources", nlohmann::json::array({
+                {{"id", "feed_dust"},    {"name", "Feed Dust"}},
+                {{"id", "acid_base"},    {"name", "Acid Base"}},
+                {{"id", "reagent"},      {"name", "Reagent"}},
+                {{"id", "empty_cell"},   {"name", "Empty Cell"}},
+                {{"id", "acid_cell"},    {"name", "Acid Cell"}},
+                {{"id", "reagent_cell"}, {"name", "Reagent Cell"}},
+                {{"id", "acid_mix"},     {"name", "Acid Mix"}},
+                {{"id", "concentrate"},  {"name", "Concentrate"}},
+                {{"id", "calcium"},      {"name", "Calcium"}},
+                {{"id", "cacl2"},        {"name", "CaCl2"}},
+                {{"id", "metal_ingot"},  {"name", "Metal Ingot"}},
+                {{"id", "mana"},         {"name", "Mana"}},
+                {{"id", "mcoal"},        {"name", "Magic Coal"}}
+            })},
+            {"machines", nlohmann::json::array({
+                {{"id", "canner"},  {"name", "Canner"}},
+                {{"id", "mixer"},   {"name", "Mixer"}},
+                {{"id", "reactor"}, {"name", "Reactor"}},
+                {{"id", "elec"},    {"name", "Electrolyzer"}}
+            })},
+            {"recipes", nlohmann::json::array({
+                // Driven catalytic cycle #1: Empty Cell <-> Acid Cell -> Acid Mix
+                {{"id", "fill_acid"}, {"name", "Fill Acid Cell"}, {"time", 1.0}, {"machines", {"canner"}},
+                 {"in", ports2("acid_base", 1, "empty_cell", 1)}, {"out", ports1("acid_cell", 1)}},
+                {{"id", "mix_acid"},  {"name", "Mix Acid"},       {"time", 1.0}, {"machines", {"mixer"}},
+                 {"in", ports2("acid_cell", 1, "reagent", 3)}, {"out", ports2("empty_cell", 1, "acid_mix", 4)}},
+                // Trivial reverse no-op loop (must NOT bootstrap empty_cell by itself)
+                {{"id", "fill_reag"},  {"name", "Fill Reagent"},   {"time", 1.0}, {"machines", {"canner"}},
+                 {"in", ports2("reagent", 1, "empty_cell", 1)}, {"out", ports1("reagent_cell", 1)}},
+                {{"id", "uncan_reag"}, {"name", "Uncan Reagent"},  {"time", 1.0}, {"machines", {"canner"}},
+                 {"in", ports1("reagent_cell", 1)}, {"out", ports2("reagent", 1, "empty_cell", 1)}},
+                // Main intermediate step
+                {{"id", "dissolve"},  {"name", "Dissolve Feed"},   {"time", 1.0}, {"machines", {"reactor"}},
+                 {"in", ports2("feed_dust", 1, "acid_mix", 4)}, {"out", ports1("concentrate", 4)}},
+                // Driven catalytic cycle #2: Calcium <-> CaCl2 -> Metal Ingot + Reagent
+                {{"id", "reduce_pt"}, {"name", "Reduce Metal"},    {"time", 1.0}, {"machines", {"reactor"}},
+                 {"in", ports2("concentrate", 4, "calcium", 1)}, {"out", ports2("metal_ingot", 2, "cacl2", 3)}},
+                {{"id", "elec_cacl2"},{"name", "Electrolyze CaCl2"},{"time", 1.0}, {"machines", {"elec"}},
+                 {"in", ports1("cacl2", 3)}, {"out", ports2("calcium", 1, "reagent", 2)}},
+                // Disconnected zero-input perpetual-motion island (MUST be pruned in Strict mode)
+                {{"id", "mana_to_coal"}, {"name", "Mana->Coal"}, {"time", 1.0}, {"machines", {"reactor"}},
+                 {"in", ports1("mana", 1)}, {"out", ports1("mcoal", 2)}},
+                {{"id", "coal_to_mana"}, {"name", "Coal->Mana"}, {"time", 1.0}, {"machines", {"reactor"}},
+                 {"in", ports1("mcoal", 1)}, {"out", ports2("mana", 2, "metal_ingot", 1)}}
+            })}
+        };
+        if (largeCone) {
+            for (int i = 0; i < 2600; ++i) {
+                const std::string rid = "pad_" + std::to_string(i);
+                j["resources"].push_back({{"id", rid}, {"name", rid}});
+                j["recipes"].push_back({
+                    {"id", "pad_rec_" + std::to_string(i)},
+                    {"name", "Pad " + std::to_string(i)},
+                    {"time", 10.0},
+                    {"machines", {"reactor"}},
+                    {"in", ports1(rid, 1)},
+                    {"out", ports1("metal_ingot", 1)}
+                });
+            }
+        }
+        return j.dump();
+    };
+
+    for (bool largeCone : {false, true}) {
+        auto pkg = loadPackageFromJson(makeManifest(largeCone));
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+        GeneratorRequest req;
+        req.auto_raw_inputs = false; // Strict mode: list ONLY real steady-state inputs
+        req.inputs.push_back({"feed_dust", true, true});
+        req.inputs.push_back({"acid_base", true, true});
+        req.inputs.push_back({"reagent", true, true});
+        req.targets.push_back({"metal_ingot", "2", gamedata::RateUnit::PerSecond, 2.0});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.stats.large_cone_mode, largeCone);
+        EXPECT_NE(findActiveRecipe(res, "fill_acid"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "mix_acid"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "dissolve"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "reduce_pt"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "elec_cacl2"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "mana_to_coal"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "coal_to_mana"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "fill_reag"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "uncan_reag"), nullptr);
+        // Net consumption for 2 metal_ingot/s: 1 feed_dust + 1 acid_base + (3 - 2 = 1) reagent, 0 calcium/empty_cell!
+        EXPECT_NEAR(findUsedInputRate(res, "feed_dust"), 1.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "acid_base"), 1.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "reagent"), 1.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "calcium"), 0.0, 1e-6);
+        EXPECT_NEAR(findUsedInputRate(res, "empty_cell"), 0.0, 1e-6);
+        for (const auto& ar : res.active_recipes) {
+            EXPECT_GT(ar.machine_count, 1e-5) << "Ghost node found: " << ar.recipe_id;
+        }
+    }
+}

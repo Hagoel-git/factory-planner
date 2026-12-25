@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -33,11 +34,18 @@ using operations_research::MPVariable;
 
 constexpr double kZeroEps = 1e-9;
 constexpr double kScaledZeroEps = 1e-12;
-constexpr double kReadyIntermediateWeightScale = 1e-4;
+constexpr double kExplicitAmbientRawScale = 0.1;
+constexpr double kReadyIntermediateCappedScale = 0.05;
+constexpr double kReadyIntermediateUnlimitedScale = 0.5;
 constexpr double kNonExtractableRawPenalty = 500.0;
 constexpr double kDisposalSinkBypWeight = 0.1;
 constexpr size_t kMaxRecyclingRecipes = 2000;
 constexpr size_t kMaxRecyclingRecipesLarge = 200;
+constexpr size_t kMaxHop1PerByproductLarge = 6;
+constexpr size_t kMaxActiveRecycleHops = 4;
+constexpr size_t kMaxEnrichmentRecipes = 48;
+constexpr size_t kMaxEnrichmentChainsPerRes = 4;
+constexpr size_t kMaxEnrichmentRounds = 2;
 constexpr size_t kUnconstrainedConeThreshold = 2500;
 constexpr size_t kLargeConeAlternateBudget = 1600;
 constexpr size_t kLargeConeSpineFanout = 6;
@@ -520,8 +528,10 @@ void fixZeroVariablesByReducedCost(
 
     // Under minimization, a non-basic variable at lb=0 with strictly positive reduced cost
     // is provably zero in every optimal solution of this stage. Fixing it prevents downstream
-    // tie-break stages from spending +tol lock slack on phantom ~1e-7 dust nodes.
-    const double rcTol = std::max(1e-9 * std::max(1.0, objScale), 1e-6 * maxAbsRc);
+    // tie-break stages from spending +tol lock slack on phantom ~1e-6 dust nodes (especially
+    // for column-scaled fluid recipes whose true reduced cost is ~1e-6 while unrelated penalties
+    // push maxAbsRc up to ~100).
+    const double rcTol = std::max(1e-9 * std::max(1.0, objScale), 1e-9 * std::max(1.0, maxAbsRc));
     std::vector<MPVariable*> varsToFix;
     auto collectZero = [&](MPVariable* var) {
         if (!var || var->lb() != 0.0 || var->ub() <= 0.0) return;
@@ -1696,6 +1706,9 @@ GeneratorResult ProductionGenerator::generate(
             << " cone=" << result.stats.backward_cone_recipes
             << "/" << result.stats.forward_cone_recipes
             << "/" << result.stats.final_cone_recipes
+            << (result.stats.recycling_enrichment_recipes > 0
+                    ? ("(+" + std::to_string(result.stats.recycling_enrichment_recipes) + ")")
+                    : "")
             << " cand=" << result.stats.evaluated_candidates
             << " large_cone=" << (result.stats.large_cone_mode ? 1 : 0)
             << " active=" << result.stats.active_recipes
@@ -2080,10 +2093,25 @@ GeneratorResult ProductionGenerator::generate(
             return std::max(0.0, *inputCustomWeight[resIdx]);
         }
         const double wNorm = resourceNormWeight(resIdx);
-        if (!index.isNaturalRaw(resIdx)) {
-            return kReadyIntermediateWeightScale * wNorm;
+        // Pack-declared ambient "raw": true resources (e.g. Water, Air) default to a lower weight
+        // so the solver avoids building excessive machinery just to save free ambient fluids.
+        if (index.isExplicitRaw(resIdx)) {
+            return kExplicitAmbientRawScale * wNorm;
         }
-        if (index.packHasExtractors() && index.extractorsOf(resIdx).empty() && !index.isExplicitRaw(resIdx)) {
+        // In Strict mode, every available input was explicitly chosen by the user as a factory
+        // boundary feedstock, so all non-ambient inputs share the same normalized weight scale.
+        if (!req.auto_raw_inputs) {
+            return wNorm;
+        }
+        if (!index.isNaturalRaw(resIdx)) {
+            // In auto-raw mode, user-supplied capped intermediates are preferred first over mining
+            // raw ore from scratch (even under multi-output expansion like ore -> screws), while
+            // unlimited supplied intermediates retain substantial weight (0.5x) so recycling loops
+            // (e.g. Platline Sifter, lossy catalysts) remain strongly economical.
+            return (inputUnlimited[resIdx] ? kReadyIntermediateUnlimitedScale
+                                           : kReadyIntermediateCappedScale) * wNorm;
+        }
+        if (index.packHasExtractors() && index.extractorsOf(resIdx).empty()) {
             return kNonExtractableRawPenalty * wNorm;
         }
         return wNorm;
@@ -2316,6 +2344,26 @@ GeneratorResult ProductionGenerator::generate(
         return allMachinesBlockedByExtraInputsPred(rIdx, neverAvail, nullptr, /*ignoreRateInvariant=*/true);
     };
 
+    // Static port amount lookup for rare driven-catalytic-cycle stoichiometry checks.
+    auto staticPortInOutAmt = [&](uint32_t rIdx, uint32_t resIdx, double& inAmt, double& outAmt) {
+        inAmt = 0.0;
+        outAmt = 0.0;
+        const gamedata::Recipe& rec = pkg->recipes[rIdx];
+        const std::string& targetId = pkg->resources[resIdx].id;
+        for (const auto& p : rec.in) {
+            if (p.res.has_value() && *p.res == targetId) {
+                const double a = p.amount * p.chance;
+                if (std::isfinite(a) && a > 0.0) inAmt += a;
+            }
+        }
+        for (const auto& p : rec.out) {
+            if (p.res.has_value() && *p.res == targetId) {
+                const double a = p.amount * p.chance;
+                if (std::isfinite(a) && a > 0.0) outAmt += a;
+            }
+        }
+    };
+
     // Exact 2-phase level-synchronous Horn-clause forward BFS over CatalogIncidenceIndex:
     //  - Never mutates resDist during initialization (eliminates index-order cascade bugs).
     //  - Never pushes dist=0 resources into fwdQ (eliminates double-decrementing recUnmet on 2-input recipes).
@@ -2323,6 +2371,9 @@ GeneratorResult ProductionGenerator::generate(
     //  - Propagates only net-positive static outputs (m_recipeNetStaticOutputs) + visible extra_port outputs,
     //    preventing identity self-loops (e.g. Glass -> Glass) from fabricating resources at dist=1.
     //  - Gates recipes whose allowed machines all require an unreached unconditional extra-port input.
+    //  - Supports driven conserved/net-positive catalytic cycles (1-recipe like Kovarex and 2-recipe like
+    //    Ca <-> CaCl2 or Empty Cell <-> Nitric Acid Cell) that strictly net-consume a reached feedstock,
+    //    while rejecting zero-input perpetual-motion islands.
     constexpr uint32_t kInfDist = std::numeric_limits<uint32_t>::max();
     struct ForwardBfsResult {
         std::vector<uint32_t> resDist;
@@ -2345,6 +2396,8 @@ GeneratorResult ProductionGenerator::generate(
         std::vector<uint32_t> recUnmet(numRec, 0);
         std::vector<uint32_t> paramGroupSatMask(numRec, 0);
         std::vector<uint32_t> readyAtDist0;
+        std::vector<uint32_t> oneMissingCandidates;
+        std::vector<uint8_t> oneMissingQueued(numRec, 0);
         std::unordered_map<uint32_t, std::vector<uint32_t>> waitingOnExtraInput;
         std::queue<uint32_t> fwdQ;
 
@@ -2395,6 +2448,15 @@ GeneratorResult ProductionGenerator::generate(
             }
         };
 
+        auto allMandatoryParamGroupsSatisfied = [&](uint32_t rIdx) -> bool {
+            const auto& paramGroups = index.m_recipeParamInputGroups[rIdx];
+            for (size_t gi = 0; gi < paramGroups.size() && gi < 32; ++gi) {
+                if (paramGroups[gi].allow_none) continue;
+                if ((paramGroupSatMask[rIdx] & (1u << gi)) == 0) return false;
+            }
+            return true;
+        };
+
         // Phase 2: Count unmet mandatory fixed inputs and OreDict param groups against immutable dist=0.
         std::vector<uint32_t> missingExtra;
         for (size_t r = 0; r < numRec; ++r) {
@@ -2436,7 +2498,11 @@ GeneratorResult ProductionGenerator::generate(
             paramGroupSatMask[rIdx] = satMask;
             recUnmet[rIdx] = unmet;
 
-            if (unmet == 0 && isRecipeAllowed(rIdx)) {
+            if (unmet == 1 && index.m_recipeMandatoryInputs[rIdx].size() >= 2 &&
+                allMandatoryParamGroupsSatisfied(rIdx)) {
+                oneMissingQueued[rIdx] = 1;
+                oneMissingCandidates.push_back(rIdx);
+            } else if (unmet == 0 && isRecipeAllowed(rIdx)) {
                 if (!req.auto_raw_inputs && !recipeHasBootstrapInputForStrict(rIdx)) {
                     continue;
                 }
@@ -2480,78 +2546,265 @@ GeneratorResult ProductionGenerator::generate(
             fireRecipe(rIdx, 0);
         }
 
-        // Phase 4: Level-synchronous BFS over newly reached resources (each res enters fwdQ at most once).
-        while (!fwdQ.empty()) {
+        // Phase 4: Level-synchronous BFS over newly reached resources, interleaved with bounded
+        // driven-catalytic-cycle waves (so closed conserved catalysts like Ca <-> CaCl2 or
+        // Empty Cell <-> Nitric Acid Cell bootstrap cleanly from reached feedstocks).
+        auto drainFwdQueue = [&]() -> bool {
+            while (!fwdQ.empty()) {
+                if (isCancelled(cancelFlag)) {
+                    out.cancelled = true;
+                    return false;
+                }
+                const uint32_t ri = fwdQ.front();
+                fwdQ.pop();
+                const uint32_t d = out.resDist[ri];
+                if (out.unreachedTargets == 0 && depthSlack != kInfDist) {
+                    const uint32_t limitD = (out.maxTargetDist <= kInfDist - depthSlack)
+                        ? (out.maxTargetDist + depthSlack)
+                        : kInfDist;
+                    if (d > limitD) {
+                        while (!fwdQ.empty()) fwdQ.pop();
+                        break;
+                    }
+                }
+
+                // Wake recipes waiting solely on an unconditional extra-port input
+                if (auto wit = waitingOnExtraInput.find(ri); wit != waitingOnExtraInput.end()) {
+                    std::vector<uint32_t> waiters = std::move(wit->second);
+                    waitingOnExtraInput.erase(wit);
+                    for (uint32_t rIdx : waiters) {
+                        if (out.recReachable[rIdx]) continue;
+                        out.recMaxInDist[rIdx] = std::max(out.recMaxInDist[rIdx], d);
+                        missingExtra.clear();
+                        if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra, /*ignoreRateInvariant=*/true)) {
+                            for (uint32_t mRes : missingExtra) {
+                                waitingOnExtraInput[mRes].push_back(rIdx);
+                            }
+                        } else {
+                            fireRecipe(rIdx, out.recMaxInDist[rIdx]);
+                        }
+                    }
+                }
+
+                for (uint32_t rIdx : index.m_consumersOf[ri]) {
+                    if (recUnmet[rIdx] == 0) continue;
+                    bool matched = false;
+                    const auto& mand = index.m_recipeMandatoryInputs[rIdx];
+                    if (std::binary_search(mand.begin(), mand.end(), ri)) {
+                        --recUnmet[rIdx];
+                        matched = true;
+                    }
+                    const auto& paramGroups = index.m_recipeParamInputGroups[rIdx];
+                    if (!paramGroups.empty()) {
+                        for (size_t gi = 0; gi < paramGroups.size() && gi < 32; ++gi) {
+                            const auto& grp = paramGroups[gi];
+                            if (grp.allow_none) continue;
+                            const uint32_t bit = (1u << gi);
+                            if ((paramGroupSatMask[rIdx] & bit) != 0) continue;
+                            if (std::binary_search(grp.candidate_res_indices.begin(),
+                                                   grp.candidate_res_indices.end(), ri)) {
+                                paramGroupSatMask[rIdx] |= bit;
+                                if (recUnmet[rIdx] > 0) --recUnmet[rIdx];
+                                matched = true;
+                            }
+                        }
+                    }
+                    if (!matched) continue;
+                    out.recMaxInDist[rIdx] = std::max(out.recMaxInDist[rIdx], d);
+                    if (recUnmet[rIdx] == 1 && !oneMissingQueued[rIdx] &&
+                        mand.size() >= 2 && allMandatoryParamGroupsSatisfied(rIdx)) {
+                        oneMissingQueued[rIdx] = 1;
+                        oneMissingCandidates.push_back(rIdx);
+                    } else if (recUnmet[rIdx] == 0) {
+                        if (!isRecipeAllowed(rIdx)) continue;
+                        missingExtra.clear();
+                        if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra, /*ignoreRateInvariant=*/true)) {
+                            for (uint32_t mRes : missingExtra) {
+                                waitingOnExtraInput[mRes].push_back(rIdx);
+                            }
+                        } else {
+                            fireRecipe(rIdx, out.recMaxInDist[rIdx]);
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+
+        if (!drainFwdQueue()) {
+            return out;
+        }
+
+        constexpr int kMaxCatalyticWaves = 4;
+        for (int wave = 0; wave < kMaxCatalyticWaves; ++wave) {
             if (isCancelled(cancelFlag)) {
                 out.cancelled = true;
                 return out;
             }
-            const uint32_t ri = fwdQ.front();
-            fwdQ.pop();
-            const uint32_t d = out.resDist[ri];
-            if (out.unreachedTargets == 0 && depthSlack != kInfDist) {
-                const uint32_t limitD = (out.maxTargetDist <= kInfDist - depthSlack)
-                    ? (out.maxTargetDist + depthSlack)
-                    : kInfDist;
-                if (d > limitD) {
-                    break;
+            const uint32_t catLimitD = (out.unreachedTargets == 0 && depthSlack != kInfDist)
+                ? ((out.maxTargetDist <= kInfDist - depthSlack) ? (out.maxTargetDist + depthSlack) : kInfDist)
+                : kInfDist;
+
+            bool anyCatalyticFired = false;
+            const size_t candSnapshot = oneMissingCandidates.size();
+            for (size_t ci = 0; ci < candSnapshot; ++ci) {
+                const uint32_t r1 = oneMissingCandidates[ci];
+                if (out.recReachable[r1] || recUnmet[r1] != 1) continue;
+                if (!allMandatoryParamGroupsSatisfied(r1)) continue;
+                if (!isRecipeAllowed(r1)) continue;
+
+                const auto& mand1 = index.m_recipeMandatoryInputs[r1];
+                uint32_t catRes = kInfDist;
+                uint32_t unreachedCount = 0;
+                uint32_t maxReachedInD = out.recMaxInDist[r1];
+                bool hasNetConsumedFeedstock = false;
+
+                for (uint32_t inR : mand1) {
+                    if (out.resDist[inR] == kInfDist) {
+                        catRes = inR;
+                        ++unreachedCount;
+                    } else {
+                        maxReachedInD = std::max(maxReachedInD, out.resDist[inR]);
+                        if (!hasNetConsumedFeedstock) {
+                            double inA = 0.0, outA = 0.0;
+                            staticPortInOutAmt(r1, inR, inA, outA);
+                            if (inA > outA + 1e-9) {
+                                hasNetConsumedFeedstock = true;
+                            }
+                        }
+                    }
+                }
+                if (unreachedCount != 1 || catRes == kInfDist || !hasNetConsumedFeedstock) continue;
+                if (maxReachedInD > catLimitD) continue;
+                if (allMachinesBlockedByExtraInputsPred(r1, resReachedFn, nullptr, /*ignoreRateInvariant=*/true)) {
+                    continue;
+                }
+
+                double inCat1 = 0.0, outCat1 = 0.0;
+                staticPortInOutAmt(r1, catRes, inCat1, outCat1);
+                if (inCat1 <= kZeroEps) continue;
+
+                // Case 1: 1-recipe driven self-loop (e.g. Kovarex)
+                if (outCat1 >= inCat1 - 1e-9) {
+                    recUnmet[r1] = 0;
+                    fireRecipe(r1, maxReachedInD);
+                    recordResourceDist(catRes, maxReachedInD + 1);
+                    anyCatalyticFired = true;
+                    continue;
+                }
+
+                // Case 2: 2-recipe driven conserved/net-positive catalytic cycle (r1 <-> r2)
+                const double netInCat1 = inCat1 - outCat1;
+                bool firedPair = false;
+                for (uint32_t midRes : index.m_recipeNetStaticOutputs[r1]) {
+                    if (midRes == catRes || out.resDist[midRes] != kInfDist || index.isRateInvariant(midRes)) {
+                        continue;
+                    }
+                    if (index.m_consumersOf[midRes].size() > 64) continue;
+
+                    double midIn1 = 0.0, midOut1 = 0.0;
+                    staticPortInOutAmt(r1, midRes, midIn1, midOut1);
+                    const double netOutMid1 = midOut1 - midIn1;
+                    if (netOutMid1 <= kZeroEps) continue;
+
+                    for (uint32_t r2 : index.m_consumersOf[midRes]) {
+                        if (r2 == r1 || out.recReachable[r2]) continue;
+                        if (index.m_isExtractorRecipe[r2] || index.m_isDisposalRecipe[r2]) continue;
+                        if (!index.m_visibility.isRecipeVisible(r2) || blacklistedRecipes[r2]) continue;
+                        if (excludedRecs != nullptr && (*excludedRecs)[r2]) continue;
+                        if (!isRecipeAllowed(r2)) continue;
+
+                        double midIn2 = 0.0, midOut2 = 0.0;
+                        staticPortInOutAmt(r2, midRes, midIn2, midOut2);
+                        const double netInMid2 = midIn2 - midOut2;
+                        if (netInMid2 <= kZeroEps) continue;
+
+                        double catIn2 = 0.0, catOut2 = 0.0;
+                        staticPortInOutAmt(r2, catRes, catIn2, catOut2);
+                        const double netOutCat2 = catOut2 - catIn2;
+                        if (netOutCat2 <= kZeroEps) continue;
+
+                        // Must close catalyst stoichiometry without net loss
+                        if ((netOutMid1 / netInMid2) * netOutCat2 < netInCat1 - 1e-9) continue;
+
+                        // All other inputs of r2 must already be reached
+                        bool r2InputsOk = true;
+                        uint32_t maxOtherInD2 = 0;
+                        const auto& mand2 = index.m_recipeMandatoryInputs[r2];
+                        for (uint32_t in2 : mand2) {
+                            if (in2 == midRes) continue;
+                            if (out.resDist[in2] == kInfDist) {
+                                r2InputsOk = false;
+                                break;
+                            }
+                            maxOtherInD2 = std::max(maxOtherInD2, out.resDist[in2]);
+                        }
+                        if (!r2InputsOk) continue;
+
+                        for (const auto& grp2 : index.m_recipeParamInputGroups[r2]) {
+                            if (grp2.allow_none) continue;
+                            bool anyOk = false;
+                            for (uint32_t cr : grp2.candidate_res_indices) {
+                                if (cr == midRes || out.resDist[cr] != kInfDist) {
+                                    anyOk = true;
+                                    if (cr != midRes) maxOtherInD2 = std::max(maxOtherInD2, out.resDist[cr]);
+                                    break;
+                                }
+                            }
+                            if (!anyOk) {
+                                r2InputsOk = false;
+                                break;
+                            }
+                        }
+                        if (!r2InputsOk) continue;
+
+                        auto reachedWithMid = [&](uint32_t ri) -> bool {
+                            return ri == midRes || out.resDist[ri] != kInfDist;
+                        };
+                        if (allMachinesBlockedByExtraInputsPred(r2, reachedWithMid, nullptr, /*ignoreRateInvariant=*/true)) {
+                            continue;
+                        }
+
+                        // Reject exact reverse/canceling loops (e.g. Fluid + Cell <-> Fluid Cell):
+                        // require at least one net product not consumed back by the partner recipe.
+                        bool hasUsefulNetProduct = false;
+                        for (uint32_t o1 : index.m_recipeNetStaticOutputs[r1]) {
+                            if (o1 != midRes && !std::binary_search(mand2.begin(), mand2.end(), o1)) {
+                                hasUsefulNetProduct = true;
+                                break;
+                            }
+                        }
+                        if (!hasUsefulNetProduct) {
+                            for (uint32_t o2 : index.m_recipeNetStaticOutputs[r2]) {
+                                if (o2 != catRes && !std::binary_search(mand1.begin(), mand1.end(), o2)) {
+                                    hasUsefulNetProduct = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!hasUsefulNetProduct) continue;
+
+                        // Fire driven catalytic pair (r1 -> midRes -> r2 -> catRes)
+                        recUnmet[r1] = 0;
+                        fireRecipe(r1, maxReachedInD);
+                        const uint32_t dMid = (out.resDist[midRes] != kInfDist)
+                            ? out.resDist[midRes]
+                            : (maxReachedInD + 1);
+                        const uint32_t maxInD2 = std::max(dMid, maxOtherInD2);
+                        recUnmet[r2] = 0;
+                        fireRecipe(r2, maxInD2);
+                        recordResourceDist(catRes, maxInD2 + 1);
+                        anyCatalyticFired = true;
+                        firedPair = true;
+                        break;
+                    }
+                    if (firedPair) break;
                 }
             }
 
-            // Wake recipes waiting solely on an unconditional extra-port input
-            if (auto wit = waitingOnExtraInput.find(ri); wit != waitingOnExtraInput.end()) {
-                std::vector<uint32_t> waiters = std::move(wit->second);
-                waitingOnExtraInput.erase(wit);
-                for (uint32_t rIdx : waiters) {
-                    if (out.recReachable[rIdx]) continue;
-                    out.recMaxInDist[rIdx] = std::max(out.recMaxInDist[rIdx], d);
-                    missingExtra.clear();
-                    if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra, /*ignoreRateInvariant=*/true)) {
-                        for (uint32_t mRes : missingExtra) {
-                            waitingOnExtraInput[mRes].push_back(rIdx);
-                        }
-                    } else {
-                        fireRecipe(rIdx, out.recMaxInDist[rIdx]);
-                    }
-                }
-            }
-
-            for (uint32_t rIdx : index.m_consumersOf[ri]) {
-                if (recUnmet[rIdx] == 0) continue;
-                bool matched = false;
-                const auto& mand = index.m_recipeMandatoryInputs[rIdx];
-                if (std::binary_search(mand.begin(), mand.end(), ri)) {
-                    --recUnmet[rIdx];
-                    matched = true;
-                }
-                const auto& paramGroups = index.m_recipeParamInputGroups[rIdx];
-                if (!paramGroups.empty()) {
-                    for (size_t gi = 0; gi < paramGroups.size() && gi < 32; ++gi) {
-                        const auto& grp = paramGroups[gi];
-                        if (grp.allow_none) continue;
-                        const uint32_t bit = (1u << gi);
-                        if ((paramGroupSatMask[rIdx] & bit) != 0) continue;
-                        if (std::binary_search(grp.candidate_res_indices.begin(),
-                                               grp.candidate_res_indices.end(), ri)) {
-                            paramGroupSatMask[rIdx] |= bit;
-                            if (recUnmet[rIdx] > 0) --recUnmet[rIdx];
-                            matched = true;
-                        }
-                    }
-                }
-                if (!matched) continue;
-                out.recMaxInDist[rIdx] = std::max(out.recMaxInDist[rIdx], d);
-                if (recUnmet[rIdx] == 0) {
-                    if (!isRecipeAllowed(rIdx)) continue;
-                    missingExtra.clear();
-                    if (allMachinesBlockedByExtraInputsPred(rIdx, resReachedFn, &missingExtra, /*ignoreRateInvariant=*/true)) {
-                        for (uint32_t mRes : missingExtra) {
-                            waitingOnExtraInput[mRes].push_back(rIdx);
-                        }
-                    } else {
-                        fireRecipe(rIdx, out.recMaxInDist[rIdx]);
-                    }
-                }
+            if (!anyCatalyticFired) break;
+            if (!drainFwdQueue()) {
+                return out;
             }
         }
 
@@ -2670,6 +2923,9 @@ GeneratorResult ProductionGenerator::generate(
     }
 
     std::vector<uint32_t> finalConeRecipes;
+    std::vector<uint8_t> aliveRec(numRec, 0);
+    std::vector<uint8_t> producible(numRes, 0);
+    std::vector<uint8_t> inConeRes(numRes, 0);
     std::vector<EvaluatedCandidate> candidates;
     std::vector<uint32_t> coneResources;
     std::vector<int32_t> resToConeSlot(numRes, -1);
@@ -3320,7 +3576,7 @@ GeneratorResult ProductionGenerator::generate(
     // Pass 2: Co-Inductive Dead-End Pruning (Greatest Fixed Point on Backward Cone)
     // Preserves steady-state self-loops (Kovarex) and catalytic cycles while pruning 100% of
     // dead-end branches rooted at disabled/blacklisted/missing resources.
-    std::vector<uint8_t> aliveRec(numRec, 0);
+    std::fill(aliveRec.begin(), aliveRec.end(), 0);
     for (uint32_t rIdx : backConeRecipes) {
         aliveRec[rIdx] = 1;
     }
@@ -3367,7 +3623,7 @@ GeneratorResult ProductionGenerator::generate(
         sortUnique(vec);
     }
 
-    std::vector<uint8_t> producible(numRes, 0);
+    std::fill(producible.begin(), producible.end(), 0);
     std::queue<uint32_t> deadQueue;
     for (uint32_t resIdx : backConeResources) {
         if (hasExternalSupply(resIdx) || aliveProducerCount[resIdx] > 0) {
@@ -3558,22 +3814,187 @@ GeneratorResult ProductionGenerator::generate(
             }
         };
 
+        auto drainBootQ = [&]() {
+            while (!bootQ.empty()) {
+                const uint32_t ri = bootQ.front();
+                bootQ.pop();
+                auto cit = coneConsumers.find(ri);
+                if (cit == coneConsumers.end()) continue;
+                for (uint32_t rIdx : cit->second) {
+                    if (!aliveRec[rIdx] || bootRec[rIdx]) continue;
+                    if (isStrictBootReady(rIdx)) {
+                        fireStrictBoot(rIdx);
+                    }
+                }
+            }
+        };
+
         for (uint32_t rIdx : forwardConeRecipes) {
             if (isStrictBootReady(rIdx)) {
                 fireStrictBoot(rIdx);
             }
         }
-        while (!bootQ.empty()) {
-            const uint32_t ri = bootQ.front();
-            bootQ.pop();
-            auto cit = coneConsumers.find(ri);
-            if (cit == coneConsumers.end()) continue;
-            for (uint32_t rIdx : cit->second) {
-                if (!aliveRec[rIdx] || bootRec[rIdx]) continue;
-                if (isStrictBootReady(rIdx)) {
-                    fireStrictBoot(rIdx);
+        drainBootQ();
+
+        // Driven catalytic cycle waves in Strict mode: allow 1-recipe self-loops (Kovarex) and
+        // 2-recipe conserved/net-positive catalytic cycles (e.g. Ca <-> CaCl2, Empty Cell <->
+        // Nitric Acid Cell) that strictly net-consume an already-bootstrapped feedstock, while
+        // still pruning 100% of zero-input perpetual-motion islands.
+        constexpr int kMaxStrictCatalyticWaves = 4;
+        for (int wave = 0; wave < kMaxStrictCatalyticWaves; ++wave) {
+            bool anyFired = false;
+            for (uint32_t r1 : forwardConeRecipes) {
+                if (!aliveRec[r1] || bootRec[r1]) continue;
+                if (index.m_isExtractorRecipe[r1] || index.m_isDisposalRecipe[r1]) continue;
+                const auto& mand1 = index.m_recipeMandatoryInputs[r1];
+                if (mand1.size() < 2) continue;
+
+                // All mandatory param groups of r1 must be satisfied
+                bool paramsOk = true;
+                for (const auto& grp : index.m_recipeParamInputGroups[r1]) {
+                    if (grp.allow_none) continue;
+                    bool anyOk = false;
+                    for (uint32_t cr : grp.candidate_res_indices) {
+                        if (bootRes[cr]) {
+                            anyOk = true;
+                            break;
+                        }
+                    }
+                    if (!anyOk) {
+                        paramsOk = false;
+                        break;
+                    }
+                }
+                if (!paramsOk) continue;
+
+                uint32_t catRes = kInfDist;
+                uint32_t missingCount = 0;
+                bool hasNetConsumedFeedstock = false;
+                for (uint32_t inR : mand1) {
+                    if (!bootRes[inR]) {
+                        catRes = inR;
+                        ++missingCount;
+                    } else if (!hasNetConsumedFeedstock) {
+                        double inA = 0.0, outA = 0.0;
+                        staticPortInOutAmt(r1, inR, inA, outA);
+                        if (inA > outA + 1e-9) {
+                            hasNetConsumedFeedstock = true;
+                        }
+                    }
+                }
+                if (missingCount != 1 || catRes == kInfDist || !hasNetConsumedFeedstock) continue;
+                if (allMachinesBlockedByExtraInputsPred(r1, bootResPred, nullptr, /*ignoreRateInvariant=*/true)) {
+                    continue;
+                }
+
+                double inCat1 = 0.0, outCat1 = 0.0;
+                staticPortInOutAmt(r1, catRes, inCat1, outCat1);
+                if (inCat1 <= kZeroEps) continue;
+
+                // Case 1: 1-recipe driven self-loop (Kovarex)
+                if (outCat1 >= inCat1 - 1e-9) {
+                    fireStrictBoot(r1);
+                    if (!bootRes[catRes]) {
+                        bootRes[catRes] = 1;
+                        bootQ.push(catRes);
+                    }
+                    anyFired = true;
+                    continue;
+                }
+
+                // Case 2: 2-recipe driven catalytic cycle within alive cone recipes
+                const double netInCat1 = inCat1 - outCat1;
+                bool firedPair = false;
+                for (uint32_t midRes : index.m_recipeNetStaticOutputs[r1]) {
+                    if (midRes == catRes || bootRes[midRes] || index.isRateInvariant(midRes)) continue;
+                    auto cit = coneConsumers.find(midRes);
+                    if (cit == coneConsumers.end()) continue;
+
+                    double midIn1 = 0.0, midOut1 = 0.0;
+                    staticPortInOutAmt(r1, midRes, midIn1, midOut1);
+                    const double netOutMid1 = midOut1 - midIn1;
+                    if (netOutMid1 <= kZeroEps) continue;
+
+                    for (uint32_t r2 : cit->second) {
+                        if (r2 == r1 || !aliveRec[r2] || bootRec[r2]) continue;
+                        if (index.m_isExtractorRecipe[r2] || index.m_isDisposalRecipe[r2]) continue;
+
+                        double midIn2 = 0.0, midOut2 = 0.0;
+                        staticPortInOutAmt(r2, midRes, midIn2, midOut2);
+                        const double netInMid2 = midIn2 - midOut2;
+                        if (netInMid2 <= kZeroEps) continue;
+
+                        double catIn2 = 0.0, catOut2 = 0.0;
+                        staticPortInOutAmt(r2, catRes, catIn2, catOut2);
+                        const double netOutCat2 = catOut2 - catIn2;
+                        if (netOutCat2 <= kZeroEps) continue;
+
+                        if ((netOutMid1 / netInMid2) * netOutCat2 < netInCat1 - 1e-9) continue;
+
+                        bool r2Ok = true;
+                        const auto& mand2 = index.m_recipeMandatoryInputs[r2];
+                        for (uint32_t in2 : mand2) {
+                            if (in2 != midRes && !bootRes[in2]) {
+                                r2Ok = false;
+                                break;
+                            }
+                        }
+                        if (!r2Ok) continue;
+                        for (const auto& grp2 : index.m_recipeParamInputGroups[r2]) {
+                            if (grp2.allow_none) continue;
+                            bool anyOk = false;
+                            for (uint32_t cr : grp2.candidate_res_indices) {
+                                if (cr == midRes || bootRes[cr]) {
+                                    anyOk = true;
+                                    break;
+                                }
+                            }
+                            if (!anyOk) {
+                                r2Ok = false;
+                                break;
+                            }
+                        }
+                        if (!r2Ok) continue;
+
+                        auto bootWithMid = [&](uint32_t ri) -> bool {
+                            return ri == midRes || bootRes[ri] != 0;
+                        };
+                        if (allMachinesBlockedByExtraInputsPred(r2, bootWithMid, nullptr, /*ignoreRateInvariant=*/true)) {
+                            continue;
+                        }
+
+                        bool hasUsefulNetProduct = false;
+                        for (uint32_t o1 : index.m_recipeNetStaticOutputs[r1]) {
+                            if (o1 != midRes && !std::binary_search(mand2.begin(), mand2.end(), o1)) {
+                                hasUsefulNetProduct = true;
+                                break;
+                            }
+                        }
+                        if (!hasUsefulNetProduct) {
+                            for (uint32_t o2 : index.m_recipeNetStaticOutputs[r2]) {
+                                if (o2 != catRes && !std::binary_search(mand1.begin(), mand1.end(), o2)) {
+                                    hasUsefulNetProduct = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!hasUsefulNetProduct) continue;
+
+                        fireStrictBoot(r1);
+                        fireStrictBoot(r2);
+                        if (!bootRes[catRes]) {
+                            bootRes[catRes] = 1;
+                            bootQ.push(catRes);
+                        }
+                        anyFired = true;
+                        firedPair = true;
+                        break;
+                    }
+                    if (firedPair) break;
                 }
             }
+            if (!anyFired) break;
+            drainBootQ();
         }
 
         std::vector<uint32_t> strictKept;
@@ -3873,20 +4294,24 @@ GeneratorResult ProductionGenerator::generate(
     }
 
     // Pass 3: Bounded Byproduct Recycling & Disposal Closure
-    std::vector<uint8_t> inConeRes(numRes, 0);
+    std::fill(inConeRes.begin(), inConeRes.end(), 0);
+    std::vector<uint8_t> inConeDemandRes(numRes, 0);
     std::vector<uint32_t> byproductResources;
     std::vector<uint8_t> isByproductRes(numRes, 0);
 
     for (const auto& t : targets) {
         inConeRes[t.res_idx] = 1;
+        inConeDemandRes[t.res_idx] = 1;
     }
     for (uint32_t rIdx : forwardConeRecipes) {
         for (uint32_t inRes : index.m_recipeStaticInputs[rIdx]) {
             inConeRes[inRes] = 1;
+            inConeDemandRes[inRes] = 1;
         }
         for (const auto& ep : index.m_recipeExtraPorts[rIdx]) {
             if (ep.is_input && !blacklistedMachines[ep.machine_idx]) {
                 inConeRes[ep.res_idx] = 1;
+                inConeDemandRes[ep.res_idx] = 1;
             }
         }
         recipeOutputsForCone(rIdx, tmpOuts);
@@ -3927,12 +4352,23 @@ GeneratorResult ProductionGenerator::generate(
     finalConeRecipes = forwardConeRecipes;
     size_t addedRecycling = 0;
     const size_t recyclingBudget = largeConeMode ? kMaxRecyclingRecipesLarge : kMaxRecyclingRecipes;
+    // Reserve half of the large-cone recycling budget for Hop 2 so 1-hop churn cannot starve
+    // 2-hop byproduct recovery loops (e.g. Platinum Salt -> Sifter -> EBF -> Platinum Powder).
+    const size_t hop1Budget = largeConeMode ? (recyclingBudget / 2) : recyclingBudget;
 
-    // 3b: Up to 2-hop byproduct recycling loops feeding back into the active cone
+    // 3b: Up to 2-hop byproduct recycling loops feeding back into demanded cone resources
     {
         std::vector<uint8_t> hop1OutFlag(numRes, 0);
         std::unordered_map<uint32_t, std::vector<uint32_t>> hop1ProducersByRes;
         std::vector<uint32_t> hop1OutList;
+
+        auto feedsBackToDemanded = [&](const std::vector<uint32_t>& outs, uint32_t srcRes) -> bool {
+            for (uint32_t outRes : outs) {
+                if (outRes == srcRes) continue;
+                if (inConeDemandRes[outRes]) return true;
+            }
+            return false;
+        };
 
         for (size_t bi = 0; bi < byproductResources.size(); ++bi) {
             const uint32_t bypRes = byproductResources[bi];
@@ -3941,14 +4377,13 @@ GeneratorResult ProductionGenerator::generate(
                 finalizeTiming();
                 return result;
             }
-            if (addedRecycling >= recyclingBudget) break;
             if (largeConeMode &&
                 req.byproduct_policy != GeneratorByproductPolicy::ForbidExcess &&
                 index.m_consumersOf[bypRes].size() > 64) {
                 continue;
             }
+            size_t addedForThisByp = 0;
             for (uint32_t rIdx : index.m_consumersOf[bypRes]) {
-                if (addedRecycling >= recyclingBudget) break;
                 if (aliveRec[rIdx] || index.m_isExtractorRecipe[rIdx] || index.m_isDisposalRecipe[rIdx]) {
                     continue;
                 }
@@ -3956,17 +4391,17 @@ GeneratorResult ProductionGenerator::generate(
                 if (!recipeInputsAvailableForClosure(rIdx, nullptr)) continue;
 
                 recipeOutputsForCone(rIdx, tmpOuts);
-                bool feedsBackDirect = false;
-                for (uint32_t outRes : tmpOuts) {
-                    if (inConeRes[outRes]) {
-                        feedsBackDirect = true;
-                        break;
-                    }
-                }
-                if (feedsBackDirect) {
+                if (feedsBackToDemanded(tmpOuts, bypRes)) {
+                    if (addedRecycling >= hop1Budget) continue;
+                    if (largeConeMode && addedForThisByp >= kMaxHop1PerByproductLarge) continue;
                     aliveRec[rIdx] = 1;
                     finalConeRecipes.push_back(rIdx);
                     ++addedRecycling;
+                    ++addedForThisByp;
+                    for (uint32_t inRes : index.m_recipeStaticInputs[rIdx]) {
+                        inConeRes[inRes] = 1;
+                        inConeDemandRes[inRes] = 1;
+                    }
                     const bool recMultiOut = (tmpOuts.size() > 1);
                     for (uint32_t outRes : tmpOuts) {
                         inConeRes[outRes] = 1;
@@ -3978,17 +4413,21 @@ GeneratorResult ProductionGenerator::generate(
                     }
                 } else {
                     for (uint32_t outRes : tmpOuts) {
+                        if (outRes == bypRes || index.isRateInvariant(outRes)) continue;
                         if (!hop1OutFlag[outRes]) {
                             hop1OutFlag[outRes] = 1;
                             hop1OutList.push_back(outRes);
                         }
-                        hop1ProducersByRes[outRes].push_back(rIdx);
+                        auto& prods = hop1ProducersByRes[outRes];
+                        if (prods.size() < 4) {
+                            prods.push_back(rIdx);
+                        }
                     }
                 }
             }
         }
 
-        // Hop 2: check if a second recipe converts a hop-1 output back into inConeRes
+        // Hop 2: check if a second recipe converts a hop-1 output back into inConeDemandRes
         for (uint32_t midRes : hop1OutList) {
             if (addedRecycling >= recyclingBudget) break;
             if (largeConeMode && index.m_consumersOf[midRes].size() > 64) continue;
@@ -4001,18 +4440,15 @@ GeneratorResult ProductionGenerator::generate(
                 if (!recipeInputsAvailableForClosure(r2Idx, &hop1OutFlag)) continue;
 
                 recipeOutputsForCone(r2Idx, tmpOuts);
-                bool feedsBack = false;
-                for (uint32_t outRes : tmpOuts) {
-                    if (inConeRes[outRes]) {
-                        feedsBack = true;
-                        break;
-                    }
-                }
-                if (!feedsBack) continue;
+                if (!feedsBackToDemanded(tmpOuts, midRes)) continue;
 
                 aliveRec[r2Idx] = 1;
                 finalConeRecipes.push_back(r2Idx);
                 ++addedRecycling;
+                for (uint32_t inRes : index.m_recipeStaticInputs[r2Idx]) {
+                    inConeRes[inRes] = 1;
+                    inConeDemandRes[inRes] = 1;
+                }
                 for (uint32_t outRes : tmpOuts) {
                     inConeRes[outRes] = 1;
                     producible[outRes] = 1;
@@ -4452,7 +4888,8 @@ GeneratorResult ProductionGenerator::generate(
     };
 
     size_t enumExpandedCandidates = 0;
-    for (uint32_t rIdx : finalConeRecipes) {
+    auto evaluateRecipesBatch = [&](const std::vector<uint32_t>& batch) -> bool {
+        for (uint32_t rIdx : batch) {
         const gamedata::Recipe& rec = pkg->recipes[rIdx];
         const bool isAlt = isAlternateRecipe(rec);
 
@@ -4520,8 +4957,7 @@ GeneratorResult ProductionGenerator::generate(
         for (const std::string& machId : candidateMachines) {
             if ((++evalCounter & 255u) == 0 && isCancelled(cancelFlag)) {
                 result.status = GeneratorStatus::Cancelled;
-                finalizeTiming();
-                return result;
+                return false;
             }
 
             const auto mit = pkg->machine_index.find(machId);
@@ -4792,6 +5228,13 @@ GeneratorResult ProductionGenerator::generate(
         for (auto& c : recipeCands) {
             candidates.push_back(std::move(c));
         }
+        }
+        return true;
+    };
+
+    if (!evaluateRecipesBatch(finalConeRecipes)) {
+        finalizeTiming();
+        return result;
     }
 
     result.stats.evaluated_candidates = candidates.size();
@@ -4847,6 +5290,7 @@ GeneratorResult ProductionGenerator::generate(
     // ------------------------------------------------------------------------
     tLpStart = absl::Now();
 
+    auto buildAndSolveStageD1 = [&]() {
     // Build compact cone resource table
     coneResources.clear();
     std::fill(resToConeSlot.begin(), resToConeSlot.end(), -1);
@@ -5257,9 +5701,10 @@ GeneratorResult ProductionGenerator::generate(
     // Stage 0b (Balanced Objective Scale Calibration):
     // Calibrate machine regularization weight `alpha` from the minimum-machine LP baseline
     // (tie-broken by raw input cost) so `costBalanced = costRaw + alpha * costMach` is invariant
-    // to target rate scaling and pack fluid/item/time unit scales: ~8% of the min-machine raw
-    // cost per machine rejects huge slow zero-raw exploits (e.g. 134k Gleba bacteria or 1.77M
-    // Crop Managers) while preserving genuinely economical raw-saving alternates.
+    // to target rate scaling and pack fluid/item/time unit scales: ~3% of the min-machine raw
+    // cost per machine rejects huge slow zero-raw exploits (e.g. 150x slow farms, 134k Gleba
+    // bacteria, or 1.77M Crop Managers) while preserving genuine multi-machine raw-saving
+    // recycling loops (e.g. GTNH Platline Sifter + EBF or CaCl2 electrolysis).
     if (req.objective == GeneratorObjectiveKind::Balanced && st1 != MPSolver::INFEASIBLE) {
         LinearCost calProbeCost = costMach;
         const double machMaxC = std::max(1e-30, costMach.maxAbsCoeff());
@@ -5273,7 +5718,7 @@ GeneratorResult ProductionGenerator::generate(
         if (stCal == MPSolver::INFEASIBLE) {
             st1 = MPSolver::INFEASIBLE;
         } else {
-            double balancedAlpha = 0.05;
+            double balancedAlpha = 0.03;
             if (stCal == MPSolver::OPTIMAL) {
                 auto readCalVal = [&](const MPVariable* v) -> double {
                     if (v == nullptr) return 0.0;
@@ -5291,7 +5736,7 @@ GeneratorResult ProductionGenerator::generate(
                 const double mStar = costMach.evaluate(xCal, uCal, sCal);
                 const double rAtMStar = costRaw.evaluate(xCal, uCal, sCal);
                 if (mStar > 1e-12 && rAtMStar > 1e-12) {
-                    balancedAlpha = std::clamp(0.08 * (rAtMStar / mStar), 1e-4, 100.0);
+                    balancedAlpha = std::clamp(0.03 * (rAtMStar / mStar), 1e-4, 100.0);
                 }
             }
             costPrimary = costRaw;
@@ -5310,6 +5755,9 @@ GeneratorResult ProductionGenerator::generate(
     if (st1 != MPSolver::INFEASIBLE) {
         st1 = solveMinimizeStage(*solver, stage1Terms, stage1Obj, &stage1MaxCoeff);
     }
+    }; // end buildAndSolveStageD1
+
+    buildAndSolveStageD1();
 
     if (st1 == MPSolver::INFEASIBLE && largeConeMode &&
         widenTier + 1 < maxWidenTiers && fwdUnreachedTargets == 0) {
@@ -5322,6 +5770,273 @@ GeneratorResult ProductionGenerator::generate(
         }
         priorTierFailedInLp = true;
         continue;
+    }
+
+    // Post-LP Active-Byproduct Multi-Hop Recycling Enrichment (1-2 rounds, up to 4 hops):
+    // Inspect the actual unconsumed excess byproducts (s_c > 0) and active demanded resources
+    // (targets, active external inputs u_c > 0, and inputs of active recipes x_k > 0) from
+    // Stage 1, and run a surgical multi-hop forward search to discover recycling loops that
+    // Pass 3b could not reach (e.g. 2-4 hop loops on 200k-recipe packs like GTNH Platline).
+    if (st1 == MPSolver::OPTIMAL) {
+        size_t totalEnrichAdded = 0;
+        for (size_t enrichRound = 0;
+             enrichRound < kMaxEnrichmentRounds && totalEnrichAdded < kMaxEnrichmentRecipes;
+             ++enrichRound) {
+            if (isCancelled(cancelFlag)) {
+                result.status = GeneratorStatus::Cancelled;
+                finalizeTiming();
+                return result;
+            }
+            const size_t curConeN = coneResources.size();
+            const size_t curCandN = candidates.size();
+            const size_t remEnrichBudget = kMaxEnrichmentRecipes - totalEnrichAdded;
+
+            std::vector<std::pair<double, uint32_t>> activeExcessScored;
+            std::vector<uint8_t> activeDemandRes(numRes, 0);
+            for (const auto& t : targets) {
+                activeDemandRes[t.res_idx] = 1;
+            }
+            double maxNormExcess = 0.0;
+            for (size_t c = 0; c < curConeN; ++c) {
+                const uint32_t resIdx = coneResources[c];
+                if (uVars[c] != nullptr && uVars[c]->solution_value() > kScaledZeroEps) {
+                    activeDemandRes[resIdx] = 1;
+                }
+                if (demandByCone[c] <= 0.0 &&
+                    sVars[c] != nullptr && sVars[c]->solution_value() > kScaledZeroEps &&
+                    !index.isRateInvariant(resIdx)) {
+                    const double normEx = sVars[c]->solution_value() * resourceNormWeight(resIdx);
+                    maxNormExcess = std::max(maxNormExcess, normEx);
+                    activeExcessScored.emplace_back(normEx, resIdx);
+                }
+            }
+            for (size_t k = 0; k < curCandN; ++k) {
+                if (xVars[k] != nullptr && xVars[k]->solution_value() > kScaledZeroEps) {
+                    for (const auto& [inRes, amt] : candidates[k].in_amounts) {
+                        if (amt > kZeroEps) {
+                            activeDemandRes[inRes] = 1;
+                        }
+                    }
+                }
+            }
+            if (activeExcessScored.empty()) break;
+
+            // Prioritize substantial excess byproducts (largest normalized flow first) and skip
+            // trace numerical dust (< 0.1% of the largest excess) so the enrichment budget targets
+            // genuine recovery loops like Platline Salt rather than trace hydrocarbon noise.
+            std::sort(activeExcessScored.begin(), activeExcessScored.end(),
+                      [](const auto& a, const auto& b) {
+                          if (std::abs(a.first - b.first) > 1e-12) return a.first > b.first;
+                          return a.second < b.second;
+                      });
+            std::vector<uint32_t> activeExcessRes;
+            activeExcessRes.reserve(activeExcessScored.size());
+            const double minNormExcess = maxNormExcess * 1e-3;
+            for (const auto& [normEx, resIdx] : activeExcessScored) {
+                if (normEx >= minNormExcess) {
+                    activeExcessRes.push_back(resIdx);
+                }
+            }
+            if (activeExcessRes.empty()) break;
+
+            const absl::Time tEnrichPruneStart = absl::Now();
+            std::vector<int8_t> reachedHop(numRes, -1);
+            std::vector<uint32_t> rootSourceRes(numRes, kInfDist);
+            // resIdx -> up to 2 shortest-hop parent edges (recipeIdx, prevRes)
+            std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> parentEdges;
+            std::unordered_map<uint32_t, size_t> chainsFoundPerRoot;
+
+            std::vector<uint32_t> frontier;
+            frontier.reserve(activeExcessRes.size());
+            for (uint32_t exRes : activeExcessRes) {
+                if (reachedHop[exRes] < 0) {
+                    reachedHop[exRes] = 0;
+                    rootSourceRes[exRes] = exRes;
+                    frontier.push_back(exRes);
+                }
+            }
+
+            auto enrichAvailPred = [&](uint32_t ri) -> bool {
+                return reachedHop[ri] >= 0 || producible[ri] != 0 ||
+                       (hasExternalSupply(ri) && !isOrphanNonExtractableRaw(ri));
+            };
+
+            auto enrichSideInputsOk = [&](uint32_t rIdx, uint32_t curRes) -> bool {
+                for (uint32_t inRes : index.m_recipeMandatoryInputs[rIdx]) {
+                    if (inRes == curRes) continue;
+                    if (!enrichAvailPred(inRes)) return false;
+                }
+                for (const auto& grp : index.m_recipeParamInputGroups[rIdx]) {
+                    if (grp.allow_none) continue;
+                    bool anyOk = false;
+                    for (uint32_t cr : grp.candidate_res_indices) {
+                        if (cr == curRes || enrichAvailPred(cr)) {
+                            anyOk = true;
+                            break;
+                        }
+                    }
+                    if (!anyOk) return false;
+                }
+                if (allMachinesBlockedByExtraInputsPred(rIdx, enrichAvailPred, nullptr, /*ignoreRateInvariant=*/true)) {
+                    return false;
+                }
+                return true;
+            };
+
+            std::vector<uint32_t> newRecycleRecipes;
+            std::vector<uint8_t> queuedNewRec(numRec, 0);
+            auto addEnrichRecipe = [&](uint32_t rIdx) {
+                if (aliveRec[rIdx] || queuedNewRec[rIdx]) return;
+                if (newRecycleRecipes.size() >= remEnrichBudget) return;
+                queuedNewRec[rIdx] = 1;
+                newRecycleRecipes.push_back(rIdx);
+            };
+
+            std::function<void(uint32_t, int)> backtrackParents = [&](uint32_t resIdx, int depthLeft) {
+                if (depthLeft <= 0 || reachedHop[resIdx] <= 0) return;
+                auto pit = parentEdges.find(resIdx);
+                if (pit == parentEdges.end()) return;
+                for (const auto& [pRec, prevR] : pit->second) {
+                    addEnrichRecipe(pRec);
+                    backtrackParents(prevR, depthLeft - 1);
+                }
+            };
+
+            for (int hop = 0; hop < static_cast<int>(kMaxActiveRecycleHops); ++hop) {
+                if (frontier.empty() || newRecycleRecipes.size() >= remEnrichBudget) break;
+                std::vector<uint32_t> nextFrontier;
+                constexpr size_t kMaxFrontierPerHop = 512;
+
+                for (uint32_t curRes : frontier) {
+                    if (newRecycleRecipes.size() >= remEnrichBudget) break;
+                    const size_t maxCons = (hop == 0) ? 256u : 128u;
+                    if (index.m_consumersOf[curRes].size() > maxCons) continue;
+                    const uint32_t rootR = rootSourceRes[curRes];
+
+                    for (uint32_t rIdx : index.m_consumersOf[curRes]) {
+                        if (newRecycleRecipes.size() >= remEnrichBudget) break;
+                        if (aliveRec[rIdx] || index.m_isExtractorRecipe[rIdx] || index.m_isDisposalRecipe[rIdx]) {
+                            continue;
+                        }
+                        if (!isRecipeAllowed(rIdx)) continue;
+                        if (!enrichSideInputsOk(rIdx, curRes)) continue;
+
+                        recipeOutputsForCone(rIdx, tmpOuts);
+                        bool hitsDemand = false;
+                        for (uint32_t outRes : tmpOuts) {
+                            if (outRes == curRes) continue;
+                            if (activeDemandRes[outRes]) {
+                                hitsDemand = true;
+                                break;
+                            }
+                        }
+
+                        if (hitsDemand) {
+                            if (chainsFoundPerRoot[rootR] < kMaxEnrichmentChainsPerRes) {
+                                ++chainsFoundPerRoot[rootR];
+                                addEnrichRecipe(rIdx);
+                                backtrackParents(curRes, hop);
+                            }
+                            continue;
+                        }
+
+                        if (hop + 1 < static_cast<int>(kMaxActiveRecycleHops)) {
+                            for (uint32_t outRes : tmpOuts) {
+                                if (outRes == curRes || index.isRateInvariant(outRes)) continue;
+                                if (reachedHop[outRes] >= 0 && reachedHop[outRes] < hop + 1) continue;
+                                if (reachedHop[outRes] < 0) {
+                                    if (nextFrontier.size() >= kMaxFrontierPerHop) continue;
+                                    reachedHop[outRes] = static_cast<int8_t>(hop + 1);
+                                    rootSourceRes[outRes] = rootR;
+                                    nextFrontier.push_back(outRes);
+                                }
+                                auto& pList = parentEdges[outRes];
+                                if (pList.size() < 2) {
+                                    bool dup = false;
+                                    for (const auto& [pr, _] : pList) {
+                                        if (pr == rIdx) {
+                                            dup = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!dup) {
+                                        pList.emplace_back(rIdx, curRes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                frontier = std::move(nextFrontier);
+            }
+
+            if (newRecycleRecipes.empty()) {
+                break;
+            }
+
+            // Commit newly discovered recycling recipes into the cone and attach any required extractors
+            for (uint32_t rIdx : newRecycleRecipes) {
+                aliveRec[rIdx] = 1;
+                finalConeRecipes.push_back(rIdx);
+                for (uint32_t inRes : index.m_recipeStaticInputs[rIdx]) {
+                    inConeRes[inRes] = 1;
+                }
+                recipeOutputsForCone(rIdx, tmpOuts);
+                for (uint32_t outRes : tmpOuts) {
+                    inConeRes[outRes] = 1;
+                    producible[outRes] = 1;
+                }
+            }
+            if (req.include_extractor_nodes) {
+                const size_t baseNewCount = newRecycleRecipes.size();
+                for (size_t ni = 0; ni < baseNewCount; ++ni) {
+                    const uint32_t rIdx = newRecycleRecipes[ni];
+                    for (uint32_t inRes : index.m_recipeStaticInputs[rIdx]) {
+                        if (!index.isNaturalRaw(inRes)) continue;
+                        for (uint32_t extIdx : index.m_extractorsOf[inRes]) {
+                            if (aliveRec[extIdx] || !isExtractorAllowedFor(extIdx, inRes)) continue;
+                            aliveRec[extIdx] = 1;
+                            finalConeRecipes.push_back(extIdx);
+                            newRecycleRecipes.push_back(extIdx);
+                            producible[inRes] = 1;
+                        }
+                    }
+                }
+            }
+            accumPruneMs += absl::ToDoubleMilliseconds(absl::Now() - tEnrichPruneStart);
+            result.stats.prune_time_ms = accumPruneMs;
+            totalEnrichAdded += newRecycleRecipes.size();
+
+            // Evaluate only the newly discovered recycling recipes and re-solve Stage D LP
+            const size_t prevCandCount = candidates.size();
+            const absl::Time tEnrichEvalStart = absl::Now();
+            if (!evaluateRecipesBatch(newRecycleRecipes)) {
+                finalizeTiming();
+                return result;
+            }
+            accumEvalMs += absl::ToDoubleMilliseconds(absl::Now() - tEnrichEvalStart);
+            result.stats.eval_time_ms = accumEvalMs;
+            result.stats.final_cone_recipes = finalConeRecipes.size();
+            result.stats.evaluated_candidates = candidates.size();
+            result.stats.enum_expanded_candidates = enumExpandedCandidates;
+
+            if (candidates.size() == prevCandCount) {
+                break;
+            }
+
+            buildAndSolveStageD1();
+            if (st1 != MPSolver::OPTIMAL) {
+                // Defensive rollback if numerical conditioning regressed
+                candidates.resize(prevCandCount);
+                result.stats.evaluated_candidates = candidates.size();
+                buildAndSolveStageD1();
+                break;
+            }
+        }
+        result.stats.recycling_enrichment_recipes = totalEnrichAdded;
+        if (result.cone_trace.has_value()) {
+            result.cone_trace->recycling_enrichment_recipes = totalEnrichAdded;
+        }
     }
     break;
     } // end monotonic widening loop
@@ -6303,10 +7018,13 @@ GeneratorResult ProductionGenerator::generate(
 
                 for (size_t k = 0; k < numCands; ++k) {
                     if (mx[k] == nullptr) continue;
+                    const double yv = (my[k] != nullptr) ? my[k]->solution_value() : 1.0;
                     const double xv = cleanScaledVal(mx[k]);
                     const double mFromX = candMachFactor[k] * xv;
                     const double flowFromX = (xv / colScale[k]) * candMaxPortAmt[k];
-                    if (mFromX > 1e-6 || flowFromX > 1e-6) {
+                    // Respect SCIP binary decisions (my[k] == 0): ignore any primal feastol leak
+                    // on turned-off binaries so Post-MILP Polish eliminates 0.000 ghost nodes.
+                    if (yv >= 0.5 && (mFromX > 1e-6 || flowFromX > 1e-6)) {
                         out.active_support[k] = 1;
                         if (mn[k] != nullptr) {
                             const double nRounded = std::round(std::max(0.0, mn[k]->solution_value()));
@@ -6899,8 +7617,15 @@ GeneratorResult ProductionGenerator::generate(
             // keeps all budget/stage-lock rows feasible and strictly improves the discrete score.
             {
                 std::vector<uint32_t> activeOutProdCount(numConeRes, 0);
+                std::vector<uint32_t> activeInConsCount(numConeRes, 0);
                 for (size_t k = 0; k < numCands; ++k) {
-                    if (!activeSupport[k] || candidates[k].is_disposal) continue;
+                    if (!activeSupport[k]) continue;
+                    for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
+                        if (amt > kZeroEps) {
+                            ++activeInConsCount[static_cast<size_t>(resToConeSlot[resIdx])];
+                        }
+                    }
+                    if (candidates[k].is_disposal) continue;
                     for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
                         if (amt > kZeroEps) {
                             ++activeOutProdCount[static_cast<size_t>(resToConeSlot[resIdx])];
@@ -6911,20 +7636,25 @@ GeneratorResult ProductionGenerator::generate(
                     if (!activeSupport[k] || candidates[k].is_disposal) return false;
                     if (candidates[k].out_amounts.empty()) return false;
                     bool sharesAnyOutput = false;
+                    bool allOutputsDeadEndExcess = true;
                     for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
                         if (amt <= kZeroEps) continue;
                         const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                        const bool outputUnneeded = (demandByCone[c] <= 0.0 && activeInConsCount[c] == 0);
+                        if (!outputUnneeded) {
+                            allOutputsDeadEndExcess = false;
+                        }
                         const bool otherProd = (activeOutProdCount[c] >= 2);
                         const bool extAvail =
                             hasExternalVar[c] &&
                             !(orphanGuardActive && c < orphanZeroLocked.size() && orphanZeroLocked[c]);
                         if (otherProd) {
                             sharesAnyOutput = true;
-                        } else if (!extAvail) {
+                        } else if (!extAvail && !outputUnneeded) {
                             return false;
                         }
                     }
-                    return sharesAnyOutput;
+                    return sharesAnyOutput || allOutputsDeadEndExcess;
                 };
 
                 std::vector<size_t> dupOrder;
@@ -7090,6 +7820,12 @@ GeneratorResult ProductionGenerator::generate(
                                 if (activeSupport[k] && !nowActive) {
                                     activeSupport[k] = 0;
                                     builtCap[k] = 0.0;
+                                    for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
+                                        if (amt > kZeroEps) {
+                                            const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                                            if (activeInConsCount[c] > 0) --activeInConsCount[c];
+                                        }
+                                    }
                                     if (!candidates[k].is_disposal) {
                                         for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
                                             if (amt > kZeroEps) {
@@ -7222,6 +7958,8 @@ GeneratorResult ProductionGenerator::generate(
                         sPolScaled[c] = cleanScaledVal(ps[c]);
                     }
                     if (pi + 1 < polishStages.size()) {
+                        fixZeroVariablesByReducedCost(
+                            px, pu, ps, std::max(1.0, std::abs(polish->Objective().Value())));
                         polLocks.push_back(lockMinimizeStage(*polish, pTerms, pObj));
                     }
                 } else {

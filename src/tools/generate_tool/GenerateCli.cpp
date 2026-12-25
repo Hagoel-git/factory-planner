@@ -242,6 +242,7 @@ json coneTraceToJson(const GeneratorConeTrace& trace) {
     j["widening_tier"] = trace.widening_tier;
     j["stratified_hub_resources"] = trace.stratified_hub_resources;
     j["blocked_eval_pruned_recipes"] = trace.blocked_eval_pruned_recipes;
+    j["recycling_enrichment_recipes"] = trace.recycling_enrichment_recipes;
     j["max_target_dist"] = trace.max_target_dist;
     j["unreached_targets_in_fwd_bfs"] = trace.unreached_targets_in_fwd_bfs;
     j["zero_dist_recipe_count"] = trace.zero_dist_recipe_count;
@@ -926,6 +927,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             {"milp_surviving_candidates", genRes.stats.milp_surviving_candidates},
             {"active_recipes", genRes.stats.active_recipes},
             {"strict_pruned_recipes", genRes.stats.strict_pruned_recipes},
+            {"recycling_enrichment_recipes", genRes.stats.recycling_enrichment_recipes},
             {"large_cone_mode", genRes.stats.large_cone_mode},
             {"wysiwyg_pin_iterations", genRes.stats.wysiwyg_pin_iterations},
             {"wysiwyg_pins_added", genRes.stats.wysiwyg_pins_added},
@@ -1025,6 +1027,7 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
         out << "Cone: back=" << genRes.stats.backward_cone_recipes
             << " fwd=" << genRes.stats.forward_cone_recipes
             << " final=" << genRes.stats.final_cone_recipes
+            << " enrich=" << genRes.stats.recycling_enrichment_recipes
             << " cand=" << genRes.stats.evaluated_candidates
             << " milp_cand=" << genRes.stats.milp_surviving_candidates
             << " large_cone=" << (genRes.stats.large_cone_mode ? "yes" : "no") << "\n";
