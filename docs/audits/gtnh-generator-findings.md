@@ -137,3 +137,44 @@ The 41 benchmarks isolate **five distinct causes** (two in the app, three in `fa
 Until `factory-planner-packs` adds crafting-tier gating and extractor-source toggles to `gtnh-2.9.3`:
 1. **For exact standard GTNH flowcharts:** Turn **Auto Raw Resources OFF (`Strict`)** and list your actual base inputs (e.g., `Oil Berry + Water + Nitrogen + Oxygen`, `Salty Root + Water`, `Cobblestone`). Expect **20–600 ms** solves and clean, textbook flowcharts.
 2. **For open-ended discovery (`Auto Raw ON`):** Set **Pack Filters → `Magic: No`**, open **Blacklist → `+ Disable Machine...`** (or click **Disable** in **Summary → Machines BOM**), and disable out-of-tier multiblocks (`mega-*`, `dangote`, `industrial-*`) plus unwanted shortcut extractors (`apiary`, `extreme-entity-crusher`, `electric-mass-fabricator`, `electric-replicator`, `fluid-drilling-rig`). Because `auto_raw` now enforces extractor eligibility, disabling those machines immediately eliminates their shortcut resources from the search space.
+
+---
+
+## 6. Phase C Update (2026-12-25): 20-Minute SCIP Hang Fix, `< 1` Machine Right-Sizing & `Factory_18.fpp` Comparison
+
+### 6.1 Root Cause & Fix for Live 20-Minute Hang (`obj=custom`)
+- **Log Evidence (`build/bin/factory_planner.log`):** Line 32 recorded an actual `CustomWeighted` generation on EV GTNH (`cand=3825`, `active=36`) spending **`milp=1,209,708.04 ms` (20 minutes 9.7 seconds)** inside `SCIP` despite `milp_time_limit_ms = 1500`.
+- **Root Cause:** On large cones (`3,800+` candidates) with a dense `CustomWeighted` budget row, SCIP's uninterruptible presolve plugins (`domcol`, `sparsify`), probing (`propagating/probing`), and sub-SCIP heuristics (`rens`, `rins`, `dins`, `alns`, `gins`, `crossover`, `localbranching`, `subnlp`, `undercover`, `vbounds`, `feaspump`) can run for tens of minutes before polling `limits/time`, while tiny post-scaled noise coefficients (`< 1e-12`) in the budget row further destabilize presolve.
+- **Fix (`ProductionGenerator.cpp`):**
+  - Updated `createMilpSolver(..., bool largeModel)` to set wall-clock timing (`timing/clocktype = 2`), cap separation rounds (`separating/maxroundsroot = 3`, `separating/maxrounds = 2`), and on large models (`largeConeMode || numCands > 250`) cap presolving (`presolving/maxrounds = 3`) and disable `domcol`, `sparsify`, `probing`, and heavy sub-SCIP heuristics.
+  - Filtered sub-`1e-12` post-scaled noise coefficients out of `addLinearUpperBoundRow()`.
+- **Verified Stress Results (Debug build, `1,500 ms` MILP limit):**
+  - `CW default(1,0,0,0.1)`: `milp = 1,516 ms`, `wy = true (1.8e-5)`, `mega = 0`
+  - `CW raw+met(1,0,1,0.1)`: `milp = 1,516 ms`, `wy = true (1.5e-8)`
+  - `CW extreme_ratio(1e-3,0,100,0.1)`: `milp = 1,516 ms`, `wy = true (1.5e-8)`
+  - `CW all(1,1,1,1)`: `milp = 1,517 ms`, `wy = true (2.5e-10)`
+  - 14,316-candidate standalone `Factory_18` cone (`include_extractor_nodes = true`): `milp = 1,547–1,565 ms`, `wy = true (2.8e-7)`
+
+### 6.2 Proportional-Stoichiometry `< 1` Machine Right-Sizing (Stage 3c)
+- **Root Cause of Mega Overkill Bias:** In GTNH 2.9.3, `batch_mode` + `parallel` scales per-craft port amounts proportionally (`16×–1024×`) while keeping `craft_time_s ~ 6.3 s`. Because LP/MILP minimizes continuous `M_k`, it systematically picked `Mega Chemical Reactor` (`0.002`) over `Large Chemical Reactor` (`0.50`) or `Electric Chemical Reactor` (`0.60`), even though all three require `1` built machine.
+- **Fix (`ProductionGenerator.cpp` Stage 3c):** Post-polish, whenever an active recipe has `m < 1.0` (and the user is not explicitly minimizing effective machine count via `MinimizeMachines` or `CustomWeighted` with `machine_weight > 0`), the generator checks all visible non-blacklisted compatible machines with **proportional stoichiometry** (`alt_amt * alpha == cur_amt`), verifies `alt_m <= 1.0` (still 1 built machine), preserves preferred machines and any active metric objective cap, and selects the machine with utilization **closest to `1.0`**.
+- **Verified EV HOG Results (ZERO machine blacklists, `auto_raw`, `magic=no`):**
+
+| Target Rate | Active | Built (Eff) | WYSIWYG (Err) | Mega Count | Machines Selected Automatically |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `EV HOG = 10 L/s` | 45 | 41 (0.32) | Yes (`3.1e-16`) | **`0`** | `14× LCR`, `8× DT`, `6× ECR`, `6× EE`, `3× Oil Cracker` |
+| `EV HOG = 60 L/s` | 41 | 40 (1.65) | Yes (`1.0e-5`) | **`0`** | `11× LCR`, `7× DT`, `4× ECR`, `6× EE`, `2× Oil Cracker` |
+| `EV HOG = 1000 L/s` | 39 | 40 (10.02) | Yes (`4.5e-5`) | **`4` (DTs only)** | `15× LCR` (`0× MCR`!), `3× MDT` + `1× Dangote` (only where regular DT `> 1`) |
+
+*(Note: `industrial-mixing-machine` and `industrial-electrolyzer` remain only on GT++-exclusive recipes where no smaller electric machine exists or the only alternative is a steam machine with different inputs; `CW raw+met` / `MinimizeMetric(power)` intentionally keeps Mega machines where they have a lower EU/t discount.)*
+
+### 6.3 Comparison Against `Factory_18.fpp` & Distillation Tower Lubricant Analysis
+- **Reference Real-World Build (`build/bin/projects/Factory_18.fpp`):**
+  - `49` nodes (`35` real recipe nodes), `89` connections, `5` subgraphs, `51` built machines (`32.39` eff), **`0` external inputs** (standalone `1× Crop Manager (Oil Berry)` + `1× Crop Manager (Sugar Beet)` + `Compressed Air` + `Electric Electrolyzer` byproduct recycling to `H2` + `16× Large Combustion Engine` self-powering `+98.3k EU/t`), exporting **`57.53 L/s` HOG** and **`6.11 L/s` Lubricant**.
+- **Generator Standalone Comparison (`HOG = 60 L/s + Lubricant = 6.11 L/s`, `include_extractor_nodes = true`, shortcut extractors disabled, ZERO Mega blacklists):**
+  - **`allow` byproducts:** `49` active recipes, `48` built machines (`3.14` eff), **`mega = 0`**, `wy = true (4.7e-5)`, `milp = 1,565 ms`; `3× Crop Manager`, `9× DT`, `16× LCR`, `5× ECR`, `3× Oil Cracker`, `1× Electric Brewery`, `1× Electric Distillery`.
+  - **`strict` byproducts:** `66` active recipes, `69` built machines (`10.17` eff), cuts excess byproducts from `16` down to **`1`** by recycling leftover hydrocarbons automatically, `wy = true (2.8e-7)`, `milp = 1,547 ms`.
+- **Can a Distillation Tower co-produce Lubricant alongside HOG components in GTNH 2.9.3?**
+  - **No.** Inspecting `gt-distillationtower.json` confirms that Oil distillation (`circuit 1`: `100 Oil → 30 Sulfuric Heavy Fuel + 100 Sulfuric Light Fuel + 40 Sulfuric Naphtha + 120 Sulfuric Gas`, and `circuit 9`: same `+ 50 Naphthenic Acid`) produces **zero Lubricant**.
+  - The Oil → Lubricant Distillation Tower recipe (`gt-distillationtower-60624889ca`, `circuit 2`) outputs **Lubricant only** (`1000 Oil → 500 Lubricant` at `120 EU/t`, `0.5×` yield) — identical yield to the single-block `Electric Distillery` (`12 Oil → 6 Lubricant` at LV/MV), which costs far less power and infrastructure.
+  - The only higher-yield Lubricant upgrade is `Electric Brewery` (`750 Oil + 1 Redstone/Talc/Soapstone → 750 Lubricant`, `1.0×` yield; or `500 Heavy Oil + 1 Redstone/Talc/Soapstone → 750 Lubricant`, `1.5×` yield). For a zero-external-input Oil Berry line, the `Electric Distillery` branch in `Factory_18.fpp` is already yield-optimal.

@@ -177,7 +177,7 @@ struct MilpSolverChoice {
     MPSolver::OptimizationProblemType type = MPSolver::HIGHS_MIXED_INTEGER_PROGRAMMING;
 };
 
-MilpSolverChoice createMilpSolver(const char* name, int timeLimitMs) {
+MilpSolverChoice createMilpSolver(const char* name, int timeLimitMs, bool largeModel) {
     struct CandidateBackend {
         MPSolver::OptimizationProblemType type;
         const char* label;
@@ -201,12 +201,37 @@ MilpSolverChoice createMilpSolver(const char* name, int timeLimitMs) {
         solver->SuppressOutput();
         solver->SetTimeLimit(absl::Milliseconds(std::clamp(timeLimitMs, 50, 60000)));
         if (b.type == MPSolver::SCIP_MIXED_INTEGER_PROGRAMMING) {
-            // Keep primal feasibility tight (prevents Big-M trickle flow) and cap root
-            // cutting-plane rounds so SCIP starts branching & running primal heuristics fast.
-            solver->SetSolverSpecificParametersAsString(
+            // Keep primal feasibility tight (prevents Big-M trickle flow), enforce wall-clock
+            // timing, and on large cones (e.g. 2,000-4,000+ candidate GTNH cones with dense
+            // CustomWeighted/primary budget rows) disable quadratic/uninterruptible presolvers,
+            // bliss symmetry detection, probing, and heavy sub-SCIP heuristics that can otherwise
+            // blow past limits/time by minutes without yielding.
+            std::string scipParams =
+                "timing/clocktype = 2\n"
                 "numerics/feastol = 1e-8\n"
                 "numerics/epsilon = 1e-9\n"
-                "separating/maxroundsroot = 5\n");
+                "separating/maxroundsroot = 3\n"
+                "separating/maxrounds = 2\n";
+            if (largeModel) {
+                scipParams +=
+                    "presolving/maxrounds = 3\n"
+                    "presolving/domcol/maxrounds = 0\n"
+                    "presolving/sparsify/maxrounds = 0\n"
+                    "propagating/probing/maxprerounds = 0\n"
+                    "propagating/probing/freq = -1\n"
+                    "heuristics/rens/freq = -1\n"
+                    "heuristics/rins/freq = -1\n"
+                    "heuristics/dins/freq = -1\n"
+                    "heuristics/alns/freq = -1\n"
+                    "heuristics/gins/freq = -1\n"
+                    "heuristics/crossover/freq = -1\n"
+                    "heuristics/localbranching/freq = -1\n"
+                    "heuristics/subnlp/freq = -1\n"
+                    "heuristics/undercover/freq = -1\n"
+                    "heuristics/vbounds/freq = -1\n"
+                    "heuristics/feaspump/freq = -1\n";
+            }
+            solver->SetSolverSpecificParametersAsString(scipParams);
         }
         return MilpSolverChoice{std::move(solver), b.label, b.type};
     }
@@ -414,20 +439,30 @@ void addLinearUpperBoundRow(
         return;
     }
     const double invScale = 1.0 / maxAbs;
+    constexpr double kMinScaledRowCoeff = 1e-12;
     MPConstraint* row = solver.MakeRowConstraint(-MPSolver::infinity(), upperBound * invScale);
     for (size_t k = 0; k < cost.x.size() && k < xVars.size(); ++k) {
-        if (xVars[k] != nullptr && cost.x[k] != 0.0 && std::isfinite(cost.x[k])) {
-            row->SetCoefficient(xVars[k], cost.x[k] * invScale);
+        if (xVars[k] != nullptr && std::isfinite(cost.x[k])) {
+            const double sc = cost.x[k] * invScale;
+            if (std::abs(sc) > kMinScaledRowCoeff) {
+                row->SetCoefficient(xVars[k], sc);
+            }
         }
     }
     for (size_t c = 0; c < cost.u.size() && c < uVars.size(); ++c) {
-        if (uVars[c] != nullptr && cost.u[c] != 0.0 && std::isfinite(cost.u[c])) {
-            row->SetCoefficient(uVars[c], cost.u[c] * invScale);
+        if (uVars[c] != nullptr && std::isfinite(cost.u[c])) {
+            const double sc = cost.u[c] * invScale;
+            if (std::abs(sc) > kMinScaledRowCoeff) {
+                row->SetCoefficient(uVars[c], sc);
+            }
         }
     }
     for (size_t c = 0; c < cost.s.size() && c < sVars.size(); ++c) {
-        if (sVars[c] != nullptr && cost.s[c] != 0.0 && std::isfinite(cost.s[c])) {
-            row->SetCoefficient(sVars[c], cost.s[c] * invScale);
+        if (sVars[c] != nullptr && std::isfinite(cost.s[c])) {
+            const double sc = cost.s[c] * invScale;
+            if (std::abs(sc) > kMinScaledRowCoeff) {
+                row->SetCoefficient(sVars[c], sc);
+            }
         }
     }
 }
@@ -4386,7 +4421,8 @@ GeneratorResult ProductionGenerator::generate(
         result.stats.milp_solver_name = "DISABLED";
     } else if (numCands > 0) {
         const absl::Time tMilpStart = absl::Now();
-        MilpSolverChoice milpChoice = createMilpSolver("ProductionGeneratorMILP", req.milp_time_limit_ms);
+        const bool isLargeMilp = largeConeMode || numCands > 250;
+        MilpSolverChoice milpChoice = createMilpSolver("ProductionGeneratorMILP", req.milp_time_limit_ms, isLargeMilp);
         result.stats.milp_solver_name = milpChoice.backend_name;
 
         if (!milpChoice.solver) {
@@ -5023,6 +5059,255 @@ GeneratorResult ProductionGenerator::generate(
         result.status = GeneratorStatus::Cancelled;
         finalizeTiming();
         return result;
+    }
+
+    // ------------------------------------------------------------------------
+    // 3c. Post-Polish Proportional-Stoichiometry Machine Right-Sizing (< 1 machine)
+    // ------------------------------------------------------------------------
+    // When an active recipe requires < 1 built machine (e.g. 0.002 Mega Chemical Reactor),
+    // prefer a smaller/slower proportional-stoichiometry machine for the exact same recipe
+    // that still fits inside 1 built machine (<= 1.0) with effective utilization closest to 1.0
+    // (e.g. 0.62 Large Chemical Reactor or 0.55 Electric Chemical Reactor).
+    // Mass balance, inputs, outputs, and integer built machine count (1) are strictly invariant.
+    // Skipped for explicit MinimizeMachines (and CustomWeighted with machine_weight > 0) so
+    // users explicitly minimizing effective machine count still get the fastest machine.
+    const std::string& rightSizeMetricId = req.objective_metric_id;
+    const bool allowMachineRightSizing =
+        (req.objective != GeneratorObjectiveKind::MinimizeMachines) &&
+        !(req.objective == GeneratorObjectiveKind::CustomWeighted && req.weights.machine_weight > 0.0);
+    const bool enforceMetricCap =
+        !rightSizeMetricId.empty() &&
+        (req.objective == GeneratorObjectiveKind::MinimizeMetric ||
+         (req.objective == GeneratorObjectiveKind::CustomWeighted && req.weights.metric_weight > 0.0));
+
+    if (allowMachineRightSizing) {
+        auto buildRightSizeCandidate = [&](uint32_t rIdx,
+                                           uint32_t mIdx,
+                                           const std::string& machId,
+                                           const std::unordered_map<std::string, gamedata::ParamValue>& params,
+                                           const gamedata::NodeEval& eval,
+                                           bool isPreferred,
+                                           bool isAlt,
+                                           EvaluatedCandidate& outCand) -> bool {
+            if (eval.status == gamedata::EvalStatus::BLOCKED ||
+                eval.status == gamedata::EvalStatus::ERROR ||
+                !std::isfinite(eval.craft_time_s) ||
+                eval.craft_time_s <= kZeroEps) {
+                return false;
+            }
+            outCand = EvaluatedCandidate{};
+            outCand.recipe_idx = rIdx;
+            outCand.machine_idx = mIdx;
+            outCand.machine_id = machId;
+            outCand.params = eval.resolved_params;
+            for (const auto& [pk, pv] : params) {
+                if (outCand.params.find(pk) == outCand.params.end()) {
+                    outCand.params[pk] = pv;
+                }
+            }
+            outCand.craft_time_s = eval.craft_time_s;
+            outCand.is_preferred_machine = isPreferred;
+            outCand.is_alternate = isAlt;
+
+            bool hasActiveStaticIn = false;
+            bool hasActiveAnyIn = false;
+            bool hasActiveAnyOut = false;
+            for (const auto& ep : eval.ports) {
+                if (!ep.active || ep.resource.empty() || !std::isfinite(ep.amount_per_craft) ||
+                    ep.amount_per_craft <= kZeroEps) {
+                    continue;
+                }
+                auto rit = index.m_resourceIdToIdx.find(ep.resource);
+                if (rit == index.m_resourceIdToIdx.end()) continue;
+                const uint32_t resIdx = rit->second;
+                const bool isInput = (ep.dir != "out");
+                outCand.ports.push_back(EvaluatedCandidate::PortEntry{
+                    ep.slot_key, resIdx, isInput, ep.amount_per_craft
+                });
+                if (isInput) {
+                    outCand.in_amounts[resIdx] += ep.amount_per_craft;
+                    hasActiveAnyIn = true;
+                    if (ep.slot_key.rfind("xin:", 0) != 0) hasActiveStaticIn = true;
+                } else {
+                    outCand.out_amounts[resIdx] += ep.amount_per_craft;
+                    hasActiveAnyOut = true;
+                }
+            }
+            if (outCand.ports.empty()) return false;
+            outCand.is_extractor = (!hasActiveStaticIn && hasActiveAnyOut);
+            outCand.is_disposal = (hasActiveAnyIn && !hasActiveAnyOut);
+            if (outCand.is_extractor && !req.include_extractor_nodes) return false;
+            if (outCand.is_disposal && !req.allow_disposal_sinks) return false;
+
+            for (const auto& mc : eval.metric_coeffs) {
+                if (!mc.enabled) continue;
+                if (mc.form == gamedata::MetricFormKind::PerMachine && std::isfinite(mc.coeff)) {
+                    outCand.metric_per_craft[mc.metric_id] = mc.coeff * outCand.craft_time_s;
+                } else if (mc.form == gamedata::MetricFormKind::PerCraft && std::isfinite(mc.coeff)) {
+                    outCand.metric_per_craft[mc.metric_id] = mc.coeff;
+                }
+            }
+            return true;
+        };
+
+        auto checkProportionalStoich = [](const EvaluatedCandidate& cur,
+                                          const EvaluatedCandidate& alt,
+                                          double& outAlpha) -> bool {
+            if (cur.is_extractor != alt.is_extractor || cur.is_disposal != alt.is_disposal) return false;
+            if (cur.in_amounts.size() != alt.in_amounts.size() ||
+                cur.out_amounts.size() != alt.out_amounts.size()) {
+                return false;
+            }
+            double alpha = -1.0;
+            auto matchMap = [&](const std::map<uint32_t, double>& curMap,
+                                const std::map<uint32_t, double>& altMap) -> bool {
+                for (const auto& [resIdx, curAmt] : curMap) {
+                    auto it = altMap.find(resIdx);
+                    if (it == altMap.end() || it->second <= kZeroEps) return false;
+                    const double ratio = curAmt / it->second;
+                    if (!std::isfinite(ratio) || ratio <= kZeroEps) return false;
+                    if (alpha < 0.0) {
+                        alpha = ratio;
+                    } else if (std::abs(it->second * alpha - curAmt) > 1e-6 * std::max(1.0, curAmt)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (!matchMap(cur.out_amounts, alt.out_amounts)) return false;
+            if (!matchMap(cur.in_amounts, alt.in_amounts)) return false;
+            if (alpha <= 0.0) return false;
+            outAlpha = alpha;
+            return true;
+        };
+
+        auto metricPerSec = [&](const EvaluatedCandidate& c, double craftsPerS) -> double {
+            if (rightSizeMetricId.empty()) return 0.0;
+            auto it = c.metric_per_craft.find(rightSizeMetricId);
+            return (it != c.metric_per_craft.end() && std::isfinite(it->second))
+                ? std::max(0.0, it->second) * craftsPerS
+                : 0.0;
+        };
+
+        for (size_t k = 0; k < numCands; ++k) {
+            if (xSol[k] <= 0.0) continue;
+            const EvaluatedCandidate& cur = candidates[k];
+            const double curMach = xSol[k] * cur.craft_time_s;
+            if (curMach >= 1.0 - 1e-6) continue;
+
+            const gamedata::Recipe& rec = pkg->recipes[cur.recipe_idx];
+            if (rec.compatible_machine_ids.size() <= 1) continue;
+
+            std::vector<std::string> compatMachines;
+            compatMachines.reserve(rec.compatible_machine_ids.size());
+            for (const std::string& mid : rec.compatible_machine_ids) {
+                if (!gamedata::isMachineVisibleForRecipe(*pkg, index.m_visibility, globals, mid, rec.id)) {
+                    continue;
+                }
+                auto mit = pkg->machine_index.find(mid);
+                if (mit == pkg->machine_index.end() || blacklistedMachines[mit->second]) {
+                    continue;
+                }
+                compatMachines.push_back(mid);
+            }
+            if (compatMachines.size() <= 1) continue;
+
+            if (req.preferred_machines_only && !preferredMachineRank.empty()) {
+                bool anyPref = false;
+                for (const std::string& mid : compatMachines) {
+                    if (preferredMachineRank.count(mid) > 0) {
+                        anyPref = true;
+                        break;
+                    }
+                }
+                if (anyPref) continue; // preferred_machines_only already pinned to single best preferred machine
+            }
+
+            const double curMetPerS = enforceMetricCap ? metricPerSec(cur, xSol[k]) : 0.0;
+            double bestMach = curMach;
+            bool bestPref = cur.is_preferred_machine;
+            std::optional<EvaluatedCandidate> bestAlt;
+            double bestAltX = xSol[k];
+
+            for (const std::string& altMid : compatMachines) {
+                if (altMid == cur.machine_id) continue;
+                const auto mit = pkg->machine_index.find(altMid);
+                if (mit == pkg->machine_index.end()) continue;
+                const uint32_t altMIdx = static_cast<uint32_t>(mit->second);
+                const bool altPref = (preferredMachineRank.count(altMid) > 0);
+                // Never downgrade a user-starred preferred machine to a non-preferred machine
+                if (bestPref && !altPref) continue;
+
+                const gamedata::Machine& altMach = pkg->machines[altMIdx];
+                const gamedata::Profile* altProf = pkg->findProfile(altMach.profile);
+
+                std::unordered_map<std::string, gamedata::ParamValue> altParams;
+                const bool needsAltUi =
+                    !req.default_param_overrides.empty() ||
+                    index.m_recipeHasResourceParam[cur.recipe_idx] != 0 ||
+                    machineHasExtraResourceParam[altMIdx] != 0;
+
+                gamedata::NodeEval altEval;
+                if (!needsAltUi) {
+                    static const std::unordered_map<std::string, gamedata::ParamValue> kEmptyAltParams;
+                    altEval = gamedata::evaluateNode(
+                        *pkg, altMid, rec.id, kEmptyAltParams, globals, {}, /*collectUi=*/false);
+                } else {
+                    altParams = gamedata::resolveInitialNodeParams(*pkg, altMid, rec.id, &globals);
+                    // Preserve any matching user overrides & dynamic resource_choice selections from cur
+                    if (altProf != nullptr) {
+                        for (const std::string& pid : altProf->params) {
+                            if (auto ovIt = req.default_param_overrides.find(pid);
+                                ovIt != req.default_param_overrides.end()) {
+                                altParams[pid] = ovIt->second;
+                            } else if (const auto* pdef = pkg->findParameter(pid);
+                                       pdef != nullptr && pdef->type == gamedata::ParameterType::ResourceChoice) {
+                                if (auto curIt = cur.params.find(pid); curIt != cur.params.end()) {
+                                    altParams[pid] = curIt->second;
+                                }
+                            }
+                        }
+                    }
+                    altEval = gamedata::evaluateNode(*pkg, altMid, rec.id, altParams, globals, {}, /*collectUi=*/false);
+                }
+
+                EvaluatedCandidate altCand;
+                if (!buildRightSizeCandidate(cur.recipe_idx, altMIdx, altMid, altParams, altEval,
+                                             altPref, cur.is_alternate, altCand)) {
+                    continue;
+                }
+                double alpha = 1.0;
+                if (!checkProportionalStoich(cur, altCand, alpha)) continue;
+
+                const double altX = xSol[k] * alpha;
+                const double altMachCnt = altX * altCand.craft_time_s;
+                // Must still fit inside 1 built machine (<= 1.0)
+                if (!std::isfinite(altMachCnt) || altMachCnt <= kZeroEps || altMachCnt > 1.0 + 1e-6) {
+                    continue;
+                }
+                if (enforceMetricCap) {
+                    const double altMetPerS = metricPerSec(altCand, altX);
+                    if (altMetPerS > curMetPerS * (1.0 + 1e-6) + 1e-9) {
+                        continue;
+                    }
+                }
+
+                const bool strictlyBetter =
+                    (altPref && !bestPref) ||
+                    (altPref == bestPref && altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12);
+                if (strictlyBetter) {
+                    bestMach = altMachCnt;
+                    bestPref = altPref;
+                    bestAlt = std::move(altCand);
+                    bestAltX = altX;
+                }
+            }
+
+            if (bestAlt.has_value()) {
+                candidates[k] = std::move(*bestAlt);
+                xSol[k] = bestAltX;
+            }
+        }
     }
 
     // ------------------------------------------------------------------------

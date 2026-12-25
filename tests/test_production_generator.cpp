@@ -2832,3 +2832,97 @@ TEST(ProductionGeneratorTest, AutoRawRespectsPickerFiltersAndBlacklistedExtracto
     EXPECT_NEAR(findUsedInputRate(resNoApiary, "nugget"), 0.0, 1e-6);
     EXPECT_NEAR(findUsedInputRate(resNoApiary, "ore"), 1.0, 1e-4);
 }
+
+TEST(ProductionGeneratorTest, MachineRightSizingPrefersCloserToOneWhenUnderOneMachine) {
+    // Regression test for GTNH machine overkill bias:
+    //  - Small (speed 1x), Large (speed 8x), Mega (speed 256x, parallel 256x stoichiometry)
+    //  - At demand 0.6/s: Small needs 0.6 (1 built), Large 0.075 (1 built), Mega 0.0023 (1 built) -> picks Small!
+    //  - At demand 4.0/s: Small needs 4.0 (4 built), Large 0.50 (1 built), Mega 0.0156 (1 built) -> picks Large!
+    //  - At demand 32.0/s: Small needs 32, Large 4.0 (4 built), Mega 0.125 (1 built) -> keeps Mega!
+    const std::string json = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "machine_right_size", "name": "Machine Right Size" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "machine": { "parallel": { "type": "number", "default": 1.0 } }
+      },
+      "profiles": {
+        "scaled_chem": {
+          "craft_time": "recipe.time",
+          "input_amount": "port.amount * machine.parallel",
+          "output_amount": "port.amount * machine.parallel"
+        }
+      },
+      "resources": [
+        { "id": "oil",  "name": "Oil" },
+        { "id": "fuel", "name": "Fuel" }
+      ],
+      "machines": [
+        { "id": "small_cr", "name": "Electric Chemical Reactor", "profile": "scaled_chem", "attrs": { "parallel": 1.0 } },
+        { "id": "large_cr", "name": "Large Chemical Reactor",    "profile": "scaled_chem", "attrs": { "parallel": 8.0 } },
+        { "id": "mega_cr",  "name": "Mega Chemical Reactor",     "profile": "scaled_chem", "attrs": { "parallel": 256.0 } }
+      ],
+      "recipes": [
+        {
+          "id": "make_fuel",
+          "name": "Make Fuel",
+          "time": 1.0,
+          "machines": ["small_cr", "large_cr", "mega_cr"],
+          "in": [["oil", 2.0]],
+          "out": [["fuel", 1.0]]
+        }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(json);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1) 0.6/s: Small fits in 1 machine (0.60) -> picks small_cr over large_cr (0.075) & mega_cr (0.0023)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"fuel", "0.6", gamedata::RateUnit::PerSecond, 0.6});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        ASSERT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_EQ(res.active_recipes[0].machine_id, "small_cr");
+        EXPECT_NEAR(res.active_recipes[0].machine_count, 0.6, 1e-4);
+    }
+
+    // 2) 4.0/s: Small needs 4 (>1), Large needs 0.50 (<=1), Mega needs 0.0156 (<=1) -> picks large_cr!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"fuel", "4", gamedata::RateUnit::PerSecond, 4.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        ASSERT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_EQ(res.active_recipes[0].machine_id, "large_cr");
+        EXPECT_NEAR(res.active_recipes[0].machine_count, 0.5, 1e-4);
+    }
+
+    // 3) 32.0/s: Large needs 4 (>1), Mega needs 0.125 (<=1) -> keeps mega_cr!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"fuel", "32", gamedata::RateUnit::PerSecond, 32.0});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        ASSERT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_EQ(res.active_recipes[0].machine_id, "mega_cr");
+        EXPECT_NEAR(res.active_recipes[0].machine_count, 0.125, 1e-4);
+    }
+
+    // 4) Ultra-low rate (1e-5/s): Mega has m=3.9e-8 (<1e-6), Small has m=1e-5 -> still right-sizes to small_cr!
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"fuel", "0.00001", gamedata::RateUnit::PerSecond, 1e-5});
+        req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        ASSERT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_EQ(res.active_recipes[0].machine_id, "small_cr");
+        EXPECT_NEAR(res.active_recipes[0].machine_count, 1e-5, 1e-8);
+    }
+}
