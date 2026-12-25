@@ -1815,7 +1815,8 @@ TEST(ProductionGeneratorTest, WideDynamicRangeStage3WithPowerExtraPortsAndSpoila
     const auto res = ProductionGenerator::generate(pkg, req, globals);
     assertWysiwygAndLayout(res);
     EXPECT_NE(findActiveRecipe(res, "make-pack"), nullptr);
-    EXPECT_GT(findUsedInputRate(res, "power"), 0.0);
+    EXPECT_NE(findActiveRecipe(res, "solar-power"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "power"), 0.0, 1e-9);
 }
 
 TEST(ProductionGeneratorTest, LargeCatalogHubExplosionTriggersGuidedBoundedCone) {
@@ -3137,4 +3138,307 @@ TEST(ProductionGeneratorTest, TwoStageMilpPruningLargeConeProvesOptimalAndSimpli
     EXPECT_EQ(resMilp.active_recipes.size(), 2u);
     EXPECT_NE(findActiveRecipe(resMilp, "short_1"), nullptr);
     EXPECT_NE(findActiveRecipe(resMilp, "short_2"), nullptr);
+}
+
+TEST(ProductionGeneratorTest, ExtraPortConvertersAreNotExtractorsAndPowerTargetsBuildPlants) {
+    // D1 + D2 regression test:
+    // - A recipe with in:[] and active non-energy extra_ports (e.g. GTNH Eye of Harmony consuming
+    //   H+He via extra_ports, or Factorio Heating Tower consuming fuel) is NOT a zero-input
+    //   extractor and MUST NOT promote its outputs into free auto-raw inputs.
+    // - An electric miner with in:[] and only a rate_invariant power extra_port IS an extractor.
+    // - Rate-invariant energy resources (power, heat) with producers are NEVER free natural raws:
+    //   targeting power builds real power plants (even with include_extractor_nodes=false),
+    //   and targeting a craftable natural raw (ethylene) crafts it instead of a 0-node passthrough.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "d1_d2_test", "name": "D1 D2 Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",   "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L",  "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "MW", "display_scale": 1, "rate_invariant": true },
+        "heat":  { "label": "Heat",  "display_unit": "H",  "display_scale": 1, "rate_invariant": true }
+      },
+      "profiles": {
+        "plain": { "craft_time": "recipe.time" },
+        "powered": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "power_in", "dir": "in", "resource": "power", "amount": "10.0 * craft_time" }
+          ]
+        },
+        "eoh_prof": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "eoh_h",  "dir": "in", "resource": "hydrogen", "amount": "100.0" },
+            { "id": "eoh_he", "dir": "in", "resource": "helium",   "amount": "50.0" }
+          ]
+        }
+      },
+      "resources": [
+        { "id": "power",    "name": "Power",    "kind": "power" },
+        { "id": "heat",     "name": "Heat",     "kind": "heat" },
+        { "id": "ore",      "name": "Ore",      "kind": "item" },
+        { "id": "coal",     "name": "Coal",     "kind": "item" },
+        { "id": "hydrogen", "name": "Hydrogen", "kind": "fluid" },
+        { "id": "helium",   "name": "Helium",   "kind": "fluid" },
+        { "id": "oil",      "name": "Oil",      "kind": "fluid" },
+        { "id": "ethylene", "name": "Ethylene", "kind": "fluid" },
+        { "id": "endgame",  "name": "Endgame",  "kind": "item" }
+      ],
+      "machines": [
+        { "id": "solar",   "name": "Solar",   "profile": "plain" },
+        { "id": "heater",  "name": "Heater",  "profile": "powered" },
+        { "id": "miner",   "name": "Miner",   "profile": "powered" },
+        { "id": "eoh",     "name": "EOH",     "profile": "eoh_prof" },
+        { "id": "drill",   "name": "Drill",   "profile": "plain" },
+        { "id": "cracker", "name": "Cracker", "profile": "plain" },
+        { "id": "burn",    "name": "Burner",  "profile": "plain" }
+      ],
+      "recipes": [
+        { "id": "solar-power",  "name": "Solar",     "time": 1, "machines": ["solar"],   "in": [], "out": [["power", 20]] },
+        { "id": "coal-power",   "name": "Coal Gen",  "time": 1, "machines": ["burn"],    "in": [["coal", 1]], "out": [["power", 50]] },
+        { "id": "elec-heater",  "name": "Heater",    "time": 1, "machines": ["heater"],  "in": [], "out": [["heat", 10]] },
+        { "id": "mine-ore",     "name": "Mine Ore",  "time": 1, "machines": ["miner"],   "in": [], "out": [["ore", 2]] },
+        { "id": "eoh-endgame",  "name": "EOH Craft", "time": 1, "machines": ["eoh"],     "in": [], "out": [["endgame", 1]] },
+        { "id": "drill-eth",    "name": "Drill Eth", "time": 1, "machines": ["drill"],   "in": [], "out": [["ethylene", 1]] },
+        { "id": "crack-eth",    "name": "Crack Eth", "time": 1, "machines": ["cracker"], "in": [["oil", 2]], "out": [["ethylene", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // D1 checks
+    EXPECT_TRUE(index.isExtractorRecipe(static_cast<uint32_t>(pkg->recipe_index.at("mine-ore"))));
+    EXPECT_TRUE(index.isNaturalRaw("ore"));
+    EXPECT_FALSE(index.isExtractorRecipe(static_cast<uint32_t>(pkg->recipe_index.at("eoh-endgame"))));
+    EXPECT_FALSE(index.isNaturalRaw("endgame"));
+    EXPECT_FALSE(index.isExtractorRecipe(static_cast<uint32_t>(pkg->recipe_index.at("solar-power"))));
+    EXPECT_FALSE(index.isExtractorRecipe(static_cast<uint32_t>(pkg->recipe_index.at("elec-heater"))));
+    EXPECT_FALSE(index.isNaturalRaw("power"));
+    EXPECT_FALSE(index.isNaturalRaw("heat"));
+
+    // Targeting EOH output must run EOH and consume Hydrogen + Helium (never free ResourceSource)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"endgame", "1", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "eoh-endgame"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "hydrogen"), 100.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "helium"), 50.0, 1e-4);
+    }
+
+    // D2: Targeting power builds real power plants (not 0-node passthrough)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"power", "100", gamedata::RateUnit::PerSecond, 100.0});
+        req.include_extractor_nodes = false;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_FALSE(res.active_recipes.empty());
+        EXPECT_NE(findActiveRecipe(res, "solar-power"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "power"), 0.0, 1e-9);
+    }
+
+    // D2: Targeting heat builds elec-heater + solar-power (not free heat!)
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"heat", "20", gamedata::RateUnit::PerSecond, 20.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "elec-heater"), nullptr);
+        EXPECT_NE(findActiveRecipe(res, "solar-power"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "heat"), 0.0, 1e-9);
+    }
+
+    // D2: Targeting craftable natural raw (ethylene) with include_extractor_nodes=false crafts it
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"ethylene", "5", gamedata::RateUnit::PerSecond, 5.0});
+        req.include_extractor_nodes = false;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "crack-eth"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "oil"), 10.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "ethylene"), 0.0, 1e-9);
+    }
+
+    // D10: Targeting natural raw with include_extractor_nodes=true does NOT list target in used_inputs
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"ethylene", "5", gamedata::RateUnit::PerSecond, 5.0});
+        req.include_extractor_nodes = true;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "drill-eth"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "ethylene"), 0.0, 1e-9);
+    }
+}
+
+TEST(ProductionGeneratorTest, MinimizeMachinesPolishAndDuplicateCollapseKeepOptimalMachines) {
+    // D3 + D4 regression test:
+    // 1) D3: Under MinimizeMachines + AllowWithPenalty, Post-MILP Polish must prioritize costMach
+    //    before costByp so an active byproduct-consuming alternate cannot inflate machine counts.
+    // 2) D4: At large scale (N > 5000 machines), dynamic MIP gap + parallel duplicate collapse
+    //    must keep 1 machine recipe instead of splitting load across 2 identical-speed recipes.
+    std::ostringstream oss;
+    oss << R"JSON({
+      "schema_version": 4,
+      "game": { "id": "d3_d4_test", "name": "D3 D4 Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "raw_a",  "name": "Raw A" },
+        { "id": "raw_b",  "name": "Raw B" },
+        { "id": "byp",    "name": "Byproduct" },
+        { "id": "target", "name": "Target" },
+        { "id": "huge",   "name": "Huge Output" })JSON";
+    for (int i = 0; i < 65; ++i) {
+        oss << ",{\"id\":\"pad_" << i << "\",\"name\":\"Pad " << i << "\"}";
+    }
+    oss << R"JSON(
+      ],
+      "machines": [{ "id": "m", "name": "M" }],
+      "recipes": [
+        { "id": "fast_with_byp", "name": "Fast With Byp", "time": 1.0, "machines": ["m"],
+          "in": [["raw_a", 1]], "out": [["target", 1], ["byp", 1]] },
+        { "id": "slow_byp_eat", "name": "Slow Byp Eater", "time": 50.0, "machines": ["m"],
+          "in": [["byp", 1]], "out": [["target", 0.01]] },
+        { "id": "huge_a", "name": "Huge A", "time": 1.0, "machines": ["m"],
+          "in": [["raw_a", 1]], "out": [["huge", 1]] },
+        { "id": "huge_b", "name": "Huge B", "time": 1.0, "machines": ["m"],
+          "in": [["raw_b", 1]], "out": [["huge", 1]] })JSON";
+    // Add 65 extra candidates (> old 60 cap, <= new 128 cap) competing on target so integer N_k stays active
+    for (int i = 0; i < 65; ++i) {
+        oss << ",{\"id\":\"alt_" << i << "\",\"name\":\"Alt " << i
+            << "\",\"time\":" << (10.0 + i * 0.1)
+            << ",\"machines\":[\"m\"],\"in\":[[\"raw_a\",1]],\"out\":[[\"target\",1]]}";
+    }
+    oss << "]}";
+
+    auto pkg = loadPackageFromJson(oss.str());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // D3 + D4 (>60 candidates): must use fast_with_byp (10 machines), NOT inflate to 500+ via slow_byp_eat
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"target", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_LE(res.total_built_machines, 11.0);
+        EXPECT_EQ(findActiveRecipe(res, "slow_byp_eat"), nullptr);
+    }
+
+    // D4: Large-scale tie (7500 machines) must use 1 single node, never split across huge_a + huge_b
+    {
+        GeneratorRequest req;
+        req.targets.push_back({"huge", "7500", gamedata::RateUnit::PerSecond, 7500.0});
+        req.objective = GeneratorObjectiveKind::MinimizeMachines;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_NEAR(res.total_built_machines, 7500.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, IncludeExtractorsAttachesAfterPass3bRecycling) {
+    // D10 regression test:
+    // main_recipe makes target + byp. Pass 3b recycling consumes byp + water (a natural raw NOT
+    // used anywhere in Pass 1 backward cone!) and returns feed. With include_extractor_nodes=true,
+    // the water extractor MUST be attached so no raw ResourceSource(water) leaks into the graph.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "d10_pass3b_ext", "name": "D10 Pass3b Extractor Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "feed",   "name": "Feed" },
+        { "id": "water",  "name": "Water" },
+        { "id": "byp",    "name": "Byproduct" },
+        { "id": "target", "name": "Target" }
+      ],
+      "machines": [
+        { "id": "pump", "name": "Pump" },
+        { "id": "asm",  "name": "Assembler" }
+      ],
+      "recipes": [
+        { "id": "ext-feed",  "name": "Extract Feed",  "time": 1, "machines": ["pump"], "in": [], "out": [["feed", 1]] },
+        { "id": "ext-water", "name": "Extract Water", "time": 1, "machines": ["pump"], "in": [], "out": [["water", 1]] },
+        { "id": "make-tgt",  "name": "Make Target",   "time": 1, "machines": ["asm"],
+          "in": [["feed", 10]], "out": [["target", 1], ["byp", 1]] },
+        { "id": "recycle-byp", "name": "Recycle Byp", "time": 1, "machines": ["asm"],
+          "in": [["byp", 1], ["water", 0.5]], "out": [["feed", 8]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.targets.push_back({"target", "1", gamedata::RateUnit::PerSecond, 1.0});
+    req.include_extractor_nodes = true;
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+
+    EXPECT_NE(findActiveRecipe(res, "recycle-byp"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "ext-water"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "ext-feed"), nullptr);
+
+    // No raw ResourceSource nodes should exist since both feed and water have extractors
+    for (const Node& node : res.preview_graph->getNodes()) {
+        EXPECT_NE(node.kind, NodeKind::ResourceSource)
+            << "Unexpected ResourceSource node leaked when include_extractor_nodes=true";
+    }
+}
+
+TEST(ProductionGeneratorTest, ScaleInvariantByproductTradeoffAndZeroDustDisposal) {
+    // D11 regression test:
+    // Multi-target scaling (100/s main + 1/s side) must preserve the same byproduct-vs-node
+    // simplification decision as 1/s alone, instead of over-weighting byproducts by ~10x.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "d11_scale_test", "name": "D11 Scale Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "slag",  "name": "Slag" },
+        { "id": "m1",    "name": "M1" },
+        { "id": "m2",    "name": "M2" },
+        { "id": "m3",    "name": "M3" },
+        { "id": "side",  "name": "Side" },
+        { "id": "main",  "name": "Main" }
+      ],
+      "machines": [{ "id": "asm", "name": "Assembler" }],
+      "recipes": [
+        { "id": "make_main", "name": "Make Main", "time": 1, "machines": ["asm"],
+          "in": [["ore", 1]], "out": [["main", 1]] },
+        { "id": "side_simple", "name": "Side Simple", "time": 2, "machines": ["asm"],
+          "in": [["ore", 102]], "out": [["side", 1], ["slag", 0.2]] },
+        { "id": "side_c1", "name": "C1", "time": 0.5, "machines": ["asm"], "in": [["ore", 100]], "out": [["m1", 1]] },
+        { "id": "side_c2", "name": "C2", "time": 0.5, "machines": ["asm"], "in": [["m1", 1]], "out": [["m2", 1]] },
+        { "id": "side_c3", "name": "C3", "time": 0.5, "machines": ["asm"], "in": [["m2", 1]], "out": [["m3", 1]] },
+        { "id": "side_c4", "name": "C4", "time": 0.5, "machines": ["asm"], "in": [["m3", 1]], "out": [["side", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.targets.push_back({"main", "100", gamedata::RateUnit::PerSecond, 100.0});
+    req.targets.push_back({"side", "1", gamedata::RateUnit::PerSecond, 1.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    req.simplicity_tolerance = 0.05;
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_NE(findActiveRecipe(res, "side_simple"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "side_c1"), nullptr);
 }

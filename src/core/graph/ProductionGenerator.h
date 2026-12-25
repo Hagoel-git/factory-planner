@@ -368,6 +368,9 @@ public:
         return resIdx < m_isNaturalRaw.size() && m_isNaturalRaw[resIdx] != 0;
     }
     bool isNaturalRaw(std::string_view resId) const;
+    bool isRateInvariant(uint32_t resIdx) const {
+        return resIdx < m_isRateInvariantRes.size() && m_isRateInvariantRes[resIdx] != 0;
+    }
     bool packHasExtractors() const { return m_packHasExtractors; }
 
     bool isExtractorRecipe(uint32_t recipeIdx) const {
@@ -417,9 +420,11 @@ private:
 
     std::unordered_map<std::string, uint32_t> m_resourceIdToIdx;
     std::vector<uint8_t> m_isNaturalRaw;
+    std::vector<uint8_t> m_isRateInvariantRes;
     std::vector<uint32_t> m_naturalRawResources;
 
     std::vector<uint8_t> m_isExtractorRecipe;
+    std::vector<std::vector<uint32_t>> m_extractorMachines; // Machines on extractor rIdx with 0 active non-energy extra_in
     std::vector<uint8_t> m_isDisposalRecipe;
     std::vector<uint32_t> m_disposalRecipes;
     std::vector<std::vector<uint32_t>> m_disposalByRes;
