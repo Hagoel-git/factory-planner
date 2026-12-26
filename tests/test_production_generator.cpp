@@ -4497,3 +4497,423 @@ TEST(ProductionGeneratorTest, StrictModeDrivenCatalyticCyclesBootstrapWithoutFak
         }
     }
 }
+
+TEST(ProductionGeneratorTest, BalancedObjectiveRejectsGratuitousOverclockPowerBlowup) {
+    // Regression test for power-aware Balanced objective (Stage C Pareto frontier, Stage 0b
+    // lexicographic calibration immune to 7500s outlier recipes, MILP Stage 3 & Stage 3c):
+    // - A multi-tier machine (lv -> mv -> hv -> ev) gives 2x speed at 4x power (2x energy/craft).
+    // - An unused 7500s outlier spoilage recipe sits in the cone (must NOT corrupt Stage 0b).
+    // - A raw-saving recycling loop saves 75% feed at modest machine+power overhead.
+    // Expected:
+    //   1) Balanced picks LV/MV (NOT EV), keeping power near base-tier draw while still recycling.
+    //   2) MinimizeMachines picks EV (fastest, ~8x power draw) for direct contrast.
+    //   3) GeneratorResult::total_metrics populates post-solve "power" metric.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "balanced_power_oc", "name": "Balanced Power Overclock Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": {
+          "attrs": {
+            "t": { "type": "number", "default": 1 },
+            "spd": { "type": "number", "default": 1.0 },
+            "pwr": { "type": "number", "default": 32.0 }
+          },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "t": 1, "spd": 1.0, "pwr": 32.0 } },
+            { "key": "mv", "label": "MV", "attrs": { "t": 2, "spd": 2.0, "pwr": 128.0 } },
+            { "key": "hv", "label": "HV", "attrs": { "t": 3, "spd": 4.0, "pwr": 512.0 } },
+            { "key": "ev", "label": "EV", "attrs": { "t": 4, "spd": 8.0, "pwr": 2048.0 } }
+          ]
+        }
+      },
+      "globals": {
+        "max_tier": { "type": "enum", "option_set": "tiers", "default": "ev" }
+      },
+      "parameters": {
+        "vtier": {
+          "type": "enum",
+          "option_set": "tiers",
+          "allowed_if": "option.t <= global.max_tier.t"
+        }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "EU/t", "aggregate": "sum" }
+      },
+      "profiles": {
+        "tiered_machine": {
+          "params": ["vtier"],
+          "craft_time": "recipe.time / param.vtier.spd",
+          "metrics": {
+            "power": { "per_machine": "param.vtier.pwr" }
+          }
+        }
+      },
+      "resources": [
+        { "id": "feed",     "name": "Feed" },
+        { "id": "ingot",    "name": "Ingot" },
+        { "id": "salt_byp", "name": "Salt Byproduct" },
+        { "id": "fish",     "name": "Fish" }
+      ],
+      "machines": [
+        { "id": "reactor", "name": "Reactor", "profile": "tiered_machine" }
+      ],
+      "recipes": [
+        { "id": "smelt_main", "name": "Smelt Main", "time": 2.0, "machines": ["reactor"],
+          "in": [["feed", 10]], "out": [["ingot", 1], ["salt_byp", 8]] },
+        { "id": "recycle_salt", "name": "Recycle Salt", "time": 1.0, "machines": ["reactor"],
+          "in": [["salt_byp", 1]], "out": [["feed", 0.95]] },
+        { "id": "spoil_outlier", "name": "Spoil Outlier", "time": 7550.0, "machines": ["reactor"],
+          "in": [["fish", 1]], "out": [["feed", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+    ASSERT_TRUE(index.primaryPowerMetricId().has_value());
+    EXPECT_EQ(*index.primaryPowerMetricId(), "power");
+
+    auto getPower = [](const GeneratorResult& res) -> double {
+        for (const auto& mt : res.total_metrics) {
+            if (mt.has_value && mt.metric_id == "power") return mt.value;
+        }
+        return -1.0;
+    };
+
+    // 1. Balanced rejects gratuitous EV overclocking AND keeps the salt_byp recycling loop
+    GeneratorRequest reqBal;
+    reqBal.auto_raw_inputs = false;
+    reqBal.inputs.push_back({"feed", true, true});
+    reqBal.inputs.push_back({"fish", true, true});
+    reqBal.targets.push_back({"ingot", "2", gamedata::RateUnit::PerSecond, 2.0});
+    reqBal.objective = GeneratorObjectiveKind::Balanced;
+
+    const auto resBal = ProductionGenerator::generate(pkg, reqBal, index, globals);
+    assertWysiwygAndLayout(resBal);
+    const double balPower = getPower(resBal);
+    ASSERT_GT(balPower, 0.0);
+    EXPECT_NE(findActiveRecipe(resBal, "recycle_salt"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(resBal, "feed"), 4.8, 1e-4);
+
+    // 2. MinimizeRawInputs runs the same recycled route (feed=4.8/s) but freely picks EV (~5120 EU/t),
+    //    whereas Balanced keeps the exact same 4.8/s raw savings at LV/MV (<= 1500 EU/t, ~4x less power!).
+    GeneratorRequest reqRaw = reqBal;
+    reqRaw.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    const auto resRaw = ProductionGenerator::generate(pkg, reqRaw, index, globals);
+    assertWysiwygAndLayout(resRaw);
+    const double rawPower = getPower(resRaw);
+    ASSERT_GT(rawPower, 0.0);
+    EXPECT_NEAR(findUsedInputRate(resRaw, "feed"), 4.8, 1e-4);
+
+    // Base LV power for 2/s ingot + 16/s recycle is (4 + 16) * 32 = 640 EU/t (MV = 1280 EU/t);
+    // EV overclocking is 5120 EU/t. Balanced must stay far below EV power!
+    EXPECT_LT(balPower, rawPower * 0.5)
+        << "Balanced power (" << balPower << ") should stay far below unpenalized EV power (" << rawPower << ")";
+    EXPECT_LE(balPower, 1500.0);
+
+    // 3. InputPriority::Precious vs Abundant cleanly steers between two equal-stoichiometry feedstocks
+    {
+        const std::string prioManifest = R"JSON({
+          "schema_version": 4,
+          "game": { "id": "prio_steer_test", "name": "Priority Steering Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resources": [
+            { "id": "ore_a", "name": "Ore A" },
+            { "id": "ore_b", "name": "Ore B" },
+            { "id": "plate", "name": "Plate" }
+          ],
+          "machines": [{ "id": "smelter", "name": "Smelter" }],
+          "recipes": [
+            { "id": "from_a", "name": "From A", "time": 1.0, "machines": ["smelter"],
+              "in": [["ore_a", 1]], "out": [["plate", 1]] },
+            { "id": "from_b", "name": "From B", "time": 1.0, "machines": ["smelter"],
+              "in": [["ore_b", 1]], "out": [["plate", 1]] }
+          ]
+        })JSON";
+        auto pPkg = loadPackageFromJson(prioManifest);
+        const auto pGlobals = gamedata::resolveProjectGlobals(*pPkg);
+        const auto pIdx = CatalogIncidenceIndex::build(*pPkg, pGlobals);
+
+        GeneratorRequest reqA;
+        reqA.auto_raw_inputs = false;
+        GeneratorInputSpec inA{"ore_a", true, true};
+        inA.priority = GeneratorInputPriority::Precious;
+        GeneratorInputSpec inB{"ore_b", true, true};
+        inB.priority = GeneratorInputPriority::Abundant;
+        reqA.inputs.push_back(inA);
+        reqA.inputs.push_back(inB);
+        reqA.targets.push_back({"plate", "2", gamedata::RateUnit::PerSecond, 2.0});
+        const auto resA = ProductionGenerator::generate(pPkg, reqA, pIdx, pGlobals);
+        assertWysiwygAndLayout(resA);
+        EXPECT_NEAR(findUsedInputRate(resA, "ore_a"), 0.0, 1e-6);
+        EXPECT_NEAR(findUsedInputRate(resA, "ore_b"), 2.0, 1e-4);
+
+        // Flip priorities: now ore_a is Abundant and ore_b is Precious -> switches to from_a
+        reqA.inputs[0].priority = GeneratorInputPriority::Abundant;
+        reqA.inputs[1].priority = GeneratorInputPriority::Precious;
+        const auto resB = ProductionGenerator::generate(pPkg, reqA, pIdx, pGlobals);
+        assertWysiwygAndLayout(resB);
+        EXPECT_NEAR(findUsedInputRate(resB, "ore_a"), 2.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(resB, "ore_b"), 0.0, 1e-6);
+    }
+}
+
+TEST(ProductionGeneratorTest, PerResourceFluidMedianPreventsMoltenMetalGasDistortion) {
+    // Regression test for GTNH fluid unit-scale distortion:
+    // 20 molten-metal recipes (144 L) drag the global "fluid" kind median down to 144 L, while
+    // chemical gases (O2, H2) transact at 2000 L. Per-resource fluid scaling must use
+    // max(kindMedian, perResourceMedian) so O2/H2 get scale >= 2000 L and Strict mode consumes
+    // user-supplied O2/H2/Water directly instead of running power-heavy Water electrolysis.
+    auto port = [](const std::string& r, double amt) { return nlohmann::json::array({r, amt}); };
+    nlohmann::json j = {
+        {"schema_version", 4},
+        {"game", {{"id", "fluid_median_test"}, {"name", "Fluid Median Test"}}},
+        {"units", {{"recipe_time", "s"}, {"default_rate", "s"}}},
+        {"resource_kinds", {
+            {"item",  {{"label", "Item"},  {"display_unit", ""},  {"display_scale", 1}}},
+            {"fluid", {{"label", "Fluid"}, {"display_unit", "L"}, {"display_scale", 1}}}
+        }},
+        {"metrics", {
+            {"power", {{"label", "Power"}, {"unit", "EU/t"}, {"aggregate", "sum"}}}
+        }},
+        {"profiles", {
+            {"elec", {{"metrics", {{"power", {{"per_machine", 120.0}}}}}}}
+        }},
+        {"resources", nlohmann::json::array({
+            {{"id", "water"},   {"name", "Water"},   {"kind", "fluid"}, {"raw", true}},
+            {{"id", "oxygen"},  {"name", "Oxygen"},  {"kind", "fluid"}},
+            {{"id", "hydrogen"},{"name", "Hydrogen"},{"kind", "fluid"}},
+            {{"id", "product"}, {"name", "Product"}, {"kind", "item"}}
+        })},
+        {"machines", nlohmann::json::array({
+            {{"id", "reactor"}, {"name", "Reactor"}, {"profile", "elec"}}
+        })},
+        {"recipes", nlohmann::json::array({
+            {{"id", "make_product"}, {"name", "Make Product"}, {"time", 1.0}, {"machines", {"reactor"}},
+             {"in", nlohmann::json::array({port("oxygen", 2000), port("hydrogen", 2000), port("water", 100)})},
+             {"out", nlohmann::json::array({port("product", 1)})}},
+            {{"id", "electrolyze_water"}, {"name", "Electrolyze Water"}, {"time", 10.0}, {"machines", {"reactor"}},
+             {"in", nlohmann::json::array({port("water", 1000)})},
+             {"out", nlohmann::json::array({port("hydrogen", 1000), port("oxygen", 500)})}},
+            {{"id", "burn_h2_o2"}, {"name", "Burn H2+O2"}, {"time", 1.0}, {"machines", {"reactor"}},
+             {"in", nlohmann::json::array({port("hydrogen", 2000), port("oxygen", 1000)})},
+             {"out", nlohmann::json::array({port("water", 1000)})}}
+        })}
+    };
+    for (int i = 0; i < 20; ++i) {
+        const std::string mid = "molten_" + std::to_string(i);
+        const std::string iid = "ingot_" + std::to_string(i);
+        j["resources"].push_back({{"id", mid}, {"name", mid}, {"kind", "fluid"}});
+        j["resources"].push_back({{"id", iid}, {"name", iid}, {"kind", "item"}});
+        j["recipes"].push_back({
+            {"id", "melt_" + std::to_string(i)}, {"name", "Melt " + std::to_string(i)},
+            {"time", 1.0}, {"machines", {"reactor"}},
+            {"in", nlohmann::json::array({port(iid, 1)})},
+            {"out", nlohmann::json::array({port(mid, 144)})}
+        });
+    }
+    // Add extra 2000 L gas recipes so O2 & H2 medians are unambiguously 2000 L
+    for (int i = 0; i < 4; ++i) {
+        const std::string dummy = "gas_out_" + std::to_string(i);
+        j["resources"].push_back({{"id", dummy}, {"name", dummy}, {"kind", "item"}});
+        j["recipes"].push_back({
+            {"id", "gas_use_" + std::to_string(i)}, {"name", "Gas Use " + std::to_string(i)},
+            {"time", 1.0}, {"machines", {"reactor"}},
+            {"in", nlohmann::json::array({port("oxygen", 2000), port("hydrogen", 2000)})},
+            {"out", nlohmann::json::array({port(dummy, 1)})}
+        });
+    }
+
+    auto pkg = loadPackageFromJson(j.dump());
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    EXPECT_LE(index.kindUnitScale("fluid"), 250.0);
+    const uint32_t o2Idx = static_cast<uint32_t>(pkg->resource_index.at("oxygen"));
+    const uint32_t h2Idx = static_cast<uint32_t>(pkg->resource_index.at("hydrogen"));
+    EXPECT_GE(index.resourceUnitScale(o2Idx), 1999.0);
+    EXPECT_GE(index.resourceUnitScale(h2Idx), 1999.0);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false; // Strict: user explicitly supplies all 3 fluids
+    req.inputs.push_back({"water", true, true});
+    req.inputs.push_back({"oxygen", true, true});
+    req.inputs.push_back({"hydrogen", true, true});
+    req.targets.push_back({"product", "1", gamedata::RateUnit::PerSecond, 1.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_EQ(findActiveRecipe(res, "electrolyze_water"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "burn_h2_o2"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "oxygen"), 2000.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "hydrogen"), 2000.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "water"), 100.0, 1e-4);
+}
+
+TEST(ProductionGeneratorTest, StrictModeBlocksExtraPortWorldExtractorsAndMatterDuplication) {
+    // Regression test for Strict-mode loopholes:
+    // 1) Recipes with empty static inputs (in=[]) that only consume a machine extra_port (e.g.
+    //    GTNH cropsnh Industrial Farm or Ore Drilling Plant consuming Water/Drilling Fluid) must
+    //    NOT conjure unlisted raw materials in Strict mode when include_extractor_nodes is false.
+    // 2) Unlisted 1-recipe matter duplication (1 X + Mana -> 2 X) must NOT bootstrap unlisted X
+    //    in Strict mode.
+    // 3) In Auto-Raw mode, an explicitly user-listed input must still be preferred even when the
+    //    pack also has an extractor for it (making isNaturalRaw == true).
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "strict_world_ext_test", "name": "Strict World Extractor Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": {
+        "farm_prof": {
+          "extra_ports": [
+            { "id": "water_in", "dir": "in", "resource": "water", "amount": 10 }
+          ]
+        }
+      },
+      "resources": [
+        { "id": "water",   "name": "Water",   "raw": true },
+        { "id": "ore",     "name": "Ore" },
+        { "id": "mana",    "name": "Mana" },
+        { "id": "sand",    "name": "Soul Sand" },
+        { "id": "oil",     "name": "Oil" },
+        { "id": "acid",    "name": "Acid" },
+        { "id": "sulfur",  "name": "Sulfur" },
+        { "id": "plastic", "name": "Plastic" }
+      ],
+      "machines": [
+        { "id": "farm",    "name": "Water Farm", "profile": "farm_prof" },
+        { "id": "pump",    "name": "Geyser Pump" },
+        { "id": "reactor", "name": "Reactor" }
+      ],
+      "recipes": [
+        { "id": "farm_ore", "name": "Farm Ore (in=[] + extra water)", "time": 1.0, "machines": ["farm"],
+          "in": [], "out": [["ore", 10]] },
+        { "id": "water_to_mana", "name": "Water to Mana", "time": 1.0, "machines": ["reactor"],
+          "in": [["water", 1]], "out": [["mana", 10]] },
+        { "id": "dupe_sand", "name": "Conjure Soul Sand", "time": 1.0, "machines": ["reactor"],
+          "in": [["sand", 1], ["mana", 1]], "out": [["sand", 2]] },
+        { "id": "sand_to_oil", "name": "Sand to Oil", "time": 1.0, "machines": ["reactor"],
+          "in": [["sand", 1]], "out": [["oil", 10]] },
+        { "id": "ore_to_oil", "name": "Ore to Oil", "time": 1.0, "machines": ["reactor"],
+          "in": [["ore", 1]], "out": [["oil", 10]] },
+        { "id": "pump_acid", "name": "Pump Acid", "time": 1.0, "machines": ["pump"],
+          "in": [], "out": [["acid", 1]] },
+        { "id": "make_acid", "name": "Craft Acid from Sulfur+Water", "time": 1.0, "machines": ["reactor"],
+          "in": [["sulfur", 0.1], ["water", 1]], "out": [["acid", 10]] },
+        { "id": "make_plastic", "name": "Make Plastic", "time": 1.0, "machines": ["reactor"],
+          "in": [["oil", 1], ["acid", 1]], "out": [["plastic", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+    EXPECT_TRUE(index.isNaturalRaw("acid"));
+
+    // 1. Strict mode with [oil, acid, water]: must consume listed oil & acid, NOT farm_ore or dupe_sand
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"oil", true, true});
+        req.inputs.push_back({"acid", true, true});
+        req.inputs.push_back({"water", true, true});
+        req.targets.push_back({"plastic", "5", gamedata::RateUnit::PerSecond, 5.0});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(findActiveRecipe(res, "farm_ore"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "dupe_sand"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "sand_to_oil"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "oil"), 5.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "acid"), 5.0, 1e-4);
+    }
+
+    // 2. Auto-Raw mode with user-explicitly-listed acid (even though pump_acid makes acid natural raw):
+    //    must prefer using user's ready acid over crafting acid from sulfur+water!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.inputs.push_back({"oil", true, true});
+        req.inputs.push_back({"acid", true, true});
+        req.targets.push_back({"plastic", "5", gamedata::RateUnit::PerSecond, 5.0});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_EQ(findActiveRecipe(res, "make_acid"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "acid"), 5.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, PerResourceForbidExcessRecyclesSelectedByproductOnly) {
+    // Regression test for surgical per-byproduct recycle (`req.forbid_excess_resources`):
+    // Main recipe outputs target + wanted_byp (unrecyclable downstream export) + unwanted_byp
+    // (recyclable back to feed, slightly expensive in machines so AllowWithPenalty skips it).
+    // Global ForbidExcess is infeasible because wanted_byp has no consumer, whereas
+    // req.forbid_excess_resources = {"unwanted_byp"} cleanly forces unwanted_byp == 0 while
+    // keeping wanted_byp exported.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "per_res_forbid_excess", "name": "Per-Resource Forbid Excess Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "feed",         "name": "Feed" },
+        { "id": "target_out",   "name": "Target" },
+        { "id": "wanted_byp",   "name": "Wanted Downstream Export" },
+        { "id": "unwanted_byp", "name": "Unwanted Byproduct" }
+      ],
+      "machines": [
+        { "id": "reactor", "name": "Reactor" }
+      ],
+      "recipes": [
+        { "id": "main_proc", "name": "Main Process", "time": 1.0, "machines": ["reactor"],
+          "in": [["feed", 10]],
+          "out": [["target_out", 1], ["wanted_byp", 2], ["unwanted_byp", 5]] },
+        { "id": "recycle_unwanted", "name": "Recycle Unwanted", "time": 50.0, "machines": ["reactor"],
+          "in": [["unwanted_byp", 5]],
+          "out": [["feed", 0.5]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1. Global ForbidExcess is infeasible (wanted_byp has no sink or consumer)
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"feed", true, true});
+        req.targets.push_back({"target_out", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.byproduct_policy = GeneratorByproductPolicy::ForbidExcess;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+    }
+
+    // 2. Default AllowWithPenalty leaves unwanted_byp as excess because recycle_unwanted is 50s slow
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"feed", true, true});
+        req.targets.push_back({"target_out", "1", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_GT(findExcessRate(res, "unwanted_byp"), 4.9);
+        EXPECT_NEAR(findExcessRate(res, "wanted_byp"), 2.0, 1e-4);
+    }
+
+    // 3. Per-resource forbid_excess_resources = {"unwanted_byp"} forces recycling ONLY unwanted_byp
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"feed", true, true});
+        req.targets.push_back({"target_out", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.forbid_excess_resources.insert("unwanted_byp");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "recycle_unwanted"), nullptr);
+        EXPECT_NEAR(findExcessRate(res, "unwanted_byp"), 0.0, 1e-5);
+        EXPECT_NEAR(findExcessRate(res, "wanted_byp"), 2.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "feed"), 9.5, 1e-4);
+    }
+}

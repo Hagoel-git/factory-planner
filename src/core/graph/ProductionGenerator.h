@@ -67,6 +67,43 @@ struct GeneratorTargetSpec {
     double canonical_rate_per_s = 0.0;                          // Derived cache (> 0)
 };
 
+enum class GeneratorInputPriority : uint8_t {
+    Abundant,   // 0.1x cost multiplier (prefer consuming this input)
+    Normal,     // 1.0x default cost multiplier
+    Scarce,     // 5.0x cost multiplier (conserve / prefer recycling)
+    Precious    // 25.0x cost multiplier (strongly prioritize recycling / alternatives)
+};
+
+inline double generatorInputPriorityMultiplier(GeneratorInputPriority p) {
+    switch (p) {
+        case GeneratorInputPriority::Abundant: return 0.1;
+        case GeneratorInputPriority::Normal:   return 1.0;
+        case GeneratorInputPriority::Scarce:   return 5.0;
+        case GeneratorInputPriority::Precious: return 25.0;
+    }
+    return 1.0;
+}
+
+inline const char* generatorInputPriorityLabel(GeneratorInputPriority p) {
+    switch (p) {
+        case GeneratorInputPriority::Abundant: return "Abundant (0.1x)";
+        case GeneratorInputPriority::Normal:   return "Normal (1x)";
+        case GeneratorInputPriority::Scarce:   return "Scarce (5x)";
+        case GeneratorInputPriority::Precious: return "Precious (25x)";
+    }
+    return "Normal (1x)";
+}
+
+inline const char* generatorInputPriorityBadge(GeneratorInputPriority p) {
+    switch (p) {
+        case GeneratorInputPriority::Abundant: return "0.1x";
+        case GeneratorInputPriority::Normal:   return "1x";
+        case GeneratorInputPriority::Scarce:   return "5x";
+        case GeneratorInputPriority::Precious: return "25x";
+    }
+    return "1x";
+}
+
 struct GeneratorInputSpec {
     std::string resource_id;
     bool enabled = true;                                        // false == hard limit 0 (disabled)
@@ -76,6 +113,7 @@ struct GeneratorInputSpec {
     double canonical_limit_per_s = 0.0;                         // Derived cache (>= 0)
     std::optional<double> custom_cost_weight;                   // Optional Advanced override (default = auto)
     bool auto_added_raw = false;                                // UI tag: auto-populated from pack raw resources
+    GeneratorInputPriority priority = GeneratorInputPriority::Normal; // Inline relative cost multiplier
 };
 
 enum class GeneratorBlacklistKind : uint8_t {
@@ -142,6 +180,7 @@ struct GeneratorRequest {
     GeneratorObjectiveKind objective = GeneratorObjectiveKind::Balanced;
     std::string objective_metric_id;               // Used when objective == MinimizeMetric or CustomWeighted
     GeneratorByproductPolicy byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    std::unordered_set<std::string> forbid_excess_resources; // Per-resource surgical excess=0 overrides
     GeneratorAdvancedWeights weights;
 
     bool auto_raw_inputs = true;                   // G2: pack natural raws unlimited unless capped/0
@@ -335,6 +374,7 @@ struct GeneratorResult {
     std::vector<GeneratorResourceRate> used_inputs;
     std::vector<GeneratorResourceRate> produced_targets;
     std::vector<GeneratorResourceRate> excess_byproducts;
+    std::vector<gamedata::MetricTotal> total_metrics;
 
     double total_machines = 0.0;
     double total_built_machines = 0.0;
@@ -413,6 +453,7 @@ public:
 
     const std::vector<LinearMetricInfo>& linearMetrics() const { return m_linearMetrics; }
     bool isLinearMetric(std::string_view metricId) const;
+    std::optional<std::string> primaryPowerMetricId() const;
 
     const gamedata::EntityVisibility& entityVisibility() const { return m_visibility; }
 
@@ -447,6 +488,7 @@ private:
     std::vector<uint32_t> m_naturalRawResources;
 
     std::vector<uint8_t> m_isExtractorRecipe;
+    std::vector<uint8_t> m_isStrictWorldExtractor; // Any in=[] recipe with non-energy output (incl. extra_port farms/drills)
     std::vector<std::vector<uint32_t>> m_extractorMachines; // Machines on extractor rIdx with 0 active non-energy extra_in
     std::vector<uint8_t> m_isDisposalRecipe;
     std::vector<uint32_t> m_disposalRecipes;

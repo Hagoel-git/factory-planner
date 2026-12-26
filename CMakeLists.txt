@@ -259,7 +259,9 @@ source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${CORE_GRAPH_SRC})
 # ---- generate_tool headless CLI library + executable ----
 set(GENERATE_TOOL_LIB_SRC
         src/tools/generate_tool/GenerateCli.h
+        src/tools/generate_tool/GenerateCliInternal.h
         src/tools/generate_tool/GenerateCli.cpp
+        src/tools/generate_tool/GenerateEval.cpp
 )
 add_library(generate_tool_lib STATIC ${GENERATE_TOOL_LIB_SRC})
 target_link_libraries(generate_tool_lib PUBLIC core_graph)

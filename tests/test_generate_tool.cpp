@@ -314,3 +314,123 @@ TEST(GenerateToolTest, MilpFlagsNodesObjectiveAndNoMilpJsonTelemetry) {
         EXPECT_NE(err.str().find("--simplicity-tol"), std::string::npos);
     }
 }
+
+TEST(GenerateToolTest, MetricsInspectProjectEvalAndFuzzModes) {
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "fp_gen_tool_eval_fuzz_test";
+    std::filesystem::create_directories(tmpDir);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+    } cleanup{tmpDir};
+
+    const std::filesystem::path savedFpp = tmpDir / "iron_plate.fpp";
+    const std::filesystem::path suitePath = tmpDir / "suite.json";
+    const std::filesystem::path baseReport = tmpDir / "base.json";
+    const std::filesystem::path afterReport = tmpDir / "after.json";
+
+    // 1. Single-run emits post-solve metrics JSON and saves .fpp
+    double singlePower = -1.0;
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", satisfactoryFixturePath().string(),
+            "--target", "iron-plate=60/min",
+            "--save", savedFpp.string(),
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("status").get<std::string>(), "SUCCESS");
+        ASSERT_TRUE(j.contains("metrics") && j.at("metrics").is_array());
+        for (const auto& m : j.at("metrics")) {
+            if (m.at("id").get<std::string>() == "power") {
+                singlePower = m.at("value").get<double>();
+            }
+        }
+        EXPECT_GT(singlePower, 0.0);
+        EXPECT_TRUE(std::filesystem::is_regular_file(savedFpp));
+    }
+
+    // 2. --inspect-project solves the saved .fpp and matches power & active recipes
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--inspect-project", savedFpp.string(),
+            "--pack", satisfactoryFixturePath().string(),
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_TRUE(j.at("solve_ok").get<bool>());
+        EXPECT_GE(j.at("active_recipes").get<size_t>(), 1u);
+        double inspectedPower = -1.0;
+        for (const auto& m : j.at("metrics")) {
+            if (m.at("id").get<std::string>() == "power") {
+                inspectedPower = m.at("value").get<double>();
+            }
+        }
+        EXPECT_NEAR(inspectedPower, singlePower, 1e-3);
+    }
+
+    // 3. --eval + --baseline comparison on a 2-scenario synthetic suite
+    {
+        nlohmann::json suite = {
+            {"version", 1},
+            {"scenarios", nlohmann::json::array({
+                {
+                    {"id", "sat_iron_plate"},
+                    {"pack", satisfactoryFixturePath().string()},
+                    {"targets", nlohmann::json::array({"iron-plate=60/min"})},
+                    {"assertions", {{"expect_status", "SUCCESS"}, {"max_ghost_nodes", 0}}}
+                },
+                {
+                    {"id", "sat_iron_ingot"},
+                    {"pack", satisfactoryFixturePath().string()},
+                    {"targets", nlohmann::json::array({"iron-ingot=60/min"})},
+                    {"assertions", {{"expect_status", "SUCCESS"}, {"max_ghost_nodes", 0}}}
+                }
+            })}
+        };
+        std::ofstream ofs(suitePath);
+        ofs << suite.dump(2);
+    }
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--eval", suitePath.string(),
+            "--out", baseReport.string()
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str() << "\nstdout:\n" << out.str();
+        EXPECT_TRUE(std::filesystem::is_regular_file(baseReport));
+    }
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--eval", suitePath.string(),
+            "--baseline", baseReport.string(),
+            "--out", afterReport.string(),
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("passed").get<size_t>(), 2u);
+        EXPECT_EQ(j.at("failed").get<size_t>(), 0u);
+        EXPECT_EQ(j.at("regressed_vs_baseline").get<size_t>(), 0u);
+    }
+
+    // 4. Deterministic --fuzz invariant mode on Satisfactory fixture
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--fuzz", "4",
+            "--seed", "7",
+            "--pack", satisfactoryFixturePath().string(),
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << "stderr:\n" << err.str() << "\nstdout:\n" << out.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("cases").get<int>(), 4);
+        EXPECT_EQ(j.at("invariant_failures").get<size_t>(), 0u);
+    }
+}

@@ -1,0 +1,570 @@
+{
+  "version": 1,
+  "description": "Curated 31-scenario GTNH-priority Production Generator Eval Suite (with Satisfactory, Factorio, and Mindustry cross-game canaries). Run via: generate_tool --eval docs/benchmarks/generator_eval_suite.json --packs-dir build/bin/game_data",
+  "scenarios": [
+    {
+      "id": "gtnh_platline_strict_ev_allow",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Platline (EV unlocked, Strict 6 inputs, allow byproducts), anchored to Platline.fpp",
+      "reference_project": "build/bin/projects/Platline.fpp",
+      "targets": ["item-gregtech-gt-metaitem-01-11085=0.14/s"],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-47",
+        "fluid-oxygen",
+        "fluid-water",
+        "fluid-hydrogen",
+        "fluid-gregtech-chlorine",
+        "fluid-gregtech-nitrogen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev"},
+      "blacklist_recipes": ["gt-blastfurnace-e7f8fd4e03"],
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-47"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_input_rates": {"item-bartworks-gt-bwmetagenerateddust-47": 0.25}
+      }
+    },
+    {
+      "id": "gtnh_platline_strict_ev_byp_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Platline (EV unlocked, Strict 6 inputs, strict byproduct minimization)",
+      "targets": ["item-gregtech-gt-metaitem-01-11085=0.14/s"],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-47",
+        "fluid-oxygen",
+        "fluid-water",
+        "fluid-hydrogen",
+        "fluid-gregtech-chlorine",
+        "fluid-gregtech-nitrogen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "strict",
+      "globals": {"max_unlocked_tier": "ev"},
+      "blacklist_recipes": ["gt-blastfurnace-e7f8fd4e03"],
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-47"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_platline_strict_hv_allow",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Platline (HV unlocked, Strict 6 inputs, allow byproducts)",
+      "targets": ["item-gregtech-gt-metaitem-01-11085=0.14/s"],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-47",
+        "fluid-oxygen",
+        "fluid-water",
+        "fluid-hydrogen",
+        "fluid-gregtech-chlorine",
+        "fluid-gregtech-nitrogen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "blacklist_recipes": ["gt-blastfurnace-e7f8fd4e03"],
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-47"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_input_rates": {"item-bartworks-gt-bwmetagenerateddust-47": 0.25}
+      }
+    },
+    {
+      "id": "gtnh_platline_autoraw_ev",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Platline (EV unlocked, Auto-Raw with Platinum Metallic Powder supplied)",
+      "targets": ["item-gregtech-gt-metaitem-01-11085=0.14/s"],
+      "inputs": ["item-bartworks-gt-bwmetagenerateddust-47"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev"},
+      "blacklist_recipes": ["gt-blastfurnace-e7f8fd4e03"],
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-47"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_rpp_iv_autoraw_allow",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Full IV Platline -> Rhodium-Plated Palladium Ingot (Auto-Raw, allow byproducts)",
+      "targets": ["item-bartworks-gt-bwmetageneratedingot-88=0.1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_rpp_iv_autoraw_byp_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Full IV Platline -> Rhodium-Plated Palladium Ingot (Auto-Raw, strict byproducts)",
+      "targets": ["item-bartworks-gt-bwmetageneratedingot-88=0.1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "strict",
+      "globals": {"max_unlocked_tier": "iv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_rpp_iv_strict_core_inputs",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Full IV Platline -> Rhodium-Plated Palladium Ingot (Strict core platinum-group + reagent inputs)",
+      "targets": ["item-bartworks-gt-bwmetageneratedingot-88=0.1/s"],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-47",
+        "item-bartworks-gt-bwmetagenerateddust-53",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-gregtech-nitrogen",
+        "fluid-gregtech-chlorine",
+        "fluid-water",
+        "fluid-gregtech-sulfuricacid",
+        "fluid-gregtech-nitricacid",
+        "fluid-gregtech-hydrochloricacid_gt5u",
+        "fluid-gregtech-ammonia",
+        "item-gregtech-gt-metaitem-01-2685",
+        "item-gregtech-gt-metaitem-01-2022"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "primary_inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-47",
+        "item-bartworks-gt-bwmetagenerateddust-53"
+      ],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_rhodium_iv_autoraw",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Rhodium Ingot (Auto-Raw, tests deep platline sub-chain)",
+      "targets": ["item-bartworks-gt-bwmetageneratedingot-78=0.1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pe_lv_autoraw_allow",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Molten Polyethylene (Auto-Raw, allow byproducts)",
+      "targets": ["fluid-gregtech-molten-plastic=144/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pe_lv_strict_oil",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Molten Polyethylene (Strict Oil + Oxygen + Water, allow byproducts)",
+      "targets": ["fluid-gregtech-molten-plastic=144/s"],
+      "inputs": [
+        "fluid-buildcraft-energy-oil",
+        "fluid-oxygen",
+        "fluid-water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv"},
+      "primary_inputs": ["fluid-buildcraft-energy-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pe_lv_strict_byp_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Molten Polyethylene (Strict Oil + Oxygen + Water, strict byproduct minimization)",
+      "targets": ["fluid-gregtech-molten-plastic=144/s"],
+      "inputs": [
+        "fluid-buildcraft-energy-oil",
+        "fluid-oxygen",
+        "fluid-water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "strict",
+      "globals": {"max_unlocked_tier": "lv"},
+      "primary_inputs": ["fluid-buildcraft-energy-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pe_mv_autoraw",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH MV Molten Polyethylene (Auto-Raw, allow byproducts)",
+      "targets": ["fluid-gregtech-molten-plastic=144/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "mv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pbi_iv_autoraw_allow",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Molten Polybenzimidazole (Auto-Raw, allow byproducts)",
+      "targets": ["fluid-gregtech-molten-polybenzimidazole=144/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pbi_iv_autoraw_byp_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Molten Polybenzimidazole (Auto-Raw, strict byproduct minimization)",
+      "targets": ["fluid-gregtech-molten-polybenzimidazole=144/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "strict",
+      "globals": {"max_unlocked_tier": "iv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pbi_iv_strict_petrochem",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Molten Polybenzimidazole (Strict petrochem + gas feedstocks)",
+      "targets": ["fluid-gregtech-molten-polybenzimidazole=144/s"],
+      "inputs": [
+        "fluid-gregtech-benzene",
+        "fluid-gregtech-liquid_toluene",
+        "fluid-gregtech-phenol",
+        "fluid-gregtech-acetone",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-gregtech-nitrogen",
+        "fluid-gregtech-chlorine",
+        "fluid-water",
+        "fluid-gregtech-ammonia",
+        "fluid-gregtech-sulfuricacid",
+        "fluid-gregtech-nitricacid",
+        "item-gregtech-gt-metaitem-01-2594",
+        "item-gregtech-gt-metaitem-01-2035",
+        "item-gregtech-gt-metaitem-01-2036"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "primary_inputs": ["fluid-gregtech-benzene", "fluid-gregtech-liquid_toluene"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_hog_strict_oilberry_ev",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV High Octane Gasoline from Oil Berry (Strict, anchored to Factory_18.fpp)",
+      "reference_project": "build/bin/projects/Factory_18.fpp",
+      "targets": ["fluid-gregtech-highoctanegasoline=1000/s"],
+      "inputs": [
+        "item-cropsnh-materialleaf-10",
+        "fluid-water",
+        "fluid-gregtech-air"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev"},
+      "primary_inputs": ["item-cropsnh-materialleaf-10"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_hog_autoraw_ev",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV High Octane Gasoline (Auto-Raw)",
+      "targets": ["fluid-gregtech-highoctanegasoline=1000/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_salty_root_mv",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH MV Chlorine from Salty Root (Strict)",
+      "targets": ["fluid-gregtech-chlorine=1000/s"],
+      "inputs": [
+        "item-cropsnh-materialleaf-24",
+        "fluid-water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "mv"},
+      "primary_inputs": ["item-cropsnh-materialleaf-24"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_epoxy_ev_autoraw",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV Molten Epoxid (Auto-Raw, petrochem + Cl2 recycling)",
+      "targets": ["fluid-gregtech-molten-epoxid=144/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_stainless_steel_hv",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Stainless Steel Ingot (Auto-Raw, EBF power discipline)",
+      "targets": ["item-gregtech-gt-metaitem-01-11306=1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "sat_fmf_balanced",
+      "pack": "satisfactory/1.2.4.0",
+      "description": "Satisfactory canary: Fused Modular Frame 10/min (Auto-Raw, alumina water loop & alts)",
+      "targets": ["modular-frame-fused=10/min"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "sat_fmf_ready_casing",
+      "pack": "satisfactory/1.2.4.0",
+      "description": "Satisfactory canary: Fused Modular Frame 10/min with ready Aluminum Casing supplied",
+      "targets": ["modular-frame-fused=10/min"],
+      "inputs": ["aluminum-casing"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "primary_inputs": ["aluminum-casing"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["aluminum-casing"]
+      }
+    },
+    {
+      "id": "sat_turbofuel",
+      "pack": "satisfactory/1.2.4.0",
+      "description": "Satisfactory canary: Turbofuel 600/min (oil/HOR fluid balance)",
+      "targets": ["liquid-turbo-fuel=600/min"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "sat_computer_strict",
+      "pack": "satisfactory/1.2.4.0",
+      "description": "Satisfactory canary: Computer 10/min (Strict supplied Plastic + Circuit Board + Cable)",
+      "targets": ["computer=10/min"],
+      "inputs": ["plastic", "circuit-board", "cable"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "fac_blue_circuits",
+      "pack": "factorio/2.1.25",
+      "description": "Factorio canary: Processing Unit 1/s (Auto-Raw)",
+      "targets": ["processing-unit=1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "fac_science_multi",
+      "pack": "factorio/2.1.25",
+      "description": "Factorio canary: Multi-target Automation + Logistic + Chemical Science 1/s",
+      "targets": [
+        "automation-science-pack=1/s",
+        "logistic-science-pack=1/s",
+        "chemical-science-pack=1/s"
+      ],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "fac_plastic_oil",
+      "pack": "factorio/2.1.25",
+      "description": "Factorio canary: Plastic Bar 10/s (oil cracking byproduct balance)",
+      "targets": ["plastic-bar=10/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "strict",
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "fac_blue_circuits_ready",
+      "pack": "factorio/2.1.25",
+      "description": "Factorio canary: Processing Unit 1/s with ready Electronic Circuits + Sulfuric Acid",
+      "targets": ["processing-unit=1/s"],
+      "inputs": ["electronic-circuit", "sulfuric-acid"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["electronic-circuit", "sulfuric-acid"]
+      }
+    },
+    {
+      "id": "mind_silicon_serpulo",
+      "pack": "mindustry/160.8",
+      "description": "Mindustry canary: Serpulo Silicon 10/s",
+      "targets": ["silicon=10/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"planet": "serpulo"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "mind_surge_alloy_serpulo",
+      "pack": "mindustry/160.8",
+      "description": "Mindustry canary: Serpulo Surge Alloy 4/s",
+      "targets": ["surge-alloy=4/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"planet": "serpulo"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "mind_erekir_carbide",
+      "pack": "mindustry/160.8",
+      "description": "Mindustry canary: Erekir Carbide 4/s (extra-port gas/heat & power_mode=resource)",
+      "targets": ["carbide=4/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"planet": "erekir", "power_mode": "resource"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    }
+  ]
+}

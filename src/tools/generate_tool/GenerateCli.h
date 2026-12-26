@@ -1,6 +1,7 @@
 #ifndef GENERATE_TOOL_GENERATE_CLI_H
 #define GENERATE_TOOL_GENERATE_CLI_H
 
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -30,12 +31,23 @@ struct Args {
     std::vector<std::string> blacklist_recipes;
     std::vector<std::string> blacklist_machines;
     std::vector<std::string> blacklist_inputs;
+    std::vector<std::string> forbid_excess_resources; // --forbid-excess <res_id>
     bool include_extractors = false;
     bool no_sinks = false;
     bool trace_cone = false;
     bool json_output = false;
     bool verbose = false;
     std::string save_path;
+
+    // Evaluation, project inspection & UVM-style invariant fuzzing modes
+    std::string inspect_project_path;           // --inspect-project <file.fpp>
+    std::string eval_suite_path;                // --eval <suite.json>
+    std::string packs_dir;                      // --packs-dir <dir> (used by --eval)
+    std::string baseline_path;                  // --baseline <prev.json> (used by --eval)
+    std::string out_path;                       // --out <report.json> (used by --eval / --fuzz)
+    std::string eval_only;                      // --only <substr> (filter scenario IDs in --eval)
+    std::optional<int> fuzz_count;              // --fuzz <N>
+    uint64_t fuzz_seed = 42;                    // --seed <S>
 };
 
 struct ParseResult {
@@ -51,7 +63,7 @@ void printHelp(std::ostream& out);
 
 // Executes the generate CLI and returns an exit code:
 //   0 = Success (or --help / --version)
-//   1 = Infeasible
+//   1 = Infeasible (or eval/fuzz invariant failure)
 //   2 = Argument / load / invalid request / error
 int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std::ostream& err);
 

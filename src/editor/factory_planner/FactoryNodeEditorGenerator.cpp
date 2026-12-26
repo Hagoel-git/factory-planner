@@ -2286,10 +2286,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
                 const float availW = ImGui::GetContentRegionAvail().x;
                 const float closeW = frameH;
-                const float mathW = std::clamp(availW * 0.34f, 58.0f, 96.0f);
+                const float mathW = std::clamp(availW * 0.28f, 52.0f, 88.0f);
+                const char* prioBadge = generatorInputPriorityBadge(inp.priority);
+                const float prioW = ImGui::CalcTextSize("25x").x + 10.0f;
                 const char* tagText = isNatRaw ? "Raw" : "Ready";
-                const float tagW = ImGui::CalcTextSize(tagText).x + 8.0f;
-                const float nameMaxW = std::max(36.0f, availW - mathW - tagW - closeW - 18.0f);
+                const float tagW = ImGui::CalcTextSize(tagText).x + 6.0f;
+                const float nameMaxW = std::max(36.0f, availW - mathW - prioW - tagW - closeW - 22.0f);
 
                 const std::string truncName = truncateForFontSize(uiFont, fontSize, resName, nameMaxW);
                 ImGui::AlignTextToFramePadding();
@@ -2300,21 +2302,68 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 }
                 if (ImGui::IsItemHovered()) {
                     const bool isPackRaw = st.cached_index && st.cached_index->isExplicitRaw(resId);
-                    ImGui::SetTooltip("%s (%s)\n%s",
+                    ImGui::SetTooltip("%s (%s)\n%s\nPriority: %s",
                                       resName.c_str(), inp.resource_id.c_str(),
                                       isPackRaw ? "Natural raw resource (declared raw by pack)"
                                                 : (isNatRaw ? "Natural raw resource"
-                                                            : "Ready intermediate (prioritized over upstream crafting)"));
+                                                            : "Ready intermediate (prioritized over upstream crafting)"),
+                                      generatorInputPriorityLabel(inp.priority));
                 }
 
                 ImGui::SameLine();
-                const float rightGroupW = tagW + mathW + closeW + 10.0f;
+                const float rightGroupW = tagW + prioW + mathW + closeW + 14.0f;
                 const float rem = ImGui::GetContentRegionAvail().x;
                 if (rem > rightGroupW) {
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rem - rightGroupW);
                 }
 
                 ImGui::TextDisabled("%s", tagText);
+                ImGui::SameLine(0.0f, 4.0f);
+
+                // Inline Priority pill (Abundant 0.1x / Normal 1x / Scarce 5x / Precious 25x)
+                {
+                    ImVec4 pillBg = pal.frameBg;
+                    ImVec4 pillTxt = pal.textMuted;
+                    if (inp.priority == GeneratorInputPriority::Abundant) {
+                        pillBg = ImVec4(pal.statusInfo.x, pal.statusInfo.y, pal.statusInfo.z, 0.25f);
+                        pillTxt = pal.statusInfo;
+                    } else if (inp.priority == GeneratorInputPriority::Scarce) {
+                        pillBg = ImVec4(pal.statusWarning.x, pal.statusWarning.y, pal.statusWarning.z, 0.25f);
+                        pillTxt = pal.statusWarning;
+                    } else if (inp.priority == GeneratorInputPriority::Precious) {
+                        pillBg = ImVec4(pal.statusError.x, pal.statusError.y, pal.statusError.z, 0.28f);
+                        pillTxt = pal.statusError;
+                    }
+                    ImGui::BeginDisabled(!inp.enabled || inp.custom_cost_weight.has_value());
+                    ImGui::PushStyleColor(ImGuiCol_Button, pillBg);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(pillBg.x, pillBg.y, pillBg.z, std::min(1.0f, pillBg.w + 0.18f)));
+                    ImGui::PushStyleColor(ImGuiCol_Text, pillTxt);
+                    const std::string pBtnLbl = std::string(prioBadge) + "##inp_prio";
+                    if (ImGui::Button(pBtnLbl.c_str(), ImVec2(prioW, frameH))) {
+                        switch (inp.priority) {
+                            case GeneratorInputPriority::Normal:   inp.priority = GeneratorInputPriority::Scarce;   break;
+                            case GeneratorInputPriority::Scarce:   inp.priority = GeneratorInputPriority::Precious; break;
+                            case GeneratorInputPriority::Precious: inp.priority = GeneratorInputPriority::Abundant; break;
+                            case GeneratorInputPriority::Abundant: inp.priority = GeneratorInputPriority::Normal;   break;
+                        }
+                        markMutated();
+                    }
+                    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && inp.priority != GeneratorInputPriority::Normal) {
+                        inp.priority = GeneratorInputPriority::Normal;
+                        markMutated();
+                    }
+                    ImGui::PopStyleColor(3);
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        if (inp.custom_cost_weight.has_value()) {
+                            ImGui::SetTooltip("Overridden by Advanced custom cost weight (%.3g).",
+                                              *inp.custom_cost_weight);
+                        } else {
+                            ImGui::SetTooltip("Priority: %s\nClick to cycle: 1x -> 5x (Scarce) -> 25x (Precious) -> 0.1x (Abundant)\nRight-click to reset to Normal (1x).",
+                                              generatorInputPriorityLabel(inp.priority));
+                        }
+                    }
+                }
                 ImGui::SameLine(0.0f, 4.0f);
 
                 MathEditSession& sess = st.input_math_sessions[inp.resource_id];
@@ -2499,9 +2548,14 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             ImGui::Separator();
 
             // --- 3. Objective & Byproduct Policy (G3, G11) ---
-            std::string objLabel = "Balanced (Raw + Machines)";
+            const bool hasPowerLinearMetric =
+                st.cached_index && st.cached_index->primaryPowerMetricId().has_value();
+            const char* balancedLabel = hasPowerLinearMetric
+                ? "Balanced (Raw + Machines + Power)"
+                : "Balanced (Raw + Machines)";
+            std::string objLabel = balancedLabel;
             switch (st.req.objective) {
-                case GeneratorObjectiveKind::Balanced:           objLabel = "Balanced (Raw + Machines)"; break;
+                case GeneratorObjectiveKind::Balanced:           objLabel = balancedLabel; break;
                 case GeneratorObjectiveKind::MinimizeRawInputs:  objLabel = "Minimize Raw Inputs"; break;
                 case GeneratorObjectiveKind::MinimizeMachines:   objLabel = "Minimize Machines"; break;
                 case GeneratorObjectiveKind::MinimizeNodes:      objLabel = "Minimize Nodes"; break;
@@ -2536,7 +2590,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     }
                     if (sel) ImGui::SetItemDefaultFocus();
                 };
-                objItem("Balanced (Raw + Machines)", GeneratorObjectiveKind::Balanced);
+                objItem(balancedLabel, GeneratorObjectiveKind::Balanced);
                 objItem("Minimize Raw Inputs", GeneratorObjectiveKind::MinimizeRawInputs);
                 objItem("Minimize Machines", GeneratorObjectiveKind::MinimizeMachines);
                 objItem("Minimize Nodes", GeneratorObjectiveKind::MinimizeNodes);
@@ -2550,9 +2604,9 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip(
-                    "Balanced (default): Minimizes raw inputs with scale-calibrated machine regularization\n"
-                    "so huge slow zero-raw exploits lose to practical production lines.\n"
-                    "Minimize Raw Inputs: Strictly minimizes raw resources regardless of machine count.");
+                    "Balanced (default): Minimizes raw inputs with scale-calibrated machine and power\n"
+                    "regularization so gratuitous overclocking and slow exploits lose to practical lines.\n"
+                    "Minimize Raw Inputs: Strictly minimizes raw resources regardless of machines/power.");
             }
 
             ImGui::AlignTextToFramePadding();
@@ -2573,6 +2627,33 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     if (sel) ImGui::SetItemDefaultFocus();
                 }
                 ImGui::EndCombo();
+            }
+            if (!st.req.forbid_excess_resources.empty()) {
+                std::vector<std::string> sortedRecycled(
+                    st.req.forbid_excess_resources.begin(), st.req.forbid_excess_resources.end());
+                std::sort(sortedRecycled.begin(), sortedRecycled.end());
+                ImGui::TextDisabled("Forced Recycle (%zu):", sortedRecycled.size());
+                std::string removeRecycledId;
+                for (size_t ri = 0; ri < sortedRecycled.size(); ++ri) {
+                    const std::string& rid = sortedRecycled[ri];
+                    const std::string rName = getResourceDisplayName(pkg, rid);
+                    ImGui::PushID(static_cast<int>(ri) + 30000);
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(pal.statusInfo.x, pal.statusInfo.y, pal.statusInfo.z, 0.22f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, pal.statusInfo);
+                    const std::string chipLbl = rName + " x##rm_rec_byp";
+                    if (ImGui::SmallButton(chipLbl.c_str())) {
+                        removeRecycledId = rid;
+                    }
+                    ImGui::PopStyleColor(2);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Excess forbidden for '%s'. Click to allow excess again.", rName.c_str());
+                    }
+                    ImGui::PopID();
+                }
+                if (!removeRecycledId.empty()) {
+                    st.req.forbid_excess_resources.erase(removeRecycledId);
+                    markMutated();
+                }
             }
 
             // Simplicity Tolerance slider (G11): shown for continuous objectives (Raw, Metric, Byproducts, Custom)
@@ -4068,6 +4149,57 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     ImGui::CloseCurrentPopup();
                 }
                 ImGui::Separator();
+                ImGui::TextDisabled("Input Priority:");
+                {
+                    GeneratorInputPriority curPrio = GeneratorInputPriority::Normal;
+                    for (const auto& inp : st.req.inputs) {
+                        if (inp.resource_id == resId) {
+                            curPrio = inp.priority;
+                            break;
+                        }
+                    }
+                    const GeneratorInputPriority prios[] = {
+                        GeneratorInputPriority::Abundant,
+                        GeneratorInputPriority::Normal,
+                        GeneratorInputPriority::Scarce,
+                        GeneratorInputPriority::Precious
+                    };
+                    for (size_t pi = 0; pi < 4; ++pi) {
+                        if (pi > 0) ImGui::SameLine(0.0f, 4.0f);
+                        const bool activePrio = (curPrio == prios[pi]);
+                        if (activePrio) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+                            ImGui::PushStyleColor(ImGuiCol_Text, ui_icons::contrastingTextColor(pal.accent));
+                        }
+                        const std::string pLbl = std::string(generatorInputPriorityBadge(prios[pi])) + "##pop_p_" + std::to_string(pi);
+                        if (ImGui::SmallButton(pLbl.c_str())) {
+                            bool found = false;
+                            for (auto& inp : st.req.inputs) {
+                                if (inp.resource_id == resId) {
+                                    inp.priority = prios[pi];
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                addOrUpdateInput(resId, /*enabled=*/true, /*unlimited=*/true, 0.0);
+                                for (auto& inp : st.req.inputs) {
+                                    if (inp.resource_id == resId) {
+                                        inp.priority = prios[pi];
+                                        break;
+                                    }
+                                }
+                            }
+                            markMutated();
+                            ImGui::CloseCurrentPopup();
+                        }
+                        if (activePrio) ImGui::PopStyleColor(2);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s", generatorInputPriorityLabel(prios[pi]));
+                        }
+                    }
+                }
+                ImGui::Separator();
                 ImGui::TextDisabled("Set Rate Cap (%s):", m_graph->formatResourceRateSuffix(resId).c_str());
                 // Find existing cap if any
                 std::string curCapExpr;
@@ -4347,11 +4479,14 @@ void FactoryNodeEditor::drawGeneratorPanel() {
         }
 
         // 3. Excess / Byproducts
-        if (!res.excess_byproducts.empty()) {
+        if (!res.excess_byproducts.empty() || !st.req.forbid_excess_resources.empty()) {
             char bypHdr[64];
             std::snprintf(bypHdr, sizeof(bypHdr), "Excess / Byproducts (%zu)###gen_sum_byp", res.excess_byproducts.size());
             if (ImGui::CollapsingHeader(bypHdr, ImGuiTreeNodeFlags_DefaultOpen)) {
-                for (const auto& bx : res.excess_byproducts) {
+                std::string pendingForbidByp;
+                for (size_t bi = 0; bi < res.excess_byproducts.size(); ++bi) {
+                    const auto& bx = res.excess_byproducts[bi];
+                    ImGui::PushID(static_cast<int>(bi) + 40000);
                     const Resource* r = pkg.findResource(bx.resource_id);
                     const std::string rName = r && !r->name.empty() ? r->name : bx.resource_id;
                     if (r) {
@@ -4364,7 +4499,11 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     }
                     const std::string rateStr = "+" + formatResourceDisplayRateWithUnit(pGraph, bx.resource_id, bx.rate_per_s);
                     const float rateW = calcFontTextSize(mathFont, fontSize, rateStr).x;
-                    const float nameMaxW = std::max(48.0f, ImGui::GetContentRegionAvail().x - rateW - 14.0f);
+                    const bool canRecycleBtn = (st.req.byproduct_policy != GeneratorByproductPolicy::ForbidExcess) &&
+                                               (st.req.forbid_excess_resources.count(bx.resource_id) == 0);
+                    const float recW = canRecycleBtn ? (ImGui::CalcTextSize("Recycle").x + 12.0f) : 0.0f;
+                    const float rightW = rateW + (canRecycleBtn ? (recW + 8.0f) : 0.0f) + 6.0f;
+                    const float nameMaxW = std::max(48.0f, ImGui::GetContentRegionAvail().x - rightW - 8.0f);
                     const std::string truncName = truncateForFontSize(uiFont, fontSize, rName, nameMaxW);
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextUnformatted(truncName.c_str());
@@ -4372,22 +4511,63 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         ImGui::SetTooltip("%s (%s)", rName.c_str(), bx.resource_id.c_str());
                     }
                     const float rem = ImGui::GetContentRegionAvail().x;
-                    if (rem > rateW + 8.0f) {
-                        ImGui::SameLine(ImGui::GetCursorPosX() + rem - rateW - 4.0f);
+                    if (rem > rightW) {
+                        ImGui::SameLine(ImGui::GetCursorPosX() + rem - rightW);
                     } else {
                         ImGui::SameLine();
                     }
-                    ScopedFont mf(mathFont);
-                    ImGui::TextColored(pal.statusWarning, "%s", rateStr.c_str());
+                    {
+                        ScopedFont mf(mathFont);
+                        ImGui::TextColored(pal.statusWarning, "%s", rateStr.c_str());
+                    }
+                    if (canRecycleBtn) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (ImGui::SmallButton("Recycle##sum_rec_byp")) {
+                            pendingForbidByp = bx.resource_id;
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Force zero excess for '%s' (recycle or sink this byproduct only, keeping other exports).",
+                                              rName.c_str());
+                        }
+                    }
+                    ImGui::PopID();
                 }
-                if (st.req.byproduct_policy != GeneratorByproductPolicy::ForbidExcess) {
+                if (!pendingForbidByp.empty()) {
+                    st.req.forbid_excess_resources.insert(pendingForbidByp);
+                    markMutated();
+                }
+                if (!st.req.forbid_excess_resources.empty()) {
+                    std::vector<std::string> sortedRecycled(
+                        st.req.forbid_excess_resources.begin(), st.req.forbid_excess_resources.end());
+                    std::sort(sortedRecycled.begin(), sortedRecycled.end());
+                    std::string removeRecId;
+                    ImGui::TextDisabled("Forced Recycle:");
+                    for (size_t ri = 0; ri < sortedRecycled.size(); ++ri) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                        const std::string& rid = sortedRecycled[ri];
+                        const std::string rName = getResourceDisplayName(pkg, rid);
+                        ImGui::PushID(static_cast<int>(ri) + 45000);
+                        if (ImGui::SmallButton((rName + " x##sum_unrec").c_str())) {
+                            removeRecId = rid;
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Click to allow excess for '%s' again.", rName.c_str());
+                        }
+                        ImGui::PopID();
+                    }
+                    if (!removeRecId.empty()) {
+                        st.req.forbid_excess_resources.erase(removeRecId);
+                        markMutated();
+                    }
+                }
+                if (!res.excess_byproducts.empty() && st.req.byproduct_policy != GeneratorByproductPolicy::ForbidExcess) {
                     if (ImGui::SmallButton("Switch to Forbid Excess##sum_forbid_byp")) {
                         st.req.byproduct_policy = GeneratorByproductPolicy::ForbidExcess;
                         markMutated();
                     }
                     if (!st.req.allow_disposal_sinks) ImGui::SameLine();
                 }
-                if (!st.req.allow_disposal_sinks) {
+                if (!res.excess_byproducts.empty() && !st.req.allow_disposal_sinks) {
                     if (ImGui::SmallButton("Enable Disposal Sinks##sum_en_sinks")) {
                         st.req.allow_disposal_sinks = true;
                         markMutated();

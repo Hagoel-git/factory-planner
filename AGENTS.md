@@ -127,6 +127,10 @@ The codebase is organized into modules under `src/`:
 - `src/core/graph/Connection.h`: A directed link from an output port to an input port with a calculated flow rate.
 - `src/core/graph/FactoryGraph.h` / `FactoryGraph.cpp`: Owns the graph state (nodes, ports, connections), ID generation, mutations, and lookups.
 - `src/core/graph/FactorySolver.h` / `FactorySolver.cpp`: Translates the graph into an OR-Tools linear program solved lexicographically in 3 phases (target water-filling, per-depth throughput, waste minimization with fair splitting). See `docs/solver.md`.
+- `src/core/graph/ProductionGenerator.h` / `ProductionGenerator.cpp`: Headless automatic production-line generator (bidirectional cone pruning, GLOP/SCIP optimization, WYSIWYG graph synthesis). **When working on generator quality, tuning, or eval regressions, read `docs/design/generator-quality-playbook.md` first.**
+
+### `src/tools/generate_tool/` (Headless Generator & Eval CLI)
+- `generate_tool_lib` + `generate_tool`: Standalone headless generator CLI supporting single solves, `.fpp` ground-truth inspection (`--inspect-project`), curated multi-pack benchmark scorecards (`--eval`), and deterministic invariant fuzzing (`--fuzz`).
 
 ### `src/editor/` (User Interface & Canvas)
 - `src/editor/factory_planner/FactoryNodeEditor.h` / `FactoryNodeEditorInternal.h` / `FactoryNodeEditor*.cpp`: The node canvas and side-panel UI for editing production lines, split into modular translation units (`FactoryNodeEditor.cpp` core/lifecycle/caches/I/O, `Helpers`, `Navigation`, `Actions`, `CanvasRender`, `Interactions`, `RecipePicker`, `Parameters`, `Tooltips`, `TotalsPanels`, `Inspector`, `SidePanels`).
