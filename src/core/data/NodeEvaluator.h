@@ -95,7 +95,8 @@ void evaluateMachineExtraPortsBatch(
     const ResolvedGlobals& globals,
     const EntityVisibility* visibility,
     const std::function<void(uint32_t recipeIdx, const std::vector<EvaluatedExtraPortEntry>&)>&
-        onRecipeExtraPorts);
+        onRecipeExtraPorts,
+    const std::unordered_map<std::string, ParamValue>* paramOverrides = nullptr);
 
 // Evaluates post-solve metrics for a single node (§6.2, §7.6) given its pre-solve `NodeEval`
 // and LP-solved `solvedMachines` (M_n) and `solvedCraftsPerSec` (crafts_n).

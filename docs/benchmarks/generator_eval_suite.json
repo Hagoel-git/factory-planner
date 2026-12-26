@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Curated 31-scenario GTNH-priority Production Generator Eval Suite (with Satisfactory, Factorio, and Mindustry cross-game canaries). Run via: generate_tool --eval docs/benchmarks/generator_eval_suite.json --packs-dir build/bin/game_data",
+  "description": "Curated 65-scenario GTNH-priority Production Generator Eval Suite (33 core incl. PTFE + 32 tier-by-tier GTNH energy generation scenarios, with Satisfactory, Factorio, and Mindustry cross-game canaries). Run via: generate_tool --eval docs/benchmarks/generator_eval_suite.json --packs-dir build/bin/game_data",
   "scenarios": [
     {
       "id": "gtnh_platline_strict_ev_allow",
@@ -400,6 +400,50 @@
       }
     },
     {
+      "id": "gtnh_ptfe_hv_autoraw",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Molten Polytetrafluoroethylene 13.89 L/s (Auto-Raw, no magic/bees; anchored to PTFE.fpp)",
+      "reference_project": "build/bin/projects/PTFE.fpp",
+      "targets": ["fluid-gregtech-molten-polytetrafluoroethylene=13.8889/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {
+        "max_unlocked_tier": "hv",
+        "show_magic": "false",
+        "allow_bees": "false"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_ptfe_hv_strict_cryolite",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Molten Polytetrafluoroethylene 13.89 L/s (Strict Cryolite + O2 + Water + Carbon; anchored to PTFE.fpp)",
+      "reference_project": "build/bin/projects/PTFE.fpp",
+      "targets": ["fluid-gregtech-molten-polytetrafluoroethylene=13.8889/s"],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-2513",
+        "fluid-oxygen",
+        "fluid-water",
+        "item-gregtech-gt-metaitem-01-2010"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "primary_inputs": ["item-gregtech-gt-metaitem-01-2513", "item-gregtech-gt-metaitem-01-2010"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-gregtech-gt-metaitem-01-2513", "item-gregtech-gt-metaitem-01-2010"]
+      }
+    },
+    {
       "id": "sat_fmf_balanced",
       "pack": "satisfactory/1.2.4.0",
       "description": "Satisfactory canary: Fused Modular Frame 10/min (Auto-Raw, alumina water loop & alts)",
@@ -564,6 +608,696 @@
         "expect_status": "SUCCESS",
         "max_wysiwyg_err": 1e-4,
         "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pwr_steam_solar",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Steam Age: Solar Boilers (Water -> Steam)",
+      "targets": ["fluid-steam=1000/s"],
+      "inputs": ["fluid-water"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "steam"},
+      "primary_inputs": ["fluid-water"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-water"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_steam_solid_boiler",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Steam Age: Solid Fuel Boilers (Charcoal/Coal Coke + Water -> Steam)",
+      "targets": ["fluid-steam=19200/s"],
+      "inputs": ["item-minecraft-coal-1", "item-railcraft-fuel-coke", "fluid-water"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "steam"},
+      "blacklist_machines": ["solar-boiler"],
+      "primary_inputs": ["item-minecraft-coal-1", "item-railcraft-fuel-coke"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-water"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_steam_creosote_boiler",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Steam Age: Creosote Boilers (Railcraft / LBB, Creosote + Water -> Steam)",
+      "targets": ["fluid-steam=7200/s"],
+      "inputs": ["fluid-railcraft-creosote", "fluid-water"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "steam"},
+      "blacklist_machines": ["solar-boiler"],
+      "primary_inputs": ["fluid-railcraft-creosote"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-railcraft-creosote", "fluid-water"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_lv_light_fuel_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Oil Processing: Light Fuel from Oil + H2 -> Combustion Generator (net EU/t)",
+      "targets": ["eu=256"],
+      "inputs": ["fluid-buildcraft-energy-oil", "fluid-hydrogen", "fluid-water"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv", "power_mode": "both"},
+      "primary_inputs": ["fluid-buildcraft-energy-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-buildcraft-energy-oil"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_mv_diesel_fuel",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH MV Oil Processing: Diesel (Fuel) from Oil + H2 (tests 3-hop conserved cell cycle; H2S Cell electrolysis recycles 100% of H2)",
+      "targets": ["fluid-buildcraft-energy-fuel=1000/s"],
+      "inputs": ["fluid-buildcraft-energy-oil", "fluid-hydrogen"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "mv"},
+      "primary_inputs": ["fluid-buildcraft-energy-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-buildcraft-energy-oil"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_mv_diesel_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH MV Oil Processing: Diesel (Fuel) from Oil + H2 -> Combustion Generator (net EU/t)",
+      "targets": ["eu=1024"],
+      "inputs": ["fluid-buildcraft-energy-oil", "fluid-hydrogen", "fluid-water"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "mv", "power_mode": "both"},
+      "primary_inputs": ["fluid-buildcraft-energy-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-buildcraft-energy-oil"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_hv_cbd_fuel",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Oil Processing: Cetane-Boosted Diesel (CBD) from Diesel + Acids",
+      "targets": ["fluid-gregtech-nitrofuel=1000/s"],
+      "inputs": [
+        "fluid-buildcraft-energy-fuel",
+        "fluid-gregtech-nitricacid",
+        "fluid-gregtech-sulfuricacid",
+        "fluid-gregtech-aceticacid",
+        "fluid-water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "primary_inputs": ["fluid-buildcraft-energy-fuel"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-buildcraft-energy-fuel"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_ev_cbd_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV Oil Processing: Cetane-Boosted Diesel -> Large Combustion Engine (net EU/t)",
+      "targets": ["eu=16384"],
+      "inputs": [
+        "fluid-gregtech-nitrofuel",
+        "fluid-lubricant",
+        "fluid-oxygen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev", "power_mode": "both"},
+      "primary_inputs": ["fluid-gregtech-nitrofuel"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-gregtech-nitrofuel"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_ev_hog_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV Oil Processing: High Octane Gasoline from Oil Berry -> LCE (net EU/t, anchored to Factory_18.fpp)",
+      "reference_project": "build/bin/projects/Factory_18.fpp",
+      "targets": ["eu=65536"],
+      "inputs": [
+        "item-cropsnh-materialleaf-10",
+        "fluid-water",
+        "fluid-gregtech-air",
+        "fluid-lubricant"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev", "power_mode": "both"},
+      "primary_inputs": ["item-cropsnh-materialleaf-10"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-cropsnh-materialleaf-10"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_ev_autoraw_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV Open-Ended Auto-Raw EU/t generation (power_mode=resource, no magic/bees)",
+      "targets": ["eu=16384"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {
+        "max_unlocked_tier": "ev",
+        "power_mode": "resource",
+        "show_magic": "false",
+        "allow_bees": "false"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pwr_luv_purple_rocket_fuel",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LuV Rocket Fuel: Purple Rocket Fuel (H8N4C2O4) production (Chemical Plant; requires Anthracene for H2O2)",
+      "targets": ["fluid-miscutils-fluid-rocketfuelmixa=1000/s"],
+      "inputs": [
+        "fluid-gregtech-ammonia",
+        "fluid-gregtech-methanol",
+        "fluid-gregtech-nitricacid",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-water",
+        "fluid-miscutils-fluid-anthracene"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {
+        "max_unlocked_tier": "luv",
+        "show_magic": "false"
+      },
+      "primary_inputs": ["fluid-miscutils-fluid-anthracene"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-miscutils-fluid-anthracene"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_luv_purple_rocket_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LuV Rocket Fuel: Purple Rocket Fuel -> Large Rocket Engine (net EU/t)",
+      "targets": ["eu=131072"],
+      "inputs": [
+        "fluid-miscutils-fluid-rocketfuelmixa",
+        "fluid-carbon-dioxide",
+        "fluid-liquid-hydrogen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "luv", "power_mode": "both"},
+      "primary_inputs": ["fluid-miscutils-fluid-rocketfuelmixa"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-miscutils-fluid-rocketfuelmixa", "fluid-carbon-dioxide"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_luv_ucfe_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LuV Universal Chemical Fuel Engine (UCFE): HOG + Combustion Promoter -> net EU/t",
+      "targets": ["eu=131072"],
+      "inputs": [
+        "fluid-gregtech-highoctanegasoline",
+        "fluid-liquid-oxygen",
+        "fluid-gregtech-nitrogendioxide",
+        "item-gregtech-gt-metaitem-01-2836",
+        "fluid-water",
+        "fluid-oxygen",
+        "fluid-hydrogen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "luv", "power_mode": "both"},
+      "primary_inputs": ["fluid-gregtech-highoctanegasoline"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-gregtech-highoctanegasoline"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_mv_benzene_fuel",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH MV Benzene: Oak Log -> Pyrolyse Oven -> Wood Tar -> Benzene",
+      "targets": ["fluid-gregtech-benzene=1000/s"],
+      "inputs": ["item-minecraft-log", "fluid-gregtech-nitrogen"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "mv"},
+      "primary_inputs": ["item-minecraft-log"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-minecraft-log"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_ev_benzene_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV Benzene: Oak Log -> Pyrolyse Oven -> Benzene -> Large Gas Turbine (net EU/t)",
+      "targets": ["eu=16384"],
+      "inputs": ["item-minecraft-log", "fluid-gregtech-nitrogen"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev", "power_mode": "both"},
+      "primary_inputs": ["item-minecraft-log"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-minecraft-log"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_iv_nitrobenzene_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Nitrobenzene: Benzene + Acids + Water -> Nitrobenzene -> Gas Turbine (net EU/t)",
+      "targets": ["eu=131072"],
+      "inputs": [
+        "fluid-gregtech-benzene",
+        "fluid-gregtech-nitricacid",
+        "fluid-gregtech-sulfuricacid",
+        "fluid-water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv", "power_mode": "both"},
+      "primary_inputs": ["fluid-gregtech-benzene"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-gregtech-benzene", "fluid-gregtech-nitricacid"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_ev_uranium_nuke_rod",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV Nuclear: Quad Uranium Fuel Rod supply chain (Uranium Vacuum Nuke fuel)",
+      "targets": ["item-gregtech-gt-roduranium4=0.1/s"],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-11098",
+        "item-gregtech-gt-metaitem-01-9097",
+        "item-gregtech-gt-metaitem-01-11305",
+        "item-gregtech-gt-metaitem-01-11057",
+        "fluid-ic2-coolant"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev"},
+      "primary_inputs": ["item-gregtech-gt-metaitem-01-11098", "item-gregtech-gt-metaitem-01-9097"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-gregtech-gt-metaitem-01-11098", "item-gregtech-gt-metaitem-01-9097"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_iv_mox_nuke_rod",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Nuclear: Quad MOX Fuel Rod supply chain (MOX Vacuum Nuke fuel)",
+      "targets": ["item-gregtech-gt-rodmox4=0.1/s"],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-11098",
+        "item-gregtech-gt-metaitem-01-11100",
+        "item-gregtech-gt-metaitem-01-11305",
+        "item-gregtech-gt-metaitem-01-11057",
+        "fluid-ic2-coolant"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "primary_inputs": ["item-gregtech-gt-metaitem-01-11098", "item-gregtech-gt-metaitem-01-11100"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-gregtech-gt-metaitem-01-11098", "item-gregtech-gt-metaitem-01-11100"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_zpm_the_core_rod",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH ZPM Nuclear: 'The Core' 32x Naquadah+Tiberium Fuel Rod supply chain",
+      "targets": ["item-gregtech-gt-rodnaquadah32=0.01/s"],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-2326",
+        "item-bartworks-gt-bwmetagenerateddust-89",
+        "item-gregtech-gt-metaitem-01-11316",
+        "item-gregtech-gt-metaitem-01-11085"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "zpm"},
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-89", "item-gregtech-gt-metaitem-01-2326"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-bartworks-gt-bwmetagenerateddust-89", "item-gregtech-gt-metaitem-01-2326"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_zpm_helium_plasma_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH ZPM Fusion: Deuterium + Tritium -> Helium Plasma -> XL Plasma Turbine (net EU/t)",
+      "targets": ["eu=1048576"],
+      "inputs": ["fluid-gregtech-deuterium", "fluid-gregtech-tritium"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "zpm", "power_mode": "both"},
+      "primary_inputs": ["fluid-gregtech-deuterium", "fluid-gregtech-tritium"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-gregtech-deuterium", "fluid-gregtech-tritium"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_zpm_tin_plasma_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH ZPM Fusion Mk 2: Silver + He-3 -> Tin Plasma -> XL Plasma Turbine (net EU/t)",
+      "targets": ["eu=4194304"],
+      "inputs": ["fluid-gregtech-molten-silver", "fluid-gregtech-helium-3"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "zpm", "power_mode": "both"},
+      "primary_inputs": ["fluid-gregtech-molten-silver", "fluid-gregtech-helium-3"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-gregtech-molten-silver", "fluid-gregtech-helium-3"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_uv_americium_plasma_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UV Fusion Mk 3: Plutonium-241 + H2 -> Americium Plasma -> Plasma Turbine (net EU/t)",
+      "targets": ["eu=16777216"],
+      "inputs": ["fluid-gregtech-molten-plutonium241", "fluid-hydrogen"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "uv", "power_mode": "both"},
+      "primary_inputs": ["fluid-gregtech-molten-plutonium241"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-gregtech-molten-plutonium241", "fluid-hydrogen"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_uhv_celestial_tungsten_plasma",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UHV Fusion: Celestial Tungsten Plasma ('great plasma chain', Auto-Raw)",
+      "targets": ["fluid-miscutils-plasma-celestialtungsten=1000/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {
+        "max_unlocked_tier": "uhv",
+        "show_magic": "false",
+        "allow_bees": "false"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pwr_uv_celestial_tungsten_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UV Fusion: Celestial Tungsten Plasma -> XL Plasma Turbine (net EU/t)",
+      "targets": ["eu=33554432"],
+      "inputs": [
+        "fluid-miscutils-plasma-advancednitinol",
+        "fluid-gregtech-molten-tartarite"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "uv", "power_mode": "both"},
+      "primary_inputs": ["fluid-miscutils-plasma-advancednitinol"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-miscutils-plasma-advancednitinol", "fluid-gregtech-molten-tartarite"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_uv_naqfuel_mk1_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UV Naquadah Fuel Mk 1: Naquadah Solution -> Fusion Mk 2 -> LNR (net EU/t)",
+      "targets": ["eu=10000000"],
+      "inputs": [
+        "fluid-bartworks-naquadah-solution",
+        "fluid-liquid-air",
+        "fluid-super-coolant",
+        "fluid-molten-naquadah"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "uv", "power_mode": "both"},
+      "primary_inputs": ["fluid-bartworks-naquadah-solution"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-bartworks-naquadah-solution", "fluid-liquid-air"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_uhv_naqfuel_mk2_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UHV Naquadah Fuel Mk 2: Mk 1 + Naq Gas + Additives -> LNR (net EU/t)",
+      "targets": ["eu=50000000"],
+      "inputs": [
+        "fluid-bartworks-naquadah-solution",
+        "item-gregtech-gt-metaitem-01-2506",
+        "item-gregtech-gt-metaitem-01-2320",
+        "fluid-liquid-air",
+        "fluid-super-coolant",
+        "fluid-molten-naquadah"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "uhv", "power_mode": "both"},
+      "primary_inputs": ["fluid-bartworks-naquadah-solution"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-bartworks-naquadah-solution", "fluid-liquid-air"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_uhv_naqfuel_mk3_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UHV Naquadah Fuel Mk 3: Naquadah Fuel Refinery -> LNR (100M EU/t net)",
+      "targets": ["eu=100000000"],
+      "inputs": [
+        "fluid-bartworks-naquadah-solution",
+        "item-bartworks-gt-bwmetagenerateddust-10024",
+        "item-bartworks-gt-bwmetagenerateddust-89",
+        "item-goodgenerator-highdensityuranium",
+        "item-goodgenerator-highdensityplutonium",
+        "fluid-liquid-air",
+        "fluid-cryotheum",
+        "fluid-molten-naquadah"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "uhv", "power_mode": "both"},
+      "primary_inputs": ["fluid-bartworks-naquadah-solution"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-bartworks-naquadah-solution", "fluid-liquid-air"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_umv_naqfuel_mk4_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UMV Naquadah Fuel Mk 4: Recursive Naquadah Fuel Refinery -> LNR (1G EU/t net)",
+      "targets": ["eu=1000000000"],
+      "inputs": [
+        "fluid-bartworks-naquadah-based-liquid-fuel-mkiii",
+        "item-bartworks-gt-bwmetagenerateddust-10024",
+        "item-gregtech-gt-metaitem-01-2506",
+        "item-gregtech-gt-metaitem-01-2976",
+        "item-bartworks-gt-bwmetagenerateddust-10023",
+        "fluid-gregtech-molten-praseodymium",
+        "fluid-liquid-air",
+        "fluid-cryotheum",
+        "fluid-molten-naquadah"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "umv", "power_mode": "both"},
+      "primary_inputs": ["fluid-bartworks-naquadah-based-liquid-fuel-mkiii"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-bartworks-naquadah-based-liquid-fuel-mkiii", "fluid-liquid-air"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_uxv_naqfuel_mk6_eu",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UXV Naquadah Fuel Mk 6: Recursive Mk 4->5->6 Naquadah Refinery -> LNR (10G EU/t net)",
+      "targets": ["eu=10000000000"],
+      "inputs": [
+        "fluid-bartworks-naquadah-based-liquid-fuel-mkiv",
+        "item-gregtech-gt-metaitem-01-2397",
+        "item-bartworks-gt-bwmetagenerateddust-10022",
+        "fluid-gregtech-heavyradox",
+        "item-miscutils-itemdustastraltitanium",
+        "item-gregtech-gt-metaitem-01-2329",
+        "fluid-bartworks-molten-shirabon",
+        "fluid-liquid-air",
+        "fluid-cryotheum",
+        "fluid-molten-naquadah"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "uxv", "power_mode": "both"},
+      "primary_inputs": ["fluid-bartworks-naquadah-based-liquid-fuel-mkiv"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-bartworks-naquadah-based-liquid-fuel-mkiv", "fluid-liquid-air"]
+      }
+    },
+    {
+      "id": "gtnh_pwr_umv_dyson_swarm_module",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UMV Solar Endgame: Dyson Swarm Module production (Auto-Raw; Ground Unit EU-gen not in pack)",
+      "targets": ["item-gtnhintergalactic-item-dysonswarmparts=1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {
+        "max_unlocked_tier": "umv",
+        "show_magic": "false",
+        "allow_bees": "false"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pwr_uiv_antimatter",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UIV Antimatter: Semi-Stable Antimatter bootstrap chain (SSASS+SLAM not in pack)",
+      "targets": ["fluid-gregtech-antimatter=1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {
+        "max_unlocked_tier": "uiv",
+        "show_magic": "false",
+        "allow_bees": "false"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_pwr_umv_eoh_failed_spacetime",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UMV Endgame: Eye of Harmony intentionally failed craft -> Molten SpaceTime (Power EoH EU>0 unreachable in pack)",
+      "targets": ["fluid-molten-spacetime=144/s"],
+      "inputs": ["fluid-hydrogen", "fluid-helium"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "umv"},
+      "params": {"eoh_time_dilation_tier": "t1"},
+      "primary_inputs": ["fluid-hydrogen", "fluid-helium"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-hydrogen", "fluid-helium"]
       }
     }
   ]

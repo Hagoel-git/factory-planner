@@ -2407,7 +2407,8 @@ void evaluateMachineExtraPortsBatch(
     const ResolvedGlobals& globals,
     const EntityVisibility* visibility,
     const std::function<void(uint32_t recipeIdx, const std::vector<EvaluatedExtraPortEntry>&)>&
-        onRecipeExtraPorts) {
+        onRecipeExtraPorts,
+    const std::unordered_map<std::string, ParamValue>* paramOverrides) {
     if (recipeIndices.empty()) {
         return;
     }
@@ -2420,14 +2421,31 @@ void evaluateMachineExtraPortsBatch(
     std::vector<EvaluatedExtraPortEntry> machPorts;
     machPorts.reserve(profile->extra_ports.size());
 
+    const std::unordered_map<std::string, ParamValue> emptyParams;
+    const auto& effectiveParams = (paramOverrides != nullptr) ? *paramOverrides : emptyParams;
+
     auto evalSingleRecipeFallback = [&](uint32_t recipeIdx, const Recipe& recipe) {
-        const auto active = evaluateNodeExtraPorts(pkg, machine.id, recipe.id, globals);
-        if (active.empty()) {
-            return;
-        }
-        machPorts.clear();
-        for (const auto& ep : active) {
-            mergeExtraPortEntry(machPorts, ep.resource, ep.dir != "out", ep.amount_per_craft);
+        if (effectiveParams.empty()) {
+            const auto active = evaluateNodeExtraPorts(pkg, machine.id, recipe.id, globals);
+            if (active.empty()) {
+                return;
+            }
+            machPorts.clear();
+            for (const auto& ep : active) {
+                mergeExtraPortEntry(machPorts, ep.resource, ep.dir != "out", ep.amount_per_craft);
+            }
+        } else {
+            const NodeEval ne = evaluateNode(
+                pkg, machine.id, recipe.id, effectiveParams, globals, {}, /*collectUi=*/false);
+            if (ne.status == EvalStatus::ERROR || ne.status == EvalStatus::BLOCKED) {
+                return;
+            }
+            machPorts.clear();
+            for (const auto& ep : ne.ports) {
+                if (!ep.active || ep.resource.empty()) continue;
+                if (ep.slot_key.rfind("xin:", 0) != 0 && ep.slot_key.rfind("xout:", 0) != 0) continue;
+                mergeExtraPortEntry(machPorts, ep.resource, ep.dir != "out", ep.amount_per_craft);
+            }
         }
         if (!machPorts.empty()) {
             onRecipeExtraPorts(recipeIdx, machPorts);
@@ -2456,7 +2474,6 @@ void evaluateMachineExtraPortsBatch(
     populateMachineEnv(machine, machineEnv);
     machineEnv.globals = globals.eval_values;
 
-    const std::unordered_map<std::string, ParamValue> emptyParams;
     std::unordered_set<std::string> warnedGlobals;
     std::unordered_set<std::string> recDepParams;
     std::unordered_set<std::string> recDepLets;
@@ -2481,7 +2498,7 @@ void evaluateMachineExtraPortsBatch(
             continue;
         }
         SingleParamResolution pres = resolveSingleParamOrGlobal(
-            pkg, *pdef, false, nullptr, emptyParams,
+            pkg, *pdef, false, nullptr, effectiveParams,
             globals, warnedGlobals, machineEnv, machine.name, {}, nullptr, false);
         if (pres.status == EvalStatus::BLOCKED ||
             pres.status == EvalStatus::ERROR ||
@@ -3049,7 +3066,7 @@ void evaluateMachineExtraPortsBatch(
                 continue;
             }
             SingleParamResolution pres = resolveSingleParamOrGlobal(
-                pkg, *pstep.pdef, false, &recipe, emptyParams,
+                pkg, *pstep.pdef, false, &recipe, effectiveParams,
                 globals, warnedGlobals, evalEnv, machine.name,
                 needsRecipeId ? std::string_view(recipe.id) : std::string_view{},
                 nullptr, false);

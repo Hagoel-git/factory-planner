@@ -92,8 +92,163 @@ void FactorySolver::clearComponentSolverState() {
     m_balanceVariables.clear();
     m_constraints.clear();
     m_solution.clear();
+    m_useCachedFallbackSolution = false;
+    m_cachedPortRates.clear();
+    m_cachedExcessRates.clear();
+    m_cachedConnRates.clear();
+    if (m_relaxedFeasTol && m_solver) {
+        m_solver->SetSolverSpecificParametersAsString("preprocessor_zero_tolerance: 1e-14");
+        m_relaxedFeasTol = false;
+    }
     m_rateScale = 1.0;
+    m_resourceScales.clear();
+    m_portScales.clear();
+    m_connScales.clear();
     m_solver->Clear();
+}
+
+double FactorySolver::portScale(const uint64_t port_id) const {
+    if (const auto it = m_portScales.find(port_id); it != m_portScales.end()) {
+        return it->second;
+    }
+    return m_rateScale;
+}
+
+double FactorySolver::connScale(const uint64_t conn_id) const {
+    if (const auto it = m_connScales.find(conn_id); it != m_connScales.end()) {
+        return it->second;
+    }
+    return m_rateScale;
+}
+
+void FactorySolver::computeComponentResourceScales(
+    const FactoryGraph& factory_graph, const ComponentData& comp) {
+    m_resourceScales.clear();
+    m_portScales.clear();
+    m_connScales.clear();
+
+    // Seed per-resource characteristic scales from positive port & node constraints so every
+    // resource in wide-dynamic-range components (e.g. 1e10 EU/t paired with 1e-4 item/s catalysts)
+    // stays O(1) in scaled LP coordinates without altering any physical objective or constraint.
+    std::unordered_map<std::string, std::pair<double, size_t>> seedLogSum;
+    auto addSeed = [&](const std::string& resKey, double rate) {
+        if (resKey.empty() || !std::isfinite(rate) || rate <= 0.0) return;
+        auto& acc = seedLogSum[resKey];
+        acc.first += std::log(rate);
+        ++acc.second;
+    };
+
+    for (uint64_t pid : comp.ports) {
+        const Port* p = factory_graph.getPort(pid);
+        if (p && p->user_constraint > 0.0) {
+            addSeed(p->resource_key, p->user_constraint);
+        }
+    }
+    for (uint64_t nid : comp.nodes) {
+        const Node* node = factory_graph.getNode(nid);
+        if (!node || node->machine_constraint <= 0.0) continue;
+        uint64_t ref_pid = 0;
+        double g_ref = 0.0;
+        if (findNodeRefConstraintRate(factory_graph, *node, ref_pid, g_ref) && g_ref > 0.0) {
+            if (const Port* rp = factory_graph.getPort(ref_pid)) {
+                addSeed(rp->resource_key, g_ref);
+            }
+        }
+    }
+
+    // Build adjacency: resource -> active recipe nodes touching that resource with (amount_per_craft)
+    struct NodeResPort {
+        std::string res_key;
+        double amount = 0.0;
+    };
+    std::unordered_map<std::string, std::vector<size_t>> resToNodeIndices;
+    std::vector<std::vector<NodeResPort>> nodePorts;
+    nodePorts.reserve(comp.nodes.size());
+    for (uint64_t nid : comp.nodes) {
+        const Node* node = factory_graph.getNode(nid);
+        if (!node || node->isVirtualTerminal()) continue;
+        const gamedata::NodeEval* eval = factory_graph.getNodeEval(nid);
+        if (!eval || eval->status == gamedata::EvalStatus::ERROR ||
+            !std::isfinite(eval->craft_time_s) || eval->craft_time_s <= 0.0) {
+            continue;
+        }
+        std::vector<NodeResPort> ports;
+        auto collect = [&](const std::vector<uint64_t>& pids) {
+            for (uint64_t pid : pids) {
+                const Port* p = factory_graph.getPort(pid);
+                if (!p || !p->active || p->resource_key.empty() ||
+                    !std::isfinite(p->amount_per_craft) || p->amount_per_craft <= kZeroEpsilon) {
+                    continue;
+                }
+                ports.push_back(NodeResPort{p->resource_key, p->amount_per_craft});
+            }
+        };
+        collect(node->input_ports);
+        collect(node->output_ports);
+        if (ports.size() < 2) continue;
+        const size_t idx = nodePorts.size();
+        for (const auto& nrp : ports) {
+            resToNodeIndices[nrp.res_key].push_back(idx);
+        }
+        nodePorts.push_back(std::move(ports));
+    }
+
+    std::queue<std::string> bfsQ;
+    for (const auto& [resKey, acc] : seedLogSum) {
+        if (acc.second == 0) continue;
+        const double s = std::clamp(std::exp(acc.first / static_cast<double>(acc.second)), 1e-18, 1e18);
+        if (std::isfinite(s) && s > 0.0) {
+            m_resourceScales[resKey] = s;
+            bfsQ.push(resKey);
+        }
+    }
+
+    while (!bfsQ.empty()) {
+        const std::string curRes = std::move(bfsQ.front());
+        bfsQ.pop();
+        const double curScale = m_resourceScales[curRes];
+        auto nit = resToNodeIndices.find(curRes);
+        if (nit == resToNodeIndices.end()) continue;
+        for (size_t nIdx : nit->second) {
+            const auto& ports = nodePorts[nIdx];
+            double curAmt = 0.0;
+            for (const auto& nrp : ports) {
+                if (nrp.res_key == curRes && nrp.amount > curAmt) {
+                    curAmt = nrp.amount;
+                }
+            }
+            if (curAmt <= kZeroEpsilon) continue;
+            for (const auto& nrp : ports) {
+                if (m_resourceScales.count(nrp.res_key) > 0) continue;
+                const double ratio = nrp.amount / curAmt;
+                const double nextScale = std::clamp(curScale * ratio, 1e-18, 1e18);
+                if (std::isfinite(nextScale) && nextScale > 0.0) {
+                    m_resourceScales[nrp.res_key] = nextScale;
+                    bfsQ.push(nrp.res_key);
+                }
+            }
+        }
+    }
+
+    m_portScales.reserve(comp.ports.size());
+    for (uint64_t pid : comp.ports) {
+        const Port* p = factory_graph.getPort(pid);
+        if (!p) continue;
+        double s = m_rateScale;
+        if (!p->resource_key.empty()) {
+            if (auto it = m_resourceScales.find(p->resource_key); it != m_resourceScales.end()) {
+                s = it->second;
+            }
+        }
+        m_portScales[pid] = s;
+    }
+
+    m_connScales.reserve(comp.connections.size());
+    for (uint64_t cid : comp.connections) {
+        const Connection* c = factory_graph.getConnection(cid);
+        if (!c) continue;
+        m_connScales[cid] = portScale(c->from_port);
+    }
 }
 
 bool FactorySolver::isNodeActiveInSolver(const FactoryGraph& factory_graph, const Node& node) {
@@ -1173,6 +1328,7 @@ FactorySolver::SolverResult FactorySolver::solve(FactoryGraph& factory_graph) {
                         m_rateScale = scale;
                     }
                 }
+                computeComponentResourceScales(factory_graph, comp);
                 createComponentVariables(factory_graph, comp);
                 addComponentConstraints(factory_graph, comp);
             }
@@ -1290,14 +1446,14 @@ void FactorySolver::addComponentConstraints(const FactoryGraph& factory_graph, C
         addRecipeConstraints(factory_graph, *node);
     }
 
-    // Add user-defined capacity/goal ceilings (all active numeric constraints enforce R'_p <= c / m_rateScale)
+    // Add user-defined capacity/goal ceilings (all active numeric constraints enforce R'_p <= c / scale(p))
     for (uint64_t pid : comp.ports) {
         const Port* port = factory_graph.getPort(pid);
         if (!port || port->user_constraint < 0.0) {
             continue;
         }
         if (auto var_it = m_portVariables.find(pid); var_it != m_portVariables.end()) {
-            const double scaled_ub = port->user_constraint / m_rateScale;
+            const double scaled_ub = port->user_constraint / portScale(pid);
             var_it->second->SetUB(std::min(var_it->second->ub(), scaled_ub));
             auto& meta = m_portCapMeta[pid];
             meta.has_port_cap = true;
@@ -1307,7 +1463,7 @@ void FactorySolver::addComponentConstraints(const FactoryGraph& factory_graph, C
         }
     }
 
-    // Add node machine-count ceilings (R'_{ref(n)} <= g_ref / m_rateScale; includes machine_constraint == 0)
+    // Add node machine-count ceilings (R'_{ref(n)} <= g_ref / scale(ref); includes machine_constraint == 0)
     for (uint64_t nid : comp.nodes) {
         const Node* node = factory_graph.getNode(nid);
         if (!node || node->machine_constraint < 0.0) {
@@ -1319,7 +1475,7 @@ void FactorySolver::addComponentConstraints(const FactoryGraph& factory_graph, C
             continue;
         }
         if (auto var_it = m_portVariables.find(ref_pid); var_it != m_portVariables.end()) {
-            const double scaled_ub = g_ref / m_rateScale;
+            const double scaled_ub = g_ref / portScale(ref_pid);
             var_it->second->SetUB(std::min(var_it->second->ub(), scaled_ub));
             auto& meta = m_portCapMeta[ref_pid];
             meta.has_machine_cap = true;
@@ -1368,6 +1524,7 @@ void FactorySolver::addRecipeConstraints(const FactoryGraph& factory_graph, cons
         return;
     }
     MPVariable* ref_var = ref_var_it->second;
+    const double s_ref = portScale(ref_port_id);
 
     auto addPortRatio = [&](uint64_t pid) {
         if (pid == ref_port_id) return;
@@ -1376,11 +1533,15 @@ void FactorySolver::addRecipeConstraints(const FactoryGraph& factory_graph, cons
         auto var_it = m_portVariables.find(pid);
         if (var_it == m_portVariables.end()) return;
 
-        // (a_ref / scale) * R_p - (a_p / scale) * R_ref = 0
-        const double coeff_scale = std::max(a_ref, p->amount_per_craft);
+        // (a_ref * s_p / scale) * R'_p - (a_p * s_ref / scale) * R'_ref = 0
+        const double s_p = portScale(pid);
+        const double c_p = a_ref * s_p;
+        const double c_ref = p->amount_per_craft * s_ref;
+        const double coeff_scale = std::max(c_p, c_ref);
+        if (coeff_scale <= 0.0 || !std::isfinite(coeff_scale)) return;
         MPConstraint* constraint = m_solver->MakeRowConstraint(0.0, 0.0);
-        constraint->SetCoefficient(var_it->second, a_ref / coeff_scale);
-        constraint->SetCoefficient(ref_var, -p->amount_per_craft / coeff_scale);
+        constraint->SetCoefficient(var_it->second, c_p / coeff_scale);
+        constraint->SetCoefficient(ref_var, -c_ref / coeff_scale);
         m_constraints.push_back(constraint);
     };
 
@@ -1476,7 +1637,7 @@ FactorySolver::Terms FactorySolver::buildMachineActivityTerms(
         auto var_it = m_portVariables.find(ref_port_id);
         if (var_it == m_portVariables.end()) continue;
 
-        const double w_n = eval->craft_time_s / a_ref;
+        const double w_n = (eval->craft_time_s / a_ref) * portScale(ref_port_id);
         if (w_n > 0.0 && std::isfinite(w_n)) {
             terms.emplace_back(var_it->second, w_n);
         }
@@ -1485,14 +1646,19 @@ FactorySolver::Terms FactorySolver::buildMachineActivityTerms(
     return terms;
 }
 
-operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel() {
+operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel(const bool allow_unbounded_retry) {
+    if (m_relaxedFeasTol) {
+        m_solver->SetSolverSpecificParametersAsString("preprocessor_zero_tolerance: 1e-14");
+        m_relaxedFeasTol = false;
+    }
     MPSolver::ResultStatus status = m_solver->Solve();
     if (status == MPSolver::OPTIMAL ||
-        status == MPSolver::UNBOUNDED) {
+        (status == MPSolver::UNBOUNDED && !allow_unbounded_retry)) {
         return status;
     }
     if (m_problemType == MPSolver::GLOP_LINEAR_PROGRAMMING &&
-        (status == MPSolver::ABNORMAL || status == MPSolver::INFEASIBLE)) {
+        (status == MPSolver::ABNORMAL || status == MPSolver::INFEASIBLE ||
+         (allow_unbounded_retry && status == MPSolver::UNBOUNDED))) {
         const MPSolver::ResultStatus initialStatus = status;
         // Fallback 1: solve from scratch without incremental warm-start basis to clear accumulated basis drift.
         MPSolverParameters scratch_params;
@@ -1523,6 +1689,57 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel() {
         if (status == MPSolver::OPTIMAL) {
             VLOG(1) << "GLOP recovered from status " << static_cast<int>(initialStatus)
                     << " using PRIMAL simplex with PRESOLVE_OFF.";
+            return status;
+        }
+        // Fallback 4: disable internal GLOP scaling (model is already per-resource scaled).
+        // Bound runtime so degenerate unscaled simplex pivots cannot stall interactive solving.
+        m_solver->SetTimeLimit(absl::Milliseconds(1500));
+        MPSolverParameters no_scale_params;
+        no_scale_params.SetIntegerParam(
+            MPSolverParameters::INCREMENTALITY,
+            MPSolverParameters::INCREMENTALITY_OFF);
+        no_scale_params.SetIntegerParam(
+            MPSolverParameters::PRESOLVE,
+            MPSolverParameters::PRESOLVE_OFF);
+        no_scale_params.SetIntegerParam(
+            MPSolverParameters::SCALING,
+            MPSolverParameters::SCALING_OFF);
+        status = m_solver->Solve(no_scale_params);
+        if (status == MPSolver::OPTIMAL) {
+            m_solver->SetTimeLimit(absl::ZeroDuration());
+            VLOG(1) << "GLOP recovered from status " << static_cast<int>(initialStatus)
+                    << " using SCALING_OFF + PRESOLVE_OFF.";
+            return status;
+        }
+        no_scale_params.SetIntegerParam(
+            MPSolverParameters::LP_ALGORITHM,
+            MPSolverParameters::PRIMAL);
+        status = m_solver->Solve(no_scale_params);
+        m_solver->SetTimeLimit(absl::ZeroDuration());
+        if (status == MPSolver::OPTIMAL) {
+            VLOG(1) << "GLOP recovered from status " << static_cast<int>(initialStatus)
+                    << " using PRIMAL + SCALING_OFF + PRESOLVE_OFF.";
+            return status;
+        }
+        // Fallback 5: for giant multi-order-of-magnitude graphs where GLOP reaches an
+        // optimal basis whose absolute residual is ~2e-6..1e-5 (just above default 1e-6),
+        // retry once with solution_feasibility_tolerance: 1e-4. Defer restoring defaults
+        // until the start of the next solveCurrentModel() call so MPSolver sync_status_
+        // stays valid while callers read solution_value().
+        if (status == MPSolver::ABNORMAL) {
+            m_solver->SetSolverSpecificParametersAsString(
+                "preprocessor_zero_tolerance: 1e-14\n"
+                "solution_feasibility_tolerance: 1e-4\n");
+            m_relaxedFeasTol = true;
+            status = m_solver->Solve(scratch_params);
+            if (status != MPSolver::OPTIMAL) {
+                m_solver->SetTimeLimit(absl::Milliseconds(1500));
+                status = m_solver->Solve(no_scale_params);
+                m_solver->SetTimeLimit(absl::ZeroDuration());
+            }
+            if (status == MPSolver::OPTIMAL) {
+                VLOG(1) << "GLOP recovered from ABNORMAL using solution_feasibility_tolerance=1e-4.";
+            }
         }
     }
     return status;
@@ -1540,11 +1757,22 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
         }
     }
 
+    std::vector<Stage1LockedGoalLb> stage1_locked_lbs;
+    auto lockStage1GoalLb = [&](MPVariable* var, double goal, double new_lb) {
+        if (!var) return;
+        const double clamped = std::max(var->lb(), std::min(var->ub(), std::max(0.0, new_lb)));
+        if (clamped > var->lb()) {
+            stage1_locked_lbs.push_back(Stage1LockedGoalLb{var, goal, var->lb()});
+            var->SetLB(clamped);
+        }
+    };
+
     if (!active_goal_indices.empty()) {
         double log_goal_sum = 0.0;
         size_t scaled_goal_count = 0;
         for (size_t idx : active_goal_indices) {
-            const double scaled_goal = comp.active_goals[idx].goal_rate / m_rateScale;
+            const auto& g = comp.active_goals[idx];
+            const double scaled_goal = g.goal_rate / portScale(g.var_port_id);
             if (scaled_goal > 0.0 && std::isfinite(scaled_goal)) {
                 log_goal_sum += std::log(scaled_goal);
                 ++scaled_goal_count;
@@ -1564,7 +1792,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
             const ActiveGoal& g = comp.active_goals[idx];
             auto var_it = m_portVariables.find(g.var_port_id);
             if (var_it == m_portVariables.end()) continue;
-            const double goal = g.goal_rate / m_rateScale;
+            const double goal = g.goal_rate / portScale(g.var_port_id);
             const double s_ratio = goal / s_scale;
             const double row_scale = std::max(1.0, s_ratio);
             auto* c = m_solver->MakeRowConstraint(0.0, MPSolver::infinity());
@@ -1590,7 +1818,8 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
             bool all_saturated = (s_val >= 1.0 - kFullSatTol);
             if (all_saturated) {
                 for (size_t idx : active_goal_indices) {
-                    const double goal = comp.active_goals[idx].goal_rate / m_rateScale;
+                    const auto& g = comp.active_goals[idx];
+                    const double goal = g.goal_rate / portScale(g.var_port_id);
                     if ((1.0 - s_val) * goal > kFullSatTol) {
                         all_saturated = false;
                         break;
@@ -1602,8 +1831,9 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                     const ActiveGoal& g = comp.active_goals[idx];
                     auto var_it = m_portVariables.find(g.var_port_id);
                     if (var_it == m_portVariables.end()) continue;
-                    const double goal = g.goal_rate / m_rateScale;
-                    var_it->second->SetLB(std::max(var_it->second->lb(), std::max(0.0, goal)));
+                    const double goal = g.goal_rate / portScale(g.var_port_id);
+                    const double locked_val = std::max(0.0, goal - 1e-11 * std::max(1.0, goal));
+                    lockStage1GoalLb(var_it->second, goal, locked_val);
                 }
                 break;
             }
@@ -1613,13 +1843,13 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                     recordGoalBottleneckCauses(factory_graph, comp, g);
                 }
                 if (auto var_it = m_portVariables.find(g.var_port_id); var_it != m_portVariables.end()) {
-                    const double goal = g.goal_rate / m_rateScale;
+                    const double goal = g.goal_rate / portScale(g.var_port_id);
                     if (goal > 0.0) {
                         fixStage1OptimalFaceZeros(s_scale / goal);
                     }
                     const double target_val = goal * s_val;
                     const double locked_val = target_val - stage1LockTolerance(target_val);
-                    var_it->second->SetLB(std::max(var_it->second->lb(), std::max(0.0, locked_val)));
+                    lockStage1GoalLb(var_it->second, goal, locked_val);
                 }
                 break;
             }
@@ -1649,7 +1879,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 auto var_it = m_portVariables.find(g.var_port_id);
                 if (var_it == m_portVariables.end()) continue;
 
-                const double goal = g.goal_rate / m_rateScale;
+                const double goal = g.goal_rate / portScale(g.var_port_id);
                 const double r_val = var_it->second->solution_value();
                 const double grow_eps = stage1GrowEpsilon(goal);
 
@@ -1665,7 +1895,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 auto var_it = m_portVariables.find(g.var_port_id);
                 if (var_it == m_portVariables.end()) continue;
 
-                const double goal = g.goal_rate / m_rateScale;
+                const double goal = g.goal_rate / portScale(g.var_port_id);
                 const double grow_eps = stage1GrowEpsilon(goal);
                 auto* R_i = var_it->second;
 
@@ -1705,21 +1935,25 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 }
             }
 
-            S->SetLB(old_lb);
             if (next_active.size() == active_goal_indices.size()) {
                 for (size_t idx : active_goal_indices) {
                     const ActiveGoal& g = comp.active_goals[idx];
                     if (s_val < 1.0 - 1e-6) {
                         recordGoalBottleneckCauses(factory_graph, comp, g);
                     }
+                }
+                S->SetLB(old_lb);
+                for (size_t idx : active_goal_indices) {
+                    const ActiveGoal& g = comp.active_goals[idx];
                     auto var_it = m_portVariables.find(g.var_port_id);
                     if (var_it == m_portVariables.end()) continue;
-                    const double locked_val = (g.goal_rate / m_rateScale) * s_val;
+                    const double locked_val = (g.goal_rate / portScale(g.var_port_id)) * s_val;
                     var_it->second->SetLB(
                         std::max(var_it->second->lb(), std::max(0.0, locked_val - stage1LockTolerance(locked_val))));
                 }
                 break;
             }
+            S->SetLB(old_lb);
             active_goal_indices = std::move(next_active);
         }
 
@@ -1738,17 +1972,110 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
 
     bool has_solved = !active_goal_indices.empty() || !comp.active_goals.empty();
     int stage_step = 1;
+    std::vector<LockedStageRow> locked_rows;
+    std::vector<LockedZeroVar> locked_zeros;
 
-    auto runMinimizeAndLock = [&](const Terms& terms) -> MPSolver::ResultStatus {
+    auto relaxLockedRows = [&]() {
+        for (const auto& lr : locked_rows) {
+            if (!lr.constraint) continue;
+            const double relaxed_tol = std::max(1e-8, 1e-5 * std::abs(lr.scaled_obj));
+            if (lr.maximize) {
+                lr.constraint->SetLB(lr.scaled_obj - relaxed_tol);
+            } else {
+                lr.constraint->SetUB(lr.scaled_obj + relaxed_tol);
+            }
+        }
+    };
+
+    auto relaxLockedZerosAndStage1 = [&]() {
+        for (const auto& lz : locked_zeros) {
+            if (lz.var && lz.prev_ub > lz.var->ub()) {
+                lz.var->SetUB(lz.prev_ub);
+            }
+        }
+        locked_zeros.clear();
+        for (const auto& s1 : stage1_locked_lbs) {
+            if (!s1.var) continue;
+            const double cur_lb = s1.var->lb();
+            const double slack = std::max(1e-9, 1e-6 * std::max(1.0, s1.goal));
+            const double relaxed_lb = std::max(s1.prev_lb, cur_lb - slack);
+            if (relaxed_lb < cur_lb) {
+                s1.var->SetLB(relaxed_lb);
+            }
+        }
+    };
+
+    auto buildClampedBalanceTerms = [](const std::vector<std::tuple<MPVariable*, MPVariable*, double>>& vars) {
+        Terms terms;
+        terms.reserve(vars.size() * 2);
+        double max_s = 0.0;
+        for (const auto& [hi, lo, s] : vars) {
+            if (std::isfinite(s) && s > 0.0) {
+                max_s = std::max(max_s, s);
+            }
+        }
+        // Keep physical balance weights exact across normal spans (<= 1e6), while preventing
+        // extreme multi-order-of-magnitude graphs (e.g. 1e10 EU/t vs 1e-4/s catalysts) from
+        // underflowing small-resource balance coefficients below GLOP's dual tolerance.
+        const double min_s_floor = (max_s > 0.0) ? (max_s * 1e-6) : 0.0;
+        for (const auto& [hi, lo, s] : vars) {
+            const double w = (min_s_floor > 0.0) ? std::max(s, min_s_floor) : s;
+            terms.emplace_back(hi, w);
+            terms.emplace_back(lo, -w);
+        }
+        return terms;
+    };
+
+    bool has_verified_snapshot = false;
+    auto captureVerifiedSolution = [&]() {
+        m_cachedPortRates.clear();
+        m_cachedExcessRates.clear();
+        m_cachedConnRates.clear();
+        for (const auto& [pid, var] : m_portVariables) {
+            m_cachedPortRates[pid] = solutionValue(var, portScale(pid));
+        }
+        for (const auto& [pid, var] : m_excessVariables) {
+            m_cachedExcessRates[pid] = solutionValue(var, portScale(pid));
+        }
+        for (const auto& [cid, var] : m_connectionVariables) {
+            m_cachedConnRates[cid] = solutionValue(var, connScale(cid));
+        }
+        has_verified_snapshot = true;
+    };
+
+    auto runMinimizeAndLock = [&](const Terms& terms, const char* stageName, bool optionalTieBreak = false) -> MPSolver::ResultStatus {
         if (terms.empty()) {
             return MPSolver::OPTIMAL;
         }
         double obj_val = 0.0;
-        const auto status = solveStage(terms, /*maximize=*/false, obj_val);
-        has_solved = true;
-        if (status == MPSolver::OPTIMAL) {
-            lockStage(terms, /*maximize=*/false, obj_val, stage_step++);
+        auto status = solveStage(terms, /*maximize=*/false, obj_val);
+        if (status != MPSolver::OPTIMAL && !locked_rows.empty()) {
+            relaxLockedRows();
+            status = solveStage(terms, /*maximize=*/false, obj_val);
         }
+        if (status != MPSolver::OPTIMAL && (!locked_zeros.empty() || !stage1_locked_lbs.empty())) {
+            relaxLockedRows();
+            relaxLockedZerosAndStage1();
+            status = solveStage(terms, /*maximize=*/false, obj_val);
+        }
+        if (status == MPSolver::OPTIMAL) {
+            has_solved = true;
+            // Capture verified rates BEFORE lockStage() modifies m_solver (sync_status_ = 0)
+            // so optional tie-break fallbacks never read from an unsynced model.
+            captureVerifiedSolution();
+            m_useCachedFallbackSolution = false;
+            lockStage(terms, /*maximize=*/false, obj_val, stage_step++, &locked_rows, &locked_zeros);
+            return status;
+        }
+        VLOG(1) << "FactorySolver: stage '" << stageName << "' failed with status="
+                << static_cast<int>(status) << " (terms=" << terms.size() << ")";
+        if (optionalTieBreak && has_verified_snapshot) {
+            VLOG(1) << "FactorySolver: keeping verified prior-stage optimal solution after optional tie-break '"
+                    << stageName << "' numerical failure.";
+            m_useCachedFallbackSolution = true;
+            return MPSolver::OPTIMAL;
+        }
+        has_solved = true;
         return status;
     };
 
@@ -1757,12 +2084,21 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
         Terms stage2a_terms;
         std::map<uint64_t, MPVariable*> ordered_excess(m_excessVariables.begin(), m_excessVariables.end());
         stage2a_terms.reserve(ordered_excess.size());
+        double max_es = 0.0;
         for (const auto& [pid, excess_var] : ordered_excess) {
             if (excess_var->ub() > 0.0) {
-                stage2a_terms.emplace_back(excess_var, 1.0);
+                const double s = portScale(pid);
+                if (std::isfinite(s) && s > 0.0) max_es = std::max(max_es, s);
             }
         }
-        const auto status = runMinimizeAndLock(stage2a_terms);
+        const double min_es_floor = (max_es > 0.0) ? (max_es * 1e-6) : 0.0;
+        for (const auto& [pid, excess_var] : ordered_excess) {
+            if (excess_var->ub() > 0.0) {
+                const double s = portScale(pid);
+                stage2a_terms.emplace_back(excess_var, (min_es_floor > 0.0) ? std::max(s, min_es_floor) : s);
+            }
+        }
+        const auto status = runMinimizeAndLock(stage2a_terms, "2a_excess");
         if (status != MPSolver::OPTIMAL) return status;
     }
 
@@ -1776,7 +2112,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
             }
         }
         const Terms stage2b_terms = buildMachineActivityTerms(factory_graph, t_nodes);
-        const auto status = runMinimizeAndLock(stage2b_terms);
+        const auto status = runMinimizeAndLock(stage2b_terms, "2b_target_machines");
         if (status != MPSolver::OPTIMAL) return status;
     }
 
@@ -1786,16 +2122,16 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
         stage2c1_terms.reserve(comp.mixed_splitter_sink_conns.size());
         for (uint64_t cid : comp.mixed_splitter_sink_conns) {
             if (auto it = m_connectionVariables.find(cid); it != m_connectionVariables.end()) {
-                stage2c1_terms.emplace_back(it->second, 1.0);
+                stage2c1_terms.emplace_back(it->second, connScale(cid));
             }
         }
-        const auto status = runMinimizeAndLock(stage2c1_terms);
+        const auto status = runMinimizeAndLock(stage2c1_terms, "2c1_sink_branch");
         if (status != MPSolver::OPTIMAL) return status;
     }
 
     auto addBalanceGroup = [&](const std::string& prefix,
                                const std::vector<std::pair<uint64_t, std::vector<uint64_t>>>& groups,
-                               std::vector<std::pair<MPVariable*, MPVariable*>>& target_list) {
+                               std::vector<std::tuple<MPVariable*, MPVariable*, double>>& target_list) {
         for (const auto& [port_id, conn_ids] : groups) {
             if (conn_ids.size() < 2) continue;
             const std::string suffix = std::to_string(port_id);
@@ -1814,20 +2150,15 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 lower->SetCoefficient(flow, -1.0);
                 m_constraints.push_back(lower);
             }
-            target_list.emplace_back(hi, lo);
+            target_list.emplace_back(hi, lo, portScale(port_id));
         }
     };
 
     // Stage 2c.2: Non-Sink Splitter Fairness
     if (!comp.non_sink_splitters.empty()) {
         addBalanceGroup("NonSinkBalance", comp.non_sink_splitters, m_nonSinkBalanceVariables);
-        Terms stage2c2_terms;
-        stage2c2_terms.reserve(m_nonSinkBalanceVariables.size() * 2);
-        for (const auto& [hi, lo] : m_nonSinkBalanceVariables) {
-            stage2c2_terms.emplace_back(hi, 1.0);
-            stage2c2_terms.emplace_back(lo, -1.0);
-        }
-        const auto status = runMinimizeAndLock(stage2c2_terms);
+        const Terms stage2c2_terms = buildClampedBalanceTerms(m_nonSinkBalanceVariables);
+        const auto status = runMinimizeAndLock(stage2c2_terms, "2c2_nonsink_balance", /*optionalTieBreak=*/true);
         if (status != MPSolver::OPTIMAL) return status;
     }
 
@@ -1841,7 +2172,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
         }
         if (!residual_nodes.empty()) {
             const Terms stage3a_terms = buildMachineActivityTerms(factory_graph, residual_nodes);
-            const auto status = runMinimizeAndLock(stage3a_terms);
+            const auto status = runMinimizeAndLock(stage3a_terms, "3a_residual_machines");
             if (status != MPSolver::OPTIMAL) return status;
         }
     }
@@ -1853,11 +2184,11 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
             const Port* p = factory_graph.getPort(pid);
             if (p && comp.sink_dedicated_nodes.count(p->node_id)) {
                 if (auto it = m_portVariables.find(pid); it != m_portVariables.end()) {
-                    stage3b_terms.emplace_back(it->second, 1.0);
+                    stage3b_terms.emplace_back(it->second, portScale(pid));
                 }
             }
         }
-        const auto status = runMinimizeAndLock(stage3b_terms);
+        const auto status = runMinimizeAndLock(stage3b_terms, "3b_sink_flow");
         if (status != MPSolver::OPTIMAL) return status;
     }
 
@@ -1865,19 +2196,31 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
     if (!comp.all_balances.empty()) {
         addBalanceGroup("Balance", comp.all_balances, m_balanceVariables);
     }
-    Terms stage4_terms;
-    stage4_terms.reserve(m_balanceVariables.size() * 2);
-    for (const auto& [hi, lo] : m_balanceVariables) {
-        stage4_terms.emplace_back(hi, 1.0);
-        stage4_terms.emplace_back(lo, -1.0);
-    }
+    const Terms stage4_terms = buildClampedBalanceTerms(m_balanceVariables);
 
     if (!stage4_terms.empty() || !has_solved) {
         double final_obj_val = 0.0;
-        const auto final_status = solveStage(stage4_terms, /*maximize=*/false, final_obj_val);
+        auto final_status = solveStage(stage4_terms, /*maximize=*/false, final_obj_val);
+        if (final_status != MPSolver::OPTIMAL && !locked_rows.empty()) {
+            relaxLockedRows();
+            final_status = solveStage(stage4_terms, /*maximize=*/false, final_obj_val);
+        }
         if (final_status != MPSolver::OPTIMAL) {
+            VLOG(1) << "FactorySolver: stage '4_balance' failed with status="
+                    << static_cast<int>(final_status) << " (terms=" << stage4_terms.size() << ")";
+            if (has_verified_snapshot && !stage4_terms.empty()) {
+                VLOG(1) << "FactorySolver: keeping verified prior-stage optimal solution after Stage 4 numerical failure.";
+                m_useCachedFallbackSolution = true;
+                return MPSolver::OPTIMAL;
+            }
             return final_status;
         }
+        m_useCachedFallbackSolution = false;
+    } else if (has_verified_snapshot) {
+        // Stage 4 was skipped because no splitters/mergers exist, while the last
+        // runMinimizeAndLock() already modified m_solver via lockStage(); use its
+        // verified pre-lock snapshot instead of reading from an unsynced solver.
+        m_useCachedFallbackSolution = true;
     }
     return MPSolver::OPTIMAL;
 }
@@ -1886,55 +2229,83 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveStage(
     const Terms& terms, const bool maximize, double& objective_value) {
     operations_research::MPObjective* objective = m_solver->MutableObjective();
     objective->Clear();
+    double max_abs_coeff = 0.0;
     for (const auto& [var, coefficient] : terms) {
-        objective->SetCoefficient(var, objective->GetCoefficient(var) + coefficient);
+        if (var != nullptr && std::isfinite(coefficient)) {
+            max_abs_coeff = std::max(max_abs_coeff, std::abs(coefficient));
+        }
+    }
+    const double obj_scale = (max_abs_coeff > 0.0) ? max_abs_coeff : 1.0;
+    for (const auto& [var, coefficient] : terms) {
+        if (var != nullptr && std::isfinite(coefficient)) {
+            objective->SetCoefficient(var, objective->GetCoefficient(var) + coefficient / obj_scale);
+        }
     }
     objective->SetOptimizationDirection(maximize);
 
-    const MPSolver::ResultStatus status = solveCurrentModel();
+    // Every minimization stage in FactorySolver (2a, 2b, 2c, 3a, 3b, 4) is mathematically
+    // bounded below by 0; allow GLOP fallback recovery on spurious UNBOUNDED numerical artifacts.
+    const MPSolver::ResultStatus status = solveCurrentModel(/*allow_unbounded_retry=*/!maximize);
     if (status == MPSolver::OPTIMAL) {
-        objective_value = objective->Value();
+        objective_value = objective->Value() * obj_scale;
         storeSolution();
     }
     return status;
 }
 
-void FactorySolver::lockStage(const Terms& terms, const bool maximize, const double objective_value, const int stage_step) {
+void FactorySolver::lockStage(
+    const Terms& terms,
+    const bool maximize,
+    const double objective_value,
+    const int stage_step,
+    std::vector<LockedStageRow>* out_locked_rows,
+    std::vector<LockedZeroVar>* out_locked_zeros) {
     if (terms.empty()) {
         return;
     }
+    auto fixVarZero = [&](MPVariable* var) {
+        if (!var || var->ub() <= 0.0) return;
+        if (out_locked_zeros != nullptr) {
+            out_locked_zeros->push_back(LockedZeroVar{var, var->ub()});
+        }
+        var->SetUB(0.0);
+    };
     double max_coeff = 0.0;
     for (const auto& [var, coefficient] : terms) {
         max_coeff = std::max(max_coeff, std::abs(coefficient));
     }
+    const double row_scale = max_coeff > 0.0 ? max_coeff : 1.0;
+    const double scaled_obj = objective_value / row_scale;
 
     // When minimizing a sum of strictly positive-weighted non-negative variables (e.g., Stage 2a excess,
-    // Stage 2c.1 sink branches, Stage 3a/3b residual activity) achieves zero within simplex noise, fix each
-    // variable to 0 directly so later stages cannot exploit primal feasibility tolerance (1e-8) to leak
-    // spurious non-zero flow/excess when unscaled by a large m_rateScale.
-    if (!maximize && objective_value <= kScaledZeroEpsilon) {
+    // Stage 2c.1 sink branches, Stage 3a/3b residual activity) achieves zero with every variable genuinely
+    // non-basic at its lower bound (0), fix each variable to 0 directly so later stages cannot exploit
+    // primal feasibility tolerance (1e-8) to leak spurious flow/excess. Never zero-lock a BASIC variable
+    // carrying unavoidable trace flow/excess.
+    if (!maximize && scaled_obj <= kScaledZeroEpsilon) {
         bool all_nonneg_at_zero = true;
         for (const auto& [var, coefficient] : terms) {
-            if (coefficient <= 0.0 || var->lb() > 0.0) {
+            if (coefficient <= 0.0 || var->lb() > 0.0 ||
+                var->basis_status() != MPSolver::AT_LOWER_BOUND ||
+                std::abs(var->solution_value()) > 1e-15) {
                 all_nonneg_at_zero = false;
                 break;
             }
         }
         if (all_nonneg_at_zero) {
             for (const auto& [var, coefficient] : terms) {
-                var->SetUB(0.0);
+                fixVarZero(var);
             }
             return;
         }
     }
 
     // Exact optimal-face zero fixing via simplex reduced costs: on any minimization stage, a non-basic flow
-    // variable at lb == 0 whose reduced cost is strictly positive must be identically 0 across the entire
-    // optimal face of this stage. Pinning it to 0 prevents later stages (such as Stage 4 branch balancing)
-    // from spending lockTolerance slack to leak ~1e-6 phantom flow into idle branches, while leaving
-    // zero-reduced-cost alternative optima (e.g., equal-efficiency parallel branches) completely free.
+    // variable at lb == 0 whose normalized reduced cost is strictly positive must be identically 0 across
+    // the entire optimal face of this stage. (solveStage normalizes the objective by max_coeff, so
+    // reduced_cost() is already in normalized [0, 1] scale.)
     if (!maximize && max_coeff > 0.0) {
-        const double rc_tol = 1e-6 * max_coeff;
+        const double rc_tol = 1e-6;
         std::vector<MPVariable*> vars_to_fix;
         auto checkZeroByReducedCost = [&](MPVariable* var) {
             if (!var || var->lb() != 0.0 || var->ub() <= 0.0) return;
@@ -1947,33 +2318,36 @@ void FactorySolver::lockStage(const Terms& terms, const bool maximize, const dou
         for (const auto& [pid, var] : m_portVariables) checkZeroByReducedCost(var);
         for (const auto& [cid, var] : m_connectionVariables) checkZeroByReducedCost(var);
         for (const auto& [pid, var] : m_excessVariables) checkZeroByReducedCost(var);
-        for (const auto& [hi, lo] : m_nonSinkBalanceVariables) checkZeroByReducedCost(hi);
+        for (const auto& [hi, lo, s] : m_nonSinkBalanceVariables) checkZeroByReducedCost(hi);
         for (MPVariable* var : vars_to_fix) {
-            var->SetUB(0.0);
+            fixVarZero(var);
         }
     }
 
-    const double tolerance = static_cast<double>(std::max(1, stage_step)) * lockTolerance(objective_value);
+    // Compute tolerance in row-normalized coordinates so large max_coeff values never crush
+    // tolerance / row_scale below floating-point precision.
+    const double scaled_tol = static_cast<double>(std::max(1, stage_step)) * lockTolerance(scaled_obj);
     if (terms.size() == 1 && terms[0].second > 0.0) {
         MPVariable* var = terms[0].first;
-        const double coeff = terms[0].second;
         if (maximize) {
-            const double bound = (objective_value - tolerance) / coeff;
+            const double bound = scaled_obj - scaled_tol;
             var->SetLB(std::min(var->ub(), std::max(var->lb(), bound)));
         } else {
-            const double bound = (objective_value + tolerance) / coeff;
+            const double bound = scaled_obj + scaled_tol;
             var->SetUB(std::max(var->lb(), std::min(var->ub(), bound)));
         }
         return;
     }
-    const double row_scale = max_coeff > 0.0 ? max_coeff : 1.0;
     MPConstraint* constraint = maximize
-        ? m_solver->MakeRowConstraint((objective_value - tolerance) / row_scale, MPSolver::infinity())
-        : m_solver->MakeRowConstraint(-MPSolver::infinity(), (objective_value + tolerance) / row_scale);
+        ? m_solver->MakeRowConstraint(scaled_obj - scaled_tol, MPSolver::infinity())
+        : m_solver->MakeRowConstraint(-MPSolver::infinity(), scaled_obj + scaled_tol);
     for (const auto& [var, coefficient] : terms) {
         constraint->SetCoefficient(var, constraint->GetCoefficient(var) + coefficient / row_scale);
     }
     m_constraints.push_back(constraint);
+    if (out_locked_rows != nullptr) {
+        out_locked_rows->push_back(LockedStageRow{constraint, scaled_obj, maximize});
+    }
 }
 
 void FactorySolver::fixStage1OptimalFaceZeros(const double obj_scale) {
@@ -2157,7 +2531,7 @@ void FactorySolver::storeSolution() {
     }
 }
 
-double FactorySolver::solutionValue(const MPVariable* var) const {
+double FactorySolver::solutionValue(const MPVariable* var, const double scale) const {
     const int index = var->index();
     if (index < 0 || static_cast<size_t>(index) >= m_solution.size()) {
         return 0.0;
@@ -2166,22 +2540,30 @@ double FactorySolver::solutionValue(const MPVariable* var) const {
     if (std::abs(scaled) < kScaledZeroEpsilon) {
         return 0.0;
     }
-    return cleanValue(scaled * m_rateScale);
+    return cleanValue(scaled * scale);
 }
 
 void FactorySolver::updateComponentGraph(FactoryGraph& factory_graph, const ComponentData& comp) {
     for (uint64_t pid : comp.ports) {
         Port* graph_port = factory_graph.getPort(pid);
         if (!graph_port) continue;
+        const double scale = portScale(pid);
+        if (m_useCachedFallbackSolution) {
+            auto it = m_cachedPortRates.find(pid);
+            graph_port->rate = (it != m_cachedPortRates.end()) ? it->second : 0.0;
+            auto eit = m_cachedExcessRates.find(pid);
+            graph_port->excess_rate = (eit != m_cachedExcessRates.end()) ? eit->second : 0.0;
+            continue;
+        }
         if (auto var_it = m_portVariables.find(pid); var_it != m_portVariables.end()) {
-            graph_port->rate = solutionValue(var_it->second);
+            graph_port->rate = solutionValue(var_it->second, scale);
         } else {
             graph_port->rate = 0.0;
         }
 
         double excess = 0.0;
         if (const auto it = m_excessVariables.find(pid); it != m_excessVariables.end()) {
-            excess = solutionValue(it->second);
+            excess = solutionValue(it->second, scale);
         }
         graph_port->excess_rate = excess;
     }
@@ -2189,8 +2571,13 @@ void FactorySolver::updateComponentGraph(FactoryGraph& factory_graph, const Comp
     for (uint64_t cid : comp.connections) {
         Connection* graph_conn = factory_graph.getConnection(cid);
         if (!graph_conn) continue;
+        if (m_useCachedFallbackSolution) {
+            auto it = m_cachedConnRates.find(cid);
+            graph_conn->rate = (it != m_cachedConnRates.end()) ? it->second : 0.0;
+            continue;
+        }
         if (auto var_it = m_connectionVariables.find(cid); var_it != m_connectionVariables.end()) {
-            graph_conn->rate = solutionValue(var_it->second);
+            graph_conn->rate = solutionValue(var_it->second, connScale(cid));
         } else {
             graph_conn->rate = 0.0;
         }

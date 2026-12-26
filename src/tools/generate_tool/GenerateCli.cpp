@@ -1022,13 +1022,20 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
     }
 
     const auto prevStderrThreshold = absl::StderrThreshold();
+    int prevVLogLevel = 0;
     if (args.verbose) {
         absl::SetStderrThreshold(absl::LogSeverityAtLeast::kInfo);
+        prevVLogLevel = absl::SetGlobalVLogLevel(1);
     }
     struct ThresholdRestore {
         absl::LogSeverityAtLeast prev;
-        ~ThresholdRestore() { absl::SetStderrThreshold(prev); }
-    } thresholdGuard{prevStderrThreshold};
+        bool restoreVLog = false;
+        int prevVLog = 0;
+        ~ThresholdRestore() {
+            if (restoreVLog) absl::SetGlobalVLogLevel(prevVLog);
+            absl::SetStderrThreshold(prev);
+        }
+    } thresholdGuard{prevStderrThreshold, args.verbose, prevVLogLevel};
 
     if (!args.inspect_project_path.empty()) {
         return detail::runInspectProject(args, out, err);

@@ -4917,3 +4917,465 @@ TEST(ProductionGeneratorTest, PerResourceForbidExcessRecyclesSelectedByproductOn
         EXPECT_NEAR(findUsedInputRate(res, "feed"), 9.5, 1e-4);
     }
 }
+
+TEST(ProductionGeneratorTest, RuizEquilibrationPreservesExtremeFuelToPowerRatioAndDepletedByproduct) {
+    // Regression test for GTNH Naqfuel Mk 4 / Mk 6 extreme stoichiometry (~2.5e10 EU per 1 L fuel):
+    // Ruiz equilibration must preserve both the tiny fuel import (0.4/s) and the depleted fuel
+    // byproduct (0.4/s) at eu=1e10 instead of erasing them below GLOP's primal tolerance.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "ruiz_extreme_eu", "name": "Ruiz Extreme EU Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",     "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU/t", "display_scale": 1, "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "naq_fuel",      "name": "Naq Fuel" },
+        { "id": "depleted_fuel", "name": "Depleted Fuel" },
+        { "id": "eu",            "name": "EU", "kind": "power" }
+      ],
+      "machines": [
+        { "id": "lnr", "name": "Large Naquadah Reactor" }
+      ],
+      "recipes": [
+        { "id": "burn_naq", "name": "Burn Naq Fuel", "time": 1.0, "machines": ["lnr"],
+          "in": [["naq_fuel", 1.0]],
+          "out": [["eu", 2.5e10], ["depleted_fuel", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.inputs.push_back({"naq_fuel", true, true});
+    req.targets.push_back({"eu", "1e10", gamedata::RateUnit::PerSecond, 1e10});
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_NE(findActiveRecipe(res, "burn_naq"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "naq_fuel"), 0.4, 1e-5);
+    EXPECT_NEAR(findExcessRate(res, "depleted_fuel"), 0.4, 1e-5);
+}
+
+TEST(ProductionGeneratorTest, StrictModeBlocksUnlistedMatterDuplicationPassiveRegeneratorAndUngroundedCycle) {
+    // Regression test covering all three Strict-mode perpetual-motion guards:
+    //  1. Unlisted self-loop matter duplication (`1 coal + mana -> 2 coal`) fueled by derived mana
+    //     from listed water is blocked, while Kovarex (`40 u235 + 2 u238 -> 41 u235 + 1 u238`)
+    //     directly consuming listed `u238` still works.
+    //  2. Passive zero-energy 1-in 1-out regenerator (`cold <-> hot`) is blocked.
+    //  3. Multi-step zero-input amplifying cycle (`a -> b -> c -> 2 a + product`) is detected and
+    //     eliminated by Tarjan active-support external-grounding check so the grounded route wins.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "strict_perpetual_guards", "name": "Strict Perpetual Guards" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "water",   "name": "Water", "raw": true },
+        { "id": "mana",    "name": "Mana" },
+        { "id": "coal",    "name": "Coal" },
+        { "id": "u238",    "name": "U-238" },
+        { "id": "u235",    "name": "U-235" },
+        { "id": "cold",    "name": "Cold Salt" },
+        { "id": "hot",     "name": "Hot Salt" },
+        { "id": "steam",   "name": "Steam" },
+        { "id": "feed",    "name": "Feed" },
+        { "id": "cyc_a",   "name": "Cycle A" },
+        { "id": "cyc_b",   "name": "Cycle B" },
+        { "id": "cyc_c",   "name": "Cycle C" },
+        { "id": "product", "name": "Product" }
+      ],
+      "machines": [
+        { "id": "flower",     "name": "Flower" },
+        { "id": "pool",       "name": "Mana Pool" },
+        { "id": "centrifuge", "name": "Centrifuge" },
+        { "id": "solar",      "name": "Passive Solar" },
+        { "id": "boiler",     "name": "Boiler" },
+        { "id": "reactor",    "name": "Reactor" }
+      ],
+      "recipes": [
+        { "id": "water_to_mana", "name": "Water to Mana", "time": 1.0, "machines": ["flower"],
+          "in": [["water", 10]], "out": [["mana", 100]] },
+        { "id": "conjure_coal", "name": "Conjure Coal", "time": 1.0, "machines": ["pool"],
+          "in": [["coal", 1], ["mana", 100]], "out": [["coal", 2]] },
+        { "id": "kovarex", "name": "Kovarex", "time": 1.0, "machines": ["centrifuge"],
+          "in": [["u235", 40], ["u238", 2]], "out": [["u235", 41], ["u238", 1]] },
+        { "id": "solar_heat", "name": "Solar Heat", "time": 1.0, "machines": ["solar"],
+          "in": [["cold", 10]], "out": [["hot", 10]] },
+        { "id": "salt_boil", "name": "Salt Boil", "time": 1.0, "machines": ["boiler"],
+          "in": [["hot", 10], ["water", 10]], "out": [["cold", 10], ["steam", 100]] },
+        { "id": "real_prod", "name": "Real Product", "time": 1.0, "machines": ["reactor"],
+          "in": [["feed", 5]], "out": [["product", 1]] },
+        { "id": "cyc_1", "name": "Cyc 1", "time": 1.0, "machines": ["reactor"],
+          "in": [["cyc_a", 1]], "out": [["cyc_b", 1]] },
+        { "id": "cyc_2", "name": "Cyc 2", "time": 1.0, "machines": ["reactor"],
+          "in": [["cyc_b", 1]], "out": [["cyc_c", 1]] },
+        { "id": "cyc_3", "name": "Cyc 3", "time": 1.0, "machines": ["reactor"],
+          "in": [["cyc_c", 1]], "out": [["cyc_a", 2], ["product", 1]] },
+        { "id": "seed_cyc", "name": "Seed Cyc", "time": 10.0, "machines": ["reactor"],
+          "in": [["feed", 100]], "out": [["cyc_a", 1]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1a. Unlisted coal conjuration from derived mana is blocked in Strict mode
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"water", true, true});
+        req.targets.push_back({"coal", "1", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+    }
+
+    // 1b. Kovarex consuming listed u238 remains feasible in Strict mode
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"u238", true, true});
+        req.targets.push_back({"u235", "1", gamedata::RateUnit::PerSecond, 1.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "kovarex"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "u238"), 1.0, 1e-4);
+    }
+
+    // 2. Passive zero-energy 1-in 1-out regenerator (cold <-> hot) is blocked in Strict mode
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"water", true, true});
+        req.targets.push_back({"steam", "10", gamedata::RateUnit::PerSecond, 10.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+    }
+
+    // 3. Multi-step ungrounded amplifying cycle (cyc_1 -> cyc_2 -> cyc_3) is eliminated so the
+    //    externally grounded real_prod route wins
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"feed", true, true});
+        req.targets.push_back({"product", "2", gamedata::RateUnit::PerSecond, 2.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "real_prod"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "cyc_3"), nullptr);
+        EXPECT_NEAR(findUsedInputRate(res, "feed"), 10.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, StrictModeAllows3HopSplitReturnConservedCarrierCycle) {
+    // Regression test for GTNH MV Diesel Strict: a 3-recipe split-return conserved cell cycle
+    // (empty_cell + h2 -> h2_cell; feed + 2 h2_cell -> diesel + empty_cell + h2s_cell;
+    // h2s_cell -> empty_cell + h2s) must be discovered in Strict mode without listing empty_cell.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "strict_3hop_carrier", "name": "Strict 3-Hop Carrier Cycle" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "feed",       "name": "Sulfuric Fuel" },
+        { "id": "h2",         "name": "Hydrogen" },
+        { "id": "empty_cell", "name": "Empty Cell" },
+        { "id": "h2_cell",    "name": "H2 Cell" },
+        { "id": "h2s_cell",   "name": "H2S Cell" },
+        { "id": "h2s",        "name": "H2S" },
+        { "id": "diesel",     "name": "Diesel" }
+      ],
+      "machines": [
+        { "id": "canner",  "name": "Canner" },
+        { "id": "reactor", "name": "Reactor" }
+      ],
+      "recipes": [
+        { "id": "fill_h2", "name": "Fill H2", "time": 1.0, "machines": ["canner"],
+          "in": [["empty_cell", 1], ["h2", 1000]], "out": [["h2_cell", 1]] },
+        { "id": "desulfurize", "name": "Desulfurize", "time": 1.0, "machines": ["reactor"],
+          "in": [["feed", 1000], ["h2_cell", 2]],
+          "out": [["diesel", 1000], ["empty_cell", 1], ["h2s_cell", 1]] },
+        { "id": "empty_h2s", "name": "Empty H2S", "time": 1.0, "machines": ["canner"],
+          "in": [["h2s_cell", 1]], "out": [["empty_cell", 1], ["h2s", 1000]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.inputs.push_back({"feed", true, true});
+    req.inputs.push_back({"h2", true, true});
+    req.targets.push_back({"diesel", "1000", gamedata::RateUnit::PerSecond, 1000.0});
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_NE(findActiveRecipe(res, "fill_h2"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "desulfurize"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "empty_h2s"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "feed"), 1000.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "h2"), 2000.0, 1e-4);
+}
+
+TEST(ProductionGeneratorTest, PowerModeResourceFallbackAndStage3cNegligiblePowerDownsize) {
+    // Verifies:
+    //  1. When power is modeled solely as a rate_invariant resource (`eu`, no linear "power" metric),
+    //     Balanced mode avoids gratuitous 4x tier overclocking (picks LV over HV).
+    //  2. Stage 3c negligible-power downsizing + auxiliary-input drop replaces a severely
+    //     under-utilized (< 0.25) mega-machine carrying an extra auxiliary fuel port with a
+    //     higher-utilization singleblock when the power delta is negligible (<= 0.1% of factory).
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "power_res_and_3c_downsize", "name": "Power Res & Stage 3c Downsize" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",     "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU/t", "display_scale": 1, "rate_invariant": true }
+      },
+      "option_sets": {
+        "tiers": {
+          "attrs": {
+            "t":     { "type": "number", "default": 1 },
+            "speed": { "type": "number", "default": 1.0 },
+            "eu":    { "type": "number", "default": 10.0 }
+          },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "t": 1, "speed": 1.0, "eu": 10.0 } },
+            { "key": "hv", "label": "HV", "attrs": { "t": 3, "speed": 4.0, "eu": 160.0 } }
+          ]
+        }
+      },
+      "parameters": {
+        "tier": { "type": "enum", "label": "Tier", "option_set": "tiers", "default": "lv" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "res_power_prof": {
+          "params": ["tier"],
+          "craft_time": "recipe.time / param.tier.speed",
+          "extra_ports": [
+            { "id": "eu_in", "dir": "in", "resource": "eu", "amount": "param.tier.eu * craft_time" }
+          ]
+        },
+        "mega_side_prof": {
+          "craft_time": "recipe.time",
+          "input_amount": "port.amount * 1000",
+          "output_amount": "port.amount * 1000",
+          "extra_ports": [
+            { "id": "aux_in", "dir": "in", "resource": "aux_fuel", "amount": "1.0" }
+          ],
+          "metrics": { "power": { "per_machine": "10.0" } }
+        },
+        "small_side_prof": {
+          "craft_time": "recipe.time",
+          "metrics": { "power": { "per_machine": "20.0" } }
+        },
+        "main_heavy_prof": {
+          "craft_time": "recipe.time",
+          "metrics": { "power": { "per_machine": "10000.0" } }
+        }
+      },
+      "resources": [
+        { "id": "ore",      "name": "Ore" },
+        { "id": "ingot",    "name": "Ingot" },
+        { "id": "fuel",     "name": "Fuel" },
+        { "id": "aux_fuel", "name": "Aux Fuel" },
+        { "id": "eu",       "name": "EU", "kind": "power" },
+        { "id": "heavy",    "name": "Heavy Part" },
+        { "id": "side_out", "name": "Side Part" }
+      ],
+      "machines": [
+        { "id": "smelter",   "name": "Smelter",      "profile": "res_power_prof" },
+        { "id": "gen",       "name": "EU Generator" },
+        { "id": "mega_m",    "name": "Mega Machine", "profile": "mega_side_prof" },
+        { "id": "small_m",   "name": "Small Machine","profile": "small_side_prof" },
+        { "id": "heavy_m",   "name": "Heavy Machine","profile": "main_heavy_prof" }
+      ],
+      "recipes": [
+        { "id": "burn_eu", "name": "Burn EU", "time": 1.0, "machines": ["gen"],
+          "in": [["fuel", 1.0]], "out": [["eu", 100.0]] },
+        { "id": "smelt_ore", "name": "Smelt Ore", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 1.0]], "out": [["ingot", 1.0]] },
+        { "id": "make_heavy", "name": "Make Heavy", "time": 1.0, "machines": ["heavy_m"],
+          "in": [["ore", 1.0]], "out": [["heavy", 1.0]] },
+        { "id": "make_side", "name": "Make Side", "time": 1.0, "machines": ["mega_m", "small_m"],
+          "in": [["ore", 1.0]], "out": [["side_out", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1. rate_invariant EU fallback keeps Balanced at LV instead of gratuitous 4x HV overclock
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"ore", true, true});
+        req.inputs.push_back({"fuel", true, true});
+        req.targets.push_back({"ingot", "2", gamedata::RateUnit::PerSecond, 2.0});
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.auto_enum_params.insert("tier");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        const auto* sm = findActiveRecipe(res, "smelt_ore");
+        ASSERT_NE(sm, nullptr);
+        ASSERT_NE(res.preview_graph, nullptr);
+        const Node* smNode = res.preview_graph->getNode(sm->graph_node_id);
+        ASSERT_NE(smNode, nullptr);
+        const auto* smEval = res.preview_graph->getNodeEval(sm->graph_node_id);
+        ASSERT_NE(smEval, nullptr);
+        ASSERT_TRUE(smEval->resolved_params.count("tier") > 0);
+        EXPECT_EQ(smEval->resolved_params.at("tier").asString(), "lv");
+        EXPECT_NEAR(findUsedInputRate(res, "fuel"), 0.2, 1e-4);
+    }
+
+    // 2. Stage 3c downsizes 0.0001 mega_m (with extra aux_fuel port) to 0.1 small_m on a
+    //    10,000 W factory since the +1.99 W delta is negligible (< 0.1% of factory power)
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"ore", true, true});
+        req.inputs.push_back({"aux_fuel", true, true});
+        req.targets.push_back({"heavy", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.targets.push_back({"side_out", "0.1", gamedata::RateUnit::PerSecond, 0.1});
+        req.objective = GeneratorObjectiveKind::Balanced;
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        const auto* side = findActiveRecipe(res, "make_side");
+        ASSERT_NE(side, nullptr);
+        EXPECT_EQ(side->machine_id, "small_m");
+        EXPECT_NEAR(side->machine_count, 0.1, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "aux_fuel"), 0.0, 1e-6);
+    }
+}
+
+TEST(ProductionGeneratorTest, DefaultParamOverridesDiscoverConditionalExtraPortOutputInStrictMode) {
+    // Regression test for GTNH Eye of Harmony failed craft: a recipe with `in: []`, non-ambient
+    // `extra_in`, and a conditional `extra_port` output gated on `param.mode == 'failed'` must be
+    // discovered and solved in Strict mode when `req.default_param_overrides["mode"] = "failed"`.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "param_override_eoh", "name": "Param Override Extra Port Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "modes": {
+          "options": [
+            { "key": "normal", "label": "Normal" },
+            { "key": "failed", "label": "Failed" }
+          ]
+        }
+      },
+      "parameters": {
+        "mode": { "type": "enum", "label": "Mode", "option_set": "modes", "default": "normal" }
+      },
+      "profiles": {
+        "eoh_prof": {
+          "params": ["mode"],
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "h_in", "dir": "in", "resource": "hydrogen", "amount": "100" },
+            { "id": "st_out", "dir": "out", "resource": "spacetime", "amount": "10",
+              "enabled": "param.mode == 'failed'" }
+          ]
+        }
+      },
+      "resources": [
+        { "id": "hydrogen",  "name": "Hydrogen" },
+        { "id": "planet",    "name": "Planet Output" },
+        { "id": "spacetime", "name": "Molten SpaceTime" }
+      ],
+      "machines": [
+        { "id": "eoh", "name": "Eye of Harmony", "profile": "eoh_prof" }
+      ],
+      "recipes": [
+        { "id": "sim_planet", "name": "Simulate Planet", "time": 1.0, "machines": ["eoh"],
+          "in": [], "out": [["planet", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Without param override, spacetime is unreachable
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"hydrogen", true, true});
+        req.targets.push_back({"spacetime", "20", gamedata::RateUnit::PerSecond, 20.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+    }
+
+    // With default_param_overrides["mode"] = "failed", Strict mode discovers and solves it cleanly
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"hydrogen", true, true});
+        req.targets.push_back({"spacetime", "20", gamedata::RateUnit::PerSecond, 20.0});
+        req.default_param_overrides["mode"] = gamedata::ParamValue::string("failed");
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        const auto* sim = findActiveRecipe(res, "sim_planet");
+        ASSERT_NE(sim, nullptr);
+        EXPECT_NEAR(sim->machine_count, 2.0, 1e-4);
+        EXPECT_NEAR(findUsedInputRate(res, "hydrogen"), 200.0, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, BalancedOutlierPowerCapRemainsWellConditioned) {
+    // Regression test for GTNH UMV Dyson cone conditioning: an unused 1e18 W outlier recipe in
+    // the cone must not divide real Stage 0b/1/2/3 objective coefficients below GLOP's 1e-7
+    // dual tolerance or cause ABNORMAL failure.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "outlier_power_cond", "name": "Outlier Power Conditioning" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "cheap_prof":   { "craft_time": "recipe.time", "metrics": { "power": { "per_machine": "10.0" } } },
+        "mid_prof":     { "craft_time": "recipe.time", "metrics": { "power": { "per_machine": "500.0" } } },
+        "outlier_prof": { "craft_time": "recipe.time", "metrics": { "power": { "per_machine": "1e18" } } }
+      },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "machines": [
+        { "id": "cheap_m",   "name": "Cheap",   "profile": "cheap_prof" },
+        { "id": "mid_m",     "name": "Mid",     "profile": "mid_prof" },
+        { "id": "outlier_m", "name": "Outlier", "profile": "outlier_prof" }
+      ],
+      "recipes": [
+        { "id": "r_cheap",   "name": "Cheap",   "time": 1.0, "machines": ["cheap_m"],
+          "in": [["ore", 1.0]], "out": [["ingot", 1.0]] },
+        { "id": "r_mid",     "name": "Mid",     "time": 1.0, "machines": ["mid_m"],
+          "in": [["ore", 1.0]], "out": [["ingot", 1.0]] },
+        { "id": "r_outlier", "name": "Outlier", "time": 1.0, "machines": ["outlier_m"],
+          "in": [["ore", 1.0]], "out": [["ingot", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.inputs.push_back({"ore", true, true});
+    req.targets.push_back({"ingot", "5", gamedata::RateUnit::PerSecond, 5.0});
+    req.objective = GeneratorObjectiveKind::Balanced;
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_NE(findActiveRecipe(res, "r_cheap"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "r_mid"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "r_outlier"), nullptr);
+}

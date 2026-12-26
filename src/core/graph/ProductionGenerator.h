@@ -505,6 +505,7 @@ private:
     std::vector<std::vector<uint32_t>> m_recipeStaticOutputs;        // All static output resources (fixed + param candidates)
     std::vector<std::vector<uint32_t>> m_recipeNetStaticOutputs;     // Static outputs with net positive production (outAmt > uncondIn)
     std::vector<std::vector<uint32_t>> m_recipeNetSelfLoopResources; // Resources where static a_out >= a_in > 0 on this recipe
+    std::vector<std::vector<uint32_t>> m_recipeNetPositiveSelfLoopResources; // Resources where static a_out > a_in > 0 (matter duplication / Kovarex)
     std::vector<std::vector<RecipeParamInputGroup>> m_recipeParamInputGroups;
     std::vector<uint8_t> m_recipeHasResourceParam;                   // 1 if any static in/out port uses resource_param
 

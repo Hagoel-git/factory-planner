@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -244,11 +245,23 @@ private:
     std::unordered_map<uint64_t, PortCapMeta> m_portCapMeta;
     std::unordered_map<uint64_t, operations_research::MPVariable*> m_connectionVariables;
     std::unordered_map<uint64_t, operations_research::MPVariable*> m_excessVariables;
-    std::vector<std::pair<operations_research::MPVariable*, operations_research::MPVariable*>> m_nonSinkBalanceVariables;
-    std::vector<std::pair<operations_research::MPVariable*, operations_research::MPVariable*>> m_balanceVariables;
+    std::vector<std::tuple<operations_research::MPVariable*, operations_research::MPVariable*, double>> m_nonSinkBalanceVariables;
+    std::vector<std::tuple<operations_research::MPVariable*, operations_research::MPVariable*, double>> m_balanceVariables;
     std::vector<operations_research::MPConstraint*> m_constraints;
     std::vector<double> m_solution;
     double m_rateScale = 1.0;
+    bool m_relaxedFeasTol = false;
+    bool m_useCachedFallbackSolution = false;
+    std::unordered_map<uint64_t, double> m_cachedPortRates;
+    std::unordered_map<uint64_t, double> m_cachedExcessRates;
+    std::unordered_map<uint64_t, double> m_cachedConnRates;
+    std::unordered_map<std::string, double> m_resourceScales;
+    std::unordered_map<uint64_t, double> m_portScales;
+    std::unordered_map<uint64_t, double> m_connScales;
+
+    double portScale(uint64_t port_id) const;
+    double connScale(uint64_t conn_id) const;
+    void computeComponentResourceScales(const FactoryGraph& factory_graph, const ComponentData& comp);
 
     static bool isNodeActiveInSolver(const FactoryGraph& factory_graph, const Node& node);
     static bool findReferencePort(const FactoryGraph& factory_graph, const Node& node,
@@ -268,17 +281,34 @@ private:
     Terms buildMachineActivityTerms(const FactoryGraph& factory_graph,
                                     const std::vector<uint64_t>& candidate_nodes) const;
 
-    operations_research::MPSolver::ResultStatus solveCurrentModel();
+    struct LockedStageRow {
+        operations_research::MPConstraint* constraint = nullptr;
+        double scaled_obj = 0.0;
+        bool maximize = false;
+    };
+    struct LockedZeroVar {
+        operations_research::MPVariable* var = nullptr;
+        double prev_ub = 0.0;
+    };
+    struct Stage1LockedGoalLb {
+        operations_research::MPVariable* var = nullptr;
+        double goal = 0.0;
+        double prev_lb = 0.0;
+    };
+
+    operations_research::MPSolver::ResultStatus solveCurrentModel(bool allow_unbounded_retry = false);
     operations_research::MPSolver::ResultStatus solveComponentLexicographic(
         const FactoryGraph& factory_graph, const ComponentData& comp);
     operations_research::MPSolver::ResultStatus solveStage(const Terms& terms, bool maximize, double& objective_value);
-    void lockStage(const Terms& terms, bool maximize, double objective_value, int stage_step = 1);
+    void lockStage(const Terms& terms, bool maximize, double objective_value, int stage_step = 1,
+                   std::vector<LockedStageRow>* out_locked_rows = nullptr,
+                   std::vector<LockedZeroVar>* out_locked_zeros = nullptr);
     void fixStage1OptimalFaceZeros(double obj_scale);
     void recordGoalBottleneckCauses(const FactoryGraph& factory_graph,
                                     const ComponentData& comp,
                                     const ActiveGoal& goal);
     void storeSolution();
-    double solutionValue(const operations_research::MPVariable* var) const;
+    double solutionValue(const operations_research::MPVariable* var, double scale) const;
 
     void updateComponentGraph(FactoryGraph& factory_graph, const ComponentData& comp);
     static void zeroComponentGraph(FactoryGraph& factory_graph, const ComponentData& comp);

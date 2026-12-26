@@ -4402,6 +4402,130 @@ TEST_F(FactorySolverTest, WideDynamicRangeStoichiometrySolvesWithoutGlopDrift) {
     EXPECT_NEAR(g.getPort(steelIn->id)->rate, 0.001, 1e-7);
 }
 
+TEST_F(FactorySolverTest, PerResourceScalingHandles14OrderStoichiometryAndTraceExcess) {
+    // Regression test for per-resource BFS scaling, row-normalized lockStage tolerance, and
+    // basic-aware zero-locking across 14+ orders of magnitude (e.g. 1e10 EU/t generator with
+    // 4e-4 /s catalyst and unavoidable 1e-5 /s trace excess byproduct).
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "extreme_bfs_scaling", "name": "Extreme BFS Scaling" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",     "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU/t", "display_scale": 1, "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "raw_cat", "name": "Raw Cat" },
+        { "id": "cat",     "name": "Catalyst" },
+        { "id": "fuel",    "name": "Fuel" },
+        { "id": "eu",      "name": "EU", "kind": "power" },
+        { "id": "trace",   "name": "Trace Waste" }
+      ],
+      "machines": [
+        { "id": "synth",   "name": "Catalyst Synth" },
+        { "id": "reactor", "name": "Power Reactor" },
+        { "id": "sink",    "name": "Trace Sink" }
+      ],
+      "recipes": [
+        { "id": "make_cat", "name": "Make Cat", "time": 1.0, "machines": ["synth"],
+          "in": [["raw_cat", 4e-4]], "out": [["cat", 4e-4]] },
+        { "id": "burn_fuel", "name": "Burn Fuel", "time": 1.0, "machines": ["reactor"],
+          "in": [["fuel", 1.0], ["cat", 4e-4]],
+          "out": [["eu", 1e10], ["trace", 1e-5]] },
+        { "id": "sink_trace", "name": "Sink Trace", "time": 1.0, "machines": ["sink"],
+          "in": [["trace", 1e-5]], "out": [] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport rep;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, rep));
+    FactoryGraph g(pkg);
+    const uint64_t nSynth = g.addNode("Synth", "make_cat", "synth");
+    const uint64_t nReact = g.addNode("Reactor", "burn_fuel", "reactor");
+    const uint64_t nSink = g.addNode("Sink", "sink_trace", "sink");
+    ASSERT_NE(g.addConnection(g.getPortBySlot(nSynth, "out:0")->id,
+                              g.getPortBySlot(nReact, "in:1")->id),
+              static_cast<uint64_t>(-1));
+    ASSERT_NE(g.addConnection(g.getPortBySlot(nReact, "out:1")->id,
+                              g.getPortBySlot(nSink, "in:0")->id),
+              static_cast<uint64_t>(-1));
+    const Port* euOut = g.getPortBySlot(nReact, "out:0");
+    ASSERT_NE(euOut, nullptr);
+    g.setPortConstraint(euOut->id, 1e10, ConstraintMode::TARGET);
+    // Cap trace sink at half of trace output so 5e-6/s unavoidable wired excess exercises Stage 2a
+    // basic-aware zero-locking across a 10^15 ratio gap vs EU.
+    g.setPortConstraint(g.getPortBySlot(nSink, "in:0")->id, 5e-6, ConstraintMode::LIMIT);
+
+    FactorySolver s;
+    const auto sr = s.solve(g);
+    ASSERT_EQ(sr.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(g.getPort(euOut->id)->rate, 1e10, 1e4);
+    EXPECT_NEAR(g.getPortBySlot(nReact, "in:0")->rate, 1.0, 1e-6);
+    EXPECT_NEAR(g.getPortBySlot(nReact, "in:1")->rate, 4e-4, 1e-9);
+    EXPECT_NEAR(g.getPortBySlot(nSynth, "in:0")->rate, 4e-4, 1e-9);
+    EXPECT_NEAR(g.getPortBySlot(nReact, "out:1")->rate, 1e-5, 1e-10);
+    EXPECT_NEAR(g.getPortBySlot(nReact, "out:1")->excess_rate, 5e-6, 1e-10);
+}
+
+TEST_F(FactorySolverTest, WideDynamicRangeSplittersBalanceCleanlyAcrossStages) {
+    // Regression test for dynamic-range clamping in excess (2a) and fairness (2c.2 / 4) stages
+    // when a single component couples a 1e10-scale splitter with a 1e-3-scale splitter.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wide_splitter_balance", "name": "Wide Splitter Balance" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",     "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU/t", "display_scale": 1, "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "eu",    "name": "EU", "kind": "power" },
+        { "id": "trace", "name": "Trace" },
+        { "id": "prod",  "name": "Product" }
+      ],
+      "machines": [
+        { "id": "gen",  "name": "Generator" },
+        { "id": "user", "name": "User" }
+      ],
+      "recipes": [
+        { "id": "gen_both", "name": "Gen Both", "time": 1.0, "machines": ["gen"],
+          "in": [], "out": [["eu", 1e10], ["trace", 2e-3]] },
+        { "id": "use_both", "name": "Use Both", "time": 1.0, "machines": ["user"],
+          "in": [["eu", 5e9], ["trace", 1e-3]], "out": [["prod", 1.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport rep;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, rep));
+    FactoryGraph g(pkg);
+    const uint64_t nGen = g.addNode("Gen", "gen_both", "gen");
+    const uint64_t nU1 = g.addNode("U1", "use_both", "user");
+    const uint64_t nU2 = g.addNode("U2", "use_both", "user");
+
+    const uint64_t cEu1 = g.addConnection(g.getPortBySlot(nGen, "out:0")->id, g.getPortBySlot(nU1, "in:0")->id);
+    const uint64_t cEu2 = g.addConnection(g.getPortBySlot(nGen, "out:0")->id, g.getPortBySlot(nU2, "in:0")->id);
+    const uint64_t cTr1 = g.addConnection(g.getPortBySlot(nGen, "out:1")->id, g.getPortBySlot(nU1, "in:1")->id);
+    const uint64_t cTr2 = g.addConnection(g.getPortBySlot(nGen, "out:1")->id, g.getPortBySlot(nU2, "in:1")->id);
+    ASSERT_NE(cEu1, static_cast<uint64_t>(-1));
+    ASSERT_NE(cEu2, static_cast<uint64_t>(-1));
+    ASSERT_NE(cTr1, static_cast<uint64_t>(-1));
+    ASSERT_NE(cTr2, static_cast<uint64_t>(-1));
+
+    g.setPortConstraint(g.getPortBySlot(nGen, "out:0")->id, 1e10, ConstraintMode::PUSH);
+
+    FactorySolver s;
+    const auto sr = s.solve(g);
+    ASSERT_EQ(sr.status, FactorySolver::SolverResultStatus::SUCCESS);
+    EXPECT_NEAR(g.getConnection(cEu1)->rate, 5e9, 1e4);
+    EXPECT_NEAR(g.getConnection(cEu2)->rate, 5e9, 1e4);
+    EXPECT_NEAR(g.getConnection(cTr1)->rate, 1e-3, 1e-8);
+    EXPECT_NEAR(g.getConnection(cTr2)->rate, 1e-3, 1e-8);
+    EXPECT_NEAR(g.getPortBySlot(nU1, "out:0")->rate, 1.0, 1e-6);
+    EXPECT_NEAR(g.getPortBySlot(nU2, "out:0")->rate, 1.0, 1e-6);
+}
+
 
 
 
