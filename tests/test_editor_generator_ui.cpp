@@ -1276,4 +1276,98 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_PreviewBadgesExplicitRawAndNarro
     }
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_PackFilterTristateCycleAndRender) {
+    // 1. Verify tristate cycle order: Any -> No (Exclude) -> Yes (Only) -> Any
+    using gamedata::RecipePickerTristate;
+    EXPECT_EQ(FactoryNodeEditor::cycleGeneratorTristateFilter(RecipePickerTristate::Any),
+              RecipePickerTristate::No);
+    EXPECT_EQ(FactoryNodeEditor::cycleGeneratorTristateFilter(RecipePickerTristate::No),
+              RecipePickerTristate::Yes);
+    EXPECT_EQ(FactoryNodeEditor::cycleGeneratorTristateFilter(RecipePickerTristate::Yes),
+              RecipePickerTristate::Any);
+
+    Application app;
+    const auto pkg = makeGeneratorUiTestPackage();
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_pack_filter.fpp", "GenPackFilter");
+    FactoryNodeEditor* ptr = ed.get();
+    ptr->setGeneratorAsyncEnabled(false);
+    addEditorDirectly(app, std::move(ed));
+
+    // Target ingot (produced by both smelt_basic [alternate=false] and smelt_alt_coal [alternate=true]).
+    // With MinimizeMachines + AllowWithPenalty, smelt_alt_coal (1 machine for 120/min) is preferred over
+    // smelt_basic (2 machines) when unfiltered, so Exclude (No) actively forces smelt_basic.
+    GeneratorTargetSpec t;
+    t.resource_id = "ingot";
+    t.rate_unit = gamedata::RateUnit::PerMinute;
+    t.rate_expr = "120";
+    t.canonical_rate_per_s = 2.0;
+    ptr->generatorRequest().targets.push_back(t);
+    ptr->generatorRequest().objective = GeneratorObjectiveKind::MinimizeMachines;
+    ptr->generatorRequest().byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+
+    auto hasActiveRecipe = [&](std::string_view rid) {
+        const auto* r = ptr->generatorLastResult();
+        if (!r) return false;
+        for (const auto& ar : r->active_recipes) {
+            if (ar.recipe_id == rid) return true;
+        }
+        return false;
+    };
+
+    auto renderPanelFrames = [&]() {
+        for (int f = 0; f < 3; ++f) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(960, 640), ImGuiCond_Always);
+            if (ImGui::Begin("GenPackFilterHost")) {
+                ptr->drawGeneratorPanel();
+            }
+            ImGui::End();
+            if (f == 0 && GImGui) {
+                for (ImGuiWindow* w : GImGui->Windows) {
+                    if (w && w->Name &&
+                        std::string_view(w->Name).find("##gen_config_scroll") != std::string_view::npos) {
+                        w->StateStorage.SetInt(w->GetID("Pack Filters###gen_pack_filters"), 1);
+                    }
+                }
+            }
+            ImGui::Render();
+        }
+    };
+
+    // 2. Any (unfiltered): renders cleanly and succeeds
+    ptr->generatorRequest().picker_filters.tristate_filters.erase("alternate_only");
+    ptr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(ptr->generatorLastResult(), nullptr);
+    EXPECT_EQ(ptr->generatorLastResult()->status, GeneratorStatus::Success);
+    EXPECT_TRUE(hasActiveRecipe("smelt_alt_coal"));
+    renderPanelFrames();
+
+    // 3. No (Exclude): excludes smelt_alt_coal and falls back to smelt_basic
+    ptr->generatorRequest().picker_filters.tristate_filters["alternate_only"] =
+        FactoryNodeEditor::cycleGeneratorTristateFilter(RecipePickerTristate::Any);
+    ASSERT_EQ(ptr->generatorRequest().picker_filters.tristate_filters["alternate_only"],
+              RecipePickerTristate::No);
+    ptr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(ptr->generatorLastResult(), nullptr);
+    EXPECT_EQ(ptr->generatorLastResult()->status, GeneratorStatus::Success);
+    EXPECT_FALSE(hasActiveRecipe("smelt_alt_coal"));
+    EXPECT_TRUE(hasActiveRecipe("smelt_basic"));
+    renderPanelFrames();
+
+    // 4. Yes (Only): requires smelt_alt_coal and excludes smelt_basic (even under MinimizeRawInputs)
+    ptr->generatorRequest().objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    ptr->generatorRequest().byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    ptr->generatorRequest().picker_filters.tristate_filters["alternate_only"] =
+        FactoryNodeEditor::cycleGeneratorTristateFilter(RecipePickerTristate::No);
+    ASSERT_EQ(ptr->generatorRequest().picker_filters.tristate_filters["alternate_only"],
+              RecipePickerTristate::Yes);
+    ptr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(ptr->generatorLastResult(), nullptr);
+    EXPECT_EQ(ptr->generatorLastResult()->status, GeneratorStatus::Success);
+    EXPECT_TRUE(hasActiveRecipe("smelt_alt_coal"));
+    EXPECT_FALSE(hasActiveRecipe("smelt_basic"));
+    renderPanelFrames();
+}
+
 

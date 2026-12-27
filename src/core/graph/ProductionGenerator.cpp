@@ -322,29 +322,57 @@ struct LinearCost {
 
 thread_local const MPSolver* g_relaxedGlopSolver = nullptr;
 
-MPSolver::ResultStatus solveGlopWithRetry(MPSolver& solver, bool allowFeasTolRelaxOnInfeasible = false) {
+MPSolver::ResultStatus solveGlopWithRetry(
+    MPSolver& solver,
+    bool allowFeasTolRelaxOnInfeasible = false,
+    bool allowRetryOnSpuriousUnbounded = false) {
     if (g_relaxedGlopSolver == &solver) {
         solver.SetSolverSpecificParametersAsString("preprocessor_zero_tolerance: 1e-14");
         g_relaxedGlopSolver = nullptr;
     }
     auto isTerminalStatus = [&](MPSolver::ResultStatus st) {
         return st == MPSolver::OPTIMAL ||
-               st == MPSolver::UNBOUNDED ||
+               (!allowRetryOnSpuriousUnbounded && st == MPSolver::UNBOUNDED) ||
                (!allowFeasTolRelaxOnInfeasible && st == MPSolver::INFEASIBLE);
+    };
+    auto isRetryableStatus = [&](MPSolver::ResultStatus st) {
+        return st == MPSolver::ABNORMAL ||
+               (allowRetryOnSpuriousUnbounded && st == MPSolver::UNBOUNDED) ||
+               (allowFeasTolRelaxOnInfeasible && st == MPSolver::INFEASIBLE);
     };
 
     MPSolver::ResultStatus status = solver.Solve();
     if (isTerminalStatus(status)) {
         return status;
     }
-    if (status == MPSolver::ABNORMAL ||
-        (allowFeasTolRelaxOnInfeasible && status == MPSolver::INFEASIBLE)) {
-        MPSolverParameters params;
-        params.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
-        status = solver.Solve(params);
+    if (isRetryableStatus(status)) {
+        const int64_t prevTimeLimitMs = solver.time_limit();
+        struct TimeLimitRestorer {
+            MPSolver& s;
+            int64_t prevMs;
+            ~TimeLimitRestorer() {
+                s.SetTimeLimit(prevMs > 0 ? absl::Milliseconds(prevMs) : absl::ZeroDuration());
+            }
+        } restoreTimeLimit{solver, prevTimeLimitMs};
+
+        constexpr int64_t kRetryTimeLimitMs = 1500;
+        const auto applyRetryLimit = [&]() {
+            if (prevTimeLimitMs <= 0 || prevTimeLimitMs > kRetryTimeLimitMs) {
+                solver.SetTimeLimit(absl::Milliseconds(kRetryTimeLimitMs));
+            }
+        };
+
+        MPSolverParameters freshParams;
+        freshParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
+        status = solver.Solve(freshParams);
         if (isTerminalStatus(status)) {
             return status;
         }
+        // Bound unpresolved / primal / unscaled retries so degenerate simplex pivots
+        // on giant multi-order-of-magnitude cones cannot stall solving indefinitely.
+        applyRetryLimit();
+        MPSolverParameters params;
+        params.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
         params.SetIntegerParam(MPSolverParameters::PRESOLVE, MPSolverParameters::PRESOLVE_OFF);
         status = solver.Solve(params);
         if (isTerminalStatus(status)) {
@@ -373,13 +401,15 @@ MPSolver::ResultStatus solveGlopWithRetry(MPSolver& solver, bool allowFeasTolRel
         // just above GLOP's default 1e-6 absolute solution_feasibility_tolerance.
         // Defer restoring defaults until the next solveGlopWithRetry() call so OR-Tools
         // MPSolverInterface::sync_status_ stays valid while callers read solution_value().
-        if (status == MPSolver::ABNORMAL ||
-            (allowFeasTolRelaxOnInfeasible && status == MPSolver::INFEASIBLE)) {
+        if (isRetryableStatus(status) || status == MPSolver::NOT_SOLVED) {
             solver.SetSolverSpecificParametersAsString(
                 "preprocessor_zero_tolerance: 1e-14\n"
                 "solution_feasibility_tolerance: 1e-4\n");
             g_relaxedGlopSolver = &solver;
-            status = solver.Solve(params);
+            status = solver.Solve(freshParams);
+            if (status != MPSolver::OPTIMAL) {
+                status = solver.Solve(params);
+            }
             if (status != MPSolver::OPTIMAL) {
                 status = solver.Solve(noScaleParams);
             }
@@ -422,13 +452,18 @@ MPSolver::ResultStatus solveMinimizeStage(
         *outMaxAbsCoeff = (maxAbsCoeff > 0.0) ? maxAbsCoeff : 1.0;
     }
     const double invScale = (maxAbsCoeff > 0.0) ? (1.0 / maxAbsCoeff) : 1.0;
+    bool allNonNegativeBounded = true;
     for (const auto& [var, coeff] : terms) {
         if (var != nullptr && std::isfinite(coeff) && coeff != 0.0) {
+            if (coeff < 0.0 || var->lb() < 0.0) {
+                allNonNegativeBounded = false;
+            }
             obj->SetCoefficient(var, obj->GetCoefficient(var) + coeff * invScale);
         }
     }
     obj->SetOptimizationDirection(false);
-    const MPSolver::ResultStatus status = solveGlopWithRetry(solver, allowFeasTolRelaxOnInfeasible);
+    const MPSolver::ResultStatus status =
+        solveGlopWithRetry(solver, allowFeasTolRelaxOnInfeasible, allNonNegativeBounded);
     if (status == MPSolver::OPTIMAL) {
         outObjectiveVal = (maxAbsCoeff > 0.0) ? (obj->Value() * maxAbsCoeff) : obj->Value();
     }
@@ -2221,6 +2256,24 @@ GeneratorResult ProductionGenerator::generate(
         }
         if (index.packHasExtractors() && index.extractorsOf(resIdx).empty()) {
             return kNonExtractableRawPenalty * wNorm;
+        }
+        return wNorm;
+    };
+
+    // Helper: world-extraction raw cost weight for catalyzed world extractors (in: [] + non-energy
+    // extra_ports inputs). Preserves full raw parity with pure extractors and natural raws without
+    // applying ready-intermediate discounts in Auto-Raw mode.
+    auto worldExtractorOutputWeight = [&](uint32_t resIdx) -> double {
+        if (inputCustomWeight[resIdx].has_value()) {
+            return std::max(0.0, *inputCustomWeight[resIdx]);
+        }
+        const double prioMult = (userInputSpec[resIdx] != nullptr)
+            ? generatorInputPriorityMultiplier(userInputSpec[resIdx]->priority)
+            : 1.0;
+        const double wNorm = resourceNormWeight(resIdx) * prioMult;
+        if (index.isExplicitRaw(resIdx)) {
+            return (req.auto_raw_inputs ? kExplicitAmbientRawScale
+                                        : kStrictExplicitAmbientRawScale) * wNorm;
         }
         return wNorm;
     };
@@ -4912,6 +4965,22 @@ GeneratorResult ProductionGenerator::generate(
         result.infeasibility.tier = 1;
         result.infeasibility.max_achievable_saturation = 0.0;
 
+        std::unordered_map<std::string, size_t> filterManifestOrder;
+        if (pkg->recipe_picker.is_present) {
+            for (size_t fi = 0; fi < pkg->recipe_picker.filters.size(); ++fi) {
+                const auto& fdef = pkg->recipe_picker.filters[fi];
+                const std::string lbl = fdef.label.empty() ? fdef.id : fdef.label;
+                filterManifestOrder.emplace(lbl, fi);
+            }
+        }
+
+        struct FilterBlockStat {
+            std::string label;
+            int min_depth = std::numeric_limits<int>::max();
+            size_t hit_count = 0;
+            size_t manifest_order = std::numeric_limits<size_t>::max();
+        };
+
         for (uint32_t targetIdx : unreachableTargets) {
             const std::string targetName = resourceDisplayName(*pkg, pkg->resources[targetIdx].id);
 
@@ -4919,7 +4988,7 @@ GeneratorResult ProductionGenerator::generate(
             std::vector<std::string> blacklistedMachHits;
             std::vector<uint32_t> disabledInputHits;
             std::vector<uint32_t> strictMissingRawHits;
-            std::vector<std::string> filterBlockHits;
+            std::unordered_map<std::string, FilterBlockStat> filterBlockStats;
             std::vector<std::string> visibilityBlockHits;
             std::vector<std::string> evalBlockHits;
 
@@ -4955,10 +5024,22 @@ GeneratorResult ProductionGenerator::generate(
                         }
                     } else if (reason == RecipeRejectReason::PickerFilter) {
                         auto fit = recipeFilterBlockLabel.find(rIdx);
-                        filterBlockHits.push_back(
+                        const std::string label =
                             (fit != recipeFilterBlockLabel.end() && !fit->second.empty())
                                 ? fit->second
-                                : std::string("active filter"));
+                                : std::string("active filter");
+                        auto& st = filterBlockStats[label];
+                        if (st.hit_count == 0) {
+                            st.label = label;
+                            st.min_depth = depth;
+                            auto oit = filterManifestOrder.find(label);
+                            st.manifest_order = (oit != filterManifestOrder.end())
+                                ? oit->second
+                                : std::numeric_limits<size_t>::max();
+                        } else {
+                            st.min_depth = std::min(st.min_depth, depth);
+                        }
+                        ++st.hit_count;
                     } else if (reason == RecipeRejectReason::VisibilityHidden ||
                                reason == RecipeRejectReason::NoVisibleMachine) {
                         visibilityBlockHits.push_back(pkg->recipes[rIdx].name);
@@ -4992,10 +5073,18 @@ GeneratorResult ProductionGenerator::generate(
             blacklistedMachHits.erase(
                 std::unique(blacklistedMachHits.begin(), blacklistedMachHits.end()),
                 blacklistedMachHits.end());
-            std::sort(filterBlockHits.begin(), filterBlockHits.end());
-            filterBlockHits.erase(
-                std::unique(filterBlockHits.begin(), filterBlockHits.end()),
-                filterBlockHits.end());
+            std::vector<FilterBlockStat> rankedFilterBlocks;
+            rankedFilterBlocks.reserve(filterBlockStats.size());
+            for (auto& [_, st] : filterBlockStats) {
+                rankedFilterBlocks.push_back(std::move(st));
+            }
+            std::sort(rankedFilterBlocks.begin(), rankedFilterBlocks.end(),
+                      [](const FilterBlockStat& a, const FilterBlockStat& b) {
+                          if (a.min_depth != b.min_depth) return a.min_depth < b.min_depth;
+                          if (a.hit_count != b.hit_count) return a.hit_count > b.hit_count;
+                          if (a.manifest_order != b.manifest_order) return a.manifest_order < b.manifest_order;
+                          return a.label < b.label;
+                      });
             std::sort(visibilityBlockHits.begin(), visibilityBlockHits.end());
             visibilityBlockHits.erase(
                 std::unique(visibilityBlockHits.begin(), visibilityBlockHits.end()),
@@ -5084,12 +5173,30 @@ GeneratorResult ProductionGenerator::generate(
                     });
                 }
             }
-            if (!filterBlockHits.empty()) {
-                if (diag.summary.empty()) {
-                    diag.summary = "Target '" + targetName + "' is excluded by active pack filter (" +
-                                   filterBlockHits.front() + ").";
+            if (!rankedFilterBlocks.empty()) {
+                if (rankedFilterBlocks.size() == 1) {
+                    if (diag.summary.empty()) {
+                        diag.summary = "Target '" + targetName + "' is excluded by active pack filter (" +
+                                       rankedFilterBlocks[0].label + ").";
+                    } else {
+                        detailParts.push_back("Blocked by pack filter: " + rankedFilterBlocks[0].label);
+                    }
                 } else {
-                    detailParts.push_back("Blocked by pack filter: " + filterBlockHits.front());
+                    std::string joined;
+                    const size_t showCount = std::min<size_t>(rankedFilterBlocks.size(), 5);
+                    for (size_t fi = 0; fi < showCount; ++fi) {
+                        if (fi > 0) joined += ", ";
+                        joined += rankedFilterBlocks[fi].label;
+                    }
+                    if (rankedFilterBlocks.size() > 5) {
+                        joined += ", ...";
+                    }
+                    if (diag.summary.empty()) {
+                        diag.summary = "Target '" + targetName + "' is excluded by active pack filters (" +
+                                       joined + ").";
+                    } else {
+                        detailParts.push_back("Blocked by pack filters: " + joined);
+                    }
                 }
                 diag.fixes.push_back(GeneratorFixAction{
                     GeneratorFixKind::ClearPickerFilters,
@@ -6485,13 +6592,14 @@ GeneratorResult ProductionGenerator::generate(
             }
         } else if (index.isStrictWorldExtractor(cand.recipe_idx)) {
             // Catalyzed world extractors (in: [] + non-energy extra_ports inputs like crop farms or
-            // drilling-fluid ore drills) draw bulk mass from the world; assign a mild world-extraction
-            // cost so they cannot undercut explicit external feedstocks in free-catalyst loops.
-            constexpr double kCatalyzedWorldExtractorRawScale = 0.1;
+            // drilling-fluid ore drills) draw bulk mass from the world; price their outputs at full
+            // raw parity with pure extractors and natural raws so they cannot undercut natural raws
+            // or trigger zero-raw ambient-Water synthesis loops in Auto-Raw mode.
+            constexpr double kCatalyzedWorldExtractorRawScale = 1.0;
             double extRawCost = 0.0;
             for (const auto& [resIdx, amt] : cand.out_amounts) {
                 if (index.isRateInvariant(resIdx)) continue;
-                extRawCost += inputCostWeight(resIdx) * amt;
+                extRawCost += worldExtractorOutputWeight(resIdx) * amt;
             }
             if (extRawCost > 0.0) {
                 costRaw.x[k] += kCatalyzedWorldExtractorRawScale * extRawCost * candScale[k];
@@ -6787,18 +6895,25 @@ GeneratorResult ProductionGenerator::generate(
                     << " pwrAlpha=" << balancedPowerAlpha;
 
             costPrimary = costRaw;
-            costPrimary.addScaled(costMach, balancedMachAlpha);
+            // Cap extreme unused outlier machine/power terms (e.g. 1e18 EU research recipes or
+            // tiny-rate candidates with huge Ruiz column scales in endgame cones) relative to
+            // the feasible Balanced reference cost so Stage 1/2/3 and MILP budget rows stay
+            // well-conditioned instead of dividing all active objective terms by 1e17 below
+            // GLOP's dual tolerance.
+            const double refBalObj = std::max(
+                1.0, rRef + balancedMachAlpha * mStar + balancedPowerAlpha * pStar);
+            const double maxBalancedTerm = 1e6 * refBalObj;
+            if (balancedMachAlpha > 0.0) {
+                for (size_t k = 0; k < numCands; ++k) {
+                    if (costMach.x[k] > 0.0 && std::isfinite(costMach.x[k])) {
+                        costPrimary.x[k] += std::min(costMach.x[k] * balancedMachAlpha, maxBalancedTerm);
+                    }
+                }
+            }
             if (balancedPowerAlpha > 0.0) {
-                // Cap extreme unused outlier power terms (e.g. 1e18 EU research recipes in
-                // endgame cones) relative to the feasible Balanced reference cost so Stage 1/2/3
-                // and MILP budget rows stay well-conditioned instead of dividing all active
-                // objective terms by 1e14 below GLOP's dual tolerance.
-                const double refBalObj = std::max(
-                    1.0, rRef + balancedMachAlpha * mStar + balancedPowerAlpha * pStar);
-                const double maxPowerTerm = 1e6 * refBalObj;
                 for (size_t k = 0; k < numCands; ++k) {
                     if (costPower.x[k] > 0.0 && std::isfinite(costPower.x[k])) {
-                        costPrimary.x[k] += std::min(costPower.x[k] * balancedPowerAlpha, maxPowerTerm);
+                        costPrimary.x[k] += std::min(costPower.x[k] * balancedPowerAlpha, maxBalancedTerm);
                     }
                 }
             }
@@ -10260,6 +10375,9 @@ GeneratorResult ProductionGenerator::generate(
                     }
                 }
                 for (size_t k : activeKs) {
+                    if (costRaw.x[k] > 0.0) {
+                        rebalTerms.emplace_back(rx[k], costRaw.x[k]);
+                    }
                     rebalTerms.emplace_back(rx[k], balancedMachAlpha * candidates[k].craft_time_s * candScale[k]);
                 }
                 double rebalObj = 0.0;
@@ -10380,6 +10498,9 @@ GeneratorResult ProductionGenerator::generate(
                     }
                 }
                 for (size_t k : survKs) {
+                    if (costRaw.x[k] > 0.0) {
+                        rebalTerms.emplace_back(rx[k], costRaw.x[k]);
+                    }
                     rebalTerms.emplace_back(rx[k], balancedMachAlpha * candidates[k].craft_time_s * candScale[k]);
                 }
                 double rebalObj = 0.0;

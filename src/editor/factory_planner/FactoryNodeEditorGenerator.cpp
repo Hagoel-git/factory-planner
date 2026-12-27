@@ -1750,6 +1750,19 @@ void FactoryNodeEditor::flushPendingGeneratorStampCommit() {
 // Production Generator Dockable Panel Renderer (G1-G10, §2.6)
 // ============================================================================
 
+gamedata::RecipePickerTristate FactoryNodeEditor::cycleGeneratorTristateFilter(
+    gamedata::RecipePickerTristate current) {
+    switch (current) {
+        case gamedata::RecipePickerTristate::Any:
+            return gamedata::RecipePickerTristate::No;
+        case gamedata::RecipePickerTristate::No:
+            return gamedata::RecipePickerTristate::Yes;
+        case gamedata::RecipePickerTristate::Yes:
+        default:
+            return gamedata::RecipePickerTristate::Any;
+    }
+}
+
 void FactoryNodeEditor::drawGeneratorPanel() {
     if (!m_graph) {
         ImGui::TextDisabled("No active project.");
@@ -2784,7 +2797,12 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 } else {
                     std::snprintf(hdr, sizeof(hdr), "Pack Filters###gen_pack_filters");
                 }
-                if (ImGui::TreeNode(hdr)) {
+                const bool packFiltersOpen = ImGui::TreeNode(hdr);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "Pack Filters apply to every recipe in the generated chain, not just the target.");
+                }
+                if (packFiltersOpen) {
                     if (activeFilterCount > 0) {
                         if (ImGui::SmallButton("Reset Filters##gen_reset_pf")) {
                             st.req.picker_filters.clear();
@@ -2823,6 +2841,15 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                                 }
                                 ImGui::EndCombo();
                             }
+                            if (ImGui::IsItemHovered()) {
+                                std::string tip = fdef.label +
+                                    " filter (applied to every recipe in the generated chain, not just the target).";
+                                if (!fdef.notes.empty()) {
+                                    tip += "\n";
+                                    tip += fdef.notes;
+                                }
+                                ImGui::SetTooltip("%s", tip.c_str());
+                            }
                             if (selKey.empty()) {
                                 st.req.picker_filters.enum_filters.erase(fdef.id);
                             }
@@ -2830,23 +2857,21 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                             auto& tri = st.req.picker_filters.tristate_filters[fdef.id];
                             std::string btnLbl = fdef.label + ": ";
                             int pushed = 0;
-                            if (tri == gamedata::RecipePickerTristate::Yes) {
-                                btnLbl += "Yes";
-                                ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
-                                ImGui::PushStyleColor(ImGuiCol_Text, ui_icons::contrastingTextColor(pal.accent));
-                                pushed = 2;
-                            } else if (tri == gamedata::RecipePickerTristate::No) {
-                                btnLbl += "No";
+                            if (tri == gamedata::RecipePickerTristate::No) {
+                                btnLbl += "Exclude";
                                 ImGui::PushStyleColor(ImGuiCol_Button, pal.statusWarning);
                                 ImGui::PushStyleColor(ImGuiCol_Text, ui_icons::contrastingTextColor(pal.statusWarning));
+                                pushed = 2;
+                            } else if (tri == gamedata::RecipePickerTristate::Yes) {
+                                btnLbl += "Only";
+                                ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
+                                ImGui::PushStyleColor(ImGuiCol_Text, ui_icons::contrastingTextColor(pal.accent));
                                 pushed = 2;
                             } else {
                                 btnLbl += "Any";
                             }
                             if (ImGui::SmallButton(btnLbl.c_str())) {
-                                if (tri == gamedata::RecipePickerTristate::Any) tri = gamedata::RecipePickerTristate::Yes;
-                                else if (tri == gamedata::RecipePickerTristate::Yes) tri = gamedata::RecipePickerTristate::No;
-                                else tri = gamedata::RecipePickerTristate::Any;
+                                tri = cycleGeneratorTristateFilter(tri);
                                 markMutated();
                             }
                             if (ImGui::IsItemClicked(ImGuiMouseButton_Right) &&
@@ -2855,6 +2880,16 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                                 markMutated();
                             }
                             if (pushed > 0) ImGui::PopStyleColor(pushed);
+                            if (ImGui::IsItemHovered()) {
+                                std::string tip = fdef.label +
+                                    " filter (applied to all recipes in the generated chain).\n"
+                                    "Left-click: Any -> Exclude -> Only | Right-click: reset to Any.";
+                                if (!fdef.notes.empty()) {
+                                    tip += "\n";
+                                    tip += fdef.notes;
+                                }
+                                ImGui::SetTooltip("%s", tip.c_str());
+                            }
                             if (tri == gamedata::RecipePickerTristate::Any) {
                                 st.req.picker_filters.tristate_filters.erase(fdef.id);
                             }

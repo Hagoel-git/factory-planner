@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Curated 72-scenario GTNH-priority Production Generator Eval Suite (33 core incl. PTFE + 39 tier-by-tier GTNH energy generation scenarios, with Satisfactory, Factorio, and Mindustry cross-game canaries). Run via: generate_tool --eval docs/benchmarks/generator_eval_suite.json --packs-dir build/bin/game_data",
+  "description": "Curated 76-scenario GTNH-priority Production Generator Eval Suite (37 core incl. PTFE & PolySilicon + 39 tier-by-tier GTNH energy generation scenarios, with Satisfactory, Factorio, and Mindustry cross-game canaries). Run via: generate_tool --eval docs/benchmarks/generator_eval_suite.json --packs-dir build/bin/game_data",
   "scenarios": [
     {
       "id": "gtnh_platline_strict_ev_allow",
@@ -1483,6 +1483,93 @@
         "max_ghost_nodes": 0,
         "max_built_machines": 5,
         "must_use_inputs": ["fluid-hydrogen", "fluid-helium"]
+      }
+    },
+    {
+      "id": "gtnh_polysilicon_lv_strict_sand",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Silicon Solar Grade (PolySilicon) 0.1/s (Strict Sand; anchored to PolySilicon.fpp)",
+      "reference_project": "build/bin/projects/PolySilicon.fpp",
+      "targets": ["item-gregtech-gt-metaitem-01-2856=0.1/s"],
+      "inputs": ["item-minecraft-sand"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv"},
+      "primary_inputs": ["item-minecraft-sand"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-minecraft-sand"]
+      }
+    },
+    {
+      "id": "gtnh_polysilicon_lv_strict_cobble",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Silicon Solar Grade (PolySilicon) 0.1/s (Strict Cobblestone; anchored to PolySilicon.fpp)",
+      "targets": ["item-gregtech-gt-metaitem-01-2856=0.1/s"],
+      "inputs": ["item-minecraft-cobblestone"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv"},
+      "primary_inputs": ["item-minecraft-cobblestone"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-minecraft-cobblestone"]
+      }
+    },
+    {
+      "id": "gtnh_polysilicon_lv_autoraw_clean",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Silicon Solar Grade (PolySilicon) 0.1/s (Auto-Raw, clean filters)",
+      "targets": ["item-gregtech-gt-metaitem-01-2856=0.1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv"},
+      "filters": {
+        "magic": "exclude",
+        "bees": "exclude",
+        "mob_farms": "exclude",
+        "planetary_drilling": "exclude",
+        "uu_matter": "exclude",
+        "recycling": "exclude"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_tiny_nodes": 0,
+        "must_use_inputs": ["fluid-water"]
+      }
+    },
+    {
+      "id": "gtnh_polysilicon_hv_autoraw_clean",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Silicon Solar Grade (PolySilicon) 0.1/s (Auto-Raw, clean filters)",
+      "targets": ["item-gregtech-gt-metaitem-01-2856=0.1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "filters": {
+        "magic": "exclude",
+        "bees": "exclude",
+        "mob_farms": "exclude",
+        "planetary_drilling": "exclude",
+        "uu_matter": "exclude",
+        "recycling": "exclude"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_tiny_nodes": 1,
+        "must_use_inputs": ["fluid-water"]
       }
     }
   ]

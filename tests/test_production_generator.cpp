@@ -5654,3 +5654,201 @@ TEST(ProductionGeneratorTest, StageFWysiwygSuppressesPhantomDeficitSourcesOnClos
     }
 }
 
+TEST(ProductionGeneratorTest, AutoRawCatalyzedWorldExtractorCostPreventsWaterSynthesisAndRawUndercut) {
+    // In Auto-Raw mode, catalyzed world extractors (in: [] + non-energy extra_ports like crop farms)
+    // must price their outputs at full world-extraction raw parity rather than discounted ready-intermediate
+    // rates, so they neither undercut natural raws nor trigger zero-raw ambient-Water synthesis refineries.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "autoraw_world_ext_cost", "name": "AutoRaw World Extractor Cost" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",  "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L", "display_scale": 1 }
+      },
+      "resources": [
+        { "id": "water",          "name": "Water",          "kind": "fluid", "raw": true },
+        { "id": "ore",            "name": "Ore",            "kind": "item" },
+        { "id": "quartz",         "name": "Quartz",         "kind": "item" },
+        { "id": "fert",           "name": "Fertilizer",     "kind": "item" },
+        { "id": "fert_liq",       "name": "Liquid Fert",    "kind": "fluid" },
+        { "id": "oil_crop",       "name": "Oil Crop",       "kind": "item" },
+        { "id": "bio_oil",        "name": "Bio Oil",        "kind": "fluid" },
+        { "id": "target_product", "name": "Target Product", "kind": "item" }
+      ],
+      "profiles": {
+        "farm_prof": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "w_in", "dir": "in", "resource": "water",    "amount": "100" },
+            { "id": "f_in", "dir": "in", "resource": "fert_liq", "amount": "100" }
+          ]
+        },
+        "proc_prof": {
+          "craft_time": "recipe.time"
+        }
+      },
+      "machines": [
+        { "id": "farm", "name": "Crop Farm", "profile": "farm_prof" },
+        { "id": "proc", "name": "Processor", "profile": "proc_prof" }
+      ],
+      "recipes": [
+        { "id": "ore_to_quartz", "name": "Ore->Quartz", "time": 2.0, "machines": ["proc"],
+          "in": [["ore", 1.0]], "out": [["quartz", 1.0]] },
+        { "id": "crop_farm", "name": "Quartz Crop Farm", "time": 1.0, "machines": ["farm"],
+          "in": [], "out": [["quartz", 1.0]] },
+        { "id": "fert_farm", "name": "Fert Crop Farm", "time": 1.0, "machines": ["farm"],
+          "in": [], "out": [["fert", 20.0]] },
+        { "id": "fert_to_liq", "name": "Fert->Liq", "time": 1.0, "machines": ["proc"],
+          "in": [["fert", 1.0]], "out": [["fert_liq", 200.0]] },
+        { "id": "oil_crop_farm", "name": "Oil Crop Farm", "time": 1.0, "machines": ["farm"],
+          "in": [], "out": [["oil_crop", 1.0]] },
+        { "id": "oil_press", "name": "Oil Press", "time": 1.0, "machines": ["proc"],
+          "in": [["oil_crop", 1.0]], "out": [["bio_oil", 500.0]] },
+        { "id": "oil_crack_water", "name": "Crack Oil->Water", "time": 1.0, "machines": ["proc"],
+          "in": [["bio_oil", 500.0]], "out": [["water", 1000.0], ["fert_liq", 10.0]] },
+        { "id": "make_target", "name": "Make Target", "time": 1.0, "machines": ["proc"],
+          "in": [["quartz", 1.0]], "out": [["target_product", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // (a) When natural raw 'ore' is available in Auto-Raw mode, import 'ore' rather than
+    //     building a self-sustaining crop_farm + oil_crop -> water zero-raw loop.
+    for (GeneratorObjectiveKind obj :
+         {GeneratorObjectiveKind::Balanced, GeneratorObjectiveKind::MinimizeRawInputs}) {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"target_product", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = obj;
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "ore"), 10.0, 1e-3);
+        EXPECT_NE(findActiveRecipe(res, "ore_to_quartz"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "crop_farm"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "oil_crop_farm"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "oil_crack_water"), nullptr);
+    }
+
+    // (b) When 'ore' is disabled so crop_farm is the sole producer of quartz, use crop_farm
+    //     AND import ambient 'water' instead of building the oil_crop -> water synthesis loop.
+    for (GeneratorObjectiveKind obj :
+         {GeneratorObjectiveKind::Balanced, GeneratorObjectiveKind::MinimizeRawInputs}) {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.inputs.push_back({"ore", false, false});
+        req.targets.push_back({"target_product", "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.objective = obj;
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NE(findActiveRecipe(res, "crop_farm"), nullptr);
+        EXPECT_GT(findUsedInputRate(res, "water"), 100.0);
+        EXPECT_EQ(findActiveRecipe(res, "oil_crop_farm"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "oil_press"), nullptr);
+        EXPECT_EQ(findActiveRecipe(res, "oil_crack_water"), nullptr);
+    }
+}
+
+TEST(ProductionGeneratorTest, Tier1DiagnosticsRanksAndReportsMultipleBlockingPackFilters) {
+    // Manifest order places "Max Tier" before "Bees" (even though "Bees" sorts earlier
+    // alphabetically). When 3 direct recipes are blocked by "Max Tier" and 1 by "Bees",
+    // Tier-1 diagnostics must rank "Max Tier" first and report both filters in plural form,
+    // while preserving exact singular wording when only one filter blocks all recipes.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "tier1_multi_filter_diag", "name": "Tier-1 Multi-Filter Diag" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "attributes": {
+        "recipe": {
+          "tier": { "type": "number", "default": 1 },
+          "is_bee": { "type": "bool", "default": false }
+        }
+      },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "t": { "type": "number", "default": 1 } },
+          "options": [
+            { "key": "ulv", "label": "ULV", "attrs": { "t": 0 } },
+            { "key": "lv",  "label": "LV",  "attrs": { "t": 1 } },
+            { "key": "hv",  "label": "HV",  "attrs": { "t": 3 } }
+          ]
+        }
+      },
+      "resource_kinds": {
+        "item": { "label": "Item", "display_unit": "", "display_scale": 1 }
+      },
+      "recipe_picker": {
+        "filters": [
+          {
+            "id": "max_tier", "label": "Max Tier", "type": "enum", "option_set": "tiers",
+            "match": "recipe.tier <= option.t"
+          },
+          {
+            "id": "bees", "label": "Bees", "type": "tristate",
+            "match": "recipe.is_bee"
+          }
+        ]
+      },
+      "resources": [
+        { "id": "raw_a",   "name": "Raw A",   "kind": "item" },
+        { "id": "product", "name": "Product", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler" }
+      ],
+      "recipes": [
+        { "id": "r_hv_1", "name": "HV Craft 1", "time": 1.0, "machines": ["asm"],
+          "in": [["raw_a", 1.0]], "out": [["product", 1.0]], "attrs": { "tier": 3, "is_bee": false } },
+        { "id": "r_hv_2", "name": "HV Craft 2", "time": 2.0, "machines": ["asm"],
+          "in": [["raw_a", 2.0]], "out": [["product", 1.0]], "attrs": { "tier": 3, "is_bee": false } },
+        { "id": "r_hv_3", "name": "HV Craft 3", "time": 3.0, "machines": ["asm"],
+          "in": [["raw_a", 3.0]], "out": [["product", 1.0]], "attrs": { "tier": 3, "is_bee": false } },
+        { "id": "r_bee",  "name": "Bee Craft",  "time": 1.0, "machines": ["asm"],
+          "in": [["raw_a", 1.0]], "out": [["product", 1.0]], "attrs": { "tier": 1, "is_bee": true } }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // (a) Single blocking filter (max_tier = ulv blocks all 4 recipes): singular wording preserved.
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"product", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.picker_filters.enum_filters["max_tier"] = "ulv";
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 1);
+        ASSERT_FALSE(res.infeasibility.diagnostics.empty());
+        EXPECT_EQ(res.infeasibility.diagnostics.front().summary,
+                  "Target 'Product' is excluded by active pack filter (Max Tier).");
+        EXPECT_NE(findFix(res.infeasibility, GeneratorFixKind::ClearPickerFilters), nullptr);
+    }
+
+    // (b) Multiple blocking filters (max_tier = lv blocks 3 at depth 0, bees = No blocks 1 at depth 0):
+    //     plural wording, "Max Tier" ranked first, both listed, never falsely blaming only "Bees".
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"product", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.picker_filters.enum_filters["max_tier"] = "lv";
+        req.picker_filters.tristate_filters["bees"] = gamedata::RecipePickerTristate::No;
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::Infeasible);
+        EXPECT_EQ(res.infeasibility.tier, 1);
+        ASSERT_FALSE(res.infeasibility.diagnostics.empty());
+        EXPECT_EQ(res.infeasibility.diagnostics.front().summary,
+                  "Target 'Product' is excluded by active pack filters (Max Tier, Bees).");
+        EXPECT_NE(findFix(res.infeasibility, GeneratorFixKind::ClearPickerFilters), nullptr);
+    }
+}
+

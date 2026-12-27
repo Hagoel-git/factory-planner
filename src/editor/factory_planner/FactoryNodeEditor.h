@@ -322,6 +322,8 @@ public:
         const gamedata::MetricDef& mdef,
         double canonicalVal,
         const FactoryGraph& graph);
+    static gamedata::RecipePickerTristate cycleGeneratorTristateFilter(
+        gamedata::RecipePickerTristate current);
 private:
     std::unique_ptr<FactoryGraph> m_graph;
     std::unique_ptr<FactorySolver> m_solver;
