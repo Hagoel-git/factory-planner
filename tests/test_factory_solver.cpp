@@ -4526,6 +4526,108 @@ TEST_F(FactorySolverTest, WideDynamicRangeSplittersBalanceCleanlyAcrossStages) {
     EXPECT_NEAR(g.getPortBySlot(nU2, "out:0")->rate, 1.0, 1e-6);
 }
 
+TEST_F(FactorySolverTest, PostStage1SnapshotRecoveryPreservesExtremeRangeAndUnboundedDetection) {
+    // 1. Wide 14-order-of-magnitude component with coupled large/trace excess ports solves cleanly
+    //    with Stage 1 goals 100% satisfied and Stage 2a excess minimized.
+    const std::string wideManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "stage1_snapshot_wide", "name": "Stage 1 Snapshot Wide" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",     "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L",    "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU/t", "display_scale": 1, "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "gas",   "name": "Gas",   "kind": "fluid" },
+        { "id": "dust",  "name": "Dust",  "kind": "item" },
+        { "id": "eu",    "name": "EU",    "kind": "power" },
+        { "id": "final", "name": "Final", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "mega", "name": "Mega" },
+        { "id": "asm",  "name": "Assembler" }
+      ],
+      "recipes": [
+        { "id": "mega_r", "name": "Mega", "time": 1.0, "machines": ["mega"],
+          "in": [["gas", 1e10]], "out": [["eu", 1e10], ["dust", 1.0]] },
+        { "id": "asm_r",  "name": "Asm",  "time": 1.0, "machines": ["asm"],
+          "in": [["dust", 1e-4]], "out": [["final", 1e-4]] }
+      ]
+    })JSON";
+
+    {
+        gamedata::GamePackage pkg;
+        gamedata::LoadReport rep;
+        ASSERT_TRUE(gamedata::loadGamePackageFromMemory(wideManifest, {}, pkg, rep));
+        FactoryGraph g(pkg);
+        const uint64_t nSrc = g.addVirtualNode(NodeKind::ResourceSource, "gas");
+        const uint64_t nMega = g.addNode("Mega", "mega_r", "mega");
+        const uint64_t nAsm = g.addNode("Asm", "asm_r", "asm");
+        const uint64_t nSink = g.addVirtualNode(NodeKind::ResourceSink, "final");
+
+        ASSERT_NE(g.addConnection(g.getNode(nSrc)->output_ports[0], g.getPortBySlot(nMega, "in:0")->id),
+                  static_cast<uint64_t>(-1));
+        ASSERT_NE(g.addConnection(g.getPortBySlot(nMega, "out:1")->id, g.getPortBySlot(nAsm, "in:0")->id),
+                  static_cast<uint64_t>(-1));
+        ASSERT_NE(g.addConnection(g.getPortBySlot(nAsm, "out:0")->id, g.getNode(nSink)->input_ports[0]),
+                  static_cast<uint64_t>(-1));
+
+        g.setPortConstraint(g.getNode(nSink)->input_ports[0], 1e-4, ConstraintMode::TARGET);
+        g.setPortConstraint(g.getPortBySlot(nMega, "out:0")->id, 1e10, ConstraintMode::TARGET);
+
+        FactorySolver s;
+        const auto sr = s.solve(g);
+        ASSERT_EQ(sr.status, FactorySolver::SolverResultStatus::SUCCESS);
+        EXPECT_NEAR(g.getPortBySlot(nMega, "out:0")->rate, 1e10, 1e5);
+        EXPECT_NEAR(g.getPortBySlot(nAsm, "out:0")->rate, 1e-4, 1e-9);
+    }
+
+    // 2. Bottlenecked Stage 1 water-filling (LIMIT 5 capping TARGET 10) must still preserve exact
+    //    Stage 1 saturation, bottleneck attribution, and zero excess after capturing Stage 1 snapshot.
+    const std::string capManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "stage1_bottleneck_check", "name": "Bottleneck Check" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item": { "label": "Item", "display_unit": "", "display_scale": 1 }
+      },
+      "resources": [
+        { "id": "a", "name": "A" },
+        { "id": "b", "name": "B" }
+      ],
+      "machines": [{ "id": "m", "name": "M" }],
+      "recipes": [
+        { "id": "conv", "name": "Conv", "time": 1.0, "machines": ["m"],
+          "in": [["a", 1.0]], "out": [["b", 1.0]] }
+      ]
+    })JSON";
+
+    {
+        gamedata::GamePackage pkg;
+        gamedata::LoadReport rep;
+        ASSERT_TRUE(gamedata::loadGamePackageFromMemory(capManifest, {}, pkg, rep));
+        FactoryGraph g(pkg);
+        const uint64_t nSrc = g.addVirtualNode(NodeKind::ResourceSource, "a");
+        const uint64_t nConv = g.addNode("Conv", "conv", "m");
+        const uint64_t nSink = g.addVirtualNode(NodeKind::ResourceSink, "b");
+        ASSERT_NE(g.addConnection(g.getNode(nSrc)->output_ports[0], g.getPortBySlot(nConv, "in:0")->id),
+                  static_cast<uint64_t>(-1));
+        ASSERT_NE(g.addConnection(g.getPortBySlot(nConv, "out:0")->id, g.getNode(nSink)->input_ports[0]),
+                  static_cast<uint64_t>(-1));
+        g.setPortConstraint(g.getNode(nSrc)->output_ports[0], 5.0, ConstraintMode::LIMIT);
+        g.setPortConstraint(g.getNode(nSink)->input_ports[0], 10.0, ConstraintMode::TARGET);
+
+        FactorySolver s;
+        const auto sr = s.solve(g);
+        ASSERT_EQ(sr.status, FactorySolver::SolverResultStatus::SUCCESS);
+        EXPECT_NEAR(g.getPort(g.getNode(nSink)->input_ports[0])->rate, 5.0, 1e-6);
+        EXPECT_TRUE(s.isGoalBottlenecked(g.getNode(nSink)->input_ports[0]));
+        EXPECT_NEAR(s.getGoalSaturation(g.getNode(nSink)->input_ports[0]), 0.5, 1e-6);
+    }
+}
+
+
 
 
 

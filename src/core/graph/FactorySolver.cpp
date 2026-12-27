@@ -1646,7 +1646,9 @@ FactorySolver::Terms FactorySolver::buildMachineActivityTerms(
     return terms;
 }
 
-operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel(const bool allow_unbounded_retry) {
+operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel(
+    const bool allow_unbounded_retry,
+    const bool allow_feas_tol_relax) {
     if (m_relaxedFeasTol) {
         m_solver->SetSolverSpecificParametersAsString("preprocessor_zero_tolerance: 1e-14");
         m_relaxedFeasTol = false;
@@ -1726,7 +1728,8 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel(con
         // retry once with solution_feasibility_tolerance: 1e-4. Defer restoring defaults
         // until the start of the next solveCurrentModel() call so MPSolver sync_status_
         // stays valid while callers read solution_value().
-        if (status == MPSolver::ABNORMAL) {
+        if (status == MPSolver::ABNORMAL ||
+            (allow_feas_tol_relax && status == MPSolver::INFEASIBLE)) {
             m_solver->SetSolverSpecificParametersAsString(
                 "preprocessor_zero_tolerance: 1e-14\n"
                 "solution_feasibility_tolerance: 1e-4\n");
@@ -1738,7 +1741,8 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveCurrentModel(con
                 m_solver->SetTimeLimit(absl::ZeroDuration());
             }
             if (status == MPSolver::OPTIMAL) {
-                VLOG(1) << "GLOP recovered from ABNORMAL using solution_feasibility_tolerance=1e-4.";
+                VLOG(1) << "GLOP recovered from status " << static_cast<int>(initialStatus)
+                        << " using solution_feasibility_tolerance=1e-4.";
             }
         }
     }
@@ -1765,6 +1769,23 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
             stage1_locked_lbs.push_back(Stage1LockedGoalLb{var, goal, var->lb()});
             var->SetLB(clamped);
         }
+    };
+
+    bool has_verified_snapshot = false;
+    auto captureVerifiedSolution = [&]() {
+        m_cachedPortRates.clear();
+        m_cachedExcessRates.clear();
+        m_cachedConnRates.clear();
+        for (const auto& [pid, var] : m_portVariables) {
+            m_cachedPortRates[pid] = solutionValue(var, portScale(pid));
+        }
+        for (const auto& [pid, var] : m_excessVariables) {
+            m_cachedExcessRates[pid] = solutionValue(var, portScale(pid));
+        }
+        for (const auto& [cid, var] : m_connectionVariables) {
+            m_cachedConnRates[cid] = solutionValue(var, connScale(cid));
+        }
+        has_verified_snapshot = true;
     };
 
     if (!active_goal_indices.empty()) {
@@ -1812,6 +1833,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 return s_status;
             }
             storeSolution();
+            captureVerifiedSolution();
 
             const double s_val = std::clamp(S->solution_value() / s_scale, 0.0, 1.0);
             constexpr double kFullSatTol = 1e-12;
@@ -1871,6 +1893,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 return sum_status;
             }
             storeSolution();
+            captureVerifiedSolution();
 
             std::vector<size_t> next_active;
             std::vector<size_t> suspects;
@@ -1907,6 +1930,7 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
                 const auto test_status = solveCurrentModel();
                 if (test_status == MPSolver::OPTIMAL) {
                     storeSolution();
+                    captureVerifiedSolution();
                     const double test_r_val = R_i->solution_value();
                     if (test_r_val > goal * s_val + grow_eps) {
                         can_grow = true;
@@ -2026,23 +2050,6 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
         return terms;
     };
 
-    bool has_verified_snapshot = false;
-    auto captureVerifiedSolution = [&]() {
-        m_cachedPortRates.clear();
-        m_cachedExcessRates.clear();
-        m_cachedConnRates.clear();
-        for (const auto& [pid, var] : m_portVariables) {
-            m_cachedPortRates[pid] = solutionValue(var, portScale(pid));
-        }
-        for (const auto& [pid, var] : m_excessVariables) {
-            m_cachedExcessRates[pid] = solutionValue(var, portScale(pid));
-        }
-        for (const auto& [cid, var] : m_connectionVariables) {
-            m_cachedConnRates[cid] = solutionValue(var, connScale(cid));
-        }
-        has_verified_snapshot = true;
-    };
-
     auto runMinimizeAndLock = [&](const Terms& terms, const char* stageName, bool optionalTieBreak = false) -> MPSolver::ResultStatus {
         if (terms.empty()) {
             return MPSolver::OPTIMAL;
@@ -2051,12 +2058,15 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
         auto status = solveStage(terms, /*maximize=*/false, obj_val);
         if (status != MPSolver::OPTIMAL && !locked_rows.empty()) {
             relaxLockedRows();
-            status = solveStage(terms, /*maximize=*/false, obj_val);
+            status = solveStage(terms, /*maximize=*/false, obj_val, /*allow_feas_tol_relax=*/has_verified_snapshot);
         }
         if (status != MPSolver::OPTIMAL && (!locked_zeros.empty() || !stage1_locked_lbs.empty())) {
             relaxLockedRows();
             relaxLockedZerosAndStage1();
-            status = solveStage(terms, /*maximize=*/false, obj_val);
+            status = solveStage(terms, /*maximize=*/false, obj_val, /*allow_feas_tol_relax=*/has_verified_snapshot);
+        }
+        if (status != MPSolver::OPTIMAL && has_verified_snapshot && !m_relaxedFeasTol) {
+            status = solveStage(terms, /*maximize=*/false, obj_val, /*allow_feas_tol_relax=*/true);
         }
         if (status == MPSolver::OPTIMAL) {
             has_solved = true;
@@ -2069,8 +2079,9 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
         }
         VLOG(1) << "FactorySolver: stage '" << stageName << "' failed with status="
                 << static_cast<int>(status) << " (terms=" << terms.size() << ")";
-        if (optionalTieBreak && has_verified_snapshot) {
-            VLOG(1) << "FactorySolver: keeping verified prior-stage optimal solution after optional tie-break '"
+        if (has_verified_snapshot) {
+            VLOG(1) << "FactorySolver: keeping verified prior-stage optimal solution after "
+                    << (optionalTieBreak ? "optional tie-break '" : "refinement stage '")
                     << stageName << "' numerical failure.";
             m_useCachedFallbackSolution = true;
             return MPSolver::OPTIMAL;
@@ -2226,7 +2237,8 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveComponentLexicog
 }
 
 operations_research::MPSolver::ResultStatus FactorySolver::solveStage(
-    const Terms& terms, const bool maximize, double& objective_value) {
+    const Terms& terms, const bool maximize, double& objective_value,
+    const bool allow_feas_tol_relax) {
     operations_research::MPObjective* objective = m_solver->MutableObjective();
     objective->Clear();
     double max_abs_coeff = 0.0;
@@ -2245,7 +2257,8 @@ operations_research::MPSolver::ResultStatus FactorySolver::solveStage(
 
     // Every minimization stage in FactorySolver (2a, 2b, 2c, 3a, 3b, 4) is mathematically
     // bounded below by 0; allow GLOP fallback recovery on spurious UNBOUNDED numerical artifacts.
-    const MPSolver::ResultStatus status = solveCurrentModel(/*allow_unbounded_retry=*/!maximize);
+    const MPSolver::ResultStatus status = solveCurrentModel(
+        /*allow_unbounded_retry=*/!maximize, allow_feas_tol_relax);
     if (status == MPSolver::OPTIMAL) {
         objective_value = objective->Value() * obj_scale;
         storeSolution();

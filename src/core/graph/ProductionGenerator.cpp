@@ -505,7 +505,25 @@ void addLinearUpperBoundRow(
     const std::vector<MPVariable*>& uVars,
     const std::vector<MPVariable*>& sVars,
     double upperBound) {
-    const double maxAbs = cost.maxAbsCoeff();
+    // Compute row scale strictly over materialized variables present in this sub-model so
+    // unused outlier candidates (e.g. 1e12-scaled recipes excluded from MILP/polish) cannot
+    // crush active coefficients below kMinScaledRowCoeff.
+    double maxAbs = 0.0;
+    for (size_t k = 0; k < cost.x.size() && k < xVars.size(); ++k) {
+        if (xVars[k] != nullptr && std::isfinite(cost.x[k])) {
+            maxAbs = std::max(maxAbs, std::abs(cost.x[k]));
+        }
+    }
+    for (size_t c = 0; c < cost.u.size() && c < uVars.size(); ++c) {
+        if (uVars[c] != nullptr && std::isfinite(cost.u[c])) {
+            maxAbs = std::max(maxAbs, std::abs(cost.u[c]));
+        }
+    }
+    for (size_t c = 0; c < cost.s.size() && c < sVars.size(); ++c) {
+        if (sVars[c] != nullptr && std::isfinite(cost.s[c])) {
+            maxAbs = std::max(maxAbs, std::abs(cost.s[c]));
+        }
+    }
     if (maxAbs <= 0.0 || !std::isfinite(upperBound)) {
         return;
     }
@@ -1376,7 +1394,8 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
                         if (it == idx.m_resourceIdToIdx.end()) continue;
                         const uint32_t resIdx = it->second;
                         idx.m_recipeExtraPorts[rIdx].push_back(
-                            ExtraPortIncidence{resIdx, mIdx, ep.is_input, /*from_default_eval=*/true});
+                            ExtraPortIncidence{resIdx, mIdx, ep.is_input, /*from_default_eval=*/true,
+                                               ep.amount_per_craft});
                         if (ep.is_input) {
                             idx.m_consumersOf[resIdx].push_back(rIdx);
                             idx.m_recipeHasAnyExtraInput[rIdx] = 1;
@@ -1408,7 +1427,7 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
                     for (uint32_t rIdx : extraPortMachineRecipes[mi]) {
                         for (uint32_t resIdx : candResIndices) {
                             idx.m_recipeExtraPorts[rIdx].push_back(
-                                ExtraPortIncidence{resIdx, mIdx, isInput, /*from_default_eval=*/false});
+                                ExtraPortIncidence{resIdx, mIdx, isInput, /*from_default_eval=*/false, 0.0});
                             if (isInput) {
                                 idx.m_consumersOf[resIdx].push_back(rIdx);
                                 idx.m_recipeHasAnyExtraInput[rIdx] = 1;
@@ -2276,7 +2295,7 @@ GeneratorResult ProductionGenerator::generate(
                             if (rit == index.m_resourceIdToIdx.end()) continue;
                             const uint32_t resIdx = rit->second;
                             dest.push_back(CatalogIncidenceIndex::ExtraPortIncidence{
-                                resIdx, mIdx, ep.is_input, /*from_default_eval=*/true
+                                resIdx, mIdx, ep.is_input, /*from_default_eval=*/true, ep.amount_per_craft
                             });
                             if (!ep.is_input) {
                                 addedProducersByRes[resIdx].push_back(rIdx);
@@ -2718,6 +2737,118 @@ GeneratorResult ProductionGenerator::generate(
         const bool isPassive = anyVisibleMachine && !anyMachineConsumesEnergy;
         passiveRegenCache[rIdx] = isPassive;
         return isPassive;
+    };
+
+    // Kind-level normalization weight (1 / kindUnitScale), immune to per-resource median skew
+    // (e.g. a fluid appearing in bulk heat-exchanger recipes having a 500k L per-resource median).
+    auto kindNormWeight = [&](uint32_t resIdx) -> double {
+        if (resIdx >= pkg->resources.size()) return 1.0;
+        const double s = index.kindUnitScale(pkg->resources[resIdx].kind);
+        return (s > kZeroEps && std::isfinite(s)) ? (1.0 / s) : 1.0;
+    };
+
+    // Representative non-energy extra_port input summary for a recipe across its visible,
+    // non-blacklisted compatible machines. If any compatible machine can run the recipe without
+    // active non-energy extra inputs, returns an empty (zero-cost) summary; otherwise returns
+    // the minimum-input-mass compatible machine's extra inputs. Used by BFS trace-byproduct
+    // classification and producer ranking so zero-static-input profile recipes (e.g. Eye of
+    // Harmony consuming billions of L of H2/He via extra_ports) reflect true input mass.
+    struct RecipeExtraInputSummary {
+        double total_in_norm = 0.0;
+        double total_in_kind_norm = 0.0;
+        double best_in_mass = -1.0;
+        uint32_t primary_in = std::numeric_limits<uint32_t>::max();
+        uint32_t sum_dist = 0;
+        uint32_t in_count = 0;
+        uint8_t non_ext_raw = 0;
+    };
+
+    auto summarizeRecipeExtraInputs = [&](uint32_t rIdx,
+                                          const std::vector<uint32_t>* distsOpt) -> RecipeExtraInputSummary {
+        RecipeExtraInputSummary best;
+        if (!recipeHasAnyExtraIn(rIdx)) return best;
+
+        const gamedata::Recipe& rec = pkg->recipes[rIdx];
+        const auto& eps = getRecipeExtraPorts(rIdx);
+        if (eps.empty()) return best;
+
+        struct MachAccum {
+            uint32_t m_idx = 0;
+            RecipeExtraInputSummary sum;
+        };
+        std::vector<MachAccum> perMach;
+        perMach.reserve(4);
+
+        for (const auto& ep : eps) {
+            if (!ep.is_input || !ep.from_default_eval) continue;
+            if (blacklistedMachines[ep.machine_idx]) continue;
+            if (index.isRateInvariant(ep.res_idx)) continue;
+            if (ep.amount_per_craft <= kZeroEps || !std::isfinite(ep.amount_per_craft)) continue;
+
+            MachAccum* acc = nullptr;
+            for (auto& pm : perMach) {
+                if (pm.m_idx == ep.machine_idx) {
+                    acc = &pm;
+                    break;
+                }
+            }
+            if (acc == nullptr) {
+                if (!gamedata::isMachineVisibleForRecipe(
+                        *pkg, index.m_visibility, globals, pkg->machines[ep.machine_idx].id, rec.id)) {
+                    continue;
+                }
+                perMach.push_back(MachAccum{ep.machine_idx, RecipeExtraInputSummary{}});
+                acc = &perMach.back();
+            }
+
+            const double w = ep.amount_per_craft * resourceNormWeight(ep.res_idx);
+            acc->sum.total_in_norm += w;
+            acc->sum.total_in_kind_norm += ep.amount_per_craft * kindNormWeight(ep.res_idx);
+            ++acc->sum.in_count;
+            if (w > acc->sum.best_in_mass) {
+                acc->sum.best_in_mass = w;
+                acc->sum.primary_in = ep.res_idx;
+            }
+            if (distsOpt != nullptr && ep.res_idx < distsOpt->size() &&
+                (*distsOpt)[ep.res_idx] < std::numeric_limits<uint32_t>::max()) {
+                acc->sum.sum_dist += (*distsOpt)[ep.res_idx];
+            }
+            if (index.isNaturalRaw(ep.res_idx) && !index.isExplicitRaw(ep.res_idx) &&
+                index.packHasExtractors() && index.extractorsOf(ep.res_idx).empty()) {
+                acc->sum.non_ext_raw = 1;
+            }
+        }
+        if (perMach.empty()) return best;
+
+        // If any visible non-blacklisted compatible machine runs this recipe with zero active
+        // non-energy extra inputs, extra inputs are optional rather than inherent to the recipe.
+        for (const std::string& mid : rec.compatible_machine_ids) {
+            auto mit = pkg->machine_index.find(mid);
+            if (mit == pkg->machine_index.end()) continue;
+            const uint32_t mIdx = static_cast<uint32_t>(mit->second);
+            if (blacklistedMachines[mIdx]) continue;
+            if (!gamedata::isMachineVisibleForRecipe(*pkg, index.m_visibility, globals, mid, rec.id)) {
+                continue;
+            }
+            bool hasExtra = false;
+            for (const auto& pm : perMach) {
+                if (pm.m_idx == mIdx) {
+                    hasExtra = true;
+                    break;
+                }
+            }
+            if (!hasExtra) {
+                return best;
+            }
+        }
+
+        size_t bestIdx = 0;
+        for (size_t i = 1; i < perMach.size(); ++i) {
+            if (perMach[i].sum.total_in_norm < perMach[bestIdx].sum.total_in_norm) {
+                bestIdx = i;
+            }
+        }
+        return perMach[bestIdx].sum;
     };
 
     // Exact 2-phase level-synchronous Horn-clause forward BFS over CatalogIncidenceIndex:
@@ -3514,6 +3645,7 @@ GeneratorResult ProductionGenerator::generate(
     std::vector<std::vector<std::pair<size_t, double>>> rowNetTerms;
     std::unique_ptr<MPSolver> solver;
     std::vector<MPVariable*> xVars;
+    std::unordered_set<uint32_t> strictPerpetualBanRecs;
     std::vector<MPVariable*> uVars;
     std::vector<MPVariable*> sVars;
     LinearCost costRaw;
@@ -6026,7 +6158,7 @@ GeneratorResult ProductionGenerator::generate(
     // ------------------------------------------------------------------------
     tLpStart = absl::Now();
 
-    std::unordered_set<uint32_t> strictPerpetualBanRecs;
+    strictPerpetualBanRecs.clear();
 
     auto buildAndSolveStageD1 = [&]() {
     // Build compact cone resource table
@@ -6345,10 +6477,24 @@ GeneratorResult ProductionGenerator::generate(
         if (cand.is_extractor || index.isExtractorRecipe(cand.recipe_idx)) {
             double extRawCost = 0.0;
             for (const auto& [resIdx, amt] : cand.out_amounts) {
+                if (index.isRateInvariant(resIdx)) continue;
                 extRawCost += inputCostWeight(resIdx) * amt;
             }
             if (extRawCost > 0.0) {
                 costRaw.x[k] += extRawCost * candScale[k];
+            }
+        } else if (index.isStrictWorldExtractor(cand.recipe_idx)) {
+            // Catalyzed world extractors (in: [] + non-energy extra_ports inputs like crop farms or
+            // drilling-fluid ore drills) draw bulk mass from the world; assign a mild world-extraction
+            // cost so they cannot undercut explicit external feedstocks in free-catalyst loops.
+            constexpr double kCatalyzedWorldExtractorRawScale = 0.1;
+            double extRawCost = 0.0;
+            for (const auto& [resIdx, amt] : cand.out_amounts) {
+                if (index.isRateInvariant(resIdx)) continue;
+                extRawCost += inputCostWeight(resIdx) * amt;
+            }
+            if (extRawCost > 0.0) {
+                costRaw.x[k] += kCatalyzedWorldExtractorRawScale * extRawCost * candScale[k];
             }
         }
 
@@ -6681,7 +6827,8 @@ GeneratorResult ProductionGenerator::generate(
         if (req.auto_raw_inputs || req.inputs.empty() || st1 != MPSolver::OPTIMAL) {
             return;
         }
-        constexpr int kMaxUngroundedRounds = 8;
+        constexpr int kMaxUngroundedRounds = 12;
+        bool recalibratedOnce = false;
         bool anyBannedThisCall = false;
         for (int round = 0; round < kMaxUngroundedRounds; ++round) {
             if (st1 != MPSolver::OPTIMAL) break;
@@ -6698,10 +6845,31 @@ GeneratorResult ProductionGenerator::generate(
             }
             if (activeKs.empty()) break;
 
+            // Compute total physical supply per cone slot so 1e-9 GLOP primal dust on uVars[c]
+            // cannot falsely ground an unused listed external input.
+            std::vector<double> slotTotalSupply(curConeN, 0.0);
+            for (size_t c = 0; c < curConeN; ++c) {
+                if (uVars[c] != nullptr) {
+                    slotTotalSupply[c] += std::max(0.0, uVars[c]->solution_value()) * resScale[c];
+                }
+            }
+            for (size_t k : activeKs) {
+                const double flow = xVars[k]->solution_value() * candScale[k];
+                for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+                    if (amt <= kZeroEps) continue;
+                    const int slot = resToConeSlot[resIdx];
+                    if (slot >= 0) slotTotalSupply[static_cast<size_t>(slot)] += flow * amt;
+                }
+            }
+
             std::vector<uint8_t> resHasExtSupply(curConeN, 0);
             for (size_t c = 0; c < curConeN; ++c) {
-                if (uVars[c] != nullptr && uVars[c]->solution_value() > kScaledZeroEps) {
-                    resHasExtSupply[c] = 1;
+                if (uVars[c] != nullptr) {
+                    const double uRate = uVars[c]->solution_value() * resScale[c];
+                    const double minGround = std::max(1e-9, 1e-6 * slotTotalSupply[c]);
+                    if (uRate > minGround) {
+                        resHasExtSupply[c] = 1;
+                    }
                 }
             }
 
@@ -6726,7 +6894,8 @@ GeneratorResult ProductionGenerator::generate(
                         }
                     }
                 }
-                if (!hasNonEnergyIn || touchesExtIn) {
+                if (!hasNonEnergyIn || touchesExtIn ||
+                    (req.include_extractor_nodes && index.isStrictWorldExtractor(cand.recipe_idx))) {
                     grounded[ai] = 1;
                     groundQ.push(ai);
                 }
@@ -6764,93 +6933,206 @@ GeneratorResult ProductionGenerator::generate(
             for (size_t ai = 0; ai < nAct; ++ai) {
                 if (!grounded[ai]) ungroundedNodes.push_back(ai);
             }
-            if (ungroundedNodes.empty()) break;
 
-            // Tarjan SCC on ungrounded subgraph to locate a source ungrounded SCC
-            std::vector<int> disc(nAct, -1);
-            std::vector<int> low(nAct, -1);
-            std::vector<uint8_t> onStack(nAct, 0);
-            std::vector<size_t> st;
-            std::vector<int> sccId(nAct, -1);
-            std::vector<std::vector<size_t>> sccs;
-            int timer = 0;
-
-            std::function<void(size_t)> tarjan = [&](size_t u) {
-                disc[u] = low[u] = timer++;
-                st.push_back(u);
-                onStack[u] = 1;
-                for (size_t v : adj[u]) {
-                    if (grounded[v]) continue;
-                    if (disc[v] < 0) {
-                        tarjan(v);
-                        low[u] = std::min(low[u], low[v]);
-                    } else if (onStack[v]) {
-                        low[u] = std::min(low[u], disc[v]);
-                    }
-                }
-                if (low[u] == disc[u]) {
-                    const int id = static_cast<int>(sccs.size());
-                    std::vector<size_t> comp;
-                    while (true) {
-                        const size_t w = st.back();
-                        st.pop_back();
-                        onStack[w] = 0;
-                        sccId[w] = id;
-                        comp.push_back(w);
-                        if (w == u) break;
-                    }
-                    sccs.push_back(std::move(comp));
-                }
-            };
-            for (size_t u : ungroundedNodes) {
-                if (disc[u] < 0) tarjan(u);
-            }
-
-            std::vector<uint8_t> sccHasIncoming(sccs.size(), 0);
-            for (size_t u : ungroundedNodes) {
-                for (size_t v : adj[u]) {
-                    if (!grounded[v] && sccId[u] != sccId[v]) {
-                        sccHasIncoming[static_cast<size_t>(sccId[v])] = 1;
-                    }
-                }
-            }
-
-            // Pick the highest-amplification recipe inside a source ungrounded SCC
             uint32_t banRecIdx = kInfDist;
             double bestRatio = -1.0;
             double bestFlow = -1.0;
-            for (size_t si = 0; si < sccs.size(); ++si) {
-                if (sccHasIncoming[si]) continue;
-                for (size_t ai : sccs[si]) {
-                    const size_t k = activeKs[ai];
+            const char* detectKind = "ungrounded";
+
+            auto considerBanCandidate = [&](size_t k) {
+                const auto& cand = candidates[k];
+                double inNorm = 0.0;
+                double outNorm = 0.0;
+                for (const auto& [resIdx, amt] : cand.in_amounts) {
+                    if (!index.isRateInvariant(resIdx)) inNorm += amt * kindNormWeight(resIdx);
+                }
+                for (const auto& [resIdx, amt] : cand.out_amounts) {
+                    if (!index.isRateInvariant(resIdx)) outNorm += amt * kindNormWeight(resIdx);
+                }
+                const double ratio = outNorm / std::max(1e-12, inNorm);
+                const double flow = xVars[k]->solution_value() * candScale[k] * outNorm;
+                if (banRecIdx == kInfDist ||
+                    ratio > bestRatio + 1e-9 ||
+                    (std::abs(ratio - bestRatio) <= 1e-9 &&
+                     (flow > bestFlow + 1e-9 ||
+                      (std::abs(flow - bestFlow) <= 1e-9 && cand.recipe_idx < banRecIdx)))) {
+                    banRecIdx = cand.recipe_idx;
+                    bestRatio = ratio;
+                    bestFlow = flow;
+                }
+            };
+
+            if (!ungroundedNodes.empty()) {
+                // Tarjan SCC on ungrounded subgraph to locate a source ungrounded SCC
+                std::vector<int> disc(nAct, -1);
+                std::vector<int> low(nAct, -1);
+                std::vector<uint8_t> onStack(nAct, 0);
+                std::vector<size_t> st;
+                std::vector<int> sccId(nAct, -1);
+                std::vector<std::vector<size_t>> sccs;
+                int timer = 0;
+
+                std::function<void(size_t)> tarjan = [&](size_t u) {
+                    disc[u] = low[u] = timer++;
+                    st.push_back(u);
+                    onStack[u] = 1;
+                    for (size_t v : adj[u]) {
+                        if (grounded[v]) continue;
+                        if (disc[v] < 0) {
+                            tarjan(v);
+                            low[u] = std::min(low[u], low[v]);
+                        } else if (onStack[v]) {
+                            low[u] = std::min(low[u], disc[v]);
+                        }
+                    }
+                    if (low[u] == disc[u]) {
+                        const int id = static_cast<int>(sccs.size());
+                        std::vector<size_t> comp;
+                        while (true) {
+                            const size_t w = st.back();
+                            st.pop_back();
+                            onStack[w] = 0;
+                            sccId[w] = id;
+                            comp.push_back(w);
+                            if (w == u) break;
+                        }
+                        sccs.push_back(std::move(comp));
+                    }
+                };
+                for (size_t u : ungroundedNodes) {
+                    if (disc[u] < 0) tarjan(u);
+                }
+
+                std::vector<uint8_t> sccHasIncoming(sccs.size(), 0);
+                for (size_t u : ungroundedNodes) {
+                    for (size_t v : adj[u]) {
+                        if (!grounded[v] && sccId[u] != sccId[v]) {
+                            sccHasIncoming[static_cast<size_t>(sccId[v])] = 1;
+                        }
+                    }
+                }
+
+                for (size_t si = 0; si < sccs.size(); ++si) {
+                    if (sccHasIncoming[si]) continue;
+                    for (size_t ai : sccs[si]) {
+                        considerBanCandidate(activeKs[ai]);
+                    }
+                }
+            } else {
+                // Exact Farkas perpetual-motion check on active non-extractor candidates:
+                // Even when a grounded byproduct trickle touches an active cycle, a subset of
+                // non-extractor recipes is a provable self-sustaining matter-creating cycle iff
+                // there exists z >= 0, sum(z) = 1 such that A_nonEnergy * z >= 0 and
+                // sum_r (A_nonEnergy * z)_r > 0 (net positive non-energy matter created with
+                // zero external feedstock consumption).
+                std::vector<size_t> nonExtKs;
+                nonExtKs.reserve(nAct);
+                for (size_t k : activeKs) {
                     const auto& cand = candidates[k];
-                    double inNorm = 0.0;
-                    double outNorm = 0.0;
-                    for (const auto& [resIdx, amt] : cand.in_amounts) {
-                        if (!index.isRateInvariant(resIdx)) inNorm += amt * resourceNormWeight(resIdx);
+                    if (cand.is_extractor || index.isExtractorRecipe(cand.recipe_idx) ||
+                        index.isStrictWorldExtractor(cand.recipe_idx)) {
+                        continue;
                     }
-                    for (const auto& [resIdx, amt] : cand.out_amounts) {
-                        if (!index.isRateInvariant(resIdx)) outNorm += amt * resourceNormWeight(resIdx);
-                    }
-                    const double ratio = outNorm / std::max(1e-12, inNorm);
-                    const double flow = xVars[k]->solution_value() * candScale[k] * outNorm;
-                    if (banRecIdx == kInfDist ||
-                        ratio > bestRatio + 1e-9 ||
-                        (std::abs(ratio - bestRatio) <= 1e-9 &&
-                         (flow > bestFlow + 1e-9 ||
-                          (std::abs(flow - bestFlow) <= 1e-9 && cand.recipe_idx < banRecIdx)))) {
-                        banRecIdx = cand.recipe_idx;
-                        bestRatio = ratio;
-                        bestFlow = flow;
+                    nonExtKs.push_back(k);
+                }
+                if (!nonExtKs.empty()) {
+                    std::unique_ptr<MPSolver> farkas = createGlopSolver("StrictPerpetualCheck");
+                    if (farkas != nullptr) {
+                        const size_t nF = nonExtKs.size();
+                        std::vector<MPVariable*> zVars(nF, nullptr);
+                        std::vector<double> colScale(nF, 1.0);
+                        std::unordered_map<uint32_t, std::vector<std::pair<size_t, double>>> resCols;
+
+                        double maxOutFlowNorm = 1e-12;
+                        for (size_t i = 0; i < nF; ++i) {
+                            const size_t k = nonExtKs[i];
+                            const double flow = xVars[k]->solution_value() * candScale[k];
+                            double outFlowNorm = 0.0;
+                            for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+                                if (!index.isRateInvariant(resIdx) && amt > kZeroEps) {
+                                    outFlowNorm += flow * amt * kindNormWeight(resIdx);
+                                }
+                            }
+                            maxOutFlowNorm = std::max(maxOutFlowNorm, outFlowNorm);
+                        }
+                        const double invScale = 1.0 / maxOutFlowNorm;
+
+                        MPConstraint* normRow = farkas->MakeRowConstraint(1.0, 1.0);
+                        operations_research::MPObjective* obj = farkas->MutableObjective();
+                        obj->SetMaximization();
+
+                        for (size_t i = 0; i < nF; ++i) {
+                            const size_t k = nonExtKs[i];
+                            const double flow = xVars[k]->solution_value() * candScale[k];
+                            colScale[i] = flow * invScale;
+                            zVars[i] = farkas->MakeNumVar(0.0, 1.0, "z_" + std::to_string(i));
+                            normRow->SetCoefficient(zVars[i], 1.0);
+
+                            std::unordered_map<uint32_t, double> netByRes;
+                            const bool dropOptionalMachineExtraIn =
+                                recipeHasAnyExtraIn(candidates[k].recipe_idx) &&
+                                summarizeRecipeExtraInputs(candidates[k].recipe_idx, nullptr).in_count == 0;
+                            const auto& statIn = index.m_recipeStaticInputs[candidates[k].recipe_idx];
+                            for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+                                if (!index.isRateInvariant(resIdx) && amt > kZeroEps) {
+                                    netByRes[resIdx] += amt;
+                                }
+                            }
+                            for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
+                                if (!index.isRateInvariant(resIdx) && amt > kZeroEps) {
+                                    // Skip machine-specific fuel extra_ports (e.g. fluid-steam on steam
+                                    // machines when an electric machine runs the same recipe without it)
+                                    // so fuel ports cannot mask a static perpetual-motion cycle.
+                                    if (dropOptionalMachineExtraIn &&
+                                        !std::binary_search(statIn.begin(), statIn.end(), resIdx)) {
+                                        continue;
+                                    }
+                                    netByRes[resIdx] -= amt;
+                                }
+                            }
+                            double colNetSum = 0.0;
+                            for (const auto& [resIdx, netAmt] : netByRes) {
+                                if (std::abs(netAmt) <= kZeroEps) continue;
+                                const double coeff = netAmt * kindNormWeight(resIdx) * colScale[i];
+                                resCols[resIdx].emplace_back(i, coeff);
+                                colNetSum += coeff;
+                            }
+                            obj->SetCoefficient(zVars[i], colNetSum);
+                        }
+
+                        for (const auto& [resIdx, terms] : resCols) {
+                            MPConstraint* rRow = farkas->MakeRowConstraint(0.0, kInf);
+                            for (const auto& [i, coeff] : terms) {
+                                rRow->SetCoefficient(zVars[i], coeff);
+                            }
+                        }
+
+                        const MPSolver::ResultStatus fSt = farkas->Solve();
+                        if (fSt == MPSolver::OPTIMAL && obj->Value() > 1e-6) {
+                            detectKind = "self-sustaining";
+                            for (size_t i = 0; i < nF; ++i) {
+                                if (zVars[i]->solution_value() > 1e-6) {
+                                    considerBanCandidate(nonExtKs[i]);
+                                }
+                            }
+                        }
                     }
                 }
             }
+
             if (banRecIdx == kInfDist || strictPerpetualBanRecs.count(banRecIdx) > 0) {
+                if (anyBannedThisCall && !recalibratedOnce &&
+                    req.objective == GeneratorObjectiveKind::Balanced) {
+                    recalibratedOnce = true;
+                    anyBannedThisCall = false;
+                    buildAndSolveStageD1();
+                    continue;
+                }
                 break;
             }
 
-            VLOG(1) << "ProductionGenerator: Strict-mode ungrounded cycle detected ("
-                    << ungroundedNodes.size() << " active nodes); banning recipe '"
+            VLOG(1) << "ProductionGenerator: Strict-mode " << detectKind << " cycle detected ("
+                    << activeKs.size() << " active nodes); banning recipe '"
                     << pkg->recipes[banRecIdx].id << "' (ratio=" << bestRatio << ") and re-solving.";
             strictPerpetualBanRecs.insert(banRecIdx);
             std::vector<size_t> bannedCands;
@@ -6873,7 +7155,7 @@ GeneratorResult ProductionGenerator::generate(
             anyBannedThisCall = true;
         }
         // Recalibrate Stage 0b Balanced alphas once on the grounded solution
-        if (anyBannedThisCall && req.objective == GeneratorObjectiveKind::Balanced) {
+        if (anyBannedThisCall && !recalibratedOnce && req.objective == GeneratorObjectiveKind::Balanced) {
             buildAndSolveStageD1();
         }
     };
@@ -7677,6 +7959,12 @@ GeneratorResult ProductionGenerator::generate(
 
         std::vector<uint8_t> survivesX(numCands, 1);
         std::vector<double> xUbRc(numCands, kInf);
+        for (size_t k = 0; k < numCands; ++k) {
+            if (strictPerpetualBanRecs.count(candidates[k].recipe_idx) > 0) {
+                survivesX[k] = 0;
+                xUbRc[k] = 0.0;
+            }
+        }
 
         auto applyRcTightening = [&](
             const CapturedReducedCosts& rc,
@@ -7728,9 +8016,9 @@ GeneratorResult ProductionGenerator::generate(
         const bool useRelaxedBudget = !isDiscretePrimary;
         const double evalPrimaryAtLp = relaxedPrimaryCost.evaluate(xScaledSol, uScaledSol, sScaledSol);
         const double primaryLockVal = std::max(isStrictByproductStage1 ? stage2Obj : stage1Obj, evalPrimaryAtLp);
-        const double primaryCoeffScale = std::max(1e-30, relaxedPrimaryCost.maxAbsCoeff());
-        const double primaryScaledObj = primaryLockVal / primaryCoeffScale;
-        const double primaryAbsTol = std::max(1e-9, 1e-6 * std::abs(primaryScaledObj)) * primaryCoeffScale;
+        const double primaryAbsTol = std::max(
+            1e-9 * std::min(1.0, relaxedPrimaryCost.maxAbsCoeff()),
+            1e-6 * std::abs(primaryLockVal));
         const double primaryBudgetDelta = tau * std::max(0.0, primaryLockVal) + primaryAbsTol;
         const bool exactPrimaryFace = (tau <= 1e-9);
 
@@ -7817,17 +8105,15 @@ GeneratorResult ProductionGenerator::generate(
         const double maxReasonableXScaled = std::max({1000.0, 200.0 * totalScaledDemand, 50.0 * maxLpXScaled});
 
         // Stage-lock tolerances (shared across MILP stages and Post-MILP Polish)
-        const double bypCoeffScale = std::max(1e-30, costByp.maxAbsCoeff());
-        const double strictBypTol =
-            std::max(1e-9, 1e-6 * std::abs(stage1Obj / bypCoeffScale)) * bypCoeffScale;
+        const double bypFloorScale = std::min(1.0, costByp.maxAbsCoeff());
+        const double strictBypTol = std::max(1e-9 * bypFloorScale, 1e-6 * std::abs(stage1Obj));
         const bool lockStage2ByproductsAtZeroTau =
             useRelaxedBudget && exactPrimaryFace && stage2Optimal &&
             !isStrictByproductStage1 &&
             req.byproduct_policy == GeneratorByproductPolicy::AllowWithPenalty &&
             req.objective != GeneratorObjectiveKind::MinimizeByproducts &&
             !customIncludesByproducts;
-        const double stage2BypTol =
-            std::max(1e-9, 1e-6 * std::abs(stage2Obj / bypCoeffScale)) * bypCoeffScale;
+        const double stage2BypTol = std::max(1e-9 * bypFloorScale, 1e-6 * std::abs(stage2Obj));
 
         // Reusable MILP builder & solver over an arbitrary surviving candidate mask.
         struct MilpSolveOutcome {
@@ -8115,7 +8401,7 @@ GeneratorResult ProductionGenerator::generate(
                         }
                     }
                 }
-                const double primaryScale = std::max(1e-30, std::max(primaryCoeffScale, std::abs(primaryLockVal)));
+                const double primaryScale = std::max(1.0, std::abs(primaryLockVal));
                 addLinearToObj(relaxedPrimaryCost, 1e-3 / primaryScale);
                 if (wBypMilp > 0.0) {
                     addLinearToObj(costByp, wBypMilp);
@@ -8870,8 +9156,7 @@ GeneratorResult ProductionGenerator::generate(
 
                     const double machRef = std::max(1.0, lpBuiltMachines);
                     const double invAvgMach = 1.0 / avgMachPerNode;
-                    const double primaryScale =
-                        std::max(1e-30, std::max(primaryCoeffScale, std::abs(primaryLockVal)));
+                    const double primaryScale = std::max(1.0, std::abs(primaryLockVal));
                     auto evalDiscreteScore = [&](const std::vector<double>& xs,
                                                  const std::vector<double>& us,
                                                  const std::vector<double>& ss,
@@ -9146,10 +9431,12 @@ GeneratorResult ProductionGenerator::generate(
                     const LpTerms pTerms = bindLinearCost(*polishStages[pi], px, pu, ps);
                     if (pTerms.empty()) continue;
                     double pObj = 0.0;
-                    MPSolver::ResultStatus pst = solveMinimizeStage(*polish, pTerms, pObj);
+                    MPSolver::ResultStatus pst = solveMinimizeStage(
+                        *polish, pTerms, pObj, nullptr, /*allowFeasTolRelaxOnInfeasible=*/true);
                     if ((pst == MPSolver::ABNORMAL || pst == MPSolver::INFEASIBLE) && !polLocks.empty()) {
                         for (const auto& lk : polLocks) lk.relax(1e-5, 1e-9);
-                        pst = solveMinimizeStage(*polish, pTerms, pObj);
+                        pst = solveMinimizeStage(
+                            *polish, pTerms, pObj, nullptr, /*allowFeasTolRelaxOnInfeasible=*/true);
                     }
                     if (pst == MPSolver::OPTIMAL) {
                         ok = true;
@@ -9190,6 +9477,24 @@ GeneratorResult ProductionGenerator::generate(
                 }
             }
 
+            if (!polishOk) {
+                // Retry exact MILP support with uncapped continuous variables in case SCIP's
+                // discrete built-count upper bound differed by ~1e-6 from exact GLOP precision.
+                std::vector<double> uncapped(numCands, kInf);
+                polishOk = runPolishOnSupport(
+                    activeSupport, uncapped, /*enforcePrimaryBudget=*/true, xPolScaled, uPolScaled, sPolScaled);
+                if (!polishOk && useRelaxedBudget &&
+                    runPolishOnSupport(activeSupport, uncapped, /*enforcePrimaryBudget=*/false,
+                                       xPolScaled, uPolScaled, sPolScaled)) {
+                    const double polPrimary = relaxedPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
+                    const double budgetLimit =
+                        (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
+                    if (polPrimary <= budgetLimit) {
+                        polishOk = true;
+                    }
+                }
+            }
+
             if (!polishOk && bestOut.trickle_support.size() == numCands) {
                 std::vector<uint8_t> mergedSupp = activeSupport;
                 std::vector<double> mergedCap(numCands, kInf);
@@ -9217,9 +9522,13 @@ GeneratorResult ProductionGenerator::generate(
                 uScaledSol = std::move(uPolScaled);
                 sScaledSol = std::move(sPolScaled);
             } else {
+                const double dbgPolPrim = relaxedPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
+                const double dbgBudget = (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
                 result.stats.milp_status = GeneratorMilpStatus::FallbackToLp;
-                LOG(WARNING) << "ProductionGenerator: Post-MILP polish failed on MILP support; "
-                                "keeping verified mass-balanced LP solution.";
+                LOG(WARNING) << "ProductionGenerator: Post-MILP polish failed on MILP support "
+                                "(polPrimary=" << dbgPolPrim << " budget=" << dbgBudget
+                                << " useRelaxed=" << useRelaxedBudget
+                                << "); keeping verified mass-balanced LP solution.";
             }
         } else {
             result.stats.milp_status = GeneratorMilpStatus::FallbackToLp;
@@ -9584,11 +9893,20 @@ GeneratorResult ProductionGenerator::generate(
         }
         // In Balanced mode, allow downsizing severely under-utilized (< 0.25) single-built
         // mega-machines/multiblocks into right-sized smaller compatible machines (e.g.
-        // 0.0004 mega-reactor -> 0.02 singleblock, or 1e-8 godforge -> 1e-4 furnace) when the
-        // absolute power delta is negligible (<= 0.1% per node capped at 32, <= 0.5% total).
+        // 0.0004 mega-reactor -> 0.02 singleblock, or 0.006 batched HV LCR -> 0.56 LV ECR) when
+        // built count stays <= 1 and the power delta is small:
+        //  - Moderate tiny singles (0.05..0.25): tight budget (<= 0.1% per node, <= 0.5% total).
+        //  - Severe tiny singles (< 0.05 with >= 4x utilization jump and <= 1.65x node power,
+        //    e.g. integer tick-truncation artifacts on heavily batched multiblocks): bounded
+        //    simplicity-tolerance budget (<= 3% per node, <= min(6%, 1.2*tol) total).
         double remainingNegPowerBudget =
             (enforceMetricCap && req.objective == GeneratorObjectiveKind::Balanced)
                 ? std::max(4.0, 0.005 * totalFactoryPrimaryMet)
+                : 0.0;
+        double remainingSevereTinyBudget =
+            (enforceMetricCap && req.objective == GeneratorObjectiveKind::Balanced &&
+             req.simplicity_tolerance > 1e-9)
+                ? std::max(16.0, std::min(0.06, req.simplicity_tolerance * 1.2) * totalFactoryPrimaryMet)
                 : 0.0;
         bool anyRateInvPowerReduced = false;
 
@@ -9644,6 +9962,7 @@ GeneratorResult ProductionGenerator::generate(
             std::optional<EvaluatedCandidate> bestAlt;
             double bestAltX = xSol[k];
             bool bestAltChangedRateInv = false;
+            bool bestAltUsedSevereBudget = false;
 
             auto tryRightSizeEval = [&](uint32_t altMIdx,
                                         const std::string& altMid,
@@ -9680,11 +9999,25 @@ GeneratorResult ProductionGenerator::generate(
                     ? std::min(remainingNegPowerBudget,
                                std::max(1.0, 0.001 * totalFactoryPrimaryMet))
                     : 0.0;
+                const bool curSevereTinyJump =
+                    curTinySingle &&
+                    curMach < 0.05 &&
+                    altMachCnt >= 4.0 * curMach &&
+                    remainingSevereTinyBudget > 1e-9 &&
+                    altMetPerS <= curMetPerS * 1.65 + 1e-9;
+                const double severePowerAllowance = curSevereTinyJump
+                    ? std::min(remainingSevereTinyBudget,
+                               std::max(8.0, 0.03 * totalFactoryPrimaryMet))
+                    : 0.0;
+                const double allowedPowerDelta = std::max(negPowerAllowance, severePowerAllowance);
                 if (enforceMetricCap) {
-                    if (altMetPerS > curMetPerS * (1.0 + 1e-6) + 1e-9 + negPowerAllowance) {
+                    if (altMetPerS > curMetPerS * (1.0 + 1e-6) + 1e-9 + allowedPowerDelta) {
                         return;
                     }
                 }
+                const bool usedSevere =
+                    curSevereTinyJump &&
+                    (altMetPerS > curMetPerS * (1.0 + 1e-6) + 1e-9 + negPowerAllowance);
 
                 const double altLinearMet = totalLinearMetricPerSec(altCand, altX);
                 bool strictlyBetter = false;
@@ -9694,18 +10027,31 @@ GeneratorResult ProductionGenerator::generate(
                     const bool fewerBuilt = altBuilt < bestBuilt - 1e-6;
                     const bool sameBuilt = std::abs(altBuilt - bestBuilt) <= 1e-6;
                     const bool sameUtil = std::abs(altMachCnt - bestMach) <= 1e-6 * std::max(1.0, bestMach);
-                    if (curTinySingle && bestMach < 0.25) {
-                        const bool withinNegBudget =
-                            altMetPerS <= bestPrimaryMet * (1.0 + 1e-6) + 1e-9 + negPowerAllowance;
-                        const bool significantLowerMet =
-                            altMetPerS < bestPrimaryMet * (1.0 - 1e-6) - 1e-9 - negPowerAllowance;
-                        const bool exactSameMet =
+                    if (curTinySingle && sameBuilt) {
+                        // Transitive, probe-order-independent selection among admitted candidates:
+                        //  - Tier A (well-utilized >= 0.25) always beats Tier B (< 0.25).
+                        //  - Within Tier A: lower power first, then higher utilization, then linear metric.
+                        //  - Within Tier B: higher utilization first, then lower power, then linear metric.
+                        const bool altWellSized = (altMachCnt >= 0.25);
+                        const bool bestWellSized = (bestMach >= 0.25);
+                        const bool lowerMet = altMetPerS < bestPrimaryMet * (1.0 - 1e-6) - 1e-9;
+                        const bool sameMet =
                             std::abs(altMetPerS - bestPrimaryMet) <= 1e-6 * std::max(1.0, bestPrimaryMet) + 1e-9;
-                        strictlyBetter =
-                            (sameBuilt && significantLowerMet) ||
-                            (sameBuilt && withinNegBudget && altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12) ||
-                            (sameBuilt && exactSameMet && sameUtil &&
-                             altLinearMet < bestLinearMet * (1.0 - 1e-6) - 1e-12);
+                        if (altWellSized != bestWellSized) {
+                            strictlyBetter = altWellSized;
+                        } else if (altWellSized) {
+                            strictlyBetter =
+                                lowerMet ||
+                                (sameMet && altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12) ||
+                                (sameMet && sameUtil &&
+                                 altLinearMet < bestLinearMet * (1.0 - 1e-6) - 1e-12);
+                        } else {
+                            strictlyBetter =
+                                (altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12) ||
+                                (sameUtil && lowerMet) ||
+                                (sameUtil && sameMet &&
+                                 altLinearMet < bestLinearMet * (1.0 - 1e-6) - 1e-12);
+                        }
                     } else {
                         const bool lowerMet = altMetPerS < bestPrimaryMet * (1.0 - 1e-6) - 1e-9;
                         const bool sameMet =
@@ -9733,6 +10079,7 @@ GeneratorResult ProductionGenerator::generate(
                     bestAlt = std::move(altCand);
                     bestAltX = altX;
                     bestAltChangedRateInv = rateInvChanged;
+                    bestAltUsedSevereBudget = usedSevere;
                 }
             };
 
@@ -9835,7 +10182,13 @@ GeneratorResult ProductionGenerator::generate(
 
             if (bestAlt.has_value()) {
                 if (bestPrimaryMet > curMetPerS) {
-                    remainingNegPowerBudget = std::max(0.0, remainingNegPowerBudget - (bestPrimaryMet - curMetPerS));
+                    const double delta = bestPrimaryMet - curMetPerS;
+                    if (bestAltUsedSevereBudget) {
+                        remainingSevereTinyBudget = std::max(0.0, remainingSevereTinyBudget - delta);
+                    } else {
+                        remainingNegPowerBudget = std::max(0.0, remainingNegPowerBudget - delta);
+                        remainingSevereTinyBudget = std::max(0.0, remainingSevereTinyBudget - delta);
+                    }
                 }
                 candidates[k] = std::move(*bestAlt);
                 xSol[k] = bestAltX;
@@ -10053,22 +10406,31 @@ GeneratorResult ProductionGenerator::generate(
     // is ever left unwired due to threshold rounding between xSol and uSol.
     {
         std::vector<double> finalNetDeficit(numConeRes, 0.0);
+        std::vector<double> activeGrossFlowByCone(numConeRes, 0.0);
         for (size_t c = 0; c < numConeRes; ++c) {
             finalNetDeficit[c] = demandByCone[c];
+            activeGrossFlowByCone[c] = demandByCone[c];
         }
         for (size_t k = 0; k < numCands; ++k) {
             if (xSol[k] <= 0.0) continue;
             for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
-                finalNetDeficit[static_cast<size_t>(resToConeSlot[resIdx])] += amt * xSol[k];
+                const size_t slot = static_cast<size_t>(resToConeSlot[resIdx]);
+                finalNetDeficit[slot] += amt * xSol[k];
+                activeGrossFlowByCone[slot] += amt * xSol[k];
             }
             for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
-                finalNetDeficit[static_cast<size_t>(resToConeSlot[resIdx])] -= amt * xSol[k];
+                const size_t slot = static_cast<size_t>(resToConeSlot[resIdx]);
+                finalNetDeficit[slot] -= amt * xSol[k];
+                activeGrossFlowByCone[slot] += amt * xSol[k];
             }
         }
         for (size_t c = 0; c < numConeRes; ++c) {
-            if (hasExternalVar[c] && finalNetDeficit[c] > 1e-12 &&
-                uSol[c] < finalNetDeficit[c] - 1e-12) {
+            const double deficitDust = std::max(kZeroEps, 1e-7 * activeGrossFlowByCone[c]);
+            if (hasExternalVar[c] && finalNetDeficit[c] > deficitDust &&
+                uSol[c] < finalNetDeficit[c] - deficitDust) {
                 uSol[c] = finalNetDeficit[c];
+            } else if (uSol[c] > 0.0 && uSol[c] <= deficitDust && finalNetDeficit[c] <= deficitDust) {
+                uSol[c] = 0.0;
             }
         }
     }
@@ -10105,7 +10467,8 @@ GeneratorResult ProductionGenerator::generate(
         uint64_t node_id = static_cast<uint64_t>(-1);
         double lp_crafts = 0.0;
         double lp_machines = 0.0;
-        bool pinned = false;
+        bool pinned_limit = false;
+        bool pinned_target = false;
     };
     std::vector<ActiveNodeInfo> activeNodes;
 
@@ -10138,7 +10501,7 @@ GeneratorResult ProductionGenerator::generate(
         }
 
         activeNodes.push_back(ActiveNodeInfo{
-            k, nid, xSol[k], xSol[k] * cand.craft_time_s, false
+            k, nid, xSol[k], xSol[k] * cand.craft_time_s, false, false
         });
     }
 
@@ -10149,7 +10512,8 @@ GeneratorResult ProductionGenerator::generate(
         uint64_t node_id = static_cast<uint64_t>(-1);
         uint64_t port_id = static_cast<uint64_t>(-1);
         double lp_rate = 0.0;
-        bool pinned = false;
+        bool pinned_limit = false;
+        bool pinned_target = false;
     };
     std::vector<ActiveSourceInfo> activeSources;
 
@@ -10178,7 +10542,7 @@ GeneratorResult ProductionGenerator::generate(
             }
         }
 
-        activeSources.push_back(ActiveSourceInfo{c, resIdx, srcId, outPid, uSol[c], false});
+        activeSources.push_back(ActiveSourceInfo{c, resIdx, srcId, outPid, uSol[c], false, false});
     }
 
     // 4.3 Create desired ResourceSink terminals
@@ -10541,16 +10905,17 @@ GeneratorResult ProductionGenerator::generate(
         bool appliedPin = false;
 
         // Priority 1: Under-utilized ResourceSource -> pin TARGET at lp_rate (avoids PUSH's
-        // downstream no_overflow_ports lock, which conflicts with unavoidable byproducts)
+        // downstream no_overflow_ports lock, which conflicts with unavoidable byproducts).
+        // Also allows upgrading an earlier LIMIT pin to TARGET if later pins shifted flow downward.
         for (size_t si = 0; si < activeSources.size(); ++si) {
             auto& as = activeSources[si];
-            if (as.pinned || srcFailedSincePin[si]) continue;
+            if (as.pinned_target || srcFailedSincePin[si]) continue;
             const Port* p = previewGraph->getPort(as.port_id);
             const double solvedR = p ? p->rate : 0.0;
             if (as.lp_rate - solvedR > kWysiwygRelTol * std::max(1.0, as.lp_rate)) {
                 if (tryPortPin(as.port_id, as.lp_rate, ConstraintMode::TARGET) ||
                     tryPortPin(as.port_id, as.lp_rate, ConstraintMode::PUSH)) {
-                    as.pinned = true;
+                    as.pinned_target = true;
                     resetFailedRetries();
                     appliedPin = true;
                     break;
@@ -10569,12 +10934,12 @@ GeneratorResult ProductionGenerator::generate(
         // Priority 2: Over-utilized ResourceSource -> cap with LIMIT at lp_rate (+tiny FP headroom)
         for (size_t si = 0; si < activeSources.size(); ++si) {
             auto& as = activeSources[si];
-            if (as.pinned || srcFailedSincePin[si]) continue;
+            if (as.pinned_limit || as.pinned_target || srcFailedSincePin[si]) continue;
             const Port* p = previewGraph->getPort(as.port_id);
             const double solvedR = p ? p->rate : 0.0;
             if (solvedR - as.lp_rate > kWysiwygRelTol * std::max(1.0, as.lp_rate)) {
                 if (tryPortPin(as.port_id, as.lp_rate * kLimitPinHeadroom, ConstraintMode::LIMIT)) {
-                    as.pinned = true;
+                    as.pinned_limit = true;
                     resetFailedRetries();
                     appliedPin = true;
                     break;
@@ -10593,7 +10958,7 @@ GeneratorResult ProductionGenerator::generate(
         // Priority 3: Over-utilized recipe nodes -> cap with LIMIT machine constraint (try top-K descending)
         std::vector<std::pair<double, size_t>> overCands;
         for (size_t i = 0; i < activeNodes.size(); ++i) {
-            if (activeNodes[i].pinned || nodeOverFailedSincePin[i]) continue;
+            if (activeNodes[i].pinned_limit || activeNodes[i].pinned_target || nodeOverFailedSincePin[i]) continue;
             const Node* n = previewGraph->getNode(activeNodes[i].node_id);
             const double solvedM = n ? n->machine_count : 0.0;
             const double overRel = (solvedM - activeNodes[i].lp_machines) / std::max(1.0, activeNodes[i].lp_machines);
@@ -10609,7 +10974,7 @@ GeneratorResult ProductionGenerator::generate(
             if (tryNodePin(activeNodes[idx].node_id,
                            activeNodes[idx].lp_machines * kLimitPinHeadroom,
                            ConstraintMode::LIMIT)) {
-                activeNodes[idx].pinned = true;
+                activeNodes[idx].pinned_limit = true;
                 resetFailedRetries();
                 appliedPin = true;
                 break;
@@ -10624,10 +10989,11 @@ GeneratorResult ProductionGenerator::generate(
             continue;
         }
 
-        // Priority 4: Under-utilized recipe nodes -> pin TARGET machine constraint (try top-K descending)
+        // Priority 4: Under-utilized recipe nodes -> pin TARGET machine constraint (try top-K descending).
+        // Allows upgrading an earlier LIMIT pin to TARGET if later pins shifted balance downward.
         std::vector<std::pair<double, size_t>> underCands;
         for (size_t i = 0; i < activeNodes.size(); ++i) {
-            if (activeNodes[i].pinned || nodeUnderFailedSincePin[i]) continue;
+            if (activeNodes[i].pinned_target || nodeUnderFailedSincePin[i]) continue;
             const Node* n = previewGraph->getNode(activeNodes[i].node_id);
             const double solvedM = n ? n->machine_count : 0.0;
             const double underRel = (activeNodes[i].lp_machines - solvedM) / std::max(1.0, activeNodes[i].lp_machines);
@@ -10641,7 +11007,7 @@ GeneratorResult ProductionGenerator::generate(
         for (size_t ti = 0; ti < underCands.size() && ti < kMaxRollbackTrialsPerPriority; ++ti) {
             const size_t idx = underCands[ti].second;
             if (tryNodePin(activeNodes[idx].node_id, activeNodes[idx].lp_machines, ConstraintMode::TARGET)) {
-                activeNodes[idx].pinned = true;
+                activeNodes[idx].pinned_target = true;
                 resetFailedRetries();
                 appliedPin = true;
                 break;

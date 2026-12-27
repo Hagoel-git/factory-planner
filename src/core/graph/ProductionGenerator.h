@@ -437,6 +437,9 @@ public:
     bool isExtractorRecipe(uint32_t recipeIdx) const {
         return recipeIdx < m_isExtractorRecipe.size() && m_isExtractorRecipe[recipeIdx] != 0;
     }
+    bool isStrictWorldExtractor(uint32_t recipeIdx) const {
+        return recipeIdx < m_isStrictWorldExtractor.size() && m_isStrictWorldExtractor[recipeIdx] != 0;
+    }
     bool isDisposalRecipe(uint32_t recipeIdx) const {
         return recipeIdx < m_isDisposalRecipe.size() && m_isDisposalRecipe[recipeIdx] != 0;
     }
@@ -465,6 +468,7 @@ private:
         uint32_t machine_idx = 0;
         bool is_input = true;
         bool from_default_eval = true;
+        double amount_per_craft = 0.0;
     };
 
     struct RecipeParamInputGroup {

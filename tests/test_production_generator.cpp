@@ -5379,3 +5379,278 @@ TEST(ProductionGeneratorTest, BalancedOutlierPowerCapRemainsWellConditioned) {
     EXPECT_EQ(findActiveRecipe(res, "r_mid"), nullptr);
     EXPECT_EQ(findActiveRecipe(res, "r_outlier"), nullptr);
 }
+
+TEST(ProductionGeneratorTest, CatalyzedWorldExtractorCostAndFarkasMilpBanEnforcement) {
+    // Part A: A catalyzed world extractor (in=[], extra_ports=[water, fert]) outputting raw biomass
+    //         and fertilizer_item must carry a mild world-extraction raw cost so it does not undercut
+    //         explicit external water/fert inputs via a free internal fertilizer-to-water loop.
+    // Part B: A static perpetual-motion cell loop (cell -> air_cell -> cell + gas) whose recipes can
+    //         run on EITHER a steam machine (adding an optional fluid-steam extra_port) OR an electric
+    //         machine (no extra_port) must be caught by Farkas despite the steam fuel port, and
+    //         Stage 3b MILP must strictly honor strictPerpetualBanRecs (never resurrecting it).
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "farkas_and_world_ext", "name": "Farkas & World Extractor" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",  "display_scale": 1 },
+        "fluid": { "label": "Fluid", "display_unit": "L", "display_scale": 1 }
+      },
+      "resources": [
+        { "id": "water",     "name": "Water",     "kind": "fluid", "raw": true },
+        { "id": "fert_liq",  "name": "Liq Fert",  "kind": "fluid" },
+        { "id": "fert_item", "name": "Fert Item", "kind": "item" },
+        { "id": "biomass",   "name": "Biomass",   "kind": "item" },
+        { "id": "gas",       "name": "Gas",       "kind": "fluid" },
+        { "id": "steam",     "name": "Steam",     "kind": "fluid" },
+        { "id": "cell",      "name": "Empty Cell","kind": "item" },
+        { "id": "air_cell",  "name": "Air Cell",  "kind": "item" },
+        { "id": "product",   "name": "Product",   "kind": "fluid" }
+      ],
+      "profiles": {
+        "farm_prof": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "w_in", "dir": "in", "resource": "water",    "amount": "100" },
+            { "id": "f_in", "dir": "in", "resource": "fert_liq", "amount": "100" }
+          ]
+        },
+        "steam_prof": {
+          "craft_time": "recipe.time",
+          "extra_ports": [
+            { "id": "s_in", "dir": "in", "resource": "steam", "amount": "10" }
+          ]
+        },
+        "elec_prof": {
+          "craft_time": "recipe.time"
+        }
+      },
+      "machines": [
+        { "id": "farm",   "name": "Farm",     "profile": "farm_prof" },
+        { "id": "steam_m","name": "Steam M",  "profile": "steam_prof" },
+        { "id": "elec_m", "name": "Elec M",   "profile": "elec_prof" }
+      ],
+      "recipes": [
+        { "id": "grow_fert", "name": "Grow Fert", "time": 10.0, "machines": ["farm"],
+          "in": [], "out": [["fert_item", 50.0]] },
+        { "id": "grow_bio",  "name": "Grow Bio",  "time": 5.0,  "machines": ["farm"],
+          "in": [], "out": [["biomass", 20.0]] },
+        { "id": "fert_to_water", "name": "Fert->Water", "time": 1.0, "machines": ["elec_m"],
+          "in": [["fert_item", 1.0]], "out": [["water", 1000.0]] },
+        { "id": "fert_to_liq",   "name": "Fert->Liq",   "time": 1.0, "machines": ["elec_m"],
+          "in": [["fert_item", 1.0]], "out": [["fert_liq", 200.0]] },
+        { "id": "make_steam", "name": "Boiler", "time": 1.0, "machines": ["elec_m"],
+          "in": [["water", 10.0]], "out": [["steam", 1000.0]] },
+        { "id": "compress_air", "name": "Compress Air", "time": 0.5, "machines": ["steam_m", "elec_m"],
+          "in": [["cell", 1.0]], "out": [["air_cell", 1.0]] },
+        { "id": "split_air", "name": "Split Air", "time": 0.5, "machines": ["steam_m", "elec_m"],
+          "in": [["air_cell", 1.0]], "out": [["cell", 1.0], ["gas", 500.0]] },
+        { "id": "cell_seed", "name": "Cell Seed", "time": 1.0, "machines": ["elec_m"],
+          "in": [["biomass", 1.0], ["cell", 1.0]], "out": [["cell", 1.0], ["biomass", 1.0]] },
+        { "id": "make_product", "name": "Make Product", "time": 1.0, "machines": ["elec_m"],
+          "in": [["biomass", 2.0], ["gas", 500.0]], "out": [["product", 100.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.include_extractor_nodes = true;
+    req.inputs.push_back({"water", true, true});
+    req.inputs.push_back({"fert_liq", true, true});
+    req.inputs.push_back({"gas", true, true});
+    req.inputs.push_back({"cell", true, true});
+    req.targets.push_back({"product", "100", gamedata::RateUnit::PerSecond, 100.0});
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.simplicity_tolerance = 0.05;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+
+    // Must draw external water, fert_liq, and gas (NOT synthesize them via grow_fert or air-cell loop!)
+    EXPECT_GT(findUsedInputRate(res, "water"), 1.0);
+    EXPECT_GT(findUsedInputRate(res, "fert_liq"), 1.0);
+    EXPECT_GT(findUsedInputRate(res, "gas"), 100.0);
+    EXPECT_EQ(findActiveRecipe(res, "grow_fert"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "compress_air"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "split_air"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "grow_bio"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "make_product"), nullptr);
+}
+
+TEST(ProductionGeneratorTest, Stage3cSevereTinySingleDownsizesWithinSimplicityBudgetAndIsOrderIndependent) {
+    // Models GTNH PTFE Stage 3c tick-truncation downsizing:
+    //   - Main load draws 200 EU/t (1.0 machine).
+    //   - Side step at 0.006 machines on mega_m draws 10.67 EU/t (simulating floor-tick batching),
+    //     while single_m runs at 0.556 machines (92x jump, <= 1 built) for 16.67 EU/t (+6.0 EU/t =
+    //     +2.85% of factory power, 1.56x node power <= 1.65x), and mid_2x_m runs at 0.278 machines
+    //     for 33.33 EU/t (3.12x node power > 1.65x, must be rejected).
+    auto makeManifest = [](const std::string& machineListJson) {
+        return std::string(R"JSON({
+          "schema_version": 4,
+          "game": { "id": "stage3c_severe_tiny", "name": "Stage 3c Severe Tiny" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resource_kinds": { "item": { "label": "Item", "display_unit": "", "display_scale": 1 } },
+          "resources": [
+            { "id": "ore",   "name": "Ore" },
+            { "id": "main",  "name": "Main" },
+            { "id": "side",  "name": "Side" }
+          ],
+          "metrics": {
+            "power": { "label": "Power", "unit": "EU/t", "aggregate": "sum", "display": ["totals"] }
+          },
+          "profiles": {
+            "p_base":   { "craft_time": "recipe.time",         "metrics": { "power": { "per_machine": "200.0" } } },
+            "p_mega":   { "craft_time": "recipe.time * 0.006", "metrics": { "power": { "per_machine": "1778.333333" } } },
+            "p_mid2x":  { "craft_time": "recipe.time * 0.278", "metrics": { "power": { "per_machine": "119.892086" } } },
+            "p_single": { "craft_time": "recipe.time * 0.556", "metrics": { "power": { "per_machine": "29.982014" } } }
+          },
+          "machines": [
+            { "id": "base_m",   "name": "Base",   "profile": "p_base" },
+            { "id": "mega_m",   "name": "Mega",   "profile": "p_mega" },
+            { "id": "mid_2x_m", "name": "Mid2x",  "profile": "p_mid2x" },
+            { "id": "single_m", "name": "Single", "profile": "p_single" }
+          ],
+          "recipes": [
+            { "id": "r_main", "name": "Main", "time": 1.0, "machines": ["base_m"],
+              "in": [["ore", 1.0]], "out": [["main", 1.0]] },
+            { "id": "r_side", "name": "Side", "time": 1.0, "machines": )JSON") + machineListJson + R"JSON(,
+              "in": [["ore", 1.0]], "out": [["side", 1.0]] }
+          ]
+        })JSON";
+    };
+
+    for (const std::string& order : {
+             std::string(R"(["mega_m", "mid_2x_m", "single_m"])"),
+             std::string(R"(["single_m", "mid_2x_m", "mega_m"])")}) {
+        auto pkg = loadPackageFromJson(makeManifest(order));
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.inputs.push_back({"ore", true, true});
+        req.targets.push_back({"main", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.targets.push_back({"side", "1", gamedata::RateUnit::PerSecond, 1.0});
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.simplicity_tolerance = 0.05;
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        const auto* side = findActiveRecipe(res, "r_side");
+        ASSERT_NE(side, nullptr);
+        EXPECT_EQ(side->machine_id, "single_m");
+        EXPECT_NEAR(side->machine_count, 0.556, 1e-3);
+
+        // With simplicity_tolerance == 0, severe-tiny power budget is disabled -> stays on mega_m.
+        req.simplicity_tolerance = 0.0;
+        const auto resStrict = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(resStrict);
+        const auto* sideStrict = findActiveRecipe(resStrict, "r_side");
+        ASSERT_NE(sideStrict, nullptr);
+        EXPECT_EQ(sideStrict->machine_id, "mega_m");
+    }
+}
+
+TEST(ProductionGeneratorTest, MaterializedUpperBoundScalingSurvivesExtremeUnusedOutlier) {
+    // An unused 1e12-cost outlier candidate in the cone must NOT crush active SCIP primaryRow
+    // coefficients or inflate primaryAbsTol via global cost.maxAbsCoeff().
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "mat_ub_scaling", "name": "Materialized UB Scaling" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": { "item": { "label": "Item", "display_unit": "", "display_scale": 1 } },
+      "resources": [
+        { "id": "ore",   "name": "Ore" },
+        { "id": "s1",    "name": "S1" },
+        { "id": "s2",    "name": "S2" },
+        { "id": "s3",    "name": "S3" },
+        { "id": "ingot", "name": "Ingot" }
+      ],
+      "machines": [{ "id": "m", "name": "Machine" }],
+      "recipes": [
+        { "id": "c1", "name": "C1", "time": 1.0, "machines": ["m"],
+          "in": [["ore", 10.0]], "out": [["s1", 10.0]] },
+        { "id": "c2", "name": "C2", "time": 1.0, "machines": ["m"],
+          "in": [["s1", 10.0]], "out": [["s2", 10.0]] },
+        { "id": "c3", "name": "C3", "time": 1.0, "machines": ["m"],
+          "in": [["s2", 10.0]], "out": [["s3", 10.0]] },
+        { "id": "c4", "name": "C4", "time": 1.0, "machines": ["m"],
+          "in": [["s3", 10.0]], "out": [["ingot", 10.0]] },
+        { "id": "simple_direct", "name": "Simple", "time": 1.0, "machines": ["m"],
+          "in": [["ore", 10.2]], "out": [["ingot", 10.0]] },
+        { "id": "giant_outlier", "name": "Giant", "time": 1.0, "machines": ["m"],
+          "in": [["ore", 1e12]], "out": [["ingot", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.inputs.push_back({"ore", true, true});
+    req.targets.push_back({"ingot", "10", gamedata::RateUnit::PerSecond, 10.0});
+    req.objective = GeneratorObjectiveKind::MinimizeRawInputs;
+    req.simplicity_tolerance = 0.05;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_EQ(res.stats.milp_status, GeneratorMilpStatus::Optimal);
+    EXPECT_EQ(res.active_recipes.size(), 1u);
+    EXPECT_NE(findActiveRecipe(res, "simple_direct"), nullptr);
+    EXPECT_NEAR(res.primary_overhead_pct, 2.0, 0.2);
+}
+
+TEST(ProductionGeneratorTest, StageFWysiwygSuppressesPhantomDeficitSourcesOnClosedCycles) {
+    // Closed catalyst loop with irrational-decimal stoichiometry (3 <-> 1/3) where IEEE-754
+    // rounding can leave ~1e-13 residual deficit; Stage F must suppress phantom ResourceSource
+    // terminals below relative gross-flow dust and preserve clean WYSIWYG parity.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "phantom_deficit_guard", "name": "Phantom Deficit Guard" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": { "item": { "label": "Item", "display_unit": "", "display_scale": 1 } },
+      "resources": [
+        { "id": "feed",  "name": "Feed" },
+        { "id": "cat_a", "name": "Cat A" },
+        { "id": "cat_b", "name": "Cat B" },
+        { "id": "prod",  "name": "Prod" }
+      ],
+      "machines": [{ "id": "m", "name": "M" }],
+      "recipes": [
+        { "id": "step1", "name": "Step 1", "time": 1.0, "machines": ["m"],
+          "in": [["feed", 7.0], ["cat_a", 3.0]], "out": [["cat_b", 7.0], ["prod", 7.0]] },
+        { "id": "step2", "name": "Step 2", "time": 1.0, "machines": ["m"],
+          "in": [["cat_b", 7.0]], "out": [["cat_a", 3.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.inputs.push_back({"feed", true, true});
+    req.inputs.push_back({"cat_a", true, true});
+    req.targets.push_back({"prod", "100", gamedata::RateUnit::PerSecond, 100.0});
+    req.objective = GeneratorObjectiveKind::Balanced;
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_NEAR(findUsedInputRate(res, "feed"), 100.0, 1e-4);
+    EXPECT_DOUBLE_EQ(findUsedInputRate(res, "cat_a"), 0.0);
+    // Verify no phantom ResourceSource node was spawned for cat_a
+    ASSERT_NE(res.preview_graph, nullptr);
+    for (const auto& node : res.preview_graph->getNodes()) {
+        if (node.kind == NodeKind::ResourceSource) {
+            EXPECT_NE(node.virtual_resource_key, "cat_a");
+        }
+    }
+}
+

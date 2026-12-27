@@ -296,10 +296,14 @@ private:
         double prev_lb = 0.0;
     };
 
-    operations_research::MPSolver::ResultStatus solveCurrentModel(bool allow_unbounded_retry = false);
+    operations_research::MPSolver::ResultStatus solveCurrentModel(
+        bool allow_unbounded_retry = false,
+        bool allow_feas_tol_relax = false);
     operations_research::MPSolver::ResultStatus solveComponentLexicographic(
         const FactoryGraph& factory_graph, const ComponentData& comp);
-    operations_research::MPSolver::ResultStatus solveStage(const Terms& terms, bool maximize, double& objective_value);
+    operations_research::MPSolver::ResultStatus solveStage(
+        const Terms& terms, bool maximize, double& objective_value,
+        bool allow_feas_tol_relax = false);
     void lockStage(const Terms& terms, bool maximize, double objective_value, int stage_step = 1,
                    std::vector<LockedStageRow>* out_locked_rows = nullptr,
                    std::vector<LockedZeroVar>* out_locked_zeros = nullptr);
