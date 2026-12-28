@@ -170,10 +170,10 @@ void PackageLoader::runStage6() {
     }
 
     static const std::vector<std::string> kProfileKeys = {
-        "craft_time", "extends", "extra_ports", "icon_badge", "icon_param",
-        "input_amount", "input_enabled", "let", "metrics", "node_view", "notes",
-        "output_amount", "output_enabled", "params", "port_enabled",
-        "recipe_visible_if", "requires", "visible_if"
+        "complexity_weight", "craft_time", "extends", "extra_ports", "icon_badge",
+        "icon_param", "input_amount", "input_enabled", "let", "metrics",
+        "node_view", "notes", "output_amount", "output_enabled", "params",
+        "port_enabled", "recipe_visible_if", "requires", "visible_if"
     };
 
     // 1. Validate profile IDs, object structure, and extends graph (V-PROF-1, V-PROF-2)
@@ -2103,6 +2103,25 @@ bool PackageLoader::mergeAndCompileProfile(
                     false,
                     mentry.compiled_expr)) {
                 return false;
+            }
+        }
+    }
+
+    if (pj.contains("complexity_weight")) {
+        const json& cw = pj["complexity_weight"];
+        const std::string cw_ptr = raw.json_pointer + "/complexity_weight";
+        if (!cw.is_number()) {
+            addError("V-STRUCT-2", raw.file, cw_ptr,
+                     "expected number for 'complexity_weight', got " + jsonTypeName(cw));
+            ok = false;
+        } else {
+            double w = cw.get<double>();
+            if (!std::isfinite(w) || w <= 0.0) {
+                addError("V-NUM-1", raw.file, cw_ptr,
+                         "profile complexity_weight must be > 0, got " + std::to_string(w));
+                ok = false;
+            } else {
+                prof.complexity_weight = w;
             }
         }
     }

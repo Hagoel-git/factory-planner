@@ -5852,3 +5852,82 @@ TEST(ProductionGeneratorTest, Tier1DiagnosticsRanksAndReportsMultipleBlockingPac
     }
 }
 
+TEST(ProductionGeneratorTest, ComplexityWeightPrefersSimpleChainAndStage3cMachine) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "cw_gen_test", "name": "Complexity Weight Gen Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "W" }
+      },
+      "profiles": {
+        "tank": { "complexity_weight": 0.1 },
+        "singleblock": { "complexity_weight": 1.0, "metrics": { "power": { "per_machine": "10" } } },
+        "multiblock": { "complexity_weight": 6.0, "metrics": { "power": { "per_machine": "10" } } }
+      },
+      "resources": [
+        { "id": "raw_f",  "name": "Raw Fluid",  "raw": true },
+        { "id": "raw_c",  "name": "Raw Cell" },
+        { "id": "prod_c", "name": "Prod Cell" },
+        { "id": "prod_f", "name": "Prod Fluid" },
+        { "id": "shared_out", "name": "Shared Out" }
+      ],
+      "machines": [
+        { "id": "fluid_tank", "name": "Fluid Tank", "profile": "tank", "speed": 1.0 },
+        { "id": "cr_sb",      "name": "CR SB",      "profile": "singleblock", "speed": 1.0 },
+        { "id": "lcr_mb",     "name": "LCR MB",     "profile": "multiblock",  "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_direct_lcr", "name": "Direct LCR", "time": 1.0, "machines": ["lcr_mb"],
+          "in": [["raw_f", 1.0]], "out": [["prod_f", 1.0]] },
+        { "id": "r_can", "name": "Can Raw", "time": 0.1, "machines": ["fluid_tank"],
+          "in": [["raw_f", 1.0]], "out": [["raw_c", 1.0]] },
+        { "id": "r_cr_sb", "name": "CR SB", "time": 1.0, "machines": ["cr_sb"],
+          "in": [["raw_c", 1.0]], "out": [["prod_c", 1.0]] },
+        { "id": "r_uncan", "name": "Uncan Prod", "time": 0.1, "machines": ["fluid_tank"],
+          "in": [["prod_c", 1.0]], "out": [["prod_f", 1.0]] },
+        { "id": "r_shared", "name": "Shared Reaction", "time": 1.0, "machines": ["lcr_mb", "cr_sb"],
+          "in": [["raw_f", 1.0]], "out": [["shared_out", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1. Cross-recipe MILP: 1x cr_sb (1.0) + 2x fluid_tank (0.1 each) = 1.2 < 1x lcr_mb (6.0)
+    {
+        GeneratorRequest req;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.auto_raw_inputs = true;
+        req.objective_metric_id = "power";
+        req.targets.push_back({"prod_f", "0.05", gamedata::RateUnit::PerSecond, 0.05});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Success);
+        bool usedCrSb = false;
+        bool usedLcr = false;
+        for (const auto& ar : res.active_recipes) {
+            if (ar.machine_id == "cr_sb") usedCrSb = true;
+            if (ar.machine_id == "lcr_mb") usedLcr = true;
+        }
+        EXPECT_TRUE(usedCrSb);
+        EXPECT_FALSE(usedLcr);
+    }
+
+    // 2. Same-recipe Stage 3c / Pareto: both lcr_mb and cr_sb have identical speed & power,
+    //    so Balanced picks lower complexity_weight (cr_sb).
+    {
+        GeneratorRequest req;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.auto_raw_inputs = true;
+        req.objective_metric_id = "power";
+        req.targets.push_back({"shared_out", "0.05", gamedata::RateUnit::PerSecond, 0.05});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Success);
+        ASSERT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_EQ(res.active_recipes.front().machine_id, "cr_sb");
+    }
+}
+

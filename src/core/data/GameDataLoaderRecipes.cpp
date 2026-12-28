@@ -16,8 +16,8 @@ namespace gamedata::loader_detail {
 
 void PackageLoader::runStage7() {
     static const std::vector<std::string> kMachineKeys = {
-        "attrs", "categories", "icon_badge", "icon_param", "id", "name",
-        "notes", "profile", "speed", "visible_if"
+        "attrs", "categories", "complexity_weight", "icon_badge", "icon_param",
+        "id", "name", "notes", "profile", "speed", "visible_if"
     };
     expr::CompileEnv base_env = buildBaseCompileEnv();
     std::unordered_map<std::string, std::pair<std::string, std::string>> first_seen_mach;
@@ -149,6 +149,23 @@ void PackageLoader::runStage7() {
                     ok = false;
                 } else {
                     mach.speed = sp;
+                }
+            }
+        }
+
+        if (mj.contains("complexity_weight")) {
+            if (!mj["complexity_weight"].is_number()) {
+                addError("V-STRUCT-2", item.file, item.json_pointer + "/complexity_weight",
+                         "expected number, got " + jsonTypeName(mj["complexity_weight"]));
+                ok = false;
+            } else {
+                double cw = mj["complexity_weight"].get<double>();
+                if (!std::isfinite(cw) || cw <= 0.0) {
+                    addError("V-NUM-1", item.file, item.json_pointer + "/complexity_weight",
+                             "machine complexity_weight must be > 0, got " + std::to_string(cw));
+                    ok = false;
+                } else {
+                    mach.complexity_weight = cw;
                 }
             }
         }

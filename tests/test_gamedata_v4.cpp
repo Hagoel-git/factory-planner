@@ -4451,5 +4451,72 @@ TEST(GameDataV4LoadingTest, OptionalResourceRawFlagParsesAndValidates) {
     EXPECT_TRUE(hasDiag("V-STRUCT-2", "/resources/2/raw"));
 }
 
+TEST(GameDataV4ValidationTest, ComplexityWeightInheritanceAndValidation) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "cw_test", "name": "Complexity Weight Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": {
+        "base_multi": { "complexity_weight": 5.0 },
+        "child_multi": { "extends": "base_multi" },
+        "tank": { "extends": "base_multi", "complexity_weight": 0.1 }
+      },
+      "resources": [{ "id": "a", "name": "A" }],
+      "machines": [
+        { "id": "m_default", "name": "Default", "profile": "default" },
+        { "id": "m_base", "name": "Base Multi", "profile": "base_multi" },
+        { "id": "m_child", "name": "Child Multi", "profile": "child_multi" },
+        { "id": "m_tank", "name": "Tank", "profile": "tank" },
+        { "id": "m_override", "name": "Override", "profile": "base_multi", "complexity_weight": 12.0 }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    ASSERT_TRUE(report.errors.empty());
+
+    EXPECT_DOUBLE_EQ(pkg.effectiveMachineComplexityWeight(*pkg.findMachine("m_default")), 1.0);
+    EXPECT_DOUBLE_EQ(pkg.effectiveMachineComplexityWeight(*pkg.findMachine("m_base")), 5.0);
+    EXPECT_DOUBLE_EQ(pkg.effectiveMachineComplexityWeight(*pkg.findMachine("m_child")), 5.0);
+    EXPECT_DOUBLE_EQ(pkg.effectiveMachineComplexityWeight(*pkg.findMachine("m_tank")), 0.1);
+    EXPECT_DOUBLE_EQ(pkg.effectiveMachineComplexityWeight(*pkg.findMachine("m_override")), 12.0);
+    EXPECT_FALSE(pkg.findMachine("m_child")->complexity_weight.has_value());
+    EXPECT_EQ(pkg.findMachine("m_override")->complexity_weight, std::optional<double>(12.0));
+
+    const std::string badManifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "cw_bad_test", "name": "Complexity Weight Bad Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "profiles": {
+        "p_zero": { "complexity_weight": 0 },
+        "p_neg": { "complexity_weight": -2.5 },
+        "p_str": { "complexity_weight": "heavy" }
+      },
+      "machines": [
+        { "id": "m_zero", "name": "Zero", "complexity_weight": 0 },
+        { "id": "m_neg", "name": "Neg", "complexity_weight": -1 },
+        { "id": "m_null", "name": "Null", "complexity_weight": null }
+      ]
+    })JSON";
+
+    GamePackage badPkg;
+    LoadReport badReport;
+    EXPECT_FALSE(loadGamePackageFromMemory(badManifest, {}, badPkg, badReport));
+    auto hasDiag = [&](std::string_view rule, std::string_view ptr) {
+        for (const auto& e : badReport.errors) {
+            if (e.rule_id == rule && e.json_pointer == ptr) return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(hasDiag("V-NUM-1", "/profiles/p_zero/complexity_weight"));
+    EXPECT_TRUE(hasDiag("V-NUM-1", "/profiles/p_neg/complexity_weight"));
+    EXPECT_TRUE(hasDiag("V-STRUCT-2", "/profiles/p_str/complexity_weight"));
+    EXPECT_TRUE(hasDiag("V-NUM-1", "/machines/0/complexity_weight"));
+    EXPECT_TRUE(hasDiag("V-NUM-1", "/machines/1/complexity_weight"));
+    EXPECT_TRUE(hasDiag("V-STRUCT-2", "/machines/2/complexity_weight"));
+}
+
 } // namespace
 } // namespace gamedata

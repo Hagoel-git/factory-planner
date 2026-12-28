@@ -627,6 +627,9 @@ struct Profile {
     std::vector<std::string> metric_order;
     std::unordered_map<std::string, ProfileMetricEntry> metrics;
 
+    // Generator hint (optional, inherited via extends). Scales discrete node penalty in Balanced MILP.
+    double complexity_weight = 1.0;
+
     // UI extensions (ADD-3, inherited/replaced via extends)
     std::optional<std::string> icon_param;
     std::vector<IconBadgeDef> icon_badges;
@@ -663,6 +666,9 @@ struct Machine {
     double speed = 1.0;
     std::unordered_map<std::string, expr::EvalValue> attrs;
     BoolOrExpr visible_if; // Picker visibility (game.*, global.*, machine.*)
+
+    // Optional per-machine override of Profile::complexity_weight (nullopt = inherit from profile).
+    std::optional<double> complexity_weight;
 
     // Optional per-machine overrides of Profile::icon_param / Profile::icon_badges.
     // When *_overridden is true and the optional/vector is empty, explicitly disables the inherited setting.
@@ -1445,6 +1451,14 @@ struct GamePackage {
     std::string resourceKindColor(std::string_view resource_id) const {
         const ResourceKindDef* kind = findResourceKindForResource(resource_id);
         return (kind != nullptr) ? kind->color : std::string{};
+    }
+
+    double effectiveMachineComplexityWeight(const Machine& mach) const {
+        if (mach.complexity_weight.has_value()) {
+            return *mach.complexity_weight;
+        }
+        const Profile* prof = findProfile(mach.profile);
+        return (prof != nullptr) ? prof->complexity_weight : 1.0;
     }
 
     std::optional<std::string> effectiveMachineIconParam(const Machine& mach) const {

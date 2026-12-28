@@ -775,6 +775,7 @@ struct EvaluatedCandidate {
     bool is_disposal = false;
     bool is_preferred_machine = false;
     bool is_alternate = false;
+    double complexity_weight = 1.0; // Effective Profile/Machine complexity_weight (> 0)
     uint32_t variant_order = 0; // Monotonic deterministic tie-breaker for Pareto dominance
 };
 
@@ -851,6 +852,14 @@ bool candidateDominates(
         if (valA < valB - mTol) {
             strictlyBetter = true;
         }
+    }
+
+    const double wTol = 1e-9 * std::max(1.0, std::max(a.complexity_weight, b.complexity_weight));
+    if (a.complexity_weight > b.complexity_weight + wTol) {
+        return false;
+    }
+    if (a.complexity_weight < b.complexity_weight - wTol) {
+        strictlyBetter = true;
     }
 
     if (strictlyBetter) {
@@ -5610,6 +5619,7 @@ GeneratorResult ProductionGenerator::generate(
         cand.craft_time_s = eval.craft_time_s;
         cand.is_preferred_machine = isPreferred;
         cand.is_alternate = isAlt;
+        cand.complexity_weight = pkg->effectiveMachineComplexityWeight(pkg->machines[mIdx]);
 
         bool hasActiveStaticIn = false;
         bool hasActiveNonEnergyExtraIn = false;
@@ -8496,7 +8506,9 @@ GeneratorResult ProductionGenerator::generate(
                 const double invAvgMach = 1.0 / avgMachPerNode;
                 for (size_t k = 0; k < numCands; ++k) {
                     if (mx[k] == nullptr) continue;
-                    const double yWeight = candidates[k].is_disposal ? 0.55 : lambda;
+                    const double yWeight = candidates[k].is_disposal
+                        ? 0.55
+                        : (lambda * candidates[k].complexity_weight);
                     const double mWeight = candidates[k].is_disposal ? (0.1 * invAvgMach) : invAvgMach;
                     mObj->SetCoefficient(my[k], yWeight + 1e-3 * candPrefPenalty[k]);
                     mObj->SetCoefficient(mx[k], candMachFactor[k] * mWeight);
@@ -8747,6 +8759,24 @@ GeneratorResult ProductionGenerator::generate(
                             });
                             candBestPerRecipe[*bestBalIt] = 1;
                         }
+                    }
+                    bool hasVaryingComplexity = false;
+                    const double firstCW = candidates[grp.front()].complexity_weight;
+                    for (size_t idx : grp) {
+                        if (std::abs(candidates[idx].complexity_weight - firstCW) >
+                            1e-9 * std::max(1.0, std::max(firstCW, candidates[idx].complexity_weight))) {
+                            hasVaryingComplexity = true;
+                            break;
+                        }
+                    }
+                    if (hasVaryingComplexity) {
+                        auto bestSimpIt = std::min_element(grp.begin(), grp.end(), [&](size_t a, size_t b) {
+                            const double wa = candidates[a].complexity_weight;
+                            const double wb = candidates[b].complexity_weight;
+                            if (std::abs(wa - wb) > 1e-9 * std::max(1.0, std::max(wa, wb))) return wa < wb;
+                            return candMachFactor[a] < candMachFactor[b];
+                        });
+                        candBestPerRecipe[*bestSimpIt] = 1;
                     }
                 }
             }
@@ -9290,7 +9320,9 @@ GeneratorResult ProductionGenerator::generate(
                             outBuilt += std::max(1.0, std::ceil(std::max(0.0, mVal - 1e-5)));
                             effMach += mVal;
                             prefWeighted += candPrefPenalty[k];
-                            const double yW = candidates[k].is_disposal ? 0.55 : lambda;
+                            const double yW = candidates[k].is_disposal
+                                ? 0.55
+                                : (lambda * candidates[k].complexity_weight);
                             const double mW = candidates[k].is_disposal ? (0.1 * invAvgMach) : invAvgMach;
                             nonDispScore += (yW + 1e-3 * candPrefPenalty[k]) + mVal * mW;
                         }
@@ -9839,6 +9871,7 @@ GeneratorResult ProductionGenerator::generate(
             outCand.craft_time_s = eval.craft_time_s;
             outCand.is_preferred_machine = isPreferred;
             outCand.is_alternate = isAlt;
+            outCand.complexity_weight = pkg->effectiveMachineComplexityWeight(pkg->machines[mIdx]);
 
             bool hasActiveStaticIn = false;
             bool hasActiveAnyIn = false;
@@ -10073,6 +10106,7 @@ GeneratorResult ProductionGenerator::generate(
             double bestMach = curMach;
             double bestPrimaryMet = curMetPerS;
             double bestLinearMet = totalLinearMetricPerSec(cur, xSol[k]);
+            double bestComplexity = cur.complexity_weight;
             bool bestPref = cur.is_preferred_machine;
             std::optional<EvaluatedCandidate> bestAlt;
             double bestAltX = xSol[k];
@@ -10135,6 +10169,10 @@ GeneratorResult ProductionGenerator::generate(
                     (altMetPerS > curMetPerS * (1.0 + 1e-6) + 1e-9 + negPowerAllowance);
 
                 const double altLinearMet = totalLinearMetricPerSec(altCand, altX);
+                const double altComplexity = altCand.complexity_weight;
+                const double cwTol = 1e-6 * std::max(1.0, std::max(altComplexity, bestComplexity));
+                const bool lowerComplexity = altComplexity < bestComplexity - cwTol;
+                const bool sameComplexity = std::abs(altComplexity - bestComplexity) <= cwTol;
                 bool strictlyBetter = false;
                 if (altPref != bestPref) {
                     strictlyBetter = altPref && !bestPref;
@@ -10145,8 +10183,8 @@ GeneratorResult ProductionGenerator::generate(
                     if (curTinySingle && sameBuilt) {
                         // Transitive, probe-order-independent selection among admitted candidates:
                         //  - Tier A (well-utilized >= 0.25) always beats Tier B (< 0.25).
-                        //  - Within Tier A: lower power first, then higher utilization, then linear metric.
-                        //  - Within Tier B: higher utilization first, then lower power, then linear metric.
+                        //  - Within Tier A: lower complexity_weight, then lower power, then higher utilization, then linear metric.
+                        //  - Within Tier B: lower complexity_weight, then higher utilization, then lower power, then linear metric.
                         const bool altWellSized = (altMachCnt >= 0.25);
                         const bool bestWellSized = (bestMach >= 0.25);
                         const bool lowerMet = altMetPerS < bestPrimaryMet * (1.0 - 1e-6) - 1e-9;
@@ -10154,6 +10192,8 @@ GeneratorResult ProductionGenerator::generate(
                             std::abs(altMetPerS - bestPrimaryMet) <= 1e-6 * std::max(1.0, bestPrimaryMet) + 1e-9;
                         if (altWellSized != bestWellSized) {
                             strictlyBetter = altWellSized;
+                        } else if (!sameComplexity) {
+                            strictlyBetter = lowerComplexity;
                         } else if (altWellSized) {
                             strictlyBetter =
                                 lowerMet ||
@@ -10174,8 +10214,10 @@ GeneratorResult ProductionGenerator::generate(
                         strictlyBetter =
                             lowerMet ||
                             (sameMet && fewerBuilt) ||
-                            (sameMet && sameBuilt && altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12) ||
-                            (sameMet && sameBuilt && sameUtil &&
+                            (sameMet && sameBuilt && lowerComplexity) ||
+                            (sameMet && sameBuilt && sameComplexity &&
+                             altMachCnt > bestMach * (1.0 + 1e-6) + 1e-12) ||
+                            (sameMet && sameBuilt && sameComplexity && sameUtil &&
                              altLinearMet < bestLinearMet * (1.0 - 1e-6) - 1e-12);
                     }
                 } else {
@@ -10190,6 +10232,7 @@ GeneratorResult ProductionGenerator::generate(
                     bestMach = altMachCnt;
                     bestPrimaryMet = altMetPerS;
                     bestLinearMet = altLinearMet;
+                    bestComplexity = altComplexity;
                     bestPref = altPref;
                     bestAlt = std::move(altCand);
                     bestAltX = altX;
