@@ -2333,11 +2333,14 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 ImGui::TextDisabled("%s", tagText);
                 ImGui::SameLine(0.0f, 4.0f);
 
-                // Inline Priority pill (Abundant 0.1x / Normal 1x / Scarce 5x / Precious 25x)
+                // Inline Priority pill (Free 0x / Abundant 0.1x / Normal 1x / Scarce 5x / Precious 25x)
                 {
                     ImVec4 pillBg = pal.frameBg;
                     ImVec4 pillTxt = pal.textMuted;
-                    if (inp.priority == GeneratorInputPriority::Abundant) {
+                    if (inp.priority == GeneratorInputPriority::Free) {
+                        pillBg = ImVec4(pal.statusOk.x, pal.statusOk.y, pal.statusOk.z, 0.22f);
+                        pillTxt = pal.statusOk;
+                    } else if (inp.priority == GeneratorInputPriority::Abundant) {
                         pillBg = ImVec4(pal.statusInfo.x, pal.statusInfo.y, pal.statusInfo.z, 0.25f);
                         pillTxt = pal.statusInfo;
                     } else if (inp.priority == GeneratorInputPriority::Scarce) {
@@ -2357,7 +2360,8 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                             case GeneratorInputPriority::Normal:   inp.priority = GeneratorInputPriority::Scarce;   break;
                             case GeneratorInputPriority::Scarce:   inp.priority = GeneratorInputPriority::Precious; break;
                             case GeneratorInputPriority::Precious: inp.priority = GeneratorInputPriority::Abundant; break;
-                            case GeneratorInputPriority::Abundant: inp.priority = GeneratorInputPriority::Normal;   break;
+                            case GeneratorInputPriority::Abundant: inp.priority = GeneratorInputPriority::Free;     break;
+                            case GeneratorInputPriority::Free:     inp.priority = GeneratorInputPriority::Normal;   break;
                         }
                         markMutated();
                     }
@@ -2372,7 +2376,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                             ImGui::SetTooltip("Overridden by Advanced custom cost weight (%.3g).",
                                               *inp.custom_cost_weight);
                         } else {
-                            ImGui::SetTooltip("Priority: %s\nClick to cycle: 1x -> 5x (Scarce) -> 25x (Precious) -> 0.1x (Abundant)\nRight-click to reset to Normal (1x).",
+                            ImGui::SetTooltip("Priority: %s\nClick to cycle: 1x -> 5x (Scarce) -> 25x (Precious) -> 0.1x (Abundant) -> 0x (Free)\nRight-click to reset to Normal (1x).",
                                               generatorInputPriorityLabel(inp.priority));
                         }
                     }
@@ -4194,12 +4198,13 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                         }
                     }
                     const GeneratorInputPriority prios[] = {
+                        GeneratorInputPriority::Free,
                         GeneratorInputPriority::Abundant,
                         GeneratorInputPriority::Normal,
                         GeneratorInputPriority::Scarce,
                         GeneratorInputPriority::Precious
                     };
-                    for (size_t pi = 0; pi < 4; ++pi) {
+                    for (size_t pi = 0; pi < 5; ++pi) {
                         if (pi > 0) ImGui::SameLine(0.0f, 4.0f);
                         const bool activePrio = (curPrio == prios[pi]);
                         if (activePrio) {

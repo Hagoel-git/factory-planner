@@ -6106,3 +6106,74 @@ TEST(ProductionGeneratorTest, HugeBatchSubNanomachineRecipeDoesNotSpawnGhostNode
     }
 }
 
+TEST(ProductionGeneratorTest, FreeAndAbundantPriorityDoNotCancelOutOnSingleInput) {
+    // Reproduces Strict Cobblestone -> PolySilicon: a single-input factory has a simple direct
+    // route (more raw, 1 machine, low power) and a bloated recycling route (less raw, 6 machines,
+    // high power). Setting that sole input to Abundant (0.1x) or Free (0x) must steer Balanced
+    // onto the simple direct route instead of cancelling out inside Stage 0b's rRef/mStar anchor.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "single_free_in_test", "name": "Single Free Input Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "W" }
+      },
+      "profiles": {
+        "p_direct": { "metrics": { "power": { "per_machine": "10" } } },
+        "p_bloat":  { "metrics": { "power": { "per_machine": "2" } } }
+      },
+      "resources": [
+        { "id": "cobble", "name": "Cobblestone" },
+        { "id": "prod",   "name": "Product" }
+      ],
+      "machines": [
+        { "id": "m_direct", "name": "Direct", "profile": "p_direct", "speed": 1.0 },
+        { "id": "m_bloat",  "name": "Bloat",  "profile": "p_bloat",  "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_direct", "name": "Direct", "time": 1.0, "machines": ["m_direct"],
+          "in": [["cobble", 1.0]], "out": [["prod", 1.0]] },
+        { "id": "r_bloat", "name": "Bloat", "time": 6.0, "machines": ["m_bloat"],
+          "in": [["cobble", 0.5]], "out": [["prod", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    auto runWithPrio = [&](GeneratorInputPriority prio) {
+        GeneratorRequest req;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.auto_raw_inputs = false;
+        req.targets.push_back({"prod", "1", gamedata::RateUnit::PerSecond, 1.0});
+        GeneratorInputSpec inp;
+        inp.resource_id = "cobble";
+        inp.enabled = true;
+        inp.unlimited = true;
+        inp.priority = prio;
+        req.inputs.push_back(inp);
+        return ProductionGenerator::generate(pkg, req, index, globals);
+    };
+
+    // Normal (1x): raw-dominated (0.5 + 0.025*6 + 0.004*12 = 0.698 < 1.0 + 0.025 + 0.04 = 1.065)
+    // -> picks bloated 0.5x-raw route (6 machines)
+    const auto resNormal = runWithPrio(GeneratorInputPriority::Normal);
+    ASSERT_EQ(resNormal.status, GeneratorStatus::Success);
+    ASSERT_EQ(resNormal.active_recipes.size(), 1u);
+    EXPECT_EQ(resNormal.active_recipes.front().recipe_id, "r_bloat");
+
+    // Abundant (0.1x) on the ONLY input: rRef stays unshifted at 1.0, so priority does NOT cancel
+    // out (0.1 + 0.025 + 0.04 = 0.165 < 0.05 + 0.15 + 0.048 = 0.248) -> picks direct 1-machine route
+    const auto resAbund = runWithPrio(GeneratorInputPriority::Abundant);
+    ASSERT_EQ(resAbund.status, GeneratorStatus::Success);
+    ASSERT_EQ(resAbund.active_recipes.size(), 1u);
+    EXPECT_EQ(resAbund.active_recipes.front().recipe_id, "r_direct");
+
+    // Free (0x) on the ONLY input: raw cost is 0 -> optimizes machines + power -> direct route
+    const auto resFree = runWithPrio(GeneratorInputPriority::Free);
+    ASSERT_EQ(resFree.status, GeneratorStatus::Success);
+    ASSERT_EQ(resFree.active_recipes.size(), 1u);
+    EXPECT_EQ(resFree.active_recipes.front().recipe_id, "r_direct");
+}
+

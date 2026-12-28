@@ -68,6 +68,7 @@ struct GeneratorTargetSpec {
 };
 
 enum class GeneratorInputPriority : uint8_t {
+    Free,       // 0.0x cost multiplier (ignore this input in raw minimization)
     Abundant,   // 0.1x cost multiplier (prefer consuming this input)
     Normal,     // 1.0x default cost multiplier
     Scarce,     // 5.0x cost multiplier (conserve / prefer recycling)
@@ -76,6 +77,7 @@ enum class GeneratorInputPriority : uint8_t {
 
 inline double generatorInputPriorityMultiplier(GeneratorInputPriority p) {
     switch (p) {
+        case GeneratorInputPriority::Free:     return 0.0;
         case GeneratorInputPriority::Abundant: return 0.1;
         case GeneratorInputPriority::Normal:   return 1.0;
         case GeneratorInputPriority::Scarce:   return 5.0;
@@ -86,6 +88,7 @@ inline double generatorInputPriorityMultiplier(GeneratorInputPriority p) {
 
 inline const char* generatorInputPriorityLabel(GeneratorInputPriority p) {
     switch (p) {
+        case GeneratorInputPriority::Free:     return "Free (0x)";
         case GeneratorInputPriority::Abundant: return "Abundant (0.1x)";
         case GeneratorInputPriority::Normal:   return "Normal (1x)";
         case GeneratorInputPriority::Scarce:   return "Scarce (5x)";
@@ -96,6 +99,7 @@ inline const char* generatorInputPriorityLabel(GeneratorInputPriority p) {
 
 inline const char* generatorInputPriorityBadge(GeneratorInputPriority p) {
     switch (p) {
+        case GeneratorInputPriority::Free:     return "0x";
         case GeneratorInputPriority::Abundant: return "0.1x";
         case GeneratorInputPriority::Normal:   return "1x";
         case GeneratorInputPriority::Scarce:   return "5x";

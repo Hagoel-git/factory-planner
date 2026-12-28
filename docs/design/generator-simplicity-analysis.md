@@ -1,7 +1,10 @@
-# Production Generator Over-Complication & Fractional Multiblock Analysis (Future Work)
+# Production Generator Over-Complication & Fractional Multiblock Analysis (Implemented)
 
-> **Status:** Research & design analysis only (not implemented). Written as input for a future generator quality iteration (post-Iteration 2).
-> **Scope:** Critically evaluates the user-supplied suggestion prompt on generator over-complication (too many nodes, tiny `~0.001` fractional multiblocks) against the actual `ProductionGenerator` implementation (`src/core/graph/ProductionGenerator.h` / `.cpp`) and hand-built player baselines (`build/bin/projects/PTFE.fpp`, `Factory_18.fpp`, `Platline.fpp`).
+> **Status:** **Mostly implemented** (superseded for ongoing tracking by `docs/design/generator-quality-playbook.md` Iterations 2b–4).
+> - **Implemented:** Step 1 (`PTFE.fpp` baseline & PTFE eval scenarios), Step 2 (`Stage 3c` severe-tiny right-sizing & transitive Tier A/B ordering), Step 3 (`complexity_weight` on GameData v4 `Profile` + per-`Machine` override, applied to `Balanced` MILP `yWeight`, Pareto/subset retention, and Stage 3c tie-breaking without multiplying continuous Stage 1 `costMach`), and `Free (0×)` input priority (with un-priority-shifted Stage 0b `rRef` anchoring so `Abundant`/`Scarce`/`Precious` no longer cancel out on single-input factories).
+> - **Still optional / unimplemented:** raising the default `simplicity_tolerance` (`5%` → `8–10%`).
+>
+> **Scope:** Original analysis evaluating the user-supplied suggestion prompt on generator over-complication (too many nodes, tiny `~0.001` fractional multiblocks) against `ProductionGenerator` (`src/core/graph/ProductionGenerator.h` / `.cpp`) and hand-built player baselines (`build/bin/projects/PTFE.fpp`, `Factory_18.fpp`, `Platline.fpp`).
 
 ---
 

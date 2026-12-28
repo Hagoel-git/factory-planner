@@ -2275,14 +2275,23 @@ GeneratorResult ProductionGenerator::generate(
                (resIdx < forbidExcessRes.size() && forbidExcessRes[resIdx] != 0);
     };
 
-    // Helper: external input cost weight
-    auto inputCostWeight = [&](uint32_t resIdx) -> double {
+    // Helper: external input cost weight.
+    // When applyPriority is false (used for Stage 0b Balanced calibration anchor), Abundant/
+    // Scarce/Precious stay at 1.0x so priority shifts never cancel out on single-input lines,
+    // while Free (0.0x) remains 0.0 so a Free-only factory minimizes machines + power directly.
+    auto inputCostWeight = [&](uint32_t resIdx, bool applyPriority = true) -> double {
         if (inputCustomWeight[resIdx].has_value()) {
             return std::max(0.0, *inputCustomWeight[resIdx]);
         }
-        const double prioMult = (userInputSpec[resIdx] != nullptr)
-            ? generatorInputPriorityMultiplier(userInputSpec[resIdx]->priority)
-            : 1.0;
+        double prioMult = 1.0;
+        if (userInputSpec[resIdx] != nullptr) {
+            const GeneratorInputPriority prio = userInputSpec[resIdx]->priority;
+            if (prio == GeneratorInputPriority::Free) {
+                prioMult = 0.0;
+            } else if (applyPriority) {
+                prioMult = generatorInputPriorityMultiplier(prio);
+            }
+        }
         const double wNorm = resourceNormWeight(resIdx) * prioMult;
         // In Strict mode, every available input was explicitly chosen by the user as a factory
         // boundary feedstock, so all listed inputs share fair normalized parity; pack-declared
@@ -2316,13 +2325,19 @@ GeneratorResult ProductionGenerator::generate(
     // Helper: world-extraction raw cost weight for catalyzed world extractors (in: [] + non-energy
     // extra_ports inputs). Preserves full raw parity with pure extractors and natural raws without
     // applying ready-intermediate discounts in Auto-Raw mode.
-    auto worldExtractorOutputWeight = [&](uint32_t resIdx) -> double {
+    auto worldExtractorOutputWeight = [&](uint32_t resIdx, bool applyPriority = true) -> double {
         if (inputCustomWeight[resIdx].has_value()) {
             return std::max(0.0, *inputCustomWeight[resIdx]);
         }
-        const double prioMult = (userInputSpec[resIdx] != nullptr)
-            ? generatorInputPriorityMultiplier(userInputSpec[resIdx]->priority)
-            : 1.0;
+        double prioMult = 1.0;
+        if (userInputSpec[resIdx] != nullptr) {
+            const GeneratorInputPriority prio = userInputSpec[resIdx]->priority;
+            if (prio == GeneratorInputPriority::Free) {
+                prioMult = 0.0;
+            } else if (applyPriority) {
+                prioMult = generatorInputPriorityMultiplier(prio);
+            }
+        }
         const double wNorm = resourceNormWeight(resIdx) * prioMult;
         if (index.isExplicitRaw(resIdx)) {
             return (req.auto_raw_inputs ? kExplicitAmbientRawScale
@@ -6584,6 +6599,8 @@ GeneratorResult ProductionGenerator::generate(
     // Build non-negative linear cost vectors in physical rate units (/s):
     //   cost.u[c] * u'_c = physWeight_u * u_c,  cost.x[k] * x'_k = physWeight_x * x_k.
     costRaw = LinearCost(numCands, numConeRes);
+    LinearCost costRawAnchor(numCands, numConeRes);
+    bool hasNonFreePriorityShift = false;
     costMach = LinearCost(numCands, numConeRes);
     costPower = LinearCost(numCands, numConeRes);
     costMetric = LinearCost(numCands, numConeRes);
@@ -6599,10 +6616,17 @@ GeneratorResult ProductionGenerator::generate(
         const uint32_t resIdx = coneResources[c];
         const double wNorm = resourceNormWeight(resIdx);
         const double wIn = inputCostWeight(resIdx);
+        const double wInAnchor = inputCostWeight(resIdx, /*applyPriority=*/false);
+        if (std::abs(wIn - wInAnchor) > 0.0) {
+            hasNonFreePriorityShift = true;
+        }
 
         if (uVars[c] != nullptr) {
             if (wIn > 0.0) {
                 costRaw.u[c] += wIn * resScale[c];
+            }
+            if (wInAnchor > 0.0) {
+                costRawAnchor.u[c] += wInAnchor * resScale[c];
             }
             if (isOrphanNonExtractableRaw(resIdx)) {
                 costOrphanRaw.u[c] = wNorm * resScale[c];
@@ -6641,12 +6665,20 @@ GeneratorResult ProductionGenerator::generate(
 
         if (cand.is_extractor || index.isExtractorRecipe(cand.recipe_idx)) {
             double extRawCost = 0.0;
+            double extRawAnchor = 0.0;
             for (const auto& [resIdx, amt] : cand.out_amounts) {
                 if (index.isRateInvariant(resIdx)) continue;
-                extRawCost += inputCostWeight(resIdx) * amt;
+                const double w = inputCostWeight(resIdx);
+                const double wA = inputCostWeight(resIdx, /*applyPriority=*/false);
+                if (std::abs(w - wA) > 0.0) hasNonFreePriorityShift = true;
+                extRawCost += w * amt;
+                extRawAnchor += wA * amt;
             }
             if (extRawCost > 0.0) {
                 costRaw.x[k] += extRawCost * candScale[k];
+            }
+            if (extRawAnchor > 0.0) {
+                costRawAnchor.x[k] += extRawAnchor * candScale[k];
             }
         } else if (index.isStrictWorldExtractor(cand.recipe_idx)) {
             // Catalyzed world extractors (in: [] + non-energy extra_ports inputs like crop farms or
@@ -6655,12 +6687,20 @@ GeneratorResult ProductionGenerator::generate(
             // or trigger zero-raw ambient-Water synthesis loops in Auto-Raw mode.
             constexpr double kCatalyzedWorldExtractorRawScale = 1.0;
             double extRawCost = 0.0;
+            double extRawAnchor = 0.0;
             for (const auto& [resIdx, amt] : cand.out_amounts) {
                 if (index.isRateInvariant(resIdx)) continue;
-                extRawCost += worldExtractorOutputWeight(resIdx) * amt;
+                const double w = worldExtractorOutputWeight(resIdx);
+                const double wA = worldExtractorOutputWeight(resIdx, /*applyPriority=*/false);
+                if (std::abs(w - wA) > 0.0) hasNonFreePriorityShift = true;
+                extRawCost += w * amt;
+                extRawAnchor += wA * amt;
             }
             if (extRawCost > 0.0) {
                 costRaw.x[k] += kCatalyzedWorldExtractorRawScale * extRawCost * candScale[k];
+            }
+            if (extRawAnchor > 0.0) {
+                costRawAnchor.x[k] += kCatalyzedWorldExtractorRawScale * extRawAnchor * candScale[k];
             }
         }
 
@@ -6840,7 +6880,7 @@ GeneratorResult ProductionGenerator::generate(
             const double val = v->solution_value();
             return (std::isfinite(val) && val > kScaledZeroEps) ? val : 0.0;
         };
-        auto evalCurrentSolution = [&](double& outRaw, double& outMach, double& outPwr) {
+        auto evalCurrentSolution = [&](double& outRaw, double& outMach, double& outPwr, double* outRawAnchor = nullptr) {
             std::vector<double> xCal(numCands, 0.0);
             std::vector<double> uCal(numConeRes, 0.0);
             std::vector<double> sCal(numConeRes, 0.0);
@@ -6850,6 +6890,9 @@ GeneratorResult ProductionGenerator::generate(
                 sCal[c] = readCalVal(sVars[c]);
             }
             outRaw = costRaw.evaluate(xCal, uCal, sCal);
+            if (outRawAnchor != nullptr) {
+                *outRawAnchor = hasNonFreePriorityShift ? costRawAnchor.evaluate(xCal, uCal, sCal) : outRaw;
+            }
             outMach = costMach.evaluate(xCal, uCal, sCal);
             outPwr = costPower.empty() ? 0.0 : costPower.evaluate(xCal, uCal, sCal);
         };
@@ -6902,9 +6945,10 @@ GeneratorResult ProductionGenerator::generate(
         } else {
             double mStar = 0.0;
             double rAtMStar = 0.0;
+            double rAnchorAtMStar = 0.0;
             double pAtMStar = 0.0;
             if (stCalMach == MPSolver::OPTIMAL) {
-                evalCurrentSolution(rAtMStar, mStar, pAtMStar);
+                evalCurrentSolution(rAtMStar, mStar, pAtMStar, &rAnchorAtMStar);
 
                 // Probe 1b: Optional lexicographic tie-break of costRaw on the min-machine face.
                 // Run with a fresh basis and tight wall-clock cap so degenerate giant cones fall
@@ -6919,7 +6963,7 @@ GeneratorResult ProductionGenerator::generate(
                             /*maxTotalMs=*/1500,
                             /*forceFreshBasis=*/true) == MPSolver::OPTIMAL) {
                         double mCheck = 0.0;
-                        evalCurrentSolution(rAtMStar, mCheck, pAtMStar);
+                        evalCurrentSolution(rAtMStar, mCheck, pAtMStar, &rAnchorAtMStar);
                     }
                     lockMachRow->Clear();
                     lockMachRow->SetBounds(-kInf, kInf);
@@ -6929,6 +6973,7 @@ GeneratorResult ProductionGenerator::generate(
             // Probe 2: Bounded min-power baseline (prevents 1e6 L/s water or 1000-machine 0-EU exploits)
             double pStar = pAtMStar;
             double rAtPStar = 0.0;
+            double rAnchorAtPStar = 0.0;
             if (!costPower.empty()) {
                 MPConstraint* guardRawRow = nullptr;
                 MPConstraint* guardMachRow = nullptr;
@@ -6952,7 +6997,7 @@ GeneratorResult ProductionGenerator::generate(
                     *solver, purePwrTerms, calPwrObj, nullptr, /*allowFeasTolRelaxOnInfeasible=*/true);
                 if (stCalPwr == MPSolver::OPTIMAL) {
                     double mTmp = 0.0;
-                    evalCurrentSolution(rAtPStar, mTmp, pStar);
+                    evalCurrentSolution(rAtPStar, mTmp, pStar, &rAnchorAtPStar);
                 }
 
                 if (guardRawRow != nullptr) {
@@ -6965,7 +7010,7 @@ GeneratorResult ProductionGenerator::generate(
                 }
             }
 
-            const double rRef = (rAtMStar > 1e-12) ? rAtMStar : rAtPStar;
+            const double rRef = (rAnchorAtMStar > 1e-12) ? rAnchorAtMStar : rAnchorAtPStar;
 
             balancedMachAlpha = 0.025;
             if (mStar > 1e-12 && rRef > 1e-12) {
