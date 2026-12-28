@@ -5931,3 +5931,128 @@ TEST(ProductionGeneratorTest, ComplexityWeightPrefersSimpleChainAndStage3cMachin
     }
 }
 
+TEST(ProductionGeneratorTest, Stage3cReusesStageDCandidatesAndRightsizesEnumTier) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "s3c_reuse_test", "name": "Stage 3c Reuse Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "t": { "type": "number", "default": 1 } },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "t": 1 } },
+            { "key": "mv", "label": "MV", "attrs": { "t": 2 } },
+            { "key": "hv", "label": "HV", "attrs": { "t": 3 } },
+            { "key": "ev", "label": "EV", "attrs": { "t": 4 } }
+          ]
+        }
+      },
+      "globals": {
+        "max_tier": { "type": "enum", "option_set": "tiers", "default": "ev" }
+      },
+      "parameters": {
+        "vtier": { "type": "enum", "option_set": "tiers", "default": "ev",
+                   "allowed_if": "option.t <= global.max_tier.t" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "EU/t" }
+      },
+      "profiles": {
+        "tiered": {
+          "params": ["vtier"],
+          "craft_time": "recipe.time / pow(2, param.vtier.t - 1)",
+          "metrics": { "power": { "per_machine": "30 * pow(4, param.vtier.t - 1)" } }
+        }
+      },
+      "resources": [
+        { "id": "raw_a", "name": "Raw A", "raw": true },
+        { "id": "out_b", "name": "Out B" }
+      ],
+      "machines": [
+        { "id": "mach", "name": "Tiered Mach", "profile": "tiered", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_tiered", "name": "Tiered Craft", "time": 4.0, "machines": ["mach"],
+          "in": [["raw_a", 1.0]], "out": [["out_b", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = true;
+    req.auto_enum_params.insert("vtier");
+    req.targets.push_back({"out_b", "0.2", gamedata::RateUnit::PerSecond, 0.2});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    ASSERT_EQ(res.active_recipes.size(), 1u);
+    // 0.2/s * 4s = 0.8 LV machine (fits in 1 built machine at lowest power)
+    const auto* nodeEval = res.preview_graph->getNodeEval(res.active_recipes.front().graph_node_id);
+    ASSERT_NE(nodeEval, nullptr);
+    auto it = nodeEval->resolved_params.find("vtier");
+    ASSERT_NE(it, nodeEval->resolved_params.end());
+    EXPECT_EQ(it->second.asString(), "lv");
+    EXPECT_NEAR(res.active_recipes.front().machine_count, 0.8, 1e-5);
+}
+
+TEST(ProductionGeneratorTest, WideRatioStage23AndMilpRemainWysiwygValid) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wide_stage23_test", "name": "Wide Ratio Stage 2/3 Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "EU/t" }
+      },
+      "profiles": {
+        "gen": {
+          "metrics": { "power": { "per_machine": "-10" } }
+        },
+        "proc": {
+          "metrics": { "power": { "per_machine": "100" } }
+        }
+      },
+      "resource_kinds": {
+        "item":  { "label": "Item",  "display_unit": "",   "display_scale": 1 },
+        "power": { "label": "Power", "display_unit": "EU/t", "display_scale": 1, "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "fuel",     "name": "Fuel",     "kind": "item",  "raw": true },
+        { "id": "depleted", "name": "Depleted", "kind": "item" },
+        { "id": "eu",       "name": "EU",       "kind": "power" }
+      ],
+      "machines": [
+        { "id": "reactor",  "name": "Reactor",  "profile": "gen",  "speed": 1.0 },
+        { "id": "reproc",   "name": "Reproc",   "profile": "proc", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_burn", "name": "Burn Fuel", "time": 1.0, "machines": ["reactor"],
+          "in": [["fuel", 1.0]], "out": [["eu", 100000000.0], ["depleted", 0.5]] },
+        { "id": "r_recycle", "name": "Recycle Depleted", "time": 1.0, "machines": ["reproc"],
+          "in": [["depleted", 1.0]], "out": [["fuel", 0.8]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    req.auto_raw_inputs = true;
+    req.enable_milp = true;
+    req.targets.push_back({"eu", "100000000", gamedata::RateUnit::PerSecond, 100000000.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
+}
+
