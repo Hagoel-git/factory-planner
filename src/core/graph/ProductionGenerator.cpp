@@ -341,36 +341,42 @@ MPSolver::ResultStatus solveGlopWithRetry(
                (allowFeasTolRelaxOnInfeasible && st == MPSolver::INFEASIBLE);
     };
 
+    // Guard the initial GLOP solve against degenerate simplex cycling (e.g. warm-started
+    // giant multi-order-of-magnitude cones), while restoring any caller-provided time limit.
+    const int64_t prevTimeLimitMs = solver.time_limit();
+    struct TimeLimitRestorer {
+        MPSolver& s;
+        int64_t prevMs;
+        ~TimeLimitRestorer() {
+            s.SetTimeLimit(prevMs > 0 ? absl::Milliseconds(prevMs) : absl::ZeroDuration());
+        }
+    } restoreTimeLimit{solver, prevTimeLimitMs};
+
+    constexpr int64_t kInitialTimeLimitMs = 5000;
+    constexpr int64_t kRetryTimeLimitMs = 1500;
+    const auto applyRetryLimit = [&]() {
+        if (prevTimeLimitMs <= 0 || prevTimeLimitMs > kRetryTimeLimitMs) {
+            solver.SetTimeLimit(absl::Milliseconds(kRetryTimeLimitMs));
+        }
+    };
+    if (prevTimeLimitMs <= 0 || prevTimeLimitMs > kInitialTimeLimitMs) {
+        solver.SetTimeLimit(absl::Milliseconds(kInitialTimeLimitMs));
+    }
+
     MPSolver::ResultStatus status = solver.Solve();
     if (isTerminalStatus(status)) {
         return status;
     }
-    if (isRetryableStatus(status)) {
-        const int64_t prevTimeLimitMs = solver.time_limit();
-        struct TimeLimitRestorer {
-            MPSolver& s;
-            int64_t prevMs;
-            ~TimeLimitRestorer() {
-                s.SetTimeLimit(prevMs > 0 ? absl::Milliseconds(prevMs) : absl::ZeroDuration());
-            }
-        } restoreTimeLimit{solver, prevTimeLimitMs};
-
-        constexpr int64_t kRetryTimeLimitMs = 1500;
-        const auto applyRetryLimit = [&]() {
-            if (prevTimeLimitMs <= 0 || prevTimeLimitMs > kRetryTimeLimitMs) {
-                solver.SetTimeLimit(absl::Milliseconds(kRetryTimeLimitMs));
-            }
-        };
-
+    if (isRetryableStatus(status) || status == MPSolver::NOT_SOLVED) {
+        // Bound fresh and unpresolved / primal / unscaled retries so degenerate simplex pivots
+        // on giant multi-order-of-magnitude cones cannot stall solving indefinitely.
+        applyRetryLimit();
         MPSolverParameters freshParams;
         freshParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
         status = solver.Solve(freshParams);
         if (isTerminalStatus(status)) {
             return status;
         }
-        // Bound unpresolved / primal / unscaled retries so degenerate simplex pivots
-        // on giant multi-order-of-magnitude cones cannot stall solving indefinitely.
-        applyRetryLimit();
         MPSolverParameters params;
         params.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
         params.SetIntegerParam(MPSolverParameters::PRESOLVE, MPSolverParameters::PRESOLVE_OFF);
