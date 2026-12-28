@@ -2778,7 +2778,7 @@ GeneratorResult ProductionGenerator::generate(
             }
             anyVisibleMachine = true;
             const gamedata::NodeEval ne = gamedata::evaluateNode(
-                *pkg, mid, rec.id, req.default_param_overrides, globals, {}, /*collectUi=*/false);
+                *pkg, mid, rec.id, req.default_param_overrides, globals, {}, /*collectUi=*/false, /*linearMetricsOnly=*/true);
             if (ne.status == gamedata::EvalStatus::BLOCKED || ne.status == gamedata::EvalStatus::ERROR) {
                 continue;
             }
@@ -5820,7 +5820,7 @@ GeneratorResult ProductionGenerator::generate(
                     trialParams[aep.param_id] = gamedata::ParamValue::string(optKey);
 
                     const gamedata::NodeEval trialEval = gamedata::evaluateNode(
-                        *pkg, machId, rec.id, trialParams, globals, {}, /*collectUi=*/false);
+                        *pkg, machId, rec.id, trialParams, globals, {}, /*collectUi=*/false, /*linearMetricsOnly=*/true);
                     if (trialEval.status == gamedata::EvalStatus::BLOCKED ||
                         trialEval.status == gamedata::EvalStatus::ERROR) {
                         continue;
@@ -5968,7 +5968,7 @@ GeneratorResult ProductionGenerator::generate(
             if (!needsUi) {
                 static const std::unordered_map<std::string, gamedata::ParamValue> kEmptyParams;
                 gamedata::NodeEval fastEval = gamedata::evaluateNode(
-                    *pkg, machId, rec.id, kEmptyParams, globals, {}, /*collectUi=*/false);
+                    *pkg, machId, rec.id, kEmptyParams, globals, {}, /*collectUi=*/false, /*linearMetricsOnly=*/true);
                 const size_t beforeMach = recipeCands.size();
                 if (hasAutoEnum) {
                     expandAutoEnumForSeed(rIdx, mIdx, machId, prof, kEmptyParams, fastEval,
@@ -5982,7 +5982,8 @@ GeneratorResult ProductionGenerator::generate(
 
             auto params = gamedata::resolveInitialNodeParams(*pkg, machId, rec.id, &globals);
             std::unordered_map<std::string, gamedata::ParamValue> explicitOverrides;
-            gamedata::NodeEval baseEval = gamedata::evaluateNode(*pkg, machId, rec.id, params, globals);
+            gamedata::NodeEval baseEval = gamedata::evaluateNode(
+                *pkg, machId, rec.id, params, globals, {}, /*collectUi=*/true, /*linearMetricsOnly=*/true);
 
             // Overlay matching default_param_overrides safely using EvaluatedParamUi
             if (!req.default_param_overrides.empty() && prof != nullptr) {
@@ -6081,7 +6082,8 @@ GeneratorResult ProductionGenerator::generate(
                     }
                 }
                 if (anyChanged) {
-                    baseEval = gamedata::evaluateNode(*pkg, machId, rec.id, params, globals);
+                    baseEval = gamedata::evaluateNode(
+                        *pkg, machId, rec.id, params, globals, {}, /*collectUi=*/true, /*linearMetricsOnly=*/true);
                 }
             }
 
@@ -6192,7 +6194,9 @@ GeneratorResult ProductionGenerator::generate(
                 for (size_t vi = 0; vi < paramVariants.size(); ++vi) {
                     const gamedata::NodeEval variantEval = (vi == 0 && paramVariants[vi] == params)
                         ? baseEval
-                        : gamedata::evaluateNode(*pkg, machId, rec.id, paramVariants[vi], globals, {}, /*collectUi=*/false);
+                        : gamedata::evaluateNode(
+                              *pkg, machId, rec.id, paramVariants[vi], globals, {},
+                              /*collectUi=*/false, /*linearMetricsOnly=*/true);
                     const size_t beforeMach = recipeCands.size();
                     if (hasAutoEnum) {
                         expandAutoEnumForSeed(rIdx, mIdx, machId, prof, explicitVariants[vi], variantEval,
@@ -10285,7 +10289,8 @@ GeneratorResult ProductionGenerator::generate(
 
                 // 1. Probe baseline (lowest allowed tier / pack default) for altMid
                 const gamedata::NodeEval baseAltEval = gamedata::evaluateNode(
-                    *pkg, altMid, rec.id, baseExplicitParams, globals, {}, /*collectUi=*/false);
+                    *pkg, altMid, rec.id, baseExplicitParams, globals, {},
+                    /*collectUi=*/false, /*linearMetricsOnly=*/true);
                 tryRightSizeEval(altMIdx, altMid, altPref, baseExplicitParams, baseAltEval);
 
                 // 2. If altMid has (Auto) enum parameter(s), probe tier-capped options so e.g.
@@ -10327,7 +10332,8 @@ GeneratorResult ProductionGenerator::generate(
                             auto trialParams = baseExplicitParams;
                             trialParams[aep.param_id] = gamedata::ParamValue::string(opt.key);
                             const gamedata::NodeEval trialEval = gamedata::evaluateNode(
-                                *pkg, altMid, rec.id, trialParams, globals, {}, /*collectUi=*/false);
+                                *pkg, altMid, rec.id, trialParams, globals, {},
+                                /*collectUi=*/false, /*linearMetricsOnly=*/true);
                             if (trialEval.status == gamedata::EvalStatus::BLOCKED ||
                                 trialEval.status == gamedata::EvalStatus::ERROR) {
                                 continue;

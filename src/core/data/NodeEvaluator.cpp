@@ -1088,7 +1088,8 @@ NodeEval evaluateNode(
     const std::unordered_map<std::string, ParamValue>& nodeParams,
     const ResolvedGlobals& globals,
     std::string_view nodeLabel,
-    bool collectUi) {
+    bool collectUi,
+    bool linearMetricsOnly) {
     NodeEval nodeEval;
 
     const Machine* machine = pkg.findMachine(machineId);
@@ -1613,43 +1614,57 @@ NodeEval evaluateNode(
     // ========================================================================
     // Step 7: Evaluate pre-solve metrics (§4.5, §6.2)
     // ========================================================================
-    std::vector<std::string> metricIds = profile->metric_order;
-    for (const std::string& mid : crp.metric_override_order) {
-        if (std::find(metricIds.begin(), metricIds.end(), mid) == metricIds.end()) {
-            metricIds.push_back(mid);
-        }
-    }
-
-    nodeEval.metric_coeffs.reserve(metricIds.size());
-    for (const std::string& mid : metricIds) {
-        const bool isOverridden = (crp.metric_overrides.find(mid) != crp.metric_overrides.end());
+    const size_t estMetricCount = profile->metric_order.size() + crp.metric_override_order.size();
+    nodeEval.metric_coeffs.reserve(estMetricCount);
+    auto evalOneMetric = [&](const std::string& mid, bool isOverridden) -> bool {
         const ProfileMetricEntry& mentry = isOverridden
             ? crp.metric_overrides.at(mid)
             : profile->metrics.at(mid);
+        if (linearMetricsOnly &&
+            mentry.form != MetricFormKind::PerMachine &&
+            mentry.form != MetricFormKind::PerCraft) {
+            return true;
+        }
         const std::string mPrefix = isOverridden
             ? ("recipes/" + recipe->id + "/overrides/metrics/" + mid)
             : ("profiles/" + profile->id + "/metrics/" + mid);
 
         bool mEnabled = true;
         if (!evalBoolOrExpr(mentry.enabled, true, mPrefix + "/enabled", mEnabled)) {
-            return nodeEval;
+            return false;
         }
 
         if (!mEnabled) {
             nodeEval.metric_coeffs.push_back(EvaluatedMetricCoeff{mid, false, mentry.form, 0.0});
-            continue;
+            return true;
         }
 
         double coeff = 0.0;
         if (mentry.form == MetricFormKind::PerMachine || mentry.form == MetricFormKind::PerCraft) {
             expr::EvalValue cval;
             if (!evalCompiledExpr(mentry.compiled_expr, mPrefix, cval)) {
-                return nodeEval;
+                return false;
             }
             coeff = expr::normalizeZero(cval.asNumber());
         }
 
         nodeEval.metric_coeffs.push_back(EvaluatedMetricCoeff{mid, true, mentry.form, coeff});
+        return true;
+    };
+
+    for (const std::string& mid : profile->metric_order) {
+        const bool isOverridden = (crp.metric_overrides.find(mid) != crp.metric_overrides.end());
+        if (!evalOneMetric(mid, isOverridden)) {
+            return nodeEval;
+        }
+    }
+    for (const std::string& mid : crp.metric_override_order) {
+        if (profile->metrics.find(mid) != profile->metrics.end()) {
+            continue;
+        }
+        if (!evalOneMetric(mid, true)) {
+            return nodeEval;
+        }
     }
 
     return nodeEval;

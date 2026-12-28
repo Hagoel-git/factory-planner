@@ -59,7 +59,8 @@ NodeEval evaluateNode(
     const std::unordered_map<std::string, ParamValue>& nodeParams,
     const ResolvedGlobals& globals,
     std::string_view nodeLabel = {},
-    bool collectUi = true);
+    bool collectUi = true,
+    bool linearMetricsOnly = false);
 
 // Convenience overload that resolves default project globals (`storedGlobals = {}`).
 NodeEval evaluateNode(

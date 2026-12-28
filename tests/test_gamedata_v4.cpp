@@ -4518,5 +4518,45 @@ TEST(GameDataV4ValidationTest, ComplexityWeightInheritanceAndValidation) {
     EXPECT_TRUE(hasDiag("V-STRUCT-2", "/machines/2/complexity_weight"));
 }
 
+TEST(GameDataV4ValidationTest, EvaluateNodeLinearMetricsOnlySkipsValueMetrics) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "lin_metrics_only", "name": "Linear Metrics Only Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"] },
+        "peak": { "label": "Peak", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "p": {
+          "metrics": {
+            "power": { "per_machine": "10" },
+            "peak": { "enabled": "1 / 0 > 0", "value": "node.machines * 10" }
+          }
+        }
+      },
+      "resources": [{ "id": "a", "name": "A" }],
+      "machines": [{ "id": "m", "name": "M", "profile": "p", "categories": ["c"] }],
+      "recipes": [{ "id": "r", "name": "R", "category": "c", "time": 1, "out": [["a", 1]] }]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    const ResolvedGlobals globals = resolveProjectGlobals(pkg, {});
+
+    // Default (linearMetricsOnly = false) evaluates the value metric's enabled expr and errors.
+    const NodeEval fullEval = evaluateNode(pkg, "m", "r", {}, globals, {}, /*collectUi=*/false, /*linearMetricsOnly=*/false);
+    EXPECT_EQ(fullEval.status, EvalStatus::ERROR);
+
+    // linearMetricsOnly = true skips value metrics completely and preserves linear metrics.
+    const NodeEval linEval = evaluateNode(pkg, "m", "r", {}, globals, {}, /*collectUi=*/false, /*linearMetricsOnly=*/true);
+    EXPECT_EQ(linEval.status, EvalStatus::OK);
+    ASSERT_EQ(linEval.metric_coeffs.size(), 1u);
+    EXPECT_EQ(linEval.metric_coeffs[0].metric_id, "power");
+    EXPECT_DOUBLE_EQ(linEval.metric_coeffs[0].coeff, 10.0);
+}
+
 } // namespace
 } // namespace gamedata

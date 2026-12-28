@@ -169,7 +169,7 @@ Attributes are typed key–value data on entities. They must be declared once, s
   "attrs": { "power": 4, "somersloop_slots": 1 } }
 ```
 
-`id`, `name`, `profile` (default `"default"`), `categories` (array of strings), `speed` (built-in, default 1, must be > 0), `attrs`, `visible_if` (optional bool literal or machine-visibility expression over `game.*`, `global.*`, `machine.*`; picker-only), `notes`.
+`id`, `name`, `profile` (default `"default"`), `categories` (array of strings), `speed` (built-in, default 1, must be > 0), `complexity_weight` (optional finite number > 0; overrides the machine's profile `complexity_weight` for Balanced generator MILP node penalty and Stage 3c tie-breaking), `attrs`, `visible_if` (optional bool literal or machine-visibility expression over `game.*`, `global.*`, `machine.*`; picker-only), `notes`.
 
 ### 2.8 Recipes
 
@@ -349,6 +349,7 @@ An array table is a non-empty JSON array indexed by an integral number (0-based)
 | `visible_if` | expr / bool | machine visibility, bool | Whether machines using this profile appear in pickers (default `true`). Context: `game.*`, `global.*`, `machine.*`. Picker-only: placed nodes stay valid unless `requires` also blocks them. |
 | `recipe_visible_if` | expr / bool | recipe visibility, bool | Whether recipes running on machines of this profile appear in pickers (default `true`). Context: `game.*`, `global.*`, `recipe.*`. Lets 50k-recipe packs filter by globals/recipe attrs without repeating `visible_if` per recipe. |
 | `extra_ports` | array | — | Ports added by the machine or profile (fuel, booster, spray, ash, maintenance). §4.3. |
+| `complexity_weight` | number | — | Optional finite number > 0 (default `1.0`, inherited via `extends`). Scales the discrete per-node penalty (`yWeight = lambda * complexity_weight`) in the production generator's `Balanced` MILP and tie-breaks Stage 3c right-sizing, without multiplying continuous Stage 1 LP `costMach`. May be overridden per machine. |
 | `metrics` | map metric id → form | — | §6. |
 
 **The built-in `default` profile** (used when a machine names no profile):
