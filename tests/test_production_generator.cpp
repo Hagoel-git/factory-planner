@@ -6177,3 +6177,356 @@ TEST(ProductionGeneratorTest, FreeAndAbundantPriorityDoNotCancelOutOnSingleInput
     EXPECT_EQ(resFree.active_recipes.front().recipe_id, "r_direct");
 }
 
+TEST(ProductionGeneratorTest, MilpBudgetRowAndBigMActRowPreventPostMilpPolishMismatch) {
+    // Reproduces the naqfuel_mk3_eu failure mode: a small primary objective budget (~3.5)
+    // alongside a huge-cost outlier candidate (cost ~1e7) and a fewer-node shortcut that
+    // exceeds the 5% simplicity budget (+15%). With RHS==1.0 budget normalization and
+    // tightened xUbK, SCIP respects the primary budget and Post-MILP Polish succeeds.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_budget_scale_test", "name": "MILP Budget Scale Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "EU/t" }
+      },
+      "profiles": {
+        "p_std":   { "metrics": { "power": { "per_machine": "10" } } },
+        "p_giant": { "metrics": { "power": { "per_machine": "1e8" } } }
+      },
+      "resources": [
+        { "id": "raw_good",    "name": "Raw Good",    "raw": true },
+        { "id": "raw_mid",     "name": "Raw Mid",     "raw": true },
+        { "id": "raw_outlier", "name": "Raw Outlier", "raw": true },
+        { "id": "inter",       "name": "Intermediate" },
+        { "id": "prod",        "name": "Product" }
+      ],
+      "machines": [
+        { "id": "m_std",   "name": "Std",   "profile": "p_std",   "speed": 1.0 },
+        { "id": "m_giant", "name": "Giant", "profile": "p_giant", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_step1", "name": "Step1", "time": 1.0, "machines": ["m_std"],
+          "in": [["raw_good", 1.0]], "out": [["inter", 1.0]] },
+        { "id": "r_step2", "name": "Step2", "time": 1.0, "machines": ["m_std"],
+          "in": [["inter", 1.0]], "out": [["prod", 1.0]] },
+        { "id": "r_over_budget_1node", "name": "OverBudget1Node", "time": 1.0, "machines": ["m_std"],
+          "in": [["raw_mid", 1.15]], "out": [["prod", 1.0]] },
+        { "id": "r_outlier", "name": "Outlier", "time": 1.0, "machines": ["m_giant"],
+          "in": [["raw_outlier", 1e7]], "out": [["prod", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.simplicity_tolerance = 0.05;
+    req.auto_raw_inputs = true;
+    req.targets.push_back({"prod", "3", gamedata::RateUnit::PerSecond, 3.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
+    EXPECT_LE(res.primary_overhead_pct, 5.5);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+}
+
+TEST(ProductionGeneratorTest, LocalMilpRowScalingAndScaledZeroEpsSupportPreventFalseInfeasible) {
+    // Reproduces the wide-ratio Dyson failure mode: a large cone with a tiny-rate sub-chain
+    // (~1e-6) alongside bulk flow (~1e4) must not falsely prove INFEASIBLE inside SCIP.
+    std::string recipesJson;
+    recipesJson += R"({"id":"r_main","name":"Main","time":1.0,"machines":["m_std"],)"
+                   R"("in":[["bulk_in",1000.0],["trace_mid",1e-5]],"out":[["prod",1.0]]},)";
+    recipesJson += R"({"id":"r_trace","name":"Trace","time":1.0,"machines":["m_std"],)"
+                   R"("in":[["trace_in",1.0]],"out":[["trace_mid",1.0]]})";
+    for (int i = 0; i < 260; ++i) {
+        recipesJson += R"(,{"id":"r_alt_)" + std::to_string(i) +
+                       R"(","name":"Alt","time":1.0,"machines":["m_std"],)"
+                       R"("in":[["bulk_in",1200.0],["trace_in",)" + std::to_string(1e-4 + i * 1e-6) +
+                       R"(]],"out":[["prod",1.0]]})";
+    }
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "local_row_scale_test", "name": "Local Row Scale Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "W" }
+      },
+      "profiles": { "p_std": { "metrics": { "power": { "per_machine": "10" } } } },
+      "resources": [
+        { "id": "bulk_in",   "name": "Bulk In",   "raw": true },
+        { "id": "trace_in",  "name": "Trace In",  "raw": true },
+        { "id": "trace_mid", "name": "Trace Mid" },
+        { "id": "prod",      "name": "Prod" }
+      ],
+      "machines": [
+        { "id": "m_std", "name": "Std", "profile": "p_std", "speed": 1.0 }
+      ],
+      "recipes": [)JSON" + recipesJson + R"JSON(]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = true;
+    req.targets.push_back({"prod", "10", gamedata::RateUnit::PerSecond, 10.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+}
+
+TEST(ProductionGeneratorTest, Pass3bRoundRobinAndActiveCoProductEnrichmentPreferSimpleAdapterOverDetour) {
+    // Reproduces the ilmenite_ore_hv_ti_ingot pattern: a busy byproduct co_busy has many
+    // multi-input feedback recipes that would starve a greedy Pass 3b budget before reaching
+    // co_cell, whose simple 1-input adapter must beat a multi-input expensive cycle.
+    std::string recipesJson;
+    recipesJson += R"({"id":"r_main","name":"Main","time":1.0,"machines":["m_std"],)"
+                   R"("in":[["ore",1.0],["cl_gas",1.0]],"out":[["prod",1.0],["co_busy",1.0],["co_cell",1.0]]},)";
+    recipesJson += R"({"id":"r_detour","name":"Detour","time":10.0,"machines":["m_hot"],)"
+                   R"("in":[["co_cell",1.0],["co_busy",1.0],["aux",1.0]],"out":[["cl_gas",1.0]]},)";
+    recipesJson += R"({"id":"r_uncan_simple","name":"UncanSimple","time":0.5,"machines":["m_std"],)"
+                   R"("in":[["co_cell",1.0]],"out":[["cl_gas",1.0]]})";
+    for (int i = 0; i < 60; ++i) {
+        recipesJson += R"(,{"id":"r_busy_)" + std::to_string(i) +
+                       R"(","name":"Busy","time":2.0,"machines":["m_std"],)"
+                       R"("in":[["co_busy",1.0],["aux",)" + std::to_string(1.0 + i * 0.1) +
+                       R"(]],"out":[["cl_gas",0.1]]})";
+    }
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "pass3b_rr_test", "name": "Pass 3b Round-Robin Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "W" }
+      },
+      "profiles": {
+        "p_std": { "metrics": { "power": { "per_machine": "10" } } },
+        "p_hot": { "metrics": { "power": { "per_machine": "500" } } }
+      },
+      "resources": [
+        { "id": "ore",     "name": "Ore",     "raw": true },
+        { "id": "aux",     "name": "Aux",     "raw": true },
+        { "id": "cl_gas",  "name": "Cl Gas",  "raw": true },
+        { "id": "co_busy", "name": "Co Busy" },
+        { "id": "co_cell", "name": "Co Cell" },
+        { "id": "prod",    "name": "Prod" }
+      ],
+      "machines": [
+        { "id": "m_std", "name": "Std", "profile": "p_std", "speed": 1.0 },
+        { "id": "m_hot", "name": "Hot", "profile": "p_hot", "speed": 1.0 }
+      ],
+      "recipes": [)JSON" + recipesJson + R"JSON(]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = false;
+    for (const char* inp : {"ore", "aux", "cl_gas"}) {
+        GeneratorInputSpec is;
+        is.resource_id = inp;
+        is.enabled = true;
+        is.unlimited = true;
+        req.inputs.push_back(is);
+    }
+    req.targets.push_back({"prod", "2", gamedata::RateUnit::PerSecond, 2.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    bool usedSimple = false;
+    bool usedDetour = false;
+    for (const auto& ar : res.active_recipes) {
+        if (ar.recipe_id == "r_uncan_simple") usedSimple = true;
+        if (ar.recipe_id == "r_detour") usedDetour = true;
+    }
+    EXPECT_TRUE(usedSimple);
+    EXPECT_FALSE(usedDetour);
+    EXPECT_TRUE(res.wysiwyg_verified);
+}
+
+TEST(ProductionGeneratorTest, AllowWithPenaltyTamesByproductVoidingLoopWhileMinimizeStrictStillMinimizes) {
+    // Reproduces the tungstate Nitrogen-voiding ABS loop: a zero-net-product cycle burns
+    // huge machines and power solely to consume an excess byproduct n2.
+    // Under AllowWithPenalty (Balanced and MinimizeRawInputs), Stage 2 must NOT activate it.
+    // Under MinimizeStrict, Stage 1 minimizes excess byproducts and MUST activate it.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "byp_void_loop_test", "name": "Byproduct Voiding Loop Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "EU/t" }
+      },
+      "profiles": {
+        "p_std":  { "metrics": { "power": { "per_machine": "100" } } },
+        "p_void": { "metrics": { "power": { "per_machine": "50000" } } }
+      },
+      "resources": [
+        { "id": "ore",  "name": "Ore",  "raw": true },
+        { "id": "n2",   "name": "N2" },
+        { "id": "mid",  "name": "Mid" },
+        { "id": "prod", "name": "Prod" }
+      ],
+      "machines": [
+        { "id": "m_std",  "name": "Std",  "profile": "p_std",  "speed": 1.0 },
+        { "id": "m_void", "name": "Void", "profile": "p_void", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_main", "name": "Main", "time": 1.0, "machines": ["m_std"],
+          "in": [["ore", 1.0]], "out": [["prod", 1.0], ["n2", 1.0]] },
+        { "id": "r_void_a", "name": "VoidA", "time": 100.0, "machines": ["m_void"],
+          "in": [["n2", 1.0], ["ore", 1.0]], "out": [["mid", 1.0]] },
+        { "id": "r_void_b", "name": "VoidB", "time": 100.0, "machines": ["m_void"],
+          "in": [["mid", 1.0]], "out": [["ore", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    auto runCase = [&](GeneratorObjectiveKind obj, GeneratorByproductPolicy byp) {
+        GeneratorRequest req;
+        req.objective = obj;
+        req.byproduct_policy = byp;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"prod", "1", gamedata::RateUnit::PerSecond, 1.0});
+        return ProductionGenerator::generate(pkg, req, index, globals);
+    };
+    auto hasVoid = [](const GeneratorResult& res) {
+        for (const auto& ar : res.active_recipes) {
+            if (ar.recipe_id == "r_void_a" || ar.recipe_id == "r_void_b") return true;
+        }
+        return false;
+    };
+
+    const auto resBalAllow = runCase(GeneratorObjectiveKind::Balanced, GeneratorByproductPolicy::AllowWithPenalty);
+    ASSERT_EQ(resBalAllow.status, GeneratorStatus::Success);
+    EXPECT_FALSE(hasVoid(resBalAllow));
+    EXPECT_TRUE(resBalAllow.wysiwyg_verified);
+
+    const auto resRawAllow = runCase(GeneratorObjectiveKind::MinimizeRawInputs, GeneratorByproductPolicy::AllowWithPenalty);
+    ASSERT_EQ(resRawAllow.status, GeneratorStatus::Success);
+    EXPECT_FALSE(hasVoid(resRawAllow));
+    EXPECT_TRUE(resRawAllow.wysiwyg_verified);
+
+    const auto resStrict = runCase(GeneratorObjectiveKind::Balanced, GeneratorByproductPolicy::MinimizeStrict);
+    ASSERT_EQ(resStrict.status, GeneratorStatus::Success);
+    EXPECT_TRUE(hasVoid(resStrict));
+    EXPECT_TRUE(resStrict.wysiwyg_verified);
+}
+
+TEST(ProductionGeneratorTest, Stage3cRightsizesSubNanomachineBatchAndBoundedRateInvariantTickTruncation) {
+    // Part A: A 0-built sub-nanomachine mega reactor (curMach <= 1e-9) should still be
+    // downsized by Stage 3c into a normal singleblock with real utilization.
+    {
+        const std::string manifest = R"JSON({
+          "schema_version": 4,
+          "game": { "id": "stage3c_subnano_test", "name": "Stage 3c Sub-Nano Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "metrics": {
+            "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "EU/t" }
+          },
+          "profiles": {
+            "p_sb":   { "complexity_weight": 1.0, "metrics": { "power": { "per_machine": "10" } } },
+            "p_mega": { "complexity_weight": 5.0, "metrics": { "power": { "per_machine": "100" } } }
+          },
+          "resources": [
+            { "id": "in_a", "name": "In A", "raw": true },
+            { "id": "prod", "name": "Prod" }
+          ],
+          "machines": [
+            { "id": "sb",   "name": "Singleblock", "profile": "p_sb",   "speed": 1.0 },
+            { "id": "mega", "name": "Mega",        "profile": "p_mega", "speed": 1e12 }
+          ],
+          "recipes": [
+            { "id": "r_a", "name": "A", "time": 1.0, "machines": ["mega", "sb"],
+              "in": [["in_a", 1.0]], "out": [["prod", 1.0]] }
+          ]
+        })JSON";
+
+        auto pkg = loadPackageFromJson(manifest);
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+        GeneratorRequest req;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"prod", "0.1", gamedata::RateUnit::PerSecond, 0.1});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Success);
+        ASSERT_EQ(res.active_recipes.size(), 1u);
+        EXPECT_EQ(res.active_recipes.front().machine_id, "sb");
+        EXPECT_TRUE(res.wysiwyg_verified);
+    }
+
+    // Part B: Bounded rate_invariant increase (1.80x, inside [1.65, 1.95]) for severe tiny single
+    // (< 0.05) with >= 4x utilization jump in Balanced mode when total factory power budget permits.
+    {
+        const std::string manifest = R"JSON({
+          "schema_version": 4,
+          "game": { "id": "stage3c_rateinv_inc_test", "name": "Stage 3c RateInv Inc Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resource_kinds": {
+            "item":   { "label": "Item",   "display_unit": "",     "display_scale": 1 },
+            "energy": { "label": "Energy", "display_unit": "EU/t", "display_scale": 1, "rate_invariant": true }
+          },
+          "resources": [
+            { "id": "eu",      "name": "EU",      "kind": "energy" },
+            { "id": "fuel",    "name": "Fuel",    "raw": true },
+            { "id": "raw_a",   "name": "Raw A",   "raw": true },
+            { "id": "raw_b",   "name": "Raw B",   "raw": true },
+            { "id": "mid_a",   "name": "Mid A" },
+            { "id": "prod",    "name": "Prod" }
+          ],
+          "profiles": {
+            "p_gen":   {},
+            "p_heavy": { "complexity_weight": 5.0 },
+            "p_small": { "complexity_weight": 1.0 }
+          },
+          "machines": [
+            { "id": "gen",   "name": "Generator", "profile": "p_gen",   "speed": 1.0 },
+            { "id": "heavy", "name": "Heavy",     "profile": "p_heavy", "speed": 1.0 },
+            { "id": "small", "name": "Small",     "profile": "p_small", "speed": 1.0 }
+          ],
+          "recipes": [
+            { "id": "r_gen", "name": "Gen", "time": 1.0, "machines": ["gen"],
+              "in": [["fuel", 1.0]], "out": [["eu", 100.0]] },
+            { "id": "r_main", "name": "Main", "time": 1.0, "machines": ["small"],
+              "in": [["raw_b", 1.0], ["mid_a", 0.01], ["eu", 5000.0]], "out": [["prod", 1.0]] },
+            { "id": "r_mid_heavy", "name": "Mid", "time": 1.0, "machines": ["heavy"],
+              "in": [["raw_a", 1.0], ["eu", 1000.0]], "out": [["mid_a", 1.0]] },
+            { "id": "r_mid_small", "name": "Mid", "time": 50.0, "machines": ["small"],
+              "in": [["raw_a", 1.0], ["eu", 1800.0]], "out": [["mid_a", 1.0]] }
+          ]
+        })JSON";
+
+        auto pkg = loadPackageFromJson(manifest);
+        const auto globals = gamedata::resolveProjectGlobals(*pkg);
+        const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+        GeneratorRequest req;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.simplicity_tolerance = 0.05;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"prod", "1", gamedata::RateUnit::PerSecond, 1.0});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Success);
+        EXPECT_TRUE(res.wysiwyg_verified);
+        EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    }
+}
+

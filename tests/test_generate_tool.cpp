@@ -434,3 +434,74 @@ TEST(GenerateToolTest, MetricsInspectProjectEvalAndFuzzModes) {
         EXPECT_EQ(j.at("invariant_failures").get<size_t>(), 0u);
     }
 }
+
+TEST(GenerateToolTest, InputPrioritySuffixesSteerGenerationAndValidateErrors) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "fp_gen_tool_prio_test";
+    std::filesystem::create_directories(tmpDir);
+    const auto packPath = tmpDir / "game.json";
+    {
+        std::ofstream ofs(packPath);
+        ofs << R"JSON({
+          "schema_version": 4,
+          "game": { "id": "cli_prio_test", "name": "CLI Priority Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "metrics": {
+            "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "W" }
+          },
+          "profiles": {
+            "p_direct": { "metrics": { "power": { "per_machine": "10" } } },
+            "p_bloat":  { "metrics": { "power": { "per_machine": "2" } } }
+          },
+          "resources": [
+            { "id": "cobble", "name": "Cobblestone" },
+            { "id": "prod",   "name": "Product" }
+          ],
+          "machines": [
+            { "id": "m_direct", "name": "Direct", "profile": "p_direct", "speed": 1.0 },
+            { "id": "m_bloat",  "name": "Bloat",  "profile": "p_bloat",  "speed": 1.0 }
+          ],
+          "recipes": [
+            { "id": "r_direct", "name": "Direct", "time": 1.0, "machines": ["m_direct"],
+              "in": [["cobble", 1.0]], "out": [["prod", 1.0]] },
+            { "id": "r_bloat", "name": "Bloat", "time": 6.0, "machines": ["m_bloat"],
+              "in": [["cobble", 0.5]], "out": [["prod", 1.0]] }
+          ]
+        })JSON";
+    }
+
+    auto runWithInput = [&](const std::string& inputSpec, std::string& outFirstRec, std::string& outErr) -> int {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", packPath.string(),
+            "--strict",
+            "--input", inputSpec,
+            "--target", "prod=1/s",
+            "--json"
+        }, out, err);
+        outErr = err.str();
+        if (rc == 0) {
+            const auto j = nlohmann::json::parse(out.str());
+            outFirstRec = j.at("active_recipes").at(0).at("recipe_id").get<std::string>();
+        }
+        return rc;
+    };
+
+    std::string rec, errMsg;
+    ASSERT_EQ(runWithInput("cobble:normal", rec, errMsg), 0) << errMsg;
+    EXPECT_EQ(rec, "r_bloat");
+
+    ASSERT_EQ(runWithInput("cobble:abundant", rec, errMsg), 0) << errMsg;
+    EXPECT_EQ(rec, "r_direct");
+
+    ASSERT_EQ(runWithInput("cobble:free", rec, errMsg), 0) << errMsg;
+    EXPECT_EQ(rec, "r_direct");
+
+    ASSERT_EQ(runWithInput("cobble=100/s:free", rec, errMsg), 0) << errMsg;
+    EXPECT_EQ(rec, "r_direct");
+
+    ASSERT_NE(runWithInput("cobble:bogus", rec, errMsg), 0);
+    EXPECT_NE(errMsg.find("invalid priority"), std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+}

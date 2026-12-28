@@ -213,6 +213,45 @@ export LD_LIBRARY_PATH="$(pwd)/external/or-tools/lib:$LD_LIBRARY_PATH"
   - **Open item for pack + engine follow-up:** `highoctanegasoline=10/s` (UMV Auto-Raw) improved to **`wysiwyg=OK (max_err=8.33e-05)`, `28` nodes, `21` built, `lp=788 ms`** after the pack designer replaced the 9 fake NEI rows in `gt-htgrrecipes.json` with real `1:1` burn recipes; the remaining `7` `0`-built rows are real `umv` mega-chemical-reactor / LCR reactions running `10k–20k L` batches at `<= 1e-9` machines (Stage 3c currently skips `curMach <= kZeroEps`).
   - **Known in-game GTNH 2.9.3 issue (do not "fix" in pack data):** `gt-alloysmelter-ce678052a1` (`2× Glass Dust → 1× Elongated Glass Tube`, `item-bartworks-bwpumpparts`) + `gt-macerator-88546701a1` (`1× bwpumpparts → 3× Glass Dust`) is a real in-game `+1× Glass Dust` duplication loop. It legitimately causes `gtnh_polysilicon_lv_autoraw_clean` to produce PolySilicon with `0` inputs / `0` Water (`7` nodes, `14` built, `wysiwyg=1e-11`) and shifts `gtnh_polysilicon_hv_autoraw_clean` onto `28` nodes (`tiny=6`, `wysiwyg=1.11e-7`).
 
+### Iteration 5 (MILP Conditioning, Pass 3b Round-Robin, `costByp` Guard, Stage 3c Sub-Nano, Farkas Normalization & CLI Priority)
+- **Changes landed (`src/core/graph/ProductionGenerator.cpp`, `src/tools/generate_tool/GenerateCli.cpp`, `tests/test_production_generator.cpp`, `tests/test_generate_tool.cpp`):**
+  1. **Budget-row & Big-M `actRow` normalization (`addLinearUpperBoundRow`, `solveMilpSubset`):** Scaled non-negative upper-bound rows so RHS `== 1.0` (capping matrix coefficients at `<= 1e7`), tightened `xUbK` against `(primaryBudgetUb * 1.02) / relaxedPrimaryCost.x[k]`, normalized continuous `actRow` to `-1.0 * my[k]` for `xUbLocal[k] >= 1e-7` (`kMaxActRowScale = 1e7` fallback), and retained `stage1BackupOut` for Stage 2 budget validation and polish fallback.
+  2. **GLOP lock safety & incumbent-anchored MILP equilibration:** Split `fixZeroVariablesByReducedCost` into read-only `collectZeroVariablesByReducedCost` (before `lockMinimizeStage`, keeping OR-Tools `MPSolverInterface::sync_status_` valid) + `applyZeroVariableFixes` (after `lockMinimizeStage`, keeping `lock1`/`lock2`/`pLock` complete); restored fixed-zero UBs inside `StageLockHandle::relax()`; added `outUsedRelaxedFeasTol`, `maxMassBalanceRelResidual`, and `evalVarSnapshotStage1()` guards on Stage 2/3 snapshots; capped `lockMinimizeStage` `rowScale` at `max(objectiveVal, maxAbsCoeff * 1e-6)`; added incumbent-anchored local column/row equilibration (`[1e-8, 1e8]`) in `solveMilpSubset`; added adaptive `initFeasTol`, `safeNumerics` SCIP retries on `INFEASIBLE`/`ABNORMAL`/`NOT_SOLVED`, `kScaledZeroEps` (`1e-12`) support retention, `minAltSlots` for large supports, and a guarded non-target `< 1e-7` ghost-node rebalance pass.
+  3. **Pass 3b round-robin & active co-product enrichment:** Sorted eligible hop-1 feedback consumers per byproduct by `(static_input_count, net_output_count, time_seconds, rIdx)` and allocated `hop1Budget` in round-robin waves (Wave 0 guarantees 1-input adapters first); added surgical 1-hop active zero-excess co-product enrichment (`static_input_count <= 2`, max 16/round) and 1-input adapter shortcuts inside `selectNarrowedMilpSubset`.
+  4. **Bounded `AllowWithPenalty` `costByp` & `wBypMilp`:** Scoped `0.05 × byp` machine/power guards (and `2×` non-disposal machine/power temp rows) to `MinimizeRawInputs` Stage 2 & polish Stage 2 (keeping `is_disposal` sinks unpenalized); capped `wBypMilp` at `min(3.5 / bypScaleDenom, 12.0 / max(bypScaleDenom, lpBypCost))`; added bounded `0.10` non-disposal power tie-break `wRawPwrMilp`.
+  5. **Stage 3c sub-nanomachine & bounded tick-truncation downsizing:** Removed `curMach <= kZeroEps` skip so `0`-built mega-machines can downsize; allowed bounded `rate_invariant` `eu_in` increases in `Balanced` mode within `allowedPowerDelta`, raised `curSevereTinyJump` cap `1.65× -> 1.95×`, and added per-swap rollback in `runRightSizeRebal`.
+  6. **Endgame latency, Farkas normalization & CLI priority flag:** Cached Balanced Stage 0b calibration across enrichment re-solves (with `< 1e-6` early-break and final recalibration when `stage1Obj < 0.90 * preEnrichStage1Obj`), scoped Stage C `needsUi` to `profsWithDefaultOverride`, added speculative batching (up to 8 independent pins) in Stage F WYSIWYG, switched `eliminateStrictUngroundedCycles` Farkas column scaling to per-candidate output-mass normalization (preventing EOH's `1e6/s` flow from drowning out sub-cycles), and added `:free|:abundant|:normal|:scarce|:precious` suffixes to `generate_tool --input`.
+  7. **Synthetic regression tests:** Added 5 pack-free tests in `tests/test_production_generator.cpp` (`MilpBudgetRowAndBigMActRowPreventPostMilpPolishMismatch`, `LocalMilpRowScalingAndScaledZeroEpsSupportPreventFalseInfeasible`, `Pass3bRoundRobinAndActiveCoProductEnrichmentPreferSimpleAdapterOverDetour`, `AllowWithPenaltyTamesByproductVoidingLoopWhileMinimizeStrictStillMinimizes`, `Stage3cRightsizesSubNanomachineBatchAndBoundedRateInvariantTickTruncation`) and 1 test in `tests/test_generate_tool.cpp` (`InputPrioritySuffixesSteerGenerationAndValidateErrors`).
+- **Verification & Metrics (vs `/tmp/eval_before_iter5.json`):**
+  - **Build (`build-release`):** `factory_planner`, `gamedata_tool`, `generate_tool`, `factory_planner_tests` — clean exit `0`, `0` warnings.
+  - **`ctest` (`build-release`):** **`733 / 733` PASS** (`35.03 s`).
+  - **`--fuzz 40 --seed 42` (GTNH 2.9.3, `max_unlocked_tier=iv`):** **`31 feasible, 9 infeasible, 0 invariant failures | median=1100.3 ms, max=7020.9 ms, wall=48.46 s`**.
+  - **`--eval` (76 scenarios, `build-release`, `wall = 132.37 s` vs `129.74 s`):** **`74 / 76` PASS** (exact same 2 known GTNH 2.9.3 Glass Dust duplication failures):
+    - **`total_nodes`:** `1,429 -> 1,391` (`-38`)
+    - **`tiny_nodes_lt_1e3`:** **`71 -> 56`** (`-15`, `-21%`)
+    - **`ghost_nodes_lt_1e7`:** `0 -> 0`
+    - **`FALLBACK_TO_LP`:** **`2 -> 1`** (`OPTIMAL: 65 -> 65`, `FEASIBLE_TIME_LIMIT: 9 -> 10`)
+  - **Key targeted & eval wins:**
+    - `gtnh_pwr_umv_dyson_swarm_module`: `FALLBACK_TO_LP -> FEASIBLE_TIME_LIMIT`, **`194 -> 191` nodes**, **`534,735 -> 534,734` built**, **`0` ghost nodes**, **`0` SCIP warnings** (`8,901 ms`, `tiny: 11 -> 17`).
+    - `gtnh_pwr_umv_eoh_failed_spacetime`: **clean `PASS`** (`1` node, `8` built, `2/2` inputs `fluid-hydrogen` + `fluid-helium`, `0.0%` delta, `0` warnings).
+    - `gtnh_rpp_iv_autoraw_allow`: **`23 -> 17` nodes, `64 -> 58` built, `2,801 -> 1,118 ms` (`-60%`), `OPTIMAL`**.
+    - `gtnh_pe_lv_autoraw_allow`: **`495 -> 107` built (`-78.4%`), `-1.0%` power**.
+    - `gtnh_pwr_ev_benzene_eu`: **`49 -> 10` nodes (`-39`), `53 -> 27` built (`-49.1%`), `14 -> 0` tiny** (legitimate `< 5%` Balanced tradeoff dropping `fluid-gregtech-nitrogen`: `+177.5%` raw / `+100.2%` power).
+    - `gtnh_pwr_ev_autoraw_eu`: **`5 -> 1` tiny**, `2,514 -> 2,332 ms`.
+    - `gtnh_pwr_uiv_antimatter`: **`288 -> 240` nodes (`-48`), `1 -> 0` tiny** (`FEASIBLE_TIME_LIMIT`, `+816` built / `+14.7%` power).
+    - `gtnh_pbi_iv_autoraw_byp_strict`: **`-20.7%` power, `OPTIMAL`**.
+    - `gtnh_stainless_steel_hv`: **`-12.9%` power**.
+    - `gtnh_rpp_iv_strict_core_inputs`: **`2 -> 0` tiny**, `3,034 -> 2,554 ms`.
+    - `ilmenite_ore_hv_ti_ingot` (7-input Strict HV): **`12` active, `346` built, `0` TFE detour, `619.5 ms`**.
+    - `highoctanegasoline=10/s` (UMV Auto-Raw): **`24` active, `24` built, `0` zero-built rows** (`wysiwyg=OK`, `5.33e-7`).
+    - Old-pack `tungstate_iv_w_dust_raw_strict` (`build-release/bin/game_data`): **`SCIP:OPTIMAL`, `14` active, `298` built, `142,278 EU/t`** (eliminated 805× ABS / 27.3M EU/t Nitrogen-voiding loop).
+  - **Open items for Iteration 6:**
+    - `gtnh_pwr_uhv_naqfuel_mk3_eu`: polish mismatch & Stage 2/3 rejection warnings are eliminated (`lp_stage1_objective = 3.48574`, `lp_primary_objective = 3.48578`, `overhead = 0.001%`, `tiny: 8 -> 4`), **but** SCIP hits `status 6` (`NOT_SOLVED`) inside `--eval`'s `800 ms` limit (`FALLBACK_TO_LP`, `41 -> 48` nodes, `77 -> 80` built, `3,595 ms`).
+    - Endgame latency rose slightly on retries/recalibrations: `dyson_swarm_module` (`7,730 -> 8,901 ms`), `eoh_failed_spacetime` (`4,506 -> 7,295 ms`), `eoh_power_eu` (`3,527 -> 4,515 ms`), `uiv_antimatter` (`5,298 -> 6,690 ms`).
+    - Inspect power/built shifts on `gtnh_pwr_luv_purple_rocket_fuel` (`14 -> 31` nodes, `+49.0%` power, `+64.5%` built), `gtnh_pwr_zpm_the_core_rod` (`+18.0%` power), `gtnh_pwr_uiv_antimatter` (`+816` built / `+14.7%` power), and `dyson_swarm_module` Stage 2/3 LP `status 2` warnings (`tiny: 11 -> 17`).
+    - `gtnh_pwr_uhv_celestial_tungsten_plasma` remains at `tiny = 11` (`74` nodes, `2,237 ms`).
+
+
 
 
 

@@ -39,6 +39,16 @@ namespace {
 
 constexpr int kProjectFormatVersion = 2;
 
+std::optional<GeneratorInputPriority> parseInputPriorityToken(std::string_view tok) {
+    const std::string lower = detail::toLowerCopy(detail::trimCopy(tok));
+    if (lower == "free") return GeneratorInputPriority::Free;
+    if (lower == "abundant") return GeneratorInputPriority::Abundant;
+    if (lower == "normal") return GeneratorInputPriority::Normal;
+    if (lower == "scarce") return GeneratorInputPriority::Scarce;
+    if (lower == "precious") return GeneratorInputPriority::Precious;
+    return std::nullopt;
+}
+
 std::optional<gamedata::RateUnit> parseRateUnitToken(std::string_view tok) {
     const std::string lower = detail::toLowerCopy(detail::trimCopy(tok));
     if (lower == "tick" || lower == "t") return gamedata::RateUnit::PerTick;
@@ -433,14 +443,38 @@ bool buildGeneratorRequestFromArgs(
         req.targets.push_back(std::move(tspec));
     }
 
-    // Inputs
+    // Inputs: supports <res>[:<priority>][=<limit>[/<unit>]] and <res>=<limit>[/<unit>]:<priority>
     for (const std::string& spec : args.inputs) {
         const size_t eq = spec.find('=');
-        std::string resId = (eq == std::string::npos) ? trimCopy(spec) : trimCopy(spec.substr(0, eq));
-        if (resId.empty()) {
+        std::string rawResPart = (eq == std::string::npos) ? trimCopy(spec) : trimCopy(spec.substr(0, eq));
+        std::string rawLimitPart = (eq == std::string::npos) ? std::string{} : trimCopy(spec.substr(eq + 1));
+        if (rawResPart.empty()) {
             err << "Error: invalid --input '" << spec << "'\n";
             return false;
         }
+
+        GeneratorInputPriority priority = GeneratorInputPriority::Normal;
+        bool hasPriority = false;
+        std::string resId = rawResPart;
+
+        // Only strip :<suffix> from resPart if rawResPart is NOT itself a literal resource ID.
+        if (pkg.findResource(pkg.resolveResourceId(rawResPart)) == nullptr) {
+            const size_t colon = rawResPart.rfind(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < rawResPart.size()) {
+                const std::string candRes = trimCopy(rawResPart.substr(0, colon));
+                const std::string candPrio = trimCopy(rawResPart.substr(colon + 1));
+                if (auto parsedPrio = parseInputPriorityToken(candPrio)) {
+                    resId = candRes;
+                    priority = *parsedPrio;
+                    hasPriority = true;
+                } else if (pkg.findResource(pkg.resolveResourceId(candRes)) != nullptr) {
+                    err << "Error: invalid priority '" << candPrio << "' in --input '" << spec
+                        << "' (expected free, abundant, normal, scarce, or precious)\n";
+                    return false;
+                }
+            }
+        }
+
         const std::string resolvedId = pkg.resolveResourceId(resId);
         if (pkg.findResource(resolvedId) == nullptr) {
             err << "Error: unknown input resource '" << resId << "' in pack '" << pkg.game.id << "'\n";
@@ -449,11 +483,27 @@ bool buildGeneratorRequestFromArgs(
 
         GeneratorInputSpec ispec;
         ispec.resource_id = resolvedId;
+        ispec.priority = priority;
         if (eq == std::string::npos) {
             ispec.enabled = true;
             ispec.unlimited = true;
         } else {
-            const std::string limitStr = trimCopy(spec.substr(eq + 1));
+            std::string limitStr = rawLimitPart;
+            if (!hasPriority) {
+                const size_t colon = limitStr.rfind(':');
+                if (colon != std::string::npos && colon > 0 && colon + 1 < limitStr.size()) {
+                    const std::string candPrio = trimCopy(limitStr.substr(colon + 1));
+                    if (auto parsedPrio = parseInputPriorityToken(candPrio)) {
+                        priority = *parsedPrio;
+                        ispec.priority = priority;
+                        limitStr = trimCopy(limitStr.substr(0, colon));
+                    } else {
+                        err << "Error: invalid priority '" << candPrio << "' in --input '" << spec
+                            << "' (expected free, abundant, normal, scarce, or precious)\n";
+                        return false;
+                    }
+                }
+            }
             const std::string lowerLimit = toLowerCopy(limitStr);
             if (lowerLimit == "inf" || lowerLimit == "unlimited") {
                 ispec.enabled = true;
@@ -696,7 +746,7 @@ void printHelp(std::ostream& out) {
         << "Single-Run Options:\n"
         << "  --pack <path>                   Path to pack game.json (or directory containing it)\n"
         << "  --target <res>=<rate>[/<unit>]  Desired output target (repeatable; e.g. iron_plate=60/min)\n"
-        << "  --input <res>[=<limit>[/<unit>]]  Available input resource (unlimited if no =limit, 0 disables)\n"
+        << "  --input <res>[:<prio>][=<lim>[/<unit>]]  Input resource (prio: free|abundant|normal|scarce|precious)\n"
         << "  --strict                          Strict listed-only input mode (disable auto raw inputs)\n"
         << "  --objective <mode>                balanced (default) | raw | machines | nodes | byproducts | metric:<id>\n"
         << "  --byproduct <policy>              allow (default) | strict | forbid\n"
