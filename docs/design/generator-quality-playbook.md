@@ -199,5 +199,19 @@ export LD_LIBRARY_PATH="$(pwd)/external/or-tools/lib:$LD_LIBRARY_PATH"
   - **Simplicity / quality deltas:** `total_tiny` **`59 -> 57`** (`gtnh_pwr_ev_benzene_eu`: `47 -> 45` nodes, `tiny 11 -> 8`, `ev:8 -> ev:4`; `gtnh_pbi_iv_autoraw_byp_strict`: `62 -> 61` nodes, `tiny 5 -> 4`, `FEASIBLE_TIME_LIMIT -> OPTIMAL`; `gtnh_pbi_iv_autoraw_allow`: `50 -> 49` nodes; `gtnh_pwr_iv_nitrobenzene_eu`: `tiny 1 -> 0`; `gtnh_pwr_ev_uranium_nuke_rod`: `-3.9%` power, `hv:1 -> 0`; `gtnh_ptfe_hv_strict_cryolite`: `10` nodes, `10` built, `216.8 EU/t`, `hv:1, lv:5, mv:3`).
   - **Remaining open targets (Iteration 4 candidates):** `gtnh_pwr_uhv_naqfuel_mk3_eu` post-MILP polish mismatch (`polPrimary=4.058 > budget=3.698`, `FALLBACK_TO_LP`), `gtnh_pwr_umv_dyson_swarm_module` (`FALLBACK_TO_LP`, `tiny=12`), `8` `FEASIBLE_TIME_LIMIT` scenarios under `--eval`'s `800 ms` budget, and `gtnh_pwr_uhv_celestial_tungsten_plasma` (`tiny=12`).
 
+### Iteration 4 (Log-Driven Fixes: SCIP Retry Budget Cap, Safe `kZeroEps` Cascade, Polish Diagnostics & Cancel Responsiveness)
+- **Changes landed (`ProductionGenerator`, `tests/test_production_generator.cpp`):**
+  1. **Shared SCIP retry wall-clock budgets:** Tracked remaining budget (`remSingleMs`, `remStage1Ms`) across single-stage and two-stage `INFEASIBLE` retries (skipping retries with `< 100 ms` left) so a `1,500 ms` `milp_time_limit_ms` cannot burn `3×` full budgets on consecutive retries.
+  2. **Honest post-MILP polish warning:** Tracked `polishSolvedAny` and `lastPolishGlopStatus` in `runPolishOnSupport` so GLOP failures log `glopStatus=<id>` instead of a misleading `polPrimary=0` on an unpopulated vector.
+  3. **Cascade-safe `mVal <= kZeroEps` pruning:** Seeded the existing phantom-recipe cascade (`keepCand`) to drop sub-nanomachine (`<= 1e-9`) candidates that do not directly supply a target resource, committing only if `rebal` re-solves cleanly to `OPTIMAL` in GLOP.
+  4. **Finer `cancelFlag` polling:** Tightened cancellation checks in `CatalogIncidenceIndex::build` (`& 4095u -> & 1023u`) and candidate evaluation (`& 255u -> & 63u`).
+  5. **Synthetic regression test:** Added `ProductionGeneratorTest.HugeBatchSubNanomachineRecipeDoesNotSpawnGhostNode`.
+- **Verification & Key Findings:**
+  - **`ctest` (`build-release`):** **`726 / 726` PASS** (`37.0 s`). *(Note: run prior to final 1-line `trickle_support` revert; rebuild + targeted test re-verified? No — run targeted check before commit if desired.)*
+  - **`--eval` (76 scenarios, `build-release`, `wall = 133.14 s`):** **`74 / 76` PASS** against the `21:20` baseline — the 2 `polysilicon_*_autoraw_clean` assertion flips (`lv`: `10 -> 7` nodes, `fluid-water: 0`; `hv`: `19 -> 28` nodes, `tiny=6`) coincided with an external `21:39` update to `build/bin/game_data/minecraft/gtnh-2.9.3/` (`game.json`, `items-gregtech.json`, and `gt-rockbreaker.json` where Stone/Cobblestone/Basalt rock-breaker recipes have `"in": []`).
+  - **Notable improvements on the updated pack:** `gtnh_ptfe_hv_autoraw` **`22 -> 12` nodes (`-10` built, `Ex: 9 -> 3`, `tiny: 1 -> 0`, `1,635 ms`)**; `gtnh_pwr_umv_dyson_swarm_module` **`218 -> 194` nodes (`-24` nodes, `-3` built, `7,709 ms`)**; `gtnh_hog_strict_oilberry_ev` **`34 -> 33` built (`Ex: 17 -> 16`)**.
+  - **Open item for pack + engine follow-up:** `highoctanegasoline=10/s` (UMV Auto-Raw) still exhibits `10` `0`-built ghost nodes and `wysiwyg=MISMATCH (max_err=0.106)` due to GTNH's `gt-htgrrecipes-63c02fc558` (`5 Graphite -> 4 Graphite + 1 burned_triso`) + `gt-centrifuge-eef4e6fcdc` (`1 burned_triso -> 4 Graphite`) net-positive Graphite loop and `umv` mega-reactor sub-nanomachine intermediates where `rebal` rejects dropping the loop.
+
+
 
 

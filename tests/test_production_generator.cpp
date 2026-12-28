@@ -6056,3 +6056,53 @@ TEST(ProductionGeneratorTest, WideRatioStage23AndMilpRemainWysiwygValid) {
     EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
 }
 
+TEST(ProductionGeneratorTest, HugeBatchSubNanomachineRecipeDoesNotSpawnGhostNode) {
+    // Reproduces the GTNH UMV mega-reactor shape: a fast huge-batch alternate with a secondary
+    // byproduct/trace recipe whose machine_count <= 1e-9 (zero in FactorySolver) must not
+    // leave 0-built ghost nodes or break WYSIWYG verification on a normal-scale target.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sub_nano_ghost_test", "name": "Sub-Nanomachine Ghost Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "EU/t" }
+      },
+      "profiles": {
+        "std":  { "metrics": { "power": { "per_machine": "30" } } },
+        "mega": { "complexity_weight": 10.0, "metrics": { "power": { "per_machine": "1" } } }
+      },
+      "resources": [
+        { "id": "raw_a", "name": "Raw A", "raw": true },
+        { "id": "side",  "name": "Side" },
+        { "id": "prod",  "name": "Prod" }
+      ],
+      "machines": [
+        { "id": "sb",   "name": "Singleblock", "profile": "std",  "speed": 1.0 },
+        { "id": "mega", "name": "Mega",        "profile": "mega", "speed": 1000000.0 }
+      ],
+      "recipes": [
+        { "id": "r_main", "name": "Main", "time": 1.0, "machines": ["sb"],
+          "in": [["raw_a", 1.0]], "out": [["prod", 1.0]] },
+        { "id": "r_side_mega", "name": "Mega Side", "time": 10.0, "machines": ["mega"],
+          "in": [["raw_a", 10000.0]], "out": [["side", 10000.0], ["prod", 1e-5]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = true;
+    req.targets.push_back({"prod", "10", gamedata::RateUnit::PerSecond, 10.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    for (const auto& ar : res.active_recipes) {
+        EXPECT_GT(ar.machine_count, 1e-9) << "Ghost recipe emitted: " << ar.recipe_id;
+    }
+}
+

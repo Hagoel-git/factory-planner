@@ -1290,7 +1290,7 @@ CatalogIncidenceIndex CatalogIncidenceIndex::build(
     };
 
     for (size_t r = 0; r < numRec; ++r) {
-        if ((r & 4095u) == 0 && isCancelled(cancelFlag)) {
+        if ((r & 1023u) == 0 && isCancelled(cancelFlag)) {
             idx.m_cancelled = true;
             return idx;
         }
@@ -5851,7 +5851,7 @@ GeneratorResult ProductionGenerator::generate(
                         nextFrontier.size() >= kMaxAutoEnumVariantsPerMachine) {
                         break;
                     }
-                    if ((++evalCounter & 255u) == 0 && isCancelled(cancelFlag)) {
+                    if ((++evalCounter & 63u) == 0 && isCancelled(cancelFlag)) {
                         return;
                     }
                     auto trialParams = state.explicit_params;
@@ -5984,7 +5984,7 @@ GeneratorResult ProductionGenerator::generate(
         size_t baseMachineCandSlots = 0;
 
         for (const std::string& machId : candidateMachines) {
-            if ((++evalCounter & 255u) == 0 && isCancelled(cancelFlag)) {
+            if ((++evalCounter & 63u) == 0 && isCancelled(cancelFlag)) {
                 result.status = GeneratorStatus::Cancelled;
                 return false;
             }
@@ -8720,25 +8720,25 @@ GeneratorResult ProductionGenerator::generate(
         MilpSolveOutcome bestOut;
 
         if (preSurvivingCount <= kTwoStageMilpThreshold) {
+            const auto remSingleMs = [&]() -> int {
+                const int elapsed = static_cast<int>(std::ceil(absl::ToDoubleMilliseconds(absl::Now() - tMilpStart)));
+                return req.milp_time_limit_ms - elapsed;
+            };
+            const MilpModelSize singleSize =
+                (largeConeMode || numCands > 250) ? MilpModelSize::Large : MilpModelSize::Small;
             bestOut = solveMilpSubset(
                 survivesX, xScaledSol, uScaledSol, sScaledSol,
-                req.milp_time_limit_ms,
-                (largeConeMode || numCands > 250) ? MilpModelSize::Large : MilpModelSize::Small,
-                req.milp_relative_gap);
-            if (bestOut.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag)) {
+                req.milp_time_limit_ms, singleSize, req.milp_relative_gap);
+            if (bestOut.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag) && remSingleMs() >= 100) {
                 bestOut = solveMilpSubset(
                     survivesX, xScaledSol, uScaledSol, sScaledSol,
-                    req.milp_time_limit_ms,
-                    (largeConeMode || numCands > 250) ? MilpModelSize::Large : MilpModelSize::Small,
-                    req.milp_relative_gap,
+                    remSingleMs(), singleSize, req.milp_relative_gap,
                     /*useRcBounds=*/false);
             }
-            if (bestOut.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag)) {
+            if (bestOut.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag) && remSingleMs() >= 100) {
                 bestOut = solveMilpSubset(
                     survivesX, xScaledSol, uScaledSol, sScaledSol,
-                    req.milp_time_limit_ms,
-                    (largeConeMode || numCands > 250) ? MilpModelSize::Large : MilpModelSize::Small,
-                    req.milp_relative_gap,
+                    remSingleMs(), singleSize, req.milp_relative_gap,
                     /*useRcBounds=*/false,
                     /*feasTol=*/1e-6);
             }
@@ -9264,19 +9264,23 @@ GeneratorResult ProductionGenerator::generate(
             const int stage1BudgetMs = std::min(
                 req.milp_time_limit_ms,
                 std::max(300, (req.milp_time_limit_ms * 60) / 100));
+            const auto remStage1Ms = [&]() -> int {
+                const int elapsed = static_cast<int>(std::ceil(absl::ToDoubleMilliseconds(absl::Now() - tMilpStart)));
+                return stage1BudgetMs - elapsed;
+            };
             MilpSolveOutcome out1 = solveMilpSubset(
                 subset1, xScaledSol, uScaledSol, sScaledSol,
                 stage1BudgetMs, MilpModelSize::Narrowed, twoStageGap);
-            if (out1.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag)) {
+            if (out1.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag) && remStage1Ms() >= 100) {
                 out1 = solveMilpSubset(
                     subset1, xScaledSol, uScaledSol, sScaledSol,
-                    stage1BudgetMs, MilpModelSize::Narrowed, twoStageGap,
+                    remStage1Ms(), MilpModelSize::Narrowed, twoStageGap,
                     /*useRcBounds=*/false);
             }
-            if (out1.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag)) {
+            if (out1.status == MPSolver::INFEASIBLE && !isCancelled(cancelFlag) && remStage1Ms() >= 100) {
                 out1 = solveMilpSubset(
                     subset1, xScaledSol, uScaledSol, sScaledSol,
-                    stage1BudgetMs, MilpModelSize::Narrowed, twoStageGap,
+                    remStage1Ms(), MilpModelSize::Narrowed, twoStageGap,
                     /*useRcBounds=*/false,
                     /*feasTol=*/1e-6);
             }
@@ -9588,6 +9592,8 @@ GeneratorResult ProductionGenerator::generate(
             // SCIP vector if dropping SCIP Big-M trickle binaries (my[k]=0, mx[k]>0) makes exact GLOP
             // infeasible; first retry polish including trickle_support, and if still infeasible fall
             // back cleanly to the verified continuous LP solution.
+            bool polishSolvedAny = false;
+            int lastPolishGlopStatus = -1;
             auto runPolishOnSupport = [&](const std::vector<uint8_t>& supp,
                                           const std::vector<double>& caps,
                                           bool enforcePrimaryBudget,
@@ -9693,6 +9699,7 @@ GeneratorResult ProductionGenerator::generate(
                     }
                     if (pst == MPSolver::OPTIMAL) {
                         ok = true;
+                        polishSolvedAny = true;
                         for (size_t k = 0; k < numCands; ++k) outX[k] = cleanScaledVal(px[k]);
                         for (size_t c = 0; c < numConeRes; ++c) {
                             outU[c] = cleanScaledVal(pu[c]);
@@ -9704,6 +9711,7 @@ GeneratorResult ProductionGenerator::generate(
                             polLocks.push_back(lockMinimizeStage(*polish, pTerms, pObj));
                         }
                     } else {
+                        lastPolishGlopStatus = static_cast<int>(pst);
                         break;
                     }
                 }
@@ -9775,13 +9783,21 @@ GeneratorResult ProductionGenerator::generate(
                 uScaledSol = std::move(uPolScaled);
                 sScaledSol = std::move(sPolScaled);
             } else {
-                const double dbgPolPrim = relaxedPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
                 const double dbgBudget = (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
                 result.stats.milp_status = GeneratorMilpStatus::FallbackToLp;
-                LOG(WARNING) << "ProductionGenerator: Post-MILP polish failed on MILP support "
-                                "(polPrimary=" << dbgPolPrim << " budget=" << dbgBudget
-                                << " useRelaxed=" << useRelaxedBudget
-                                << "); keeping verified mass-balanced LP solution.";
+                if (polishSolvedAny) {
+                    const double dbgPolPrim = relaxedPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
+                    LOG(WARNING) << "ProductionGenerator: Post-MILP polish failed on MILP support "
+                                    "(polPrimary=" << dbgPolPrim << " budget=" << dbgBudget
+                                    << " useRelaxed=" << useRelaxedBudget
+                                    << "); keeping verified mass-balanced LP solution.";
+                } else {
+                    LOG(WARNING) << "ProductionGenerator: Post-MILP polish GLOP failed on MILP support "
+                                    "(glopStatus=" << lastPolishGlopStatus
+                                    << " budget=" << dbgBudget
+                                    << " useRelaxed=" << useRelaxedBudget
+                                    << "); keeping verified mass-balanced LP solution.";
+                }
             }
         } else {
             result.stats.milp_status = GeneratorMilpStatus::FallbackToLp;
@@ -10600,10 +10616,27 @@ GeneratorResult ProductionGenerator::generate(
     // unbacked recipes and rebalance the remaining active support cleanly before Stage F synthesis.
     {
         std::vector<uint8_t> keepCand(numCands, 0);
-        for (size_t k = 0; k < numCands; ++k) {
-            if (xSol[k] > 0.0) keepCand[k] = 1;
-        }
         bool anyPruned = false;
+        for (size_t k = 0; k < numCands; ++k) {
+            if (xSol[k] <= 0.0) continue;
+            const double mVal = xSol[k] * candidates[k].craft_time_s;
+            if (mVal <= kZeroEps) {
+                bool suppliesTarget = false;
+                for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+                    if (!isTargetRes[resIdx]) continue;
+                    const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                    if (amt * xSol[k] > 1e-5 * std::max(1e-12, demandByCone[c])) {
+                        suppliesTarget = true;
+                        break;
+                    }
+                }
+                if (!suppliesTarget) {
+                    anyPruned = true;
+                    continue;
+                }
+            }
+            keepCand[k] = 1;
+        }
         while (true) {
             std::vector<double> sup(numConeRes, 0.0);
             for (size_t c = 0; c < numConeRes; ++c) {
