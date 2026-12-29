@@ -679,3 +679,172 @@ TEST(GenerateToolTest, CoProductAutoTargetSyntaxAndValidation) {
         EXPECT_EQ(j.at("status").get<std::string>(), "INVALID_REQUEST");
     }
 }
+
+TEST(GenerateToolTest, NoDupLoopsCliFlagAndEvalScenarioSupport) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "fp_gen_tool_dup_loops_test";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const TempDirGuard guard{tmpDir};
+    const auto packPath = tmpDir / "game.json";
+    {
+        std::ofstream ofs(packPath);
+        ofs << R"JSON({
+          "schema_version": 4,
+          "game": { "id": "cli_dup_test", "name": "CLI Dup Loop Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resources": [
+            { "id": "sand",  "name": "Sand",  "raw": true },
+            { "id": "dust",  "name": "Dust" },
+            { "id": "tube",  "name": "Tube" },
+            { "id": "plate", "name": "Plate" }
+          ],
+          "machines": [
+            { "id": "m", "name": "Machine" }
+          ],
+          "recipes": [
+            { "id": "crush_sand", "name": "Crush Sand", "time": 1.0, "machines": ["m"],
+              "in": [["sand", 1.0]], "out": [["dust", 1.0]] },
+            { "id": "make_tube", "name": "Make Tube", "time": 1.0, "machines": ["m"],
+              "in": [["dust", 2.0]], "out": [["tube", 1.0]] },
+            { "id": "crush_tube", "name": "Crush Tube", "time": 1.0, "machines": ["m"],
+              "in": [["tube", 1.0]], "out": [["dust", 3.0]] },
+            { "id": "smelt_plate", "name": "Smelt Plate", "time": 1.0, "machines": ["m"],
+              "in": [["dust", 1.0]], "out": [["plate", 1.0]] }
+          ]
+        })JSON";
+    }
+
+    auto findUsed = [](const nlohmann::json& j, const std::string& resId) -> double {
+        for (const auto& inp : j.at("used_inputs")) {
+            if (inp.at("resource_id").get<std::string>() == resId) {
+                return inp.at("rate_per_s").get<double>();
+            }
+        }
+        return 0.0;
+    };
+
+    // 1. Default CLI allows duplication loop (0 sand)
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", packPath.string(),
+            "--target", "plate=2/s",
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << err.str();
+        EXPECT_NEAR(findUsed(nlohmann::json::parse(out.str()), "sand"), 0.0, 1e-4);
+    }
+
+    // 2. --no-dup-loops bans duplication loop and consumes 2.0 sand/s
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", packPath.string(),
+            "--target", "plate=2/s",
+            "--no-dup-loops",
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << err.str();
+        EXPECT_NEAR(findUsed(nlohmann::json::parse(out.str()), "sand"), 2.0, 1e-3);
+    }
+
+    // 3. Eval suite JSON "avoid_duplication_loops": true parses & enforces must_use_inputs
+    const auto suitePath = tmpDir / "suite.json";
+    {
+        std::ofstream ofs(suitePath);
+        ofs << R"JSON({
+          "version": 1,
+          "scenarios": [
+            {
+              "id": "dup_guarded",
+              "pack": ")JSON" << packPath.string() << R"JSON(",
+              "targets": ["plate=2/s"],
+              "strict": false,
+              "avoid_duplication_loops": true,
+              "assertions": {
+                "expect_status": "SUCCESS",
+                "must_use_inputs": ["sand"]
+              }
+            }
+          ]
+        })JSON";
+    }
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--eval", suitePath.string(),
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << err.str() << "\n" << out.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("passed").get<size_t>(), 1u);
+        EXPECT_EQ(j.at("failed").get<size_t>(), 0u);
+    }
+}
+
+TEST(GenerateToolTest, ExtendedFuzzExercisesCoProductPrioritiesAndNoDupLoops) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "fp_gen_tool_ext_fuzz_test";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const TempDirGuard guard{tmpDir};
+    const auto packPath = tmpDir / "game.json";
+    {
+        std::ofstream ofs(packPath);
+        ofs << R"JSON({
+          "schema_version": 4,
+          "game": { "id": "cli_ext_fuzz", "name": "CLI Extended Fuzz Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resources": [
+            { "id": "ore",     "name": "Ore",     "raw": true },
+            { "id": "water",   "name": "Water",   "raw": true },
+            { "id": "dust",    "name": "Dust" },
+            { "id": "tube",    "name": "Tube" },
+            { "id": "primary", "name": "Primary" },
+            { "id": "coprod",  "name": "Co-Product" }
+          ],
+          "machines": [
+            { "id": "m", "name": "Machine" }
+          ],
+          "recipes": [
+            { "id": "crush_ore", "name": "Crush Ore", "time": 1.0, "machines": ["m"],
+              "in": [["ore", 1.0]], "out": [["dust", 1.0]] },
+            { "id": "dup_a", "name": "Dup A", "time": 1.0, "machines": ["m"],
+              "in": [["dust", 2.0]], "out": [["tube", 1.0]] },
+            { "id": "dup_b", "name": "Dup B", "time": 1.0, "machines": ["m"],
+              "in": [["tube", 1.0]], "out": [["dust", 3.0]] },
+            { "id": "split", "name": "Split", "time": 1.0, "machines": ["m"],
+              "in": [["dust", 2.0], ["water", 1.0]], "out": [["primary", 1.0], ["coprod", 1.0]] },
+            { "id": "refine_co", "name": "Refine Co", "time": 1.0, "machines": ["m"],
+              "in": [["coprod", 1.0]], "out": [["primary", 1.0]] }
+          ]
+        })JSON";
+    }
+
+    std::ostringstream out, err;
+    const int rc = generate_tool::runGenerateCli({
+        "--fuzz", "30",
+        "--seed", "42",
+        "--pack", packPath.string(),
+        "--json"
+    }, out, err);
+    ASSERT_EQ(rc, 0) << err.str() << "\n" << out.str();
+    const auto j = nlohmann::json::parse(out.str());
+    EXPECT_EQ(j.at("cases").get<size_t>(), 30u);
+    EXPECT_EQ(j.at("invariant_failures").get<size_t>(), 0u);
+
+    bool sawRegimeA = false;
+    bool sawRegimeB = false;
+    bool sawPrioShift = false;
+    bool sawNoDupLoops = false;
+    for (const auto& rec : j.at("results")) {
+        const std::string regime = rec.at("regime").get<std::string>();
+        if (regime == "coprod_regime_a") sawRegimeA = true;
+        if (regime == "coprod_regime_b") sawRegimeB = true;
+        if (rec.at("has_priority_shift").get<bool>()) sawPrioShift = true;
+        if (rec.at("avoid_duplication_loops").get<bool>()) sawNoDupLoops = true;
+    }
+    EXPECT_TRUE(sawRegimeA);
+    EXPECT_TRUE(sawRegimeB);
+    EXPECT_TRUE(sawPrioShift);
+    EXPECT_TRUE(sawNoDupLoops);
+}

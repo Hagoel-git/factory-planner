@@ -1929,6 +1929,161 @@
         "must_use_inputs": ["item-gregtech-gt-metaitem-01-5520"],
         "min_target_rates": {"item-gregtech-gt-metaitem-01-2071": 0.04}
       }
+    },
+    {
+      "id": "fac_oil_cracking_coprod_regime_a",
+      "pack": "factorio/2.1.25",
+      "description": "Factorio Oil Cracking Co-product (Regime A): fixed Lubricant 25/s + auto Petroleum Gas without buying extra Crude Oil",
+      "targets": [
+        "lubricant=25/s",
+        "petroleum-gas=auto"
+      ],
+      "inputs": [
+        "crude-oil",
+        "water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"surface": "nauvis"},
+      "primary_inputs": ["crude-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_input_rates": {"crude-oil": 100.1},
+        "min_target_rates": {"petroleum-gas": 84.9}
+      }
+    },
+    {
+      "id": "fac_oil_cracking_coprod_regime_b",
+      "pack": "factorio/2.1.25",
+      "description": "Factorio Oil Cracking Co-product (Regime B): capped Crude Oil 100/s maximizing auto Petroleum Gas with zero excess",
+      "targets": [
+        "petroleum-gas=auto"
+      ],
+      "inputs": [
+        "crude-oil=100/s",
+        "water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "forbid",
+      "globals": {"surface": "nauvis"},
+      "primary_inputs": ["crude-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_excess_count": 0,
+        "max_input_rates": {"crude-oil": 100.1},
+        "min_target_rates": {"petroleum-gas": 97.4}
+      }
+    },
+    {
+      "id": "sat_oil_residual_rubber_coprod",
+      "pack": "satisfactory/1.2.4.0",
+      "description": "Satisfactory Rubber + Residual Fuel Co-product (Regime A): 1.5/s Crude Oil -> fixed Fuel 40/min + auto Rubber 60/min (no alternates, zero excess)",
+      "targets": [
+        "liquid-fuel=40/min",
+        "rubber=auto"
+      ],
+      "inputs": [
+        "liquid-oil",
+        "water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "filters": {"alternate": "exclude"},
+      "primary_inputs": ["liquid-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_excess_count": 0,
+        "max_input_rates": {"liquid-oil": 1.55},
+        "min_target_rates": {"rubber": 0.99}
+      }
+    },
+    {
+      "id": "sat_aluminum_coprod_silica",
+      "pack": "satisfactory/1.2.4.0",
+      "description": "Satisfactory Aluminum Scrap Co-product (Regime A): fixed Aluminum Scrap 180/min + auto Silica (no alternates)",
+      "targets": [
+        "aluminum-scrap=180/min",
+        "silica=auto"
+      ],
+      "inputs": [
+        "ore-bauxite",
+        "water",
+        "coal"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "filters": {"alternate": "exclude"},
+      "primary_inputs": ["ore-bauxite"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_excess_count": 0,
+        "max_input_rates": {"ore-bauxite": 2.05},
+        "min_target_rates": {"silica": 0.80}
+      }
+    },
+    {
+      "id": "gtnh_polysilicon_lv_autoraw_no_dup_loops",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV Silicon Solar Grade (PolySilicon) 0.1/s (Auto-Raw, clean filters, --no-dup-loops)",
+      "targets": ["item-gregtech-gt-metaitem-01-2856=0.1/s"],
+      "strict": false,
+      "avoid_duplication_loops": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv"},
+      "filters": {
+        "magic": "exclude",
+        "bees": "exclude",
+        "mob_farms": "exclude",
+        "planetary_drilling": "exclude",
+        "uu_matter": "exclude",
+        "recycling": "exclude"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_tiny_nodes": 0,
+        "must_use_inputs": ["item-minecraft-cobblestone"]
+      }
+    },
+    {
+      "id": "gtnh_polysilicon_hv_autoraw_no_dup_loops",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Silicon Solar Grade (PolySilicon) 0.1/s (Auto-Raw, clean filters, --no-dup-loops)",
+      "targets": ["item-gregtech-gt-metaitem-01-2856=0.1/s"],
+      "strict": false,
+      "avoid_duplication_loops": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "filters": {
+        "magic": "exclude",
+        "bees": "exclude",
+        "mob_farms": "exclude",
+        "planetary_drilling": "exclude",
+        "uu_matter": "exclude",
+        "recycling": "exclude"
+      },
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_tiny_nodes": 1,
+        "must_use_inputs": ["item-minecraft-cobblestone"]
+      }
     }
   ]
 }

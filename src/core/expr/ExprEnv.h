@@ -166,6 +166,8 @@ struct MachineEvalInfo {
     std::string id;
     double speed = 1.0;
     std::unordered_map<std::string, EvalValue> attrs;
+    // Optional non-owning pointer for zero-copy batch evaluation.
+    const std::unordered_map<std::string, EvalValue>* attrs_ptr = nullptr;
 };
 
 struct RecipeEvalInfo {
@@ -190,6 +192,8 @@ struct PortEvalInfo {
     std::optional<std::string> base_resource;
     std::optional<std::string> resource;
     std::unordered_map<std::string, EvalValue> attrs;
+    // Optional non-owning pointer for zero-copy batch evaluation.
+    const std::unordered_map<std::string, EvalValue>* attrs_ptr = nullptr;
 };
 
 struct NodeEvalInfo {
@@ -239,6 +243,8 @@ struct EvalEnv {
     NodeEvalInfo node;
 
     std::unordered_map<std::string, EvalValue> globals;
+    // Optional non-owning pointer for zero-copy evaluation against immutable ResolvedGlobals.
+    const std::unordered_map<std::string, EvalValue>* globals_ptr = nullptr;
     std::unordered_map<std::string, EvalValue> params;
     std::unordered_map<std::string, EvalValue> lets;
 

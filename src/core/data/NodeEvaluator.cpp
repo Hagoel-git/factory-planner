@@ -30,7 +30,7 @@ void lockAllPortsInactive(NodeEval& nodeEval) {
 void populateMachineEnv(const Machine& machine, expr::EvalEnv& env) {
     env.machine.id = machine.id;
     env.machine.speed = machine.speed;
-    env.machine.attrs = machine.attrs;
+    env.machine.attrs_ptr = &machine.attrs;
 }
 
 void populateRecipeEnv(const Recipe& recipe, expr::EvalEnv& env) {
@@ -41,7 +41,7 @@ void populateRecipeEnv(const Recipe& recipe, expr::EvalEnv& env) {
     env.recipe.input_fluids_total = recipe.input_fluids_total;
     env.recipe.output_items_total = recipe.output_items_total;
     env.recipe.output_fluids_total = recipe.output_fluids_total;
-    env.recipe.attrs = recipe.attrs;
+    env.recipe.attrs_ptr = &recipe.attrs;
 }
 
 void populateMachineAndRecipeEnv(
@@ -80,7 +80,6 @@ bool evalVisibilityBoolExpr(
 }
 
 void bindRecipePortToEnv(const RecipePort& p, expr::PortEvalInfo& outPort) {
-    outPort = expr::PortEvalInfo{};
     outPort.dir = p.dir;
     outPort.amount = p.amount;
     outPort.chance = p.chance;
@@ -88,7 +87,7 @@ void bindRecipePortToEnv(const RecipePort& p, expr::PortEvalInfo& outPort) {
     outPort.index = static_cast<double>(p.index);
     outPort.base_resource = p.res;
     outPort.resource = std::nullopt;
-    outPort.attrs = p.attrs;
+    outPort.attrs_ptr = &p.attrs;
 }
 
 const RecipePort* findUniquePortForResourceParam(
@@ -1043,7 +1042,7 @@ std::unordered_map<std::string, ParamValue> resolveInitialNodeParams(
 
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineAndRecipeEnv(*machine, *recipe, env);
-    env.globals = globals->eval_values;
+    env.globals_ptr = &globals->eval_values;
 
     const std::unordered_map<std::string, ParamValue> emptyStored;
     std::unordered_set<std::string> warnedGlobals;
@@ -1089,7 +1088,8 @@ NodeEval evaluateNode(
     const ResolvedGlobals& globals,
     std::string_view nodeLabel,
     bool collectUi,
-    bool linearMetricsOnly) {
+    bool linearMetricsOnly,
+    bool collectPostSolveCache) {
     NodeEval nodeEval;
 
     const Machine* machine = pkg.findMachine(machineId);
@@ -1124,7 +1124,29 @@ NodeEval evaluateNode(
         return nodeEval;
     }
 
-    const std::string effectiveNodeLabel = nodeLabel.empty() ? machine->name : std::string(nodeLabel);
+    return evaluateNode(
+        pkg, *machine, *recipe, *profile, nodeParams, globals, nodeLabel,
+        collectUi, linearMetricsOnly, collectPostSolveCache);
+}
+
+NodeEval evaluateNode(
+    const GamePackage& pkg,
+    const Machine& machineRef,
+    const Recipe& recipeRef,
+    const Profile& profileRef,
+    const std::unordered_map<std::string, ParamValue>& nodeParams,
+    const ResolvedGlobals& globals,
+    std::string_view nodeLabel,
+    bool collectUi,
+    bool linearMetricsOnly,
+    bool collectPostSolveCache) {
+    NodeEval nodeEval;
+    const Machine* machine = &machineRef;
+    const Recipe* recipe = &recipeRef;
+    const Profile* profile = &profileRef;
+
+    const std::string_view effectiveNodeLabel =
+        nodeLabel.empty() ? std::string_view(machine->name) : nodeLabel;
 
     // Populate the stable port superset upfront (§0 Q2, §7.4)
     nodeEval.ports.reserve(recipe->in.size() + recipe->out.size() + profile->extra_ports.size());
@@ -1161,29 +1183,34 @@ NodeEval evaluateNode(
 
     static const CompiledRecipeProfile kEmptyCrp;
     const CompiledRecipeProfile* crpPtr = nullptr;
-    auto crpIt = recipe->compiled_by_profile.find(profile->id);
-    if (crpIt != recipe->compiled_by_profile.end()) {
-        crpPtr = &crpIt->second;
-    } else if (std::find(recipe->compatible_profile_ids.begin(),
-                         recipe->compatible_profile_ids.end(),
-                         profile->id) != recipe->compatible_profile_ids.end()) {
-        crpPtr = &kEmptyCrp;
-    } else {
-        nodeEval.status = EvalStatus::ERROR;
-        nodeEval.messages.push_back(EvalMessage{
-            EvalStatus::ERROR,
-            "Machine '" + machine->id + "' (profile '" + profile->id +
-                "') cannot run recipe '" + recipe->id + "'",
-            "recipe"
-        });
-        lockAllPortsInactive(nodeEval);
-        return nodeEval;
+    if (!recipe->compiled_by_profile.empty()) {
+        auto crpIt = recipe->compiled_by_profile.find(profile->id);
+        if (crpIt != recipe->compiled_by_profile.end()) {
+            crpPtr = &crpIt->second;
+        }
+    }
+    if (crpPtr == nullptr) {
+        if (std::find(recipe->compatible_profile_ids.begin(),
+                      recipe->compatible_profile_ids.end(),
+                      profile->id) != recipe->compatible_profile_ids.end()) {
+            crpPtr = &kEmptyCrp;
+        } else {
+            nodeEval.status = EvalStatus::ERROR;
+            nodeEval.messages.push_back(EvalMessage{
+                EvalStatus::ERROR,
+                "Machine '" + machine->id + "' (profile '" + profile->id +
+                    "') cannot run recipe '" + recipe->id + "'",
+                "recipe"
+            });
+            lockAllPortsInactive(nodeEval);
+            return nodeEval;
+        }
     }
     const CompiledRecipeProfile& crp = *crpPtr;
 
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineAndRecipeEnv(*machine, *recipe, env);
-    env.globals = globals.eval_values;
+    env.globals_ptr = &globals.eval_values;
 
     std::unordered_set<std::string> warnedGlobalsOnNode;
 
@@ -1201,7 +1228,7 @@ NodeEval evaluateNode(
     };
 
     auto evalCompiledExpr = [&](const expr::CompiledExpr& cexpr,
-                                const std::string& source,
+                                auto&& makeSource,
                                 expr::EvalValue& outVal) -> bool {
         if (!propagateReferencedGlobalStatuses(
                 cexpr, globals, warnedGlobalsOnNode, nodeEval.status, nodeEval.messages)) {
@@ -1210,7 +1237,7 @@ NodeEval evaluateNode(
         }
         expr::EvalResult res = expr::evaluate(cexpr, env);
         if (!res.ok) {
-            failRuntimeError(res.error, source);
+            failRuntimeError(res.error, makeSource());
             return false;
         }
         outVal = std::move(res.value);
@@ -1219,7 +1246,7 @@ NodeEval evaluateNode(
 
     auto evalBoolOrExpr = [&](const BoolOrExpr& be,
                               bool defaultVal,
-                              const std::string& source,
+                              auto&& makeSource,
                               bool& outBool) -> bool {
         if (!be.is_present) {
             outBool = defaultVal;
@@ -1230,7 +1257,7 @@ NodeEval evaluateNode(
             return true;
         }
         expr::EvalValue v;
-        if (!evalCompiledExpr(be.compiled_expr, source, v)) {
+        if (!evalCompiledExpr(be.compiled_expr, makeSource, v)) {
             return false;
         }
         outBool = v.asBool();
@@ -1242,6 +1269,17 @@ NodeEval evaluateNode(
     // Evaluate every parameter so param_visible and param_ui are populated
     // for downstream UI widgets even when an earlier parameter blocks/errors.
     // ========================================================================
+    const size_t paramCount = profile->params.size();
+    env.params.reserve(paramCount);
+    nodeEval.resolved_params.reserve(paramCount);
+    nodeEval.param_visible.reserve(paramCount);
+    if (collectUi) {
+        nodeEval.param_ui.reserve(paramCount);
+    }
+    if (collectPostSolveCache) {
+        nodeEval.resolved_param_eval_values.reserve(paramCount);
+    }
+
     bool step1Failed = false;
     std::unordered_set<std::string> failedParamIds;
     for (const std::string& pid : profile->params) {
@@ -1260,7 +1298,9 @@ NodeEval evaluateNode(
         upgradeStatus(nodeEval.status, pres.status);
 
         nodeEval.param_visible[pid] = pres.visible;
-        nodeEval.param_ui[pid] = std::move(pres.ui);
+        if (collectUi) {
+            nodeEval.param_ui[pid] = std::move(pres.ui);
+        }
 
         if (pres.status == EvalStatus::BLOCKED ||
             pres.status == EvalStatus::ERROR ||
@@ -1270,8 +1310,10 @@ NodeEval evaluateNode(
             continue;
         }
 
-        nodeEval.resolved_params[pid] = pres.resolved_param;
-        nodeEval.resolved_param_eval_values[pid] = pres.eval_value;
+        nodeEval.resolved_params[pid] = std::move(pres.resolved_param);
+        if (collectPostSolveCache) {
+            nodeEval.resolved_param_eval_values[pid] = pres.eval_value;
+        }
         env.params[pid] = std::move(pres.eval_value);
     }
 
@@ -1290,17 +1332,26 @@ NodeEval evaluateNode(
         ? crp.compiled_lets
         : profile->compiled_lets;
 
+    env.lets.reserve(letOrder.size());
+    if (collectPostSolveCache) {
+        nodeEval.resolved_lets.reserve(letOrder.size());
+    }
+
     for (const std::string& lname : letOrder) {
         const expr::CompiledExpr& lexpr = compiledLets.at(lname);
-        std::string src = crp.has_let_overrides && recipe->overrides.let.count(lname)
-            ? ("recipes/" + recipe->id + "/overrides/let/" + lname)
-            : ("profiles/" + profile->id + "/let/" + lname);
+        auto makeLetSrc = [&]() -> std::string {
+            return crp.has_let_overrides && recipe->overrides.let.count(lname)
+                ? ("recipes/" + recipe->id + "/overrides/let/" + lname)
+                : ("profiles/" + profile->id + "/let/" + lname);
+        };
         expr::EvalValue lval;
-        if (!evalCompiledExpr(lexpr, src, lval)) {
+        if (!evalCompiledExpr(lexpr, makeLetSrc, lval)) {
             return nodeEval;
         }
-        env.lets[lname] = lval;
-        nodeEval.resolved_lets[lname] = std::move(lval);
+        if (collectPostSolveCache) {
+            nodeEval.resolved_lets[lname] = lval;
+        }
+        env.lets[lname] = std::move(lval);
     }
 
     // ========================================================================
@@ -1308,9 +1359,11 @@ NodeEval evaluateNode(
     // ========================================================================
     for (size_t i = 0; i < profile->requires_rules.size(); ++i) {
         const RequireRule& req = profile->requires_rules[i];
-        std::string src = "profiles/" + profile->id + "/requires/" + std::to_string(i);
+        auto makeReqSrc = [&]() -> std::string {
+            return "profiles/" + profile->id + "/requires/" + std::to_string(i);
+        };
         expr::EvalValue rval;
-        if (!evalCompiledExpr(req.compiled_expr, src, rval)) {
+        if (!evalCompiledExpr(req.compiled_expr, makeReqSrc, rval)) {
             return nodeEval;
         }
         if (!rval.asBool()) {
@@ -1318,7 +1371,7 @@ NodeEval evaluateNode(
             nodeEval.messages.push_back(EvalMessage{
                 EvalStatus::BLOCKED,
                 req.message,
-                std::move(src)
+                makeReqSrc()
             });
             lockAllPortsInactive(nodeEval);
             return nodeEval;
@@ -1327,9 +1380,11 @@ NodeEval evaluateNode(
 
     for (size_t i = 0; i < crp.extra_requires.size(); ++i) {
         const RequireRule& req = crp.extra_requires[i];
-        std::string src = "recipes/" + recipe->id + "/overrides/requires/" + std::to_string(i);
+        auto makeReqSrc = [&]() -> std::string {
+            return "recipes/" + recipe->id + "/overrides/requires/" + std::to_string(i);
+        };
         expr::EvalValue rval;
-        if (!evalCompiledExpr(req.compiled_expr, src, rval)) {
+        if (!evalCompiledExpr(req.compiled_expr, makeReqSrc, rval)) {
             return nodeEval;
         }
         if (!rval.asBool()) {
@@ -1337,7 +1392,7 @@ NodeEval evaluateNode(
             nodeEval.messages.push_back(EvalMessage{
                 EvalStatus::BLOCKED,
                 req.message,
-                std::move(src)
+                makeReqSrc()
             });
             lockAllPortsInactive(nodeEval);
             return nodeEval;
@@ -1351,19 +1406,21 @@ NodeEval evaluateNode(
         const expr::CompiledExpr& ctExpr = crp.craft_time_override.has_value()
             ? *crp.craft_time_override
             : profile->compiled_craft_time;
-        std::string ctSrc = crp.craft_time_override.has_value()
-            ? ("recipes/" + recipe->id + "/overrides/craft_time")
-            : ("profiles/" + profile->id + "/craft_time");
+        auto makeCtSrc = [&]() -> std::string {
+            return crp.craft_time_override.has_value()
+                ? ("recipes/" + recipe->id + "/overrides/craft_time")
+                : ("profiles/" + profile->id + "/craft_time");
+        };
 
         expr::EvalValue ctVal;
-        if (!evalCompiledExpr(ctExpr, ctSrc, ctVal)) {
+        if (!evalCompiledExpr(ctExpr, makeCtSrc, ctVal)) {
             return nodeEval;
         }
         double ct = ctVal.asNumber();
         if (!std::isfinite(ct) || ct <= 0.0) {
             std::ostringstream oss;
             oss << "craft_time evaluated to " << ct << " s (must be > 0)";
-            return failRuntimeError(oss.str(), std::move(ctSrc));
+            return failRuntimeError(oss.str(), makeCtSrc());
         }
         ct = expr::normalizeZero(ct);
         nodeEval.craft_time_s = ct;
@@ -1382,35 +1439,48 @@ NodeEval evaluateNode(
             const CompiledRecipePort& cp = (i < cports.size()) ? cports[i] : kEmptyCompiledPort;
             EvaluatedPort& evalPort = nodeEval.ports[portSliceOffset + i];
             const bool isIn = (p.dir == "in");
-            const std::string portPrefix = "recipes/" + recipe->id + "/" + p.dir + "/" + std::to_string(i);
+            auto makePortPrefix = [&]() -> std::string {
+                return "recipes/" + recipe->id + "/" + p.dir + "/" + std::to_string(i);
+            };
 
             bindRecipePortToEnv(p, env.port);
 
             // Determine effective `enabled` (port override -> dir override -> port_enabled override -> profile dir -> profile port_enabled)
             const BoolOrExpr* effEnabled = nullptr;
-            std::string enabledSrc = "profiles/" + profile->id + "/port_enabled";
+            int enabledSrcKind = 0; // 0: profile/port_enabled, 1: port, 2: rec/in, 3: rec/out, 4: rec/port, 5: prof/in, 6: prof/out
             if (cp.compiled_enabled.is_present) {
                 effEnabled = &cp.compiled_enabled;
-                enabledSrc = portPrefix + "/enabled";
+                enabledSrcKind = 1;
             } else if (isIn && crp.input_enabled_override.is_present) {
                 effEnabled = &crp.input_enabled_override;
-                enabledSrc = "recipes/" + recipe->id + "/overrides/input_enabled";
+                enabledSrcKind = 2;
             } else if (!isIn && crp.output_enabled_override.is_present) {
                 effEnabled = &crp.output_enabled_override;
-                enabledSrc = "recipes/" + recipe->id + "/overrides/output_enabled";
+                enabledSrcKind = 3;
             } else if (crp.port_enabled_override.is_present) {
                 effEnabled = &crp.port_enabled_override;
-                enabledSrc = "recipes/" + recipe->id + "/overrides/port_enabled";
+                enabledSrcKind = 4;
             } else if (isIn && profile->input_enabled.is_present) {
                 effEnabled = &profile->input_enabled;
-                enabledSrc = "profiles/" + profile->id + "/input_enabled";
+                enabledSrcKind = 5;
             } else if (!isIn && profile->output_enabled.is_present) {
                 effEnabled = &profile->output_enabled;
-                enabledSrc = "profiles/" + profile->id + "/output_enabled";
+                enabledSrcKind = 6;
             } else if (profile->port_enabled.is_present) {
                 effEnabled = &profile->port_enabled;
-                enabledSrc = "profiles/" + profile->id + "/port_enabled";
+                enabledSrcKind = 0;
             }
+            auto makeEnabledSrc = [&]() -> std::string {
+                switch (enabledSrcKind) {
+                    case 1: return makePortPrefix() + "/enabled";
+                    case 2: return "recipes/" + recipe->id + "/overrides/input_enabled";
+                    case 3: return "recipes/" + recipe->id + "/overrides/output_enabled";
+                    case 4: return "recipes/" + recipe->id + "/overrides/port_enabled";
+                    case 5: return "profiles/" + profile->id + "/input_enabled";
+                    case 6: return "profiles/" + profile->id + "/output_enabled";
+                    default: return "profiles/" + profile->id + "/port_enabled";
+                }
+            };
 
             const bool enabledRefsPortResource =
                 (effEnabled != nullptr && !effEnabled->is_literal &&
@@ -1418,8 +1488,8 @@ NodeEval evaluateNode(
 
             bool portEnabled = true;
             if (!enabledRefsPortResource && effEnabled != nullptr) {
-                if (!evalBoolOrExpr(*effEnabled, true, enabledSrc, portEnabled)) {
-                    env.port = expr::PortEvalInfo{};
+                if (!evalBoolOrExpr(*effEnabled, true, makeEnabledSrc, portEnabled)) {
+                    env.port.attrs_ptr = nullptr;
                     return false;
                 }
                 if (!portEnabled) {
@@ -1430,52 +1500,70 @@ NodeEval evaluateNode(
             }
 
             // Resolve port resource (`res`, `resource_param` falling back to `res` if null, or `resource_expr`)
-            std::string resolvedRes;
+            std::string_view resolvedResView;
+            std::string dynamicRes;
+            bool isDynamicRes = false;
             if (p.resource_param.has_value()) {
+                isDynamicRes = true;
                 auto pit = env.params.find(*p.resource_param);
                 if (pit != env.params.end() && pit->second.isResource() &&
                     pit->second.asResource().id.has_value() &&
                     !pit->second.asResource().id->empty()) {
-                    resolvedRes = *pit->second.asResource().id;
+                    dynamicRes = *pit->second.asResource().id;
+                    resolvedResView = dynamicRes;
                 } else if (p.res.has_value()) {
-                    resolvedRes = *p.res;
+                    resolvedResView = *p.res;
                 }
             } else if (cp.has_resource_expr) {
+                isDynamicRes = true;
+                auto makeResExprSrc = [&]() -> std::string {
+                    return makePortPrefix() + "/resource_expr";
+                };
                 expr::EvalValue rval;
-                if (!evalCompiledExpr(cp.compiled_resource_expr, portPrefix + "/resource_expr", rval)) {
-                    env.port = expr::PortEvalInfo{};
+                if (!evalCompiledExpr(cp.compiled_resource_expr, makeResExprSrc, rval)) {
+                    env.port.attrs_ptr = nullptr;
                     return false;
                 }
                 if (rval.isString()) {
-                    resolvedRes = rval.asString();
+                    dynamicRes = rval.asString();
+                    resolvedResView = dynamicRes;
                 } else if (rval.isResource() && rval.asResource().id.has_value()) {
-                    resolvedRes = *rval.asResource().id;
+                    dynamicRes = *rval.asResource().id;
+                    resolvedResView = dynamicRes;
                 }
             } else if (p.res.has_value()) {
-                resolvedRes = *p.res;
+                resolvedResView = *p.res;
             }
 
-            if (resolvedRes.empty()) {
+            if (resolvedResView.empty()) {
                 evalPort.resource.clear();
                 evalPort.active = false;
                 evalPort.amount_per_craft = 0.0;
                 continue;
             }
 
-            if (pkg.findResource(resolvedRes) == nullptr) {
-                env.port = expr::PortEvalInfo{};
+            if (pkg.findResource(resolvedResView) == nullptr) {
+                env.port.attrs_ptr = nullptr;
                 failRuntimeError(
-                    "resolved resource '" + resolvedRes + "' missing from loaded data",
-                    portPrefix);
+                    "resolved resource '" + std::string(resolvedResView) + "' missing from loaded data",
+                    makePortPrefix());
                 return false;
             }
 
-            evalPort.resource = resolvedRes;
-            env.port.resource = resolvedRes;
+            if (isDynamicRes) {
+                evalPort.resource.assign(resolvedResView.data(), resolvedResView.size());
+            }
+            if (enabledRefsPortResource ||
+                (cp.has_amount_expr || (isIn ? crp.input_amount_override.has_value() : crp.output_amount_override.has_value())
+                     ? true
+                     : (isIn ? profile->compiled_input_amount.references_port_resource
+                             : profile->compiled_output_amount.references_port_resource))) {
+                env.port.resource.emplace(resolvedResView);
+            }
 
             if (enabledRefsPortResource && effEnabled != nullptr) {
-                if (!evalBoolOrExpr(*effEnabled, true, enabledSrc, portEnabled)) {
-                    env.port = expr::PortEvalInfo{};
+                if (!evalBoolOrExpr(*effEnabled, true, makeEnabledSrc, portEnabled)) {
+                    env.port.attrs_ptr = nullptr;
                     return false;
                 }
                 if (!portEnabled) {
@@ -1487,35 +1575,44 @@ NodeEval evaluateNode(
 
             // Evaluate effective `amount`
             const expr::CompiledExpr* effAmount = nullptr;
-            std::string amountSrc;
+            int amountSrcKind = 0; // 0: prof/in, 1: port, 2: rec/in, 3: rec/out, 4: prof/out
             if (cp.has_amount_expr) {
                 effAmount = &cp.compiled_amount_expr;
-                amountSrc = portPrefix + "/amount_expr";
+                amountSrcKind = 1;
             } else if (isIn && crp.input_amount_override.has_value()) {
                 effAmount = &(*crp.input_amount_override);
-                amountSrc = "recipes/" + recipe->id + "/overrides/input_amount";
+                amountSrcKind = 2;
             } else if (!isIn && crp.output_amount_override.has_value()) {
                 effAmount = &(*crp.output_amount_override);
-                amountSrc = "recipes/" + recipe->id + "/overrides/output_amount";
+                amountSrcKind = 3;
             } else if (isIn) {
                 effAmount = &profile->compiled_input_amount;
-                amountSrc = "profiles/" + profile->id + "/input_amount";
+                amountSrcKind = 0;
             } else {
                 effAmount = &profile->compiled_output_amount;
-                amountSrc = "profiles/" + profile->id + "/output_amount";
+                amountSrcKind = 4;
             }
+            auto makeAmountSrc = [&]() -> std::string {
+                switch (amountSrcKind) {
+                    case 1: return makePortPrefix() + "/amount_expr";
+                    case 2: return "recipes/" + recipe->id + "/overrides/input_amount";
+                    case 3: return "recipes/" + recipe->id + "/overrides/output_amount";
+                    case 4: return "profiles/" + profile->id + "/output_amount";
+                    default: return "profiles/" + profile->id + "/input_amount";
+                }
+            };
 
             expr::EvalValue amtVal;
-            if (!evalCompiledExpr(*effAmount, amountSrc, amtVal)) {
-                env.port = expr::PortEvalInfo{};
+            if (!evalCompiledExpr(*effAmount, makeAmountSrc, amtVal)) {
+                env.port.attrs_ptr = nullptr;
                 return false;
             }
             double amt = amtVal.asNumber();
             if (!std::isfinite(amt) || amt < -1e-9) {
-                env.port = expr::PortEvalInfo{};
+                env.port.attrs_ptr = nullptr;
                 std::ostringstream oss;
                 oss << "port amount evaluated to " << amt << " (must be >= 0)";
-                failRuntimeError(oss.str(), std::move(amountSrc));
+                failRuntimeError(oss.str(), makeAmountSrc());
                 return false;
             }
             if (amt <= 1e-9) {
@@ -1526,7 +1623,7 @@ NodeEval evaluateNode(
                 evalPort.active = true;
             }
         }
-        env.port = expr::PortEvalInfo{};
+        env.port.attrs_ptr = nullptr;
         return true;
     };
 
@@ -1544,10 +1641,15 @@ NodeEval evaluateNode(
     for (size_t i = 0; i < profile->extra_ports.size(); ++i) {
         const ExtraPortDef& ep = profile->extra_ports[i];
         EvaluatedPort& evalPort = nodeEval.ports[extraPortOffset + i];
-        const std::string epPrefix = "profiles/" + profile->id + "/extra_ports/" + ep.id;
+        auto makeEpPrefix = [&]() -> std::string {
+            return "profiles/" + profile->id + "/extra_ports/" + ep.id;
+        };
+        auto makeEpEnabledSrc = [&]() -> std::string {
+            return makeEpPrefix() + "/enabled";
+        };
 
         bool epEnabled = true;
-        if (!evalBoolOrExpr(ep.enabled, true, epPrefix + "/enabled", epEnabled)) {
+        if (!evalBoolOrExpr(ep.enabled, true, makeEpEnabledSrc, epEnabled)) {
             return nodeEval;
         }
         if (!epEnabled) {
@@ -1556,51 +1658,66 @@ NodeEval evaluateNode(
             continue;
         }
 
-        std::string resolvedRes;
+        std::string_view resolvedResView;
+        std::string dynamicRes;
+        bool isDynamicRes = false;
         if (ep.resource.has_value()) {
-            resolvedRes = *ep.resource;
+            resolvedResView = *ep.resource;
         } else if (ep.resource_param.has_value()) {
+            isDynamicRes = true;
             auto pit = env.params.find(*ep.resource_param);
             if (pit != env.params.end() && pit->second.isResource() &&
                 pit->second.asResource().id.has_value()) {
-                resolvedRes = *pit->second.asResource().id;
+                dynamicRes = *pit->second.asResource().id;
+                resolvedResView = dynamicRes;
             }
         } else if (ep.resource_expr.has_value()) {
+            isDynamicRes = true;
+            auto makeResExprSrc = [&]() -> std::string {
+                return makeEpPrefix() + "/resource_expr";
+            };
             expr::EvalValue rval;
-            if (!evalCompiledExpr(ep.compiled_resource_expr, epPrefix + "/resource_expr", rval)) {
+            if (!evalCompiledExpr(ep.compiled_resource_expr, makeResExprSrc, rval)) {
                 return nodeEval;
             }
             if (rval.isString()) {
-                resolvedRes = rval.asString();
+                dynamicRes = rval.asString();
+                resolvedResView = dynamicRes;
             } else if (rval.isResource() && rval.asResource().id.has_value()) {
-                resolvedRes = *rval.asResource().id;
+                dynamicRes = *rval.asResource().id;
+                resolvedResView = dynamicRes;
             }
         }
 
-        if (resolvedRes.empty()) {
+        if (resolvedResView.empty()) {
             evalPort.resource.clear();
             evalPort.active = false;
             evalPort.amount_per_craft = 0.0;
             continue;
         }
 
-        if (pkg.findResource(resolvedRes) == nullptr) {
+        if (pkg.findResource(resolvedResView) == nullptr) {
             return failRuntimeError(
-                "resolved resource '" + resolvedRes + "' missing from loaded data",
-                epPrefix);
+                "resolved resource '" + std::string(resolvedResView) + "' missing from loaded data",
+                makeEpPrefix());
         }
 
-        evalPort.resource = resolvedRes;
+        if (isDynamicRes) {
+            evalPort.resource.assign(resolvedResView.data(), resolvedResView.size());
+        }
 
+        auto makeEpAmountSrc = [&]() -> std::string {
+            return makeEpPrefix() + "/amount";
+        };
         expr::EvalValue amtVal;
-        if (!evalCompiledExpr(ep.compiled_amount, epPrefix + "/amount", amtVal)) {
+        if (!evalCompiledExpr(ep.compiled_amount, makeEpAmountSrc, amtVal)) {
             return nodeEval;
         }
         double amt = amtVal.asNumber();
         if (!std::isfinite(amt) || amt < -1e-9) {
             std::ostringstream oss;
             oss << "extra_port amount evaluated to " << amt << " (must be >= 0)";
-            return failRuntimeError(oss.str(), epPrefix + "/amount");
+            return failRuntimeError(oss.str(), makeEpAmountSrc());
         }
         if (amt <= 1e-9) {
             evalPort.amount_per_craft = 0.0;
@@ -1625,12 +1742,17 @@ NodeEval evaluateNode(
             mentry.form != MetricFormKind::PerCraft) {
             return true;
         }
-        const std::string mPrefix = isOverridden
-            ? ("recipes/" + recipe->id + "/overrides/metrics/" + mid)
-            : ("profiles/" + profile->id + "/metrics/" + mid);
+        auto makeMetricPrefix = [&]() -> std::string {
+            return isOverridden
+                ? ("recipes/" + recipe->id + "/overrides/metrics/" + mid)
+                : ("profiles/" + profile->id + "/metrics/" + mid);
+        };
+        auto makeMetricEnabledSrc = [&]() -> std::string {
+            return makeMetricPrefix() + "/enabled";
+        };
 
         bool mEnabled = true;
-        if (!evalBoolOrExpr(mentry.enabled, true, mPrefix + "/enabled", mEnabled)) {
+        if (!evalBoolOrExpr(mentry.enabled, true, makeMetricEnabledSrc, mEnabled)) {
             return false;
         }
 
@@ -1642,7 +1764,7 @@ NodeEval evaluateNode(
         double coeff = 0.0;
         if (mentry.form == MetricFormKind::PerMachine || mentry.form == MetricFormKind::PerCraft) {
             expr::EvalValue cval;
-            if (!evalCompiledExpr(mentry.compiled_expr, mPrefix, cval)) {
+            if (!evalCompiledExpr(mentry.compiled_expr, makeMetricPrefix, cval)) {
                 return false;
             }
             coeff = expr::normalizeZero(cval.asNumber());
@@ -2254,7 +2376,7 @@ std::vector<EvaluatedPort> evaluateNodeExtraPorts(
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineEnv(*machine, env);
     populateRecipeEnvZeroCopy(*recipe, true, env);
-    env.globals = globals.eval_values;
+    env.globals_ptr = &globals.eval_values;
 
     const std::unordered_map<std::string, ParamValue> emptyParams;
     std::unordered_set<std::string> warnedGlobals;
@@ -2487,7 +2609,7 @@ void evaluateMachineExtraPortsBatch(
     // 1. Initialize one machine-level EvalEnv and pre-evaluate all recipe-invariant params/lets.
     expr::EvalEnv machineEnv = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineEnv(machine, machineEnv);
-    machineEnv.globals = globals.eval_values;
+    machineEnv.globals_ptr = &globals.eval_values;
 
     std::unordered_set<std::string> warnedGlobals;
     std::unordered_set<std::string> recDepParams;
@@ -3274,7 +3396,7 @@ NodeMetricsResult evaluateNodeMetrics(
             fallbackGlobals = resolveProjectGlobals(pkg, {});
             activeGlobals = &fallbackGlobals;
         }
-        env.globals = activeGlobals->eval_values;
+        env.globals_ptr = &activeGlobals->eval_values;
         env.params = nodeEval.resolved_param_eval_values;
         env.lets = nodeEval.resolved_lets;
         env.craft_time = nodeEval.craft_time_s;
@@ -3494,7 +3616,7 @@ EntityVisibility evaluateEntityVisibility(
     vis.recipe_visible.assign(pkg.recipes.size(), 1);
 
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = globals.eval_values;
+    env.globals_ptr = &globals.eval_values;
 
     // 1. Evaluate machine visibility: profile.visible_if && machine.visible_if
     for (size_t mi = 0; mi < pkg.machines.size(); ++mi) {
@@ -3610,12 +3732,37 @@ bool isMachineVisibleForRecipe(
     const GamePackage& pkg,
     const EntityVisibility& visibility,
     const ResolvedGlobals& globals,
+    uint32_t machineIdx,
+    const Profile* profile,
+    const Recipe& recipe) {
+    if (visibility.all_visible) {
+        return true;
+    }
+    if (!visibility.isMachineVisible(machineIdx)) {
+        return false;
+    }
+    if (profile == nullptr || !profile->recipe_visible_if.is_present) {
+        return true;
+    }
+    if (profile->recipe_visible_if.is_literal) {
+        return profile->recipe_visible_if.literal_value;
+    }
+    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
+    env.globals_ptr = &globals.eval_values;
+    populateRecipeEnvZeroCopy(recipe, true, env);
+    return evalVisibilityBoolExpr(profile->recipe_visible_if, globals, env);
+}
+
+bool isMachineVisibleForRecipe(
+    const GamePackage& pkg,
+    const EntityVisibility& visibility,
+    const ResolvedGlobals& globals,
     std::string_view machineId,
     std::string_view recipeId) {
     if (visibility.all_visible) {
         return true;
     }
-    auto mit = pkg.machine_index.find(std::string(machineId));
+    auto mit = pkg.machine_index.find(machineId);
     if (mit == pkg.machine_index.end()) {
         return false;
     }
@@ -3633,10 +3780,55 @@ bool isMachineVisibleForRecipe(
     if (rec == nullptr) {
         return true;
     }
-    expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = globals.eval_values;
-    populateRecipeEnv(*rec, env);
-    return evalVisibilityBoolExpr(prof->recipe_visible_if, globals, env);
+    return isMachineVisibleForRecipe(
+        pkg, visibility, globals, static_cast<uint32_t>(mit->second), prof, *rec);
+}
+
+std::vector<std::string> filterAllowedOptionKeysForMachine(
+    const GamePackage& pkg,
+    const Machine& machine,
+    const Profile& profile,
+    const ParameterDef& pdef,
+    const ResolvedGlobals& globals,
+    std::span<const std::string> candidateKeys) {
+    std::vector<std::string> out;
+    if (candidateKeys.empty()) {
+        return out;
+    }
+    if (!pdef.allowed_if.is_present) {
+        out.assign(candidateKeys.begin(), candidateKeys.end());
+        return out;
+    }
+    if (pdef.allowed_if.is_literal) {
+        if (pdef.allowed_if.literal_value) {
+            out.assign(candidateKeys.begin(), candidateKeys.end());
+        }
+        return out;
+    }
+    if (!pdef.allowed_if.compiled_expr.isValid() ||
+        hasFailedReferencedGlobal(pdef.allowed_if.compiled_expr, globals)) {
+        out.assign(candidateKeys.begin(), candidateKeys.end());
+        return out;
+    }
+
+    expr::EvalEnv machineEnv = expr::EvalEnv::withBase(pkg.base_eval_env);
+    populateMachineEnv(machine, machineEnv);
+    machineEnv.globals_ptr = &globals.eval_values;
+
+    std::unordered_set<std::string> recDepParams(profile.params.begin(), profile.params.end());
+    std::unordered_set<std::string> emptyLets;
+
+    out.reserve(candidateKeys.size());
+    for (const std::string& key : candidateKeys) {
+        machineEnv.option_value = expr::EvalValue::option(pdef.option_set, key);
+        if (canBoolAstBeTrueForMachine(
+                pdef.allowed_if.compiled_expr.root.get(),
+                recDepParams, emptyLets, /*craftTimeIsRecDep=*/true,
+                machineEnv, /*optionIsDynamic=*/false)) {
+            out.push_back(key);
+        }
+    }
+    return out;
 }
 
 // ============================================================================
@@ -3847,7 +4039,7 @@ ResolvedNodeIcon resolveNodeIcon(
             if (recipe != nullptr) {
                 populateRecipeEnv(*recipe, env);
             }
-            env.globals = activeGlobals->eval_values;
+            env.globals_ptr = &activeGlobals->eval_values;
             env.params = nodeEval.resolved_param_eval_values;
             env.lets = nodeEval.resolved_lets;
             env.craft_time = nodeEval.craft_time_s;
@@ -4007,7 +4199,7 @@ EvaluatedNodeView evaluateNodeView(
         if (recipe != nullptr) {
             populateRecipeEnv(*recipe, env);
         }
-        env.globals = activeGlobals->eval_values;
+        env.globals_ptr = &activeGlobals->eval_values;
         env.params = nodeEval.resolved_param_eval_values;
         env.lets = nodeEval.resolved_lets;
         env.craft_time = nodeEval.craft_time_s;
@@ -4212,7 +4404,7 @@ bool evaluateRecipePickerTabMatch(
         }
     }
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = activeGlobals.eval_values;
+    env.globals_ptr = &activeGlobals.eval_values;
     populateRecipeEnv(recipe, env);
     expr::EvalResult res = expr::evaluate(tab.compiled_match, env);
     return res.ok && res.value.isBool() && res.value.asBool();
@@ -4240,7 +4432,7 @@ bool evaluateRecipePickerEnumFilter(
         }
     }
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = activeGlobals.eval_values;
+    env.globals_ptr = &activeGlobals.eval_values;
     populateRecipeEnv(recipe, env);
     env.option_value = expr::EvalValue::option(filter.option_set, std::string(optionKey));
     expr::EvalResult res = expr::evaluate(filter.compiled_match, env);
@@ -4265,7 +4457,7 @@ bool evaluateRecipePickerTristateFilter(
         }
     }
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = activeGlobals.eval_values;
+    env.globals_ptr = &activeGlobals.eval_values;
     populateRecipeEnv(recipe, env);
     expr::EvalResult res = expr::evaluate(filter.compiled_match, env);
     return res.ok && res.value.isBool() && res.value.asBool();
@@ -4289,7 +4481,7 @@ std::optional<double> evaluateRecipePickerNumberExpr(
         }
     }
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = activeGlobals.eval_values;
+    env.globals_ptr = &activeGlobals.eval_values;
     populateRecipeEnv(recipe, env);
     expr::EvalResult res = expr::evaluate(compiled, env);
     if (!res.ok || !res.value.isNumber() || !std::isfinite(res.value.asNumber())) {
@@ -4310,7 +4502,7 @@ std::vector<EvaluatedRecipeRowMeta> evaluateRecipePickerRowMeta(
     ResolvedGlobals fallbackGlobals;
     const ResolvedGlobals& activeGlobals = resolveEffectiveGlobals(pkg, globals, fallbackGlobals);
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = activeGlobals.eval_values;
+    env.globals_ptr = &activeGlobals.eval_values;
     populateRecipeEnv(recipe, env);
 
     out.reserve(pkg.recipe_picker.row_meta.size());
@@ -4376,7 +4568,7 @@ bool evaluatePanelNodeFilter(
 
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     env.cross_profile_safe_params = true;
-    env.globals = activeGlobals.eval_values;
+    env.globals_ptr = &activeGlobals.eval_values;
     if (const Machine* machine = pkg.findMachine(machineId)) {
         populateMachineEnv(*machine, env);
     }
@@ -4418,7 +4610,7 @@ bool evaluatePanelVisibility(
     }
 
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
-    env.globals = activeGlobals.eval_values;
+    env.globals_ptr = &activeGlobals.eval_values;
     expr::EvalResult res = expr::evaluate(visibleIf.compiled_expr, env);
     return res.ok && res.value.isBool() && res.value.asBool();
 }

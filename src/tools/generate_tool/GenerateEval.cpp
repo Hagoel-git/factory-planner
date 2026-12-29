@@ -517,6 +517,7 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
         scArgs.no_sinks = sc.value("no_sinks", false);
         scArgs.no_milp = sc.value("no_milp", false);
         scArgs.no_auto_enum = sc.value("no_auto_enum", false);
+        scArgs.no_dup_loops = sc.value("avoid_duplication_loops", false);
         if (sc.contains("simplicity_tol_pct") && sc["simplicity_tol_pct"].is_number()) {
             scArgs.simplicity_tol_pct = sc["simplicity_tol_pct"].get<double>();
         }
@@ -1016,6 +1017,65 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
         return ids;
     };
 
+    auto priorityToCliSuffix = [](GeneratorInputPriority p) -> const char* {
+        switch (p) {
+            case GeneratorInputPriority::Free:     return "free";
+            case GeneratorInputPriority::Abundant: return "abundant";
+            case GeneratorInputPriority::Normal:   return "normal";
+            case GeneratorInputPriority::Scarce:   return "scarce";
+            case GeneratorInputPriority::Precious: return "precious";
+        }
+        return "normal";
+    };
+
+    auto pickCoProductTargetIdx = [&](uint32_t primaryIdx) -> std::optional<uint32_t> {
+        if (candidateTargets.size() < 2) return std::nullopt;
+        // Prefer a sibling co-product output from a visible multi-output producer of primaryIdx
+        // (or one of its immediate backward inputs).
+        std::vector<uint32_t> seeds = {primaryIdx};
+        for (uint32_t rIdx : index.producersOf(primaryIdx)) {
+            if (!vis.isRecipeVisible(rIdx) || index.isExtractorRecipe(rIdx)) continue;
+            if (pkg->recipes[rIdx].out.size() >= 2) {
+                for (const auto& op : pkg->recipes[rIdx].out) {
+                    if (!op.res.has_value()) continue;
+                    auto it = pkg->resource_index.find(*op.res);
+                    if (it == pkg->resource_index.end()) continue;
+                    const uint32_t oIdx = static_cast<uint32_t>(it->second);
+                    if (oIdx != primaryIdx && !index.isRateInvariant(oIdx)) {
+                        return oIdx;
+                    }
+                }
+            }
+            for (const auto& ip : pkg->recipes[rIdx].in) {
+                if (!ip.res.has_value()) continue;
+                auto it = pkg->resource_index.find(*ip.res);
+                if (it != pkg->resource_index.end() && seeds.size() < 5) {
+                    seeds.push_back(static_cast<uint32_t>(it->second));
+                }
+            }
+        }
+        for (size_t si = 1; si < seeds.size(); ++si) {
+            for (uint32_t rIdx : index.producersOf(seeds[si])) {
+                if (!vis.isRecipeVisible(rIdx) || index.isExtractorRecipe(rIdx)) continue;
+                if (pkg->recipes[rIdx].out.size() < 2) continue;
+                for (const auto& op : pkg->recipes[rIdx].out) {
+                    if (!op.res.has_value()) continue;
+                    auto it = pkg->resource_index.find(*op.res);
+                    if (it == pkg->resource_index.end()) continue;
+                    const uint32_t oIdx = static_cast<uint32_t>(it->second);
+                    if (oIdx != primaryIdx && !index.isRateInvariant(oIdx)) {
+                        return oIdx;
+                    }
+                }
+            }
+        }
+        for (size_t attempt = 0; attempt < 8; ++attempt) {
+            const uint32_t alt = candidateTargets[rng() % candidateTargets.size()];
+            if (alt != primaryIdx) return alt;
+        }
+        return std::nullopt;
+    };
+
     const absl::Time tFuzzStart = absl::Now();
     size_t feasibleCount = 0;
     size_t infeasibleCount = 0;
@@ -1034,8 +1094,18 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
         static constexpr double kFluidRates[] = {100.0, 500.0, 1000.0};
         const double ratePerS = isFluid ? kFluidRates[rng() % 3] : kItemRates[rng() % 3];
 
+        // Target regime selection: ~70% fixed, ~18% mixed Fixed+CoProduct (Regime A),
+        // ~12% input-capped Auto-only (Regime B).
+        const uint64_t regimeRoll = rng() % 100;
+        std::string regime = "fixed";
+        if (regimeRoll >= 88) {
+            regime = "coprod_regime_b";
+        } else if (regimeRoll >= 70) {
+            regime = "coprod_regime_a";
+        }
+
         const uint64_t modeRoll = rng() % 100;
-        const bool strictMode = (modeRoll >= 75);
+        bool strictMode = (regime == "coprod_regime_b") ? true : (modeRoll >= 75);
 
         const uint64_t bypRoll = rng() % 100;
         const GeneratorByproductPolicy bypPolicy =
@@ -1062,28 +1132,112 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
             objStr = "raw";
         }
 
+        const uint64_t prioRoll = rng() % 100;
+        const bool wantPriorityShift = (prioRoll < 25);
+        const uint64_t dupRoll = rng() % 100;
+
+        std::vector<std::string> strictInputIds;
+        if (strictMode) {
+            strictInputIds = collectStrictSeedInputs(targetIdx);
+            if (regime == "coprod_regime_b" && strictInputIds.empty()) {
+                // Avoid intentionally invalid auto-only request without finite input cap
+                regime = "fixed";
+            }
+        }
+
+        std::optional<uint32_t> coProdTargetIdx;
+        if (regime == "coprod_regime_a") {
+            coProdTargetIdx = pickCoProductTargetIdx(targetIdx);
+            if (!coProdTargetIdx.has_value()) {
+                regime = "fixed";
+            }
+        }
+
+        const bool avoidDupLoops = (!strictMode && dupRoll < 20);
+
         GeneratorRequest req;
         req.auto_raw_inputs = !strictMode;
+        req.avoid_duplication_loops = avoidDupLoops;
         req.objective = objKind;
         req.objective_metric_id = objMetricId;
         req.byproduct_policy = bypPolicy;
         req.milp_time_limit_ms = args.milp_timeout_ms.value_or(800);
         req.display_rate_unit = pkg->units.default_rate;
-        req.targets.push_back(GeneratorTargetSpec{
-            targetRes.id, formatDouble(ratePerS, 4), gamedata::RateUnit::PerSecond, ratePerS
-        });
+
+        if (regime == "coprod_regime_b") {
+            GeneratorTargetSpec tspec;
+            tspec.resource_id = targetRes.id;
+            tspec.rate_expr = "";
+            tspec.rate_unit = gamedata::RateUnit::PerSecond;
+            tspec.canonical_rate_per_s = 0.0;
+            tspec.mode = GeneratorTargetMode::CoProduct;
+            req.targets.push_back(std::move(tspec));
+        } else {
+            req.targets.push_back(GeneratorTargetSpec{
+                targetRes.id, formatDouble(ratePerS, 4), gamedata::RateUnit::PerSecond, ratePerS,
+                GeneratorTargetMode::Fixed
+            });
+            if (regime == "coprod_regime_a" && coProdTargetIdx.has_value()) {
+                GeneratorTargetSpec coSpec;
+                coSpec.resource_id = pkg->resources[*coProdTargetIdx].id;
+                coSpec.rate_expr = "";
+                coSpec.rate_unit = gamedata::RateUnit::PerSecond;
+                coSpec.canonical_rate_per_s = 0.0;
+                coSpec.mode = GeneratorTargetMode::CoProduct;
+                req.targets.push_back(std::move(coSpec));
+            }
+        }
 
         std::unordered_set<std::string> allowedStrictSet;
-        std::vector<std::string> strictInputIds;
+        std::unordered_map<std::string, double> finiteCaps;
+        static constexpr double kCapItemRates[] = {1.0, 4.0, 10.0};
+        static constexpr double kCapFluidRates[] = {100.0, 500.0, 1000.0};
         if (strictMode) {
-            strictInputIds = collectStrictSeedInputs(targetIdx);
             for (const auto& iid : strictInputIds) {
                 GeneratorInputSpec ispec;
                 ispec.resource_id = iid;
                 ispec.enabled = true;
-                ispec.unlimited = true;
+                if (regime == "coprod_regime_b") {
+                    const gamedata::Resource* ires = pkg->findResource(iid);
+                    const bool inpFluid = (ires != nullptr && ires->kind != "item");
+                    const double cap = inpFluid ? kCapFluidRates[rng() % 3] : kCapItemRates[rng() % 3];
+                    ispec.unlimited = false;
+                    ispec.limit_expr = formatDouble(cap, 4);
+                    ispec.limit_unit = gamedata::RateUnit::PerSecond;
+                    ispec.canonical_limit_per_s = cap;
+                    finiteCaps[iid] = cap;
+                } else {
+                    ispec.unlimited = true;
+                }
                 req.inputs.push_back(std::move(ispec));
                 allowedStrictSet.insert(iid);
+            }
+        }
+
+        bool hasPriorityShift = false;
+        if (wantPriorityShift) {
+            static constexpr GeneratorInputPriority kShiftedPrios[] = {
+                GeneratorInputPriority::Free,
+                GeneratorInputPriority::Abundant,
+                GeneratorInputPriority::Scarce,
+                GeneratorInputPriority::Precious
+            };
+            if (req.inputs.empty() && !index.naturalRawResources().empty()) {
+                const auto& raws = index.naturalRawResources();
+                const uint32_t rawIdx = raws[rng() % raws.size()];
+                GeneratorInputSpec ispec;
+                ispec.resource_id = pkg->resources[rawIdx].id;
+                ispec.enabled = true;
+                ispec.unlimited = true;
+                req.inputs.push_back(std::move(ispec));
+            }
+            if (!req.inputs.empty()) {
+                const size_t nShift = std::min<size_t>(req.inputs.size(), 1 + (rng() % 2));
+                for (size_t si = 0; si < nShift; ++si) {
+                    const size_t pos = rng() % req.inputs.size();
+                    req.inputs[pos].priority = kShiftedPrios[rng() % 4];
+                    hasPriorityShift = true;
+                }
             }
         }
 
@@ -1101,12 +1255,28 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
             ++infeasibleCount;
         } else if (genRes.status == GeneratorStatus::Success) {
             ++feasibleCount;
-            if (!std::isfinite(genRes.total_machines) || !std::isfinite(genRes.total_built_machines)) {
-                violations.push_back("non_finite_machine_totals");
+            if (!std::isfinite(genRes.total_machines) || genRes.total_machines < -1e-9 ||
+                !std::isfinite(genRes.total_built_machines) || genRes.total_built_machines < -1e-9) {
+                violations.push_back("non_finite_or_negative_machine_totals");
             }
             for (const auto& mt : genRes.total_metrics) {
                 if (mt.has_value && !std::isfinite(mt.value)) {
                     violations.push_back("non_finite_metric:" + mt.metric_id);
+                }
+            }
+            for (const auto& ui : genRes.used_inputs) {
+                if (!std::isfinite(ui.rate_per_s) || ui.rate_per_s < -1e-9) {
+                    violations.push_back("invalid_used_input:" + ui.resource_id);
+                }
+            }
+            for (const auto& pt : genRes.produced_targets) {
+                if (!std::isfinite(pt.rate_per_s) || pt.rate_per_s < -1e-9) {
+                    violations.push_back("invalid_produced_target:" + pt.resource_id);
+                }
+            }
+            for (const auto& ex : genRes.excess_byproducts) {
+                if (!std::isfinite(ex.rate_per_s) || ex.rate_per_s < -1e-9) {
+                    violations.push_back("invalid_excess:" + ex.resource_id);
                 }
             }
             if (!genRes.wysiwyg_verified || genRes.wysiwyg_max_rel_error > 1e-4) {
@@ -1123,16 +1293,35 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
                     }
                 }
             }
+            for (const auto& ui : genRes.used_inputs) {
+                auto cit = finiteCaps.find(ui.resource_id);
+                if (cit != finiteCaps.end() && ui.rate_per_s > cit->second * (1.0 + 1e-3) + 1e-6) {
+                    violations.push_back("input_cap_exceeded:" + ui.resource_id + "=" +
+                                         formatDouble(ui.rate_per_s, 4) + ">" + formatDouble(cit->second, 4));
+                }
+            }
             if (bypPolicy == GeneratorByproductPolicy::ForbidExcess && !genRes.excess_byproducts.empty()) {
                 violations.push_back("forbid_excess_leaked:" + std::to_string(genRes.excess_byproducts.size()));
             }
-            double achieved = 0.0;
-            for (const auto& pt : genRes.produced_targets) {
-                if (pt.resource_id == targetRes.id) achieved += pt.rate_per_s;
-            }
-            if (std::abs(achieved - ratePerS) > 1e-3 * std::max(1.0, ratePerS)) {
-                violations.push_back("target_rate_mismatch:" + formatDouble(achieved, 4) +
-                                     " vs " + formatDouble(ratePerS, 4));
+            for (const auto& tspec : req.targets) {
+                if (tspec.mode == GeneratorTargetMode::Fixed) {
+                    double achieved = 0.0;
+                    for (const auto& pt : genRes.produced_targets) {
+                        if (pt.resource_id == tspec.resource_id) achieved += pt.rate_per_s;
+                    }
+                    if (std::abs(achieved - tspec.canonical_rate_per_s) >
+                        1e-3 * std::max(1.0, tspec.canonical_rate_per_s)) {
+                        violations.push_back("target_rate_mismatch:" + tspec.resource_id + "=" +
+                                             formatDouble(achieved, 4) + " vs " +
+                                             formatDouble(tspec.canonical_rate_per_s, 4));
+                    }
+                } else {
+                    for (const auto& ex : genRes.excess_byproducts) {
+                        if (ex.resource_id == tspec.resource_id && ex.rate_per_s > kRateEps) {
+                            violations.push_back("coproduct_in_excess:" + tspec.resource_id);
+                        }
+                    }
+                }
             }
         }
 
@@ -1141,13 +1330,31 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
         if (!violations.empty()) {
             ++invariantFailureCount;
             std::ostringstream cmd;
-            cmd << "generate_tool --pack " << args.pack_path
-                << " --target " << targetRes.id << "=" << formatDouble(ratePerS, 4) << "/s"
-                << " --objective " << objStr
+            cmd << "generate_tool --pack " << args.pack_path;
+            for (const auto& tspec : req.targets) {
+                if (tspec.mode == GeneratorTargetMode::CoProduct) {
+                    cmd << " --target " << tspec.resource_id << "=auto";
+                } else {
+                    cmd << " --target " << tspec.resource_id << "="
+                        << formatDouble(tspec.canonical_rate_per_s, 4) << "/s";
+                }
+            }
+            cmd << " --objective " << objStr
                 << " --byproduct " << bypStr;
             if (strictMode) {
                 cmd << " --strict";
-                for (const auto& iid : strictInputIds) cmd << " --input " << iid;
+            }
+            if (avoidDupLoops) {
+                cmd << " --no-dup-loops";
+            }
+            for (const auto& ispec : req.inputs) {
+                cmd << " --input " << ispec.resource_id;
+                if (!ispec.unlimited) {
+                    cmd << "=" << formatDouble(ispec.canonical_limit_per_s, 4) << "/s";
+                }
+                if (ispec.priority != GeneratorInputPriority::Normal) {
+                    cmd << ":" << priorityToCliSuffix(ispec.priority);
+                }
             }
             for (const auto& g : args.globals) cmd << " --global " << g;
             reproCmd = cmd.str();
@@ -1156,8 +1363,11 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
         caseRecords.push_back({
             {"case_index", ci},
             {"target", targetRes.id},
-            {"rate_per_s", ratePerS},
+            {"rate_per_s", (regime == "coprod_regime_b") ? 0.0 : ratePerS},
+            {"regime", regime},
             {"mode", strictMode ? "strict" : "auto_raw"},
+            {"avoid_duplication_loops", avoidDupLoops},
+            {"has_priority_shift", hasPriorityShift},
             {"objective", objStr},
             {"byproduct", bypStr},
             {"status", generatorStatusToString(genRes.status)},
@@ -1177,7 +1387,10 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
 
         if (!args.json_output && !violations.empty()) {
             out << "[INVARIANT FAIL #" << ci << "] " << targetRes.id << " ("
-                << (strictMode ? "strict" : "auto_raw") << ", " << objStr << ", " << bypStr << "): ";
+                << regime << ", " << (strictMode ? "strict" : "auto_raw")
+                << ", " << objStr << ", " << bypStr
+                << (avoidDupLoops ? ", no_dup_loops" : "")
+                << (hasPriorityShift ? ", prio_shift" : "") << "): ";
             for (size_t vi = 0; vi < violations.size(); ++vi) {
                 if (vi > 0) out << "; ";
                 out << violations[vi];

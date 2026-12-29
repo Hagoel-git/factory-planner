@@ -25,6 +25,7 @@ struct Args {
     std::optional<double> milp_gap_pct;         // --milp-gap <pct>
     bool no_milp = false;                       // --no-milp (pure LP baseline)
     bool no_auto_enum = false;                  // --no-auto-enum (disable automatic tier enum expansion)
+    bool no_dup_loops = false;                  // --no-dup-loops (Auto-Raw Farkas duplication-loop guard)
     std::vector<std::string> globals;           // <id>=<val>
     std::vector<std::string> filters;           // <id>=<val>
     std::vector<std::string> params;            // <id>=<val>

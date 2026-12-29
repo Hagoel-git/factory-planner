@@ -233,7 +233,15 @@ set(CORE_GRAPH_SRC
         src/core/graph/GraphLayout.h
         src/core/graph/GraphLayout.cpp
         src/core/graph/ProductionGenerator.h
+        src/core/graph/ProductionGeneratorInternal.h
+        src/core/graph/ProductionGeneratorLpInternal.h
         src/core/graph/ProductionGenerator.cpp
+        src/core/graph/ProductionGeneratorIndex.cpp
+        src/core/graph/ProductionGeneratorCone.cpp
+        src/core/graph/ProductionGeneratorEval.cpp
+        src/core/graph/ProductionGeneratorLp.cpp
+        src/core/graph/ProductionGeneratorMilp.cpp
+        src/core/graph/ProductionGeneratorSynth.cpp
         src/core/graph/FactoryGraph.h
         src/core/graph/FactoryGraph.cpp
         src/core/graph/ProjectMigrator.h

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -25,6 +26,24 @@
 #include <vector>
 
 namespace gamedata {
+
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+    size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+
+template <typename V>
+using StringHashMap = std::unordered_map<std::string, V, TransparentStringHash, std::equal_to<>>;
+using StringHashSet = std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>;
 
 // ============================================================================
 // 1. Units & Metadata (§2.2–§2.5)
@@ -375,11 +394,11 @@ struct ParameterDef {
     std::vector<std::string> resources;
     std::string tag;
     std::vector<std::string> candidate_resources; // Resolved candidate resource IDs in declaration order
-    std::unordered_set<std::string> candidate_resource_set; // O(1) membership index for candidate_resources
+    StringHashSet candidate_resource_set;         // O(1) membership index for candidate_resources
 
     bool hasCandidateResource(std::string_view resId) const {
         if (!candidate_resource_set.empty()) {
-            return candidate_resource_set.find(std::string(resId)) != candidate_resource_set.end();
+            return candidate_resource_set.find(resId) != candidate_resource_set.end();
         }
         return std::find(candidate_resources.begin(), candidate_resources.end(), resId) !=
                candidate_resources.end();
@@ -419,11 +438,11 @@ struct OptionSet {
     std::string id;
     std::unordered_map<std::string, AttributeDecl> attrs;
     std::vector<OptionDef> options;
-    std::unordered_map<std::string, size_t> option_index_by_key;
+    StringHashMap<size_t> option_index_by_key;
     std::string notes;
 
     const OptionDef* findOption(std::string_view key) const {
-        auto it = option_index_by_key.find(std::string(key));
+        auto it = option_index_by_key.find(key);
         if (it == option_index_by_key.end()) return nullptr;
         return &options[it->second];
     }
@@ -1222,38 +1241,38 @@ struct GamePackage {
 
     // Contiguous entity storage + O(1) hash indices (§2.9 item 1)
     std::vector<ResourceKindDef> resource_kinds;
-    std::unordered_map<std::string, size_t> resource_kind_index;
+    StringHashMap<size_t> resource_kind_index;
 
     std::vector<Resource> resources;
-    std::unordered_map<std::string, size_t> resource_index;
+    StringHashMap<size_t> resource_index;
 
     std::vector<UiIconDef> ui_icons;
-    std::unordered_map<std::string, size_t> ui_icon_index;
+    StringHashMap<size_t> ui_icon_index;
 
     std::vector<OptionSet> option_sets;
-    std::unordered_map<std::string, size_t> option_set_index;
+    StringHashMap<size_t> option_set_index;
 
     std::vector<TableDef> tables;
-    std::unordered_map<std::string, size_t> table_index;
+    StringHashMap<size_t> table_index;
 
     std::vector<ParameterDef> parameters;
-    std::unordered_map<std::string, size_t> parameter_index;
+    StringHashMap<size_t> parameter_index;
 
     std::vector<ParameterDef> globals;
-    std::unordered_map<std::string, size_t> global_index;
+    StringHashMap<size_t> global_index;
     std::vector<std::string> global_eval_order;
 
     std::vector<MetricDef> metrics;
-    std::unordered_map<std::string, size_t> metric_index;
+    StringHashMap<size_t> metric_index;
 
     std::vector<Profile> profiles;
-    std::unordered_map<std::string, size_t> profile_index;
+    StringHashMap<size_t> profile_index;
 
     std::vector<Machine> machines;
-    std::unordered_map<std::string, size_t> machine_index;
+    StringHashMap<size_t> machine_index;
 
     std::vector<Recipe> recipes;
-    std::unordered_map<std::string, size_t> recipe_index;
+    StringHashMap<size_t> recipe_index;
 
     // Pre-indexed category mappings (§2.9 item 2)
     std::unordered_map<std::string, std::vector<std::string>> category_to_machines;
@@ -1290,57 +1309,57 @@ struct GamePackage {
 
     // Entity lookup helpers
     const ResourceKindDef* findResourceKind(std::string_view id) const {
-        auto it = resource_kind_index.find(std::string(id));
+        auto it = resource_kind_index.find(id);
         return (it != resource_kind_index.end()) ? &resource_kinds[it->second] : nullptr;
     }
 
     const Resource* findResource(std::string_view id) const {
-        auto it = resource_index.find(std::string(id));
+        auto it = resource_index.find(id);
         return (it != resource_index.end()) ? &resources[it->second] : nullptr;
     }
 
     const UiIconDef* findUiIcon(std::string_view id) const {
-        auto it = ui_icon_index.find(std::string(id));
+        auto it = ui_icon_index.find(id);
         return (it != ui_icon_index.end()) ? &ui_icons[it->second] : nullptr;
     }
 
     const OptionSet* findOptionSet(std::string_view id) const {
-        auto it = option_set_index.find(std::string(id));
+        auto it = option_set_index.find(id);
         return (it != option_set_index.end()) ? &option_sets[it->second] : nullptr;
     }
 
     const TableDef* findTable(std::string_view id) const {
-        auto it = table_index.find(std::string(id));
+        auto it = table_index.find(id);
         return (it != table_index.end()) ? &tables[it->second] : nullptr;
     }
 
     const ParameterDef* findParameter(std::string_view id) const {
-        auto it = parameter_index.find(std::string(id));
+        auto it = parameter_index.find(id);
         return (it != parameter_index.end()) ? &parameters[it->second] : nullptr;
     }
 
     const ParameterDef* findGlobal(std::string_view id) const {
-        auto it = global_index.find(std::string(id));
+        auto it = global_index.find(id);
         return (it != global_index.end()) ? &globals[it->second] : nullptr;
     }
 
     const MetricDef* findMetric(std::string_view id) const {
-        auto it = metric_index.find(std::string(id));
+        auto it = metric_index.find(id);
         return (it != metric_index.end()) ? &metrics[it->second] : nullptr;
     }
 
     const Profile* findProfile(std::string_view id) const {
-        auto it = profile_index.find(std::string(id));
+        auto it = profile_index.find(id);
         return (it != profile_index.end()) ? &profiles[it->second] : nullptr;
     }
 
     const Machine* findMachine(std::string_view id) const {
-        auto it = machine_index.find(std::string(id));
+        auto it = machine_index.find(id);
         return (it != machine_index.end()) ? &machines[it->second] : nullptr;
     }
 
     const Recipe* findRecipe(std::string_view id) const {
-        auto it = recipe_index.find(std::string(id));
+        auto it = recipe_index.find(id);
         return (it != recipe_index.end()) ? &recipes[it->second] : nullptr;
     }
 
@@ -1354,22 +1373,22 @@ struct GamePackage {
     }
 
     Resource* findResourceMut(std::string_view id) {
-        auto it = resource_index.find(std::string(id));
+        auto it = resource_index.find(id);
         return (it != resource_index.end()) ? &resources[it->second] : nullptr;
     }
 
     Machine* findMachineMut(std::string_view id) {
-        auto it = machine_index.find(std::string(id));
+        auto it = machine_index.find(id);
         return (it != machine_index.end()) ? &machines[it->second] : nullptr;
     }
 
     Recipe* findRecipeMut(std::string_view id) {
-        auto it = recipe_index.find(std::string(id));
+        auto it = recipe_index.find(id);
         return (it != recipe_index.end()) ? &recipes[it->second] : nullptr;
     }
 
     Profile* findProfileMut(std::string_view id) {
-        auto it = profile_index.find(std::string(id));
+        auto it = profile_index.find(id);
         return (it != profile_index.end()) ? &profiles[it->second] : nullptr;
     }
 

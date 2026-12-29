@@ -23,6 +23,10 @@
 class FactoryGraph;
 class FactorySolver;
 
+namespace generator_detail {
+struct GenerateContext;
+}
+
 // ============================================================================
 // Production Generator Request & Diagnostic Types (Spec Part 2, §2.1 & §2.4)
 // ============================================================================
@@ -194,6 +198,7 @@ struct GeneratorRequest {
     GeneratorAdvancedWeights weights;
 
     bool auto_raw_inputs = true;                   // G2: pack natural raws unlimited unless capped/0
+    bool avoid_duplication_loops = false;          // Opt-in Auto-Raw Farkas guard against net-positive matter duplication loops
     bool allow_disposal_sinks = true;              // Permit out=[] sink recipes for unwanted byproducts
     bool include_extractor_nodes = false;          // false = ResourceSource terminals; true = in=[] machines
     bool preferred_machines_only = false;          // Restrict to graph.preferredMachines when matched
@@ -473,6 +478,7 @@ public:
 
 private:
     friend class ProductionGenerator;
+    friend struct generator_detail::GenerateContext;
 
     struct ExtraPortIncidence {
         uint32_t res_idx = 0;
@@ -496,18 +502,31 @@ private:
 
     gamedata::EntityVisibility m_visibility;
 
-    std::unordered_map<std::string, uint32_t> m_resourceIdToIdx;
+    gamedata::StringHashMap<uint32_t> m_resourceIdToIdx;
     std::vector<uint8_t> m_isNaturalRaw;
     std::vector<uint8_t> m_isExplicitRaw;
     std::vector<uint8_t> m_isRateInvariantRes;
     std::vector<uint32_t> m_naturalRawResources;
 
+    struct StaticPortAmt {
+        uint32_t res_idx = 0;
+        double amount = 0.0;
+    };
+
     std::vector<uint8_t> m_isExtractorRecipe;
     std::vector<uint8_t> m_isStrictWorldExtractor; // Any in=[] recipe with non-energy output (incl. extra_port farms/drills)
     std::vector<std::vector<uint32_t>> m_extractorMachines; // Machines on extractor rIdx with 0 active non-energy extra_in
+    std::vector<std::vector<uint32_t>> m_recipeCompatibleMachineIndices; // Resolved machine indices matching compatible_machine_ids
+    std::vector<std::vector<uint32_t>> m_extraPortMachineRecipes;        // Per machine with extra_ports, compatible recipe indices
     std::vector<uint8_t> m_isDisposalRecipe;
     std::vector<uint32_t> m_disposalRecipes;
     std::vector<std::vector<uint32_t>> m_disposalByRes;
+
+    // Flat CSR expected static port amounts (amount * chance, summed per resIdx per recipe)
+    std::vector<uint32_t> m_staticInOffset;
+    std::vector<StaticPortAmt> m_staticInEntries;
+    std::vector<uint32_t> m_staticOutOffset;
+    std::vector<StaticPortAmt> m_staticOutEntries;
 
     // Resource -> deduplicated sorted recipe indices
     std::vector<std::vector<uint32_t>> m_producersOf;

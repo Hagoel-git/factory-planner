@@ -364,6 +364,7 @@ bool buildGeneratorRequestFromArgs(
     req.display_rate_unit = pkg.units.default_rate;
     req.enable_milp = !args.no_milp;
     req.auto_expand_tier_enums = !args.no_auto_enum;
+    req.avoid_duplication_loops = args.no_dup_loops;
     if (args.simplicity_tol_pct.has_value()) {
         req.simplicity_tolerance = *args.simplicity_tol_pct / 100.0;
     }
@@ -778,6 +779,7 @@ void printHelp(std::ostream& out) {
         << "  --milp-gap <pct>                  MILP relative optimality gap % (default 0.2)\n"
         << "  --no-milp                         Disable discrete MILP (pure continuous LP baseline)\n"
         << "  --no-auto-enum                    Disable automatic Pareto tier-aware enum expansion\n"
+        << "  --no-dup-loops                    In Auto-Raw mode, ban net-positive matter duplication loops via Farkas check\n"
         << "  --global <id>=<val>               Override project global value (repeatable)\n"
         << "  --filter <id>=<val>               Set recipe_picker filter (repeatable; range: min..max, <=max, >=min)\n"
         << "  --param <id>=<val>                Set node param override (for enums: 'auto' = Pareto, 'default' = pack default)\n"
@@ -853,6 +855,10 @@ ParseResult parseArgs(const std::vector<std::string>& argv) {
         }
         if (raw == "--no-auto-enum") {
             res.args.no_auto_enum = true;
+            continue;
+        }
+        if (raw == "--no-dup-loops") {
+            res.args.no_dup_loops = true;
             continue;
         }
         if (raw == "--trace-cone") {

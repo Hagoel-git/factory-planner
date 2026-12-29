@@ -129,8 +129,9 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
             return EvalResult::success(defaultValueForType(node.resolved_type));
         }
         case ResolvedAccessKind::GlobalAccess: {
-            auto it = env.globals.find(node.resolved_key);
-            if (it == env.globals.end()) {
+            const auto& globalsMap = (env.globals_ptr != nullptr) ? *env.globals_ptr : env.globals;
+            auto it = globalsMap.find(node.resolved_key);
+            if (it == globalsMap.end()) {
                 return EvalResult::failure("unbound global 'global." + node.resolved_key + "'");
             }
             if (it->second.isNumber()) {
@@ -143,8 +144,10 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
         case ResolvedAccessKind::MachineSpeed:
             return checkedNumber(env.machine.speed, "non-finite machine.speed");
         case ResolvedAccessKind::MachineAttr: {
+            const auto& machineAttrs =
+                (env.machine.attrs_ptr != nullptr) ? *env.machine.attrs_ptr : env.machine.attrs;
             EvalValue val = lookupAttrWithDefault(
-                env.machine.attrs, env.packEnv().machine_attr_defaults, node.resolved_key, node.resolved_type);
+                machineAttrs, env.packEnv().machine_attr_defaults, node.resolved_key, node.resolved_type);
             if (val.isNumber()) {
                 return checkedNumber(val.asNumber(), "non-finite machine attribute");
             }
@@ -213,8 +216,10 @@ EvalResult evalAccess(const AstNode& node, const EvalEnv& env) {
         case ResolvedAccessKind::PortResource:
             return EvalResult::success(EvalValue::resource(env.port.resource));
         case ResolvedAccessKind::PortAttr: {
+            const auto& portAttrs =
+                (env.port.attrs_ptr != nullptr) ? *env.port.attrs_ptr : env.port.attrs;
             EvalValue val = lookupAttrWithDefault(
-                env.port.attrs, env.packEnv().port_attr_defaults, node.resolved_key, node.resolved_type);
+                portAttrs, env.packEnv().port_attr_defaults, node.resolved_key, node.resolved_type);
             if (val.isNumber()) {
                 return checkedNumber(val.asNumber(), "non-finite port attribute");
             }

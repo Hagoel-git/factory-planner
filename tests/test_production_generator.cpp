@@ -6982,3 +6982,285 @@ TEST(ProductionGeneratorTest, InputCappedAutoOnlyTargetsMaximizeOutputsCleanly) 
     }
 }
 
+
+TEST(ProductionGeneratorTest, MilpPerRecipeExclusivityBreaksVariantSymmetryWhilePreservingMultiResourceChoice) {
+    // Part 1: A single recipe with two competing tier/machine variants produces clean single-variant output.
+    // Part 2: A ResourceChoice template recipe with two distinct inputs legitimately co-activates both variants.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_excl_test", "name": "MILP Exclusivity Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "t": { "type": "number", "default": 1 } },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "t": 1 } },
+            { "key": "mv", "label": "MV", "attrs": { "t": 2 } }
+          ]
+        }
+      },
+      "parameters": {
+        "vtier": { "label": "Tier", "type": "enum", "option_set": "tiers", "allowed_if": true },
+        "fuel_res": { "label": "Fuel", "type": "resource_choice", "resources": ["fuel_a", "fuel_b"], "allow_none": false }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum" }
+      },
+      "profiles": {
+        "tiered_prof": {
+          "params": ["vtier"],
+          "craft_time": "recipe.time / if(param.vtier.t == 2, 2, 1)",
+          "metrics": { "power": { "per_machine": "if(param.vtier.t == 2, 120, 30)" } }
+        },
+        "rc_prof": {
+          "params": ["fuel_res"]
+        }
+      },
+      "resources": [
+        { "id": "ore",   "name": "Ore",   "raw": true },
+        { "id": "fuel_a","name": "Fuel A","raw": true },
+        { "id": "fuel_b","name": "Fuel B","raw": true },
+        { "id": "ingot", "name": "Ingot" },
+        { "id": "ash",   "name": "Ash" }
+      ],
+      "machines": [
+        { "id": "m_tier", "name": "Tiered Machine", "profile": "tiered_prof" },
+        { "id": "m_rc",   "name": "RC Burner",      "profile": "rc_prof" }
+      ],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt", "time": 2.0, "machines": ["m_tier"],
+          "in": [["ore", 1.0]], "out": [["ingot", 1.0]] },
+        { "id": "burn", "name": "Burn", "time": 1.0, "machines": ["m_rc"],
+          "in": [{ "resource_param": "fuel_res", "amount": 1.0 }],
+          "out": [["ash", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Part 1: Single recipe with multiple auto-enum tier variants must pick strictly <= 1 variant
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.targets.push_back({"ingot", "", gamedata::RateUnit::PerSecond, 3.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        size_t smeltCount = 0;
+        for (const auto& ar : res.active_recipes) {
+            if (ar.recipe_id == "smelt") ++smeltCount;
+        }
+        EXPECT_EQ(smeltCount, 1u);
+    }
+
+    // Part 2: ResourceChoice recipe with capped fuel_a and unlimited fuel_b co-activates both
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.inputs.push_back({"fuel_a", true, false, "2", gamedata::RateUnit::PerSecond, 2.0, std::nullopt, false, GeneratorInputPriority::Abundant});
+        req.inputs.push_back({"fuel_b", true, true, "", gamedata::RateUnit::PerSecond, 0.0, std::nullopt, false, GeneratorInputPriority::Normal});
+        req.targets.push_back({"ash", "", gamedata::RateUnit::PerSecond, 5.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "fuel_a"), 2.0, 1e-3);
+        EXPECT_NEAR(findUsedInputRate(res, "fuel_b"), 3.0, 1e-3);
+    }
+}
+
+TEST(ProductionGeneratorTest, MinimalSupportFarkasExoneratesPassiveConverterPiggybackingOnCreatingCycle) {
+    // Models GTNH purple rocket fuel:
+    //   - Legitimate chain: water -> (steam -> distilled_water) -> target (Wait: steam converter is volume-expanding 1->160!)
+    //   - True matter-creating cycle: fake_a + 1 water -> fake_b, fake_b -> fake_a + 8 water
+    // Minimal-support Farkas must ban a recipe inside {fake_a <-> fake_b} and keep the
+    // innocent volume-expanding passive converter (water -> 160 steam -> 1 distilled_water) intact!
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "min_farkas_test", "name": "Minimal Farkas Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Items" },
+        "fluid": { "label": "Fluids", "display_unit": "L" }
+      },
+      "resources": [
+        { "id": "feed",        "name": "Feed",        "kind": "item",  "raw": true },
+        { "id": "water",       "name": "Water",       "kind": "fluid", "raw": true },
+        { "id": "steam",       "name": "Steam",       "kind": "fluid" },
+        { "id": "distilled",   "name": "Distilled",   "kind": "fluid" },
+        { "id": "fake_a",      "name": "Fake A",      "kind": "item" },
+        { "id": "fake_b",      "name": "Fake B",      "kind": "item" },
+        { "id": "product",     "name": "Product",     "kind": "item" }
+      ],
+      "machines": [
+        { "id": "m", "name": "Machine" }
+      ],
+      "recipes": [
+        { "id": "boil",     "name": "Boil",     "time": 1.0, "machines": ["m"],
+          "in": [["water", 1.0]], "out": [["steam", 160.0]] },
+        { "id": "condense", "name": "Condense", "time": 1.0, "machines": ["m"],
+          "in": [["steam", 160.0]], "out": [["distilled", 1.0]] },
+        { "id": "make_prod","name": "Make Prod","time": 1.0, "machines": ["m"],
+          "in": [["feed", 1.0], ["distilled", 10.0]], "out": [["product", 1.0]] },
+        { "id": "cyc_1",    "name": "Cycle 1",  "time": 1.0, "machines": ["m"],
+          "in": [["fake_a", 1.0], ["water", 1.0]], "out": [["fake_b", 1.0]] },
+        { "id": "cyc_2",    "name": "Cycle 2",  "time": 1.0, "machines": ["m"],
+          "in": [["fake_b", 1.0]], "out": [["fake_a", 1.0], ["water", 8.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.inputs.push_back({"feed", true, true, "", gamedata::RateUnit::PerSecond, 0.0});
+    req.inputs.push_back({"water", true, true, "", gamedata::RateUnit::PerSecond, 0.0});
+    req.targets.push_back({"product", "", gamedata::RateUnit::PerSecond, 1.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+    EXPECT_NEAR(findUsedInputRate(res, "feed"), 1.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "water"), 10.0, 1e-3);
+    bool usedBoil = false, usedCondense = false, usedCyc = false;
+    for (const auto& ar : res.active_recipes) {
+        if (ar.recipe_id == "boil") usedBoil = true;
+        if (ar.recipe_id == "condense") usedCondense = true;
+        if (ar.recipe_id == "cyc_1" || ar.recipe_id == "cyc_2") usedCyc = true;
+    }
+    EXPECT_TRUE(usedBoil);
+    EXPECT_TRUE(usedCondense);
+    EXPECT_FALSE(usedCyc);
+}
+
+TEST(ProductionGeneratorTest, AutoRawAvoidDuplicationLoopsBansDuplicationWhileKeepingEnergyToMatterAndCatalysts) {
+    // 1. Duplication loop: 2 glass_dust -> 1 tube, 1 tube -> 3 glass_dust (+1 net glass_dust!)
+    // 2. Energy-to-matter recipe: 100 power (rate_invariant) -> 1 uu_matter (0 non-energy inputs)
+    // 3. Legitimate chain: sand -> silicon, silicon + glass_dust -> lens
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "autoraw_dup_test", "name": "AutoRaw Dup Loop Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Items" },
+        "power": { "label": "Power", "display_unit": "W", "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "sand",       "name": "Sand",       "kind": "item", "raw": true },
+        { "id": "glass_dust", "name": "Glass Dust", "kind": "item" },
+        { "id": "tube",       "name": "Glass Tube", "kind": "item" },
+        { "id": "uu",         "name": "UU Matter",  "kind": "item" },
+        { "id": "eu",         "name": "Energy",     "kind": "power", "raw": true },
+        { "id": "lens",       "name": "Lens",       "kind": "item" }
+      ],
+      "machines": [
+        { "id": "m", "name": "Machine" }
+      ],
+      "recipes": [
+        { "id": "grind_sand", "name": "Grind Sand", "time": 1.0, "machines": ["m"],
+          "in": [["sand", 1.0]], "out": [["glass_dust", 1.0]] },
+        { "id": "make_tube",  "name": "Make Tube",  "time": 1.0, "machines": ["m"],
+          "in": [["glass_dust", 2.0]], "out": [["tube", 1.0]] },
+        { "id": "crush_tube", "name": "Crush Tube", "time": 1.0, "machines": ["m"],
+          "in": [["tube", 1.0]], "out": [["glass_dust", 3.0]] },
+        { "id": "make_uu",    "name": "Make UU",    "time": 1.0, "machines": ["m"],
+          "in": [["eu", 100.0]], "out": [["uu", 1.0]] },
+        { "id": "make_lens",  "name": "Make Lens",  "time": 1.0, "machines": ["m"],
+          "in": [["glass_dust", 1.0], ["uu", 1.0]], "out": [["lens", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // Default (avoid_duplication_loops = false): exploits Glass Dust loop -> 0 sand
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.avoid_duplication_loops = false;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.targets.push_back({"lens", "", gamedata::RateUnit::PerSecond, 2.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "sand"), 0.0, 1e-4);
+    }
+
+    // Opt-in guard (avoid_duplication_loops = true): bans Glass Dust loop, consumes 2.0 sand,
+    // AND keeps energy-to-matter recipe `make_uu` active!
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.avoid_duplication_loops = true;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.targets.push_back({"lens", "", gamedata::RateUnit::PerSecond, 2.0});
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+        EXPECT_NEAR(findUsedInputRate(res, "sand"), 2.0, 1e-3);
+        bool usedUu = false, usedTube = false;
+        for (const auto& ar : res.active_recipes) {
+            if (ar.recipe_id == "make_uu") usedUu = true;
+            if (ar.recipe_id == "make_tube" || ar.recipe_id == "crush_tube") usedTube = true;
+        }
+        EXPECT_TRUE(usedUu);
+        EXPECT_FALSE(usedTube);
+    }
+}
+
+TEST(ProductionGeneratorTest, WideDynamicRangeStage2AndMilpScalingAvoidWarningsAndErrors) {
+    // Models endgame dynamic range (~1e10 power alongside 1e-4 trace byproducts) to guard
+    // lockMinimizeStage tightening, post-colLocalScale objective capping, and actRow/bound scaling.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wide_scale_m2_test", "name": "Wide Scale M2 Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Items" },
+        "fluid": { "label": "Fluids", "display_unit": "L" },
+        "power": { "label": "Power",  "display_unit": "W", "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "fuel",     "name": "Fuel",     "kind": "fluid", "raw": true },
+        { "id": "trace",    "name": "Trace",    "kind": "item" },
+        { "id": "waste",    "name": "Waste",    "kind": "fluid" },
+        { "id": "energy",   "name": "Energy",   "kind": "power" },
+        { "id": "catalyst", "name": "Catalyst", "kind": "item",  "raw": true }
+      ],
+      "machines": [
+        { "id": "core", "name": "Endgame Core" },
+        { "id": "aux",  "name": "Aux" }
+      ],
+      "recipes": [
+        { "id": "burn_main", "name": "Burn Main", "time": 1.0, "machines": ["core"],
+          "in": [["fuel", 1.0], ["catalyst", 1e-4]],
+          "out": [["energy", 1e9], ["trace", 1e-4], ["waste", 100.0]] },
+        { "id": "burn_alt",  "name": "Burn Alt",  "time": 1.0, "machines": ["core"],
+          "in": [["fuel", 1.2], ["catalyst", 1e-4]],
+          "out": [["energy", 1e9], ["trace", 2e-4], ["waste", 200.0]] },
+        { "id": "refine_trace", "name": "Refine Trace", "time": 1.0, "machines": ["aux"],
+          "in": [["trace", 1e-3]], "out": [["waste", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    req.inputs.push_back({"fuel", true, true, "", gamedata::RateUnit::PerSecond, 0.0});
+    req.inputs.push_back({"catalyst", true, true, "", gamedata::RateUnit::PerSecond, 0.0});
+    req.targets.push_back({"energy", "", gamedata::RateUnit::PerSecond, 1e10});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success) << res.error_message;
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
+    EXPECT_NEAR(findUsedInputRate(res, "fuel"), 10.0, 1e-2);
+}

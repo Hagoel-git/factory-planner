@@ -39,6 +39,26 @@ bool isMachineVisibleForRecipe(
     std::string_view machineId,
     std::string_view recipeId);
 
+// Fast pre-resolved pointer overload for hot loops.
+bool isMachineVisibleForRecipe(
+    const GamePackage& pkg,
+    const EntityVisibility& visibility,
+    const ResolvedGlobals& globals,
+    uint32_t machineIdx,
+    const Profile* profile,
+    const Recipe& recipe);
+
+// Conservative machine-level option pre-filter for Enum parameters:
+// keeps every option key that is not provably forbidden by `pdef.allowed_if` for
+// `machine`/`profile`/`globals` (ignoring recipe-, port-, and param-dependent subtrees).
+std::vector<std::string> filterAllowedOptionKeysForMachine(
+    const GamePackage& pkg,
+    const Machine& machine,
+    const Profile& profile,
+    const ParameterDef& pdef,
+    const ResolvedGlobals& globals,
+    std::span<const std::string> candidateKeys);
+
 // Resolves the initial §4.5 Step 1 parameter values for a new node or a newly added profile
 // parameter on `(machineId, recipeId)` with empty stored parameters (§7.4), so new nodes start
 // with valid allowed values and no fallback WARNING.
@@ -60,7 +80,21 @@ NodeEval evaluateNode(
     const ResolvedGlobals& globals,
     std::string_view nodeLabel = {},
     bool collectUi = true,
-    bool linearMetricsOnly = false);
+    bool linearMetricsOnly = false,
+    bool collectPostSolveCache = true);
+
+// Fast pre-resolved pointer overload avoiding machine/recipe/profile hash lookups.
+NodeEval evaluateNode(
+    const GamePackage& pkg,
+    const Machine& machine,
+    const Recipe& recipe,
+    const Profile& profile,
+    const std::unordered_map<std::string, ParamValue>& nodeParams,
+    const ResolvedGlobals& globals,
+    std::string_view nodeLabel = {},
+    bool collectUi = true,
+    bool linearMetricsOnly = false,
+    bool collectPostSolveCache = true);
 
 // Convenience overload that resolves default project globals (`storedGlobals = {}`).
 NodeEval evaluateNode(
