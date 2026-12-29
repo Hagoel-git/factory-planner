@@ -869,7 +869,7 @@ void FactoryNodeEditor::pumpGeneratorAsync() {
     //    fresh coalesced job now so rapid clicks never stack concurrent SCIP worker threads.
     if (st.pending_regen && !st.active_job && m_graph) {
         st.pending_regen = false;
-        if (!st.req.targets.empty()) {
+        if (hasValidGeneratorTargetsAndAnchors(st.req)) {
             triggerGeneratorRegenerate(/*synchronous=*/false);
         }
     }
@@ -1116,7 +1116,7 @@ void FactoryNodeEditor::triggerGeneratorRegenerate(bool synchronous) {
     st.ensurePackMetaFresh(*m_graph);
     st.clearStamp();
 
-    if (st.req.targets.empty()) {
+    if (!hasValidGeneratorTargetsAndAnchors(st.req)) {
         cancelGenerator();
         st.last_result.reset();
         st.preview_totals_valid = false;
@@ -1289,7 +1289,7 @@ bool FactoryNodeEditor::blacklistFromGenerator(
         st.undo_banner.message = "Disabled input '" + label + "' (0)";
     }
 
-    if (st.auto_regenerate && !st.req.targets.empty()) {
+    if (st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req)) {
         if (st.in_panel_draw) {
             st.pending_draw_regen = true;
         } else {
@@ -1325,7 +1325,7 @@ bool FactoryNodeEditor::restoreFromGeneratorBlacklist(
     if (st.undo_banner.visible && st.undo_banner.entry.kind == kind && st.undo_banner.entry.id == idCopy) {
         st.undo_banner.visible = false;
     }
-    if (st.auto_regenerate && !st.req.targets.empty()) {
+    if (st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req)) {
         if (st.in_panel_draw) {
             st.pending_draw_regen = true;
         } else {
@@ -1359,7 +1359,7 @@ bool FactoryNodeEditor::undoLastGeneratorBlacklist() {
         st.undo_banner.entry.id == removed->id) {
         st.undo_banner.visible = false;
     }
-    if (st.auto_regenerate && !st.req.targets.empty()) {
+    if (st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req)) {
         if (st.in_panel_draw) {
             st.pending_draw_regen = true;
         } else {
@@ -1386,7 +1386,7 @@ void FactoryNodeEditor::clearGeneratorBlacklist() {
             st.req.inputs.end());
     }
     st.undo_banner.visible = false;
-    if (hadAny && st.auto_regenerate && !st.req.targets.empty()) {
+    if (hadAny && st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req)) {
         if (st.in_panel_draw) {
             st.pending_draw_regen = true;
         } else {
@@ -1465,7 +1465,7 @@ bool FactoryNodeEditor::applyGeneratorMachineBlacklistPreset(const std::string& 
         }
     }
 
-    if (changed && st.auto_regenerate && !st.req.targets.empty()) {
+    if (changed && st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req)) {
         if (st.in_panel_draw) {
             st.pending_draw_regen = true;
         } else {
@@ -1497,7 +1497,7 @@ bool FactoryNodeEditor::clearGeneratorMachineBlacklist() {
     if (st.undo_banner.visible && st.undo_banner.entry.kind == GeneratorBlacklistKind::Machine) {
         st.undo_banner.visible = false;
     }
-    if (st.auto_regenerate && !st.req.targets.empty()) {
+    if (st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req)) {
         if (st.in_panel_draw) {
             st.pending_draw_regen = true;
         } else {
@@ -1792,7 +1792,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
         st.last_result.has_value() && !isGeneratorBusy() &&
         st.last_solved_globals_rev != curGlobalsRev;
     if ((activeJobStaleGlobals || previewStaleGlobals) &&
-        st.auto_regenerate && !st.req.targets.empty()) {
+        st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req)) {
         triggerGeneratorRegenerate(/*synchronous=*/false);
     }
 
@@ -2121,10 +2121,13 @@ void FactoryNodeEditor::drawGeneratorPanel() {
 
                     const float availW = ImGui::GetContentRegionAvail().x;
                     const float closeW = frameH;
-                    const std::string unitSuffix = m_graph->formatResourceRateSuffix(t.resource_id);
+                    const float modePillW = 44.0f;
+                    const bool isCoProd = (t.mode == GeneratorTargetMode::CoProduct);
+                    const std::string unitSuffix = isCoProd ? std::string{} : m_graph->formatResourceRateSuffix(t.resource_id);
                     const float suffixW = unitSuffix.empty() ? 0.0f : (ImGui::CalcTextSize(unitSuffix.c_str()).x + 4.0f);
-                    const float mathW = std::clamp(availW * 0.34f, 64.0f, 110.0f);
-                    const float nameMaxW = std::max(40.0f, availW - iconSm - mathW - suffixW - closeW - 22.0f);
+                    const float mathW = std::clamp(availW * 0.30f, 60.0f, 106.0f);
+                    const float autoLblW = mathW + suffixW;
+                    const float nameMaxW = std::max(36.0f, availW - iconSm - modePillW - mathW - suffixW - closeW - 28.0f);
 
                     if (res) {
                         ImTextureID tex = IconCache::instance().getResourceIcon(m_iconPackageId, *res);
@@ -2143,45 +2146,89 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                     }
 
                     ImGui::SameLine();
-                    const float rightGroupW = mathW + suffixW + closeW + 8.0f;
+                    const float rightGroupW = modePillW + (isCoProd ? autoLblW : (mathW + suffixW)) + closeW + 14.0f;
                     const float curRem = ImGui::GetContentRegionAvail().x;
                     if (curRem > rightGroupW) {
                         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + curRem - rightGroupW);
                     }
 
-                    MathEditSession& sess = st.target_math_sessions[t.resource_id];
-                    MathInputConfig mcfg;
-                    mcfg.label = "##t_rate";
-                    mcfg.width = mathW;
-                    mcfg.stored_formula = t.rate_expr;
-                    mcfg.edit_formula = buildResourceRateEditExpr(
-                        *m_graph, t.resource_id, t.rate_expr, t.rate_unit, t.canonical_rate_per_s);
-                    const double dispVal = m_graph->toResourceDisplayRate(t.resource_id, t.canonical_rate_per_s);
-                    if (auto si = m_graph->resourceSiUnitSpec(t.resource_id)) {
-                        mcfg.display_value_text = numfmt::formatSiScaled(dispVal, *si, m_graph->getDisplayPrecision()).combined();
-                        mcfg.eval_options.si_unit = si;
-                    } else {
-                        mcfg.display_value_text = numfmt::formatNumber(dispVal, m_graph->getDisplayPrecision());
+                    // Per-target mode toggle pill (Fixed / Auto co-product), styled like Input Priority pills
+                    {
+                        const ImVec4 pillBg = isCoProd
+                            ? ImVec4(pal.statusInfo.x, pal.statusInfo.y, pal.statusInfo.z, 0.25f)
+                            : pal.frameBg;
+                        const ImVec4 pillTxt = isCoProd ? pal.statusInfo : pal.textMuted;
+                        ImGui::PushStyleColor(ImGuiCol_Button, pillBg);
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(pillBg.x, pillBg.y, pillBg.z, std::min(1.0f, pillBg.w + 0.18f)));
+                        ImGui::PushStyleColor(ImGuiCol_Text, pillTxt);
+                        if (ImGui::Button(isCoProd ? "Auto##t_mode" : "Fixed##t_mode", ImVec2(modePillW, frameH))) {
+                            if (isCoProd) {
+                                t.mode = GeneratorTargetMode::Fixed;
+                                if (!std::isfinite(t.canonical_rate_per_s) || t.canonical_rate_per_s <= 0.0) {
+                                    t.rate_unit = m_graph->getRateUnit();
+                                    t.rate_expr = expr::formatNumberAsFormula(1.0);
+                                    t.canonical_rate_per_s = m_graph->fromResourceDisplayRateInUnit(
+                                        t.resource_id, 1.0, t.rate_unit);
+                                }
+                            } else {
+                                t.mode = GeneratorTargetMode::CoProduct;
+                            }
+                            markMutated();
+                        }
+                        ImGui::PopStyleColor(3);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip(
+                                "Fixed: produce this exact rate.\n"
+                                "Auto (co-product): refine and export naturally coupled co-products\n"
+                                "without buying extra primary ore (or maximize from capped inputs).");
+                        }
                     }
-                    mcfg.preview_unit_suffix = unitSuffix;
-                    mcfg.eval_options.allow_negative = false;
-                    mcfg.eval_options.min_value = 1e-9;
-                    mcfg.display_precision = m_graph->getDisplayPrecision();
-                    mcfg.allow_empty = false;
+                    ImGui::SameLine(0.0f, 4.0f);
 
-                    const MathInputResult mres = drawMathInput(sess, mcfg);
-                    if (mres.committed && mres.valid && mres.value > 0.0) {
-                        t.rate_expr = mres.current_text;
-                        t.rate_unit = m_graph->getRateUnit();
-                        t.canonical_rate_per_s = m_graph->fromResourceDisplayRateInUnit(
-                            t.resource_id, mres.value, t.rate_unit);
-                        markMutated();
-                    }
-
-                    if (!unitSuffix.empty()) {
-                        ImGui::SameLine(0.0f, 3.0f);
+                    if (isCoProd) {
                         ImGui::AlignTextToFramePadding();
-                        ImGui::TextDisabled("%s", unitSuffix.c_str());
+                        const std::string autoText = truncateForFontSize(uiFont, fontSize, "Auto (co-product)", autoLblW);
+                        ImGui::TextColored(pal.textMuted, "%s", autoText.c_str());
+                        const float remAuto = autoLblW - ImGui::CalcTextSize(autoText.c_str()).x;
+                        if (remAuto > 1.0f) {
+                            ImGui::SameLine(0.0f, 0.0f);
+                            ImGui::Dummy(ImVec2(remAuto, frameH));
+                        }
+                    } else {
+                        MathEditSession& sess = st.target_math_sessions[t.resource_id];
+                        MathInputConfig mcfg;
+                        mcfg.label = "##t_rate";
+                        mcfg.width = mathW;
+                        mcfg.stored_formula = t.rate_expr;
+                        mcfg.edit_formula = buildResourceRateEditExpr(
+                            *m_graph, t.resource_id, t.rate_expr, t.rate_unit, t.canonical_rate_per_s);
+                        const double dispVal = m_graph->toResourceDisplayRate(t.resource_id, t.canonical_rate_per_s);
+                        if (auto si = m_graph->resourceSiUnitSpec(t.resource_id)) {
+                            mcfg.display_value_text = numfmt::formatSiScaled(dispVal, *si, m_graph->getDisplayPrecision()).combined();
+                            mcfg.eval_options.si_unit = si;
+                        } else {
+                            mcfg.display_value_text = numfmt::formatNumber(dispVal, m_graph->getDisplayPrecision());
+                        }
+                        mcfg.preview_unit_suffix = unitSuffix;
+                        mcfg.eval_options.allow_negative = false;
+                        mcfg.eval_options.min_value = 1e-9;
+                        mcfg.display_precision = m_graph->getDisplayPrecision();
+                        mcfg.allow_empty = false;
+
+                        const MathInputResult mres = drawMathInput(sess, mcfg);
+                        if (mres.committed && mres.valid && mres.value > 0.0) {
+                            t.rate_expr = mres.current_text;
+                            t.rate_unit = m_graph->getRateUnit();
+                            t.canonical_rate_per_s = m_graph->fromResourceDisplayRateInUnit(
+                                t.resource_id, mres.value, t.rate_unit);
+                            markMutated();
+                        }
+
+                        if (!unitSuffix.empty()) {
+                            ImGui::SameLine(0.0f, 3.0f);
+                            ImGui::AlignTextToFramePadding();
+                            ImGui::TextDisabled("%s", unitSuffix.c_str());
+                        }
                     }
 
                     ImGui::SameLine(0.0f, 4.0f);
@@ -3362,7 +3409,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 cancelGenerator();
             }
         } else {
-            const bool canGen = !st.req.targets.empty();
+            const bool canGen = hasValidGeneratorTargetsAndAnchors(st.req);
             ImGui::BeginDisabled(!canGen);
             ImGui::PushStyleColor(ImGuiCol_Button, pal.accent);
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pal.accentHover);
@@ -3373,10 +3420,13 @@ void FactoryNodeEditor::drawGeneratorPanel() {
             }
             ImGui::PopStyleColor(4);
             ImGui::EndDisabled();
+            if (!canGen && !st.req.targets.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Auto (co-product) targets require at least one Fixed target or a finite capped input.");
+            }
         }
         ImGui::SameLine();
         if (ImGui::Checkbox("Auto-Regen##gen_auto_regen", &st.auto_regenerate)) {
-            if (st.auto_regenerate && !st.req.targets.empty() && !st.last_result.has_value()) {
+            if (st.auto_regenerate && hasValidGeneratorTargetsAndAnchors(st.req) && !st.last_result.has_value()) {
                 triggerGeneratorRegenerate(/*synchronous=*/false);
             }
         }
@@ -4106,6 +4156,14 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                             termKindLabel = isPackRaw ? "Input Source · Pack Raw"
                                                       : (isNatRaw ? "Input Source · Auto Raw"
                                                                   : "Input Source · Ready");
+                        } else if (hn->kind == NodeKind::ResourceSink) {
+                            for (const auto& tspec : st.req.targets) {
+                                if (tspec.resource_id == hn->virtual_resource_key &&
+                                    tspec.mode == GeneratorTargetMode::CoProduct) {
+                                    termKindLabel = "Co-product Export";
+                                    break;
+                                }
+                            }
                         }
                         ImGui::Text("%s (%s)", rName.c_str(), termKindLabel);
                         if (!hn->output_ports.empty()) {
@@ -4499,12 +4557,13 @@ void FactoryNodeEditor::drawGeneratorPanel() {
                 }
                 const std::string rateStr = formatResourceDisplayRateWithUnit(pGraph, pt.resource_id, pt.rate_per_s);
                 const float rateW = calcFontTextSize(mathFont, fontSize, rateStr).x;
+                const std::string dispLabel = pt.is_coproduct ? (rName + " (Auto)") : rName;
                 const float nameMaxW = std::max(48.0f, ImGui::GetContentRegionAvail().x - rateW - 14.0f);
-                const std::string truncName = truncateForFontSize(uiFont, fontSize, rName, nameMaxW);
+                const std::string truncName = truncateForFontSize(uiFont, fontSize, dispLabel, nameMaxW);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextUnformatted(truncName.c_str());
-                if (truncName != rName && ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("%s (%s)", rName.c_str(), pt.resource_id.c_str());
+                if (truncName != dispLabel && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s (%s)", dispLabel.c_str(), pt.resource_id.c_str());
                 }
                 const float rem = ImGui::GetContentRegionAvail().x;
                 if (rem > rateW + 8.0f) {
@@ -5361,7 +5420,7 @@ void FactoryNodeEditor::drawGeneratorPanel() {
     const bool wantRegen = st.pending_draw_regen || (requestMutated && st.auto_regenerate);
     st.pending_draw_regen = false;
 
-    if (wantRegen && !st.req.targets.empty()) {
+    if (wantRegen && hasValidGeneratorTargetsAndAnchors(st.req)) {
         triggerGeneratorRegenerate(/*synchronous=*/false);
     } else if (requestMutated && st.req.targets.empty()) {
         cancelGenerator();

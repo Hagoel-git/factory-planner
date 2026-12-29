@@ -82,6 +82,9 @@ void assertWysiwygAndLayout(const GeneratorResult& res, double tol = 1e-4) {
 
     // Verify every target sink achieves its requested rate
     for (const auto& t : res.produced_targets) {
+        if (t.is_coproduct && t.rate_per_s <= 1e-9) {
+            continue;
+        }
         double sinkSum = 0.0;
         for (const Node& n : res.preview_graph->getNodes()) {
             if (n.kind == NodeKind::ResourceSink && n.virtual_resource_key == t.resource_id) {
@@ -6527,6 +6530,455 @@ TEST(ProductionGeneratorTest, Stage3cRightsizesSubNanomachineBatchAndBoundedRate
         ASSERT_EQ(res.status, GeneratorStatus::Success);
         EXPECT_TRUE(res.wysiwyg_verified);
         EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    }
+}
+
+TEST(ProductionGeneratorTest, MilpLocalEquilibratedHintRemainsFeasibleWithTraceByproduct) {
+    // Wide-ratio chain combining a massive energy output (1e8/s) with a tiny trace byproduct
+    // (1e-6/s) ensures solveMilpSubset's local-scaled hint snap handles trace-row equilibration
+    // cleanly without falling back to LP.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "milp_trace_hint_test", "name": "MILP Trace Hint Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":   { "label": "Item",   "display_unit": "",   "display_scale": 1 },
+        "energy": { "label": "Energy", "display_unit": "EU", "display_scale": 1, "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "fuel",  "name": "Fuel", "raw": true },
+        { "id": "mid",   "name": "Mid" },
+        { "id": "trace", "name": "Trace" },
+        { "id": "eu",    "name": "EU",   "kind": "energy" }
+      ],
+      "machines": [
+        { "id": "m1", "name": "M1", "speed": 1.0 },
+        { "id": "m2", "name": "M2", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_prep", "name": "Prep", "time": 1.0, "machines": ["m1"],
+          "in": [["fuel", 1.0]], "out": [["mid", 1.0], ["trace", 1e-6]] },
+        { "id": "r_burn", "name": "Burn", "time": 1.0, "machines": ["m2"],
+          "in": [["mid", 1.0]], "out": [["eu", 1e8]] },
+        { "id": "r_burn_alt", "name": "Burn Alt", "time": 2.0, "machines": ["m2"],
+          "in": [["mid", 1.1]], "out": [["eu", 1e8]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = true;
+    req.enable_milp = true;
+    req.targets.push_back({"eu", "1e8", gamedata::RateUnit::PerSecond, 1e8});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    EXPECT_EQ(res.active_recipes.size(), 2u);
+}
+
+TEST(ProductionGeneratorTest, StrictFarkasPeelsDeadEndVolumeExpandersToBanTruePerpetualCycle) {
+    // In Strict mode, a 2-step matter-duplicating cycle (a -> b, b -> 2 a) feeds a huge
+    // volume-expanding dead-end converter (1 a -> 1000 vapor). The Farkas core peel must
+    // strip the dead-end converter so it bans a recipe inside the true perpetual cycle and
+    // forces real consumption of the listed feedstock.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "farkas_peel_test", "name": "Farkas Peel Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "feed",  "name": "Feed" },
+        { "id": "a",     "name": "A" },
+        { "id": "b",     "name": "B" },
+        { "id": "vapor", "name": "Vapor" }
+      ],
+      "machines": [
+        { "id": "m1", "name": "M1", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_legit", "name": "Legit", "time": 1.0, "machines": ["m1"],
+          "in": [["feed", 1.0]], "out": [["a", 1.0]] },
+        { "id": "r_dup_1", "name": "Dup1", "time": 1.0, "machines": ["m1"],
+          "in": [["a", 1.0]], "out": [["b", 1.0]] },
+        { "id": "r_dup_2", "name": "Dup2", "time": 1.0, "machines": ["m1"],
+          "in": [["b", 1.0]], "out": [["a", 2.0]] },
+        { "id": "r_expand", "name": "Expand", "time": 1.0, "machines": ["m1"],
+          "in": [["a", 1.0]], "out": [["vapor", 1000.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = false;
+    GeneratorInputSpec inp;
+    inp.resource_id = "feed";
+    inp.enabled = true;
+    inp.unlimited = true;
+    req.inputs.push_back(inp);
+    req.targets.push_back({"vapor", "1000", gamedata::RateUnit::PerSecond, 1000.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    EXPECT_TRUE(res.wysiwyg_verified);
+    double feedUsed = 0.0;
+    for (const auto& ui : res.used_inputs) {
+        if (ui.resource_id == "feed") feedUsed = ui.rate_per_s;
+    }
+    EXPECT_NEAR(feedUsed, 1.0, 1e-4);
+}
+
+TEST(ProductionGeneratorTest, BalancedMilpPowerWeightPreventsGratuitousOverclockForComplexityWeight) {
+    // Two compatible machines for the same recipe: m_low (cw=3.0, 100 W, 0.5x speed) vs
+    // m_high (cw=1.0, 200 W, 1.0x speed) on a single 1-node line. With balanced power weight
+    // scaled by max(1, lpEff/avg, 0.5*lambda*lpActiveNodes), Balanced MILP should not spend
+    // +100% power merely to win a small complexity_weight difference.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "bal_milp_pwr_cw_test", "name": "Balanced MILP Power CW Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "W" }
+      },
+      "profiles": {
+        "p_low":  { "complexity_weight": 3.0, "metrics": { "power": { "per_machine": "100" } } },
+        "p_high": { "complexity_weight": 1.0, "metrics": { "power": { "per_machine": "400" } } }
+      },
+      "resources": [
+        { "id": "ore",  "name": "Ore", "raw": true },
+        { "id": "prod", "name": "Prod" }
+      ],
+      "machines": [
+        { "id": "m_low",  "name": "Low Power",  "profile": "p_low",  "speed": 1.0 },
+        { "id": "m_high", "name": "High Power", "profile": "p_high", "speed": 2.0 }
+      ],
+      "recipes": [
+        { "id": "r_make", "name": "Make", "time": 1.0, "machines": ["m_low", "m_high"],
+          "in": [["ore", 1.0]], "out": [["prod", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = true;
+    req.enable_milp = true;
+    req.targets.push_back({"prod", "1", gamedata::RateUnit::PerSecond, 1.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    ASSERT_EQ(res.active_recipes.size(), 1u);
+    EXPECT_EQ(res.active_recipes.front().machine_id, "m_low");
+    EXPECT_TRUE(res.wysiwyg_verified);
+}
+
+TEST(ProductionGeneratorTest, Stage3cDownsizesWhenOmittedOutputsArePureUnusedExcess) {
+    // Recipe runs on a profile whose extra_port emits an unused byproduct ("junk") only on the
+    // oversized machine. When 100% of "junk" is pure unconsumed excess, Stage 3c should allow
+    // downsizing to the smaller machine that omits that extra output.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "stage3c_omit_excess_test", "name": "Stage 3c Omit Excess Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"], "unit": "W" }
+      },
+      "profiles": {
+        "p_big": {
+          "complexity_weight": 5.0,
+          "metrics": { "power": { "per_machine": "1000" } },
+          "extra_ports": [
+            { "id": "junk_out", "dir": "out", "resource": "junk", "amount": "1" }
+          ]
+        },
+        "p_small": {
+          "complexity_weight": 1.0,
+          "metrics": { "power": { "per_machine": "10" } }
+        }
+      },
+      "resources": [
+        { "id": "ore",  "name": "Ore", "raw": true },
+        { "id": "prod", "name": "Prod" },
+        { "id": "junk", "name": "Junk" }
+      ],
+      "machines": [
+        { "id": "m_big",   "name": "Big",   "profile": "p_big",   "speed": 100.0 },
+        { "id": "m_small", "name": "Small", "profile": "p_small", "speed": 1.0 }
+      ],
+      "recipes": [
+        { "id": "r_make", "name": "Make", "time": 1.0, "machines": ["m_big", "m_small"],
+          "in": [["ore", 1.0]], "out": [["prod", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.auto_raw_inputs = true;
+    req.targets.push_back({"prod", "0.5", gamedata::RateUnit::PerSecond, 0.5});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success);
+    ASSERT_EQ(res.active_recipes.size(), 1u);
+    EXPECT_EQ(res.active_recipes.front().machine_id, "m_small");
+    EXPECT_TRUE(res.wysiwyg_verified);
+}
+
+TEST(ProductionGeneratorTest, CoProductAutoRefinesIntermediateWithoutBuyingExtraPrimaryOre) {
+    // Coupled primary + salt co-product:
+    //   ore (1) -> primary (1) + salt (1)
+    //   salt (1) + acid (0.2) -> coprod (1)
+    // Plus an independent direct route (ore_b -> coprod) that must NOT be bought.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "coprod_refine_test", "name": "Co-product Refine Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",     "name": "Ore",     "raw": true },
+        { "id": "acid",    "name": "Acid",    "raw": true },
+        { "id": "ore_b",   "name": "Ore B",   "raw": true },
+        { "id": "primary", "name": "Primary" },
+        { "id": "salt",    "name": "Salt" },
+        { "id": "coprod",  "name": "Co-product" }
+      ],
+      "machines": [
+        { "id": "smelter", "name": "Smelter" },
+        { "id": "refiner", "name": "Refiner" }
+      ],
+      "recipes": [
+        { "id": "smelt_ore", "name": "Smelt Ore", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore", 1.0]], "out": [["primary", 1.0], ["salt", 1.0]] },
+        { "id": "refine_salt", "name": "Refine Salt", "time": 1.0, "machines": ["refiner"],
+          "in": [["salt", 1.0], ["acid", 0.2]], "out": [["coprod", 1.0]] },
+        { "id": "direct_coprod", "name": "Direct Co-product", "time": 1.0, "machines": ["smelter"],
+          "in": [["ore_b", 1.0]], "out": [["coprod", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = true;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.targets.push_back({"primary", "1", gamedata::RateUnit::PerSecond, 1.0, GeneratorTargetMode::Fixed});
+    req.targets.push_back({"coprod", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+
+    EXPECT_NEAR(findUsedInputRate(res, "ore"), 1.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "acid"), 0.2, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "ore_b"), 0.0, 1e-6);
+    EXPECT_NE(findActiveRecipe(res, "refine_salt"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "direct_coprod"), nullptr);
+
+    bool foundCoProd = false;
+    for (const auto& pt : res.produced_targets) {
+        if (pt.resource_id == "coprod") {
+            foundCoProd = true;
+            EXPECT_TRUE(pt.is_coproduct);
+            EXPECT_NEAR(pt.rate_per_s, 1.0, 1e-4);
+        }
+    }
+    EXPECT_TRUE(foundCoProd);
+    for (const auto& ex : res.excess_byproducts) {
+        if (ex.resource_id == "salt") {
+            EXPECT_LT(ex.rate_per_s, 1e-5);
+        }
+        EXPECT_NE(ex.resource_id, "coprod");
+    }
+}
+
+TEST(ProductionGeneratorTest, MultipleCoProductsStayStrictlyBoundedAgainstJointYieldRay) {
+    // Joint-yield multi-co-product hazard:
+    //   ore (1) -> primary (1) + salt_a (1) + salt_b (1)
+    //   raw_x (1) -> salt_a (1) + salt_b (1)   (cheap combined route that would create an
+    //                                           unbounded ray if credits weren't jointly scaled!)
+    //   salt_a + acid (0.1) -> prod_a (1)
+    //   salt_b + acid (0.1) -> prod_b (1)
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "coprod_joint_ray_test", "name": "Co-product Joint Ray Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",     "name": "Ore",     "raw": true },
+        { "id": "raw_x",   "name": "Raw X",   "raw": true },
+        { "id": "acid",    "name": "Acid",    "raw": true },
+        { "id": "primary", "name": "Primary" },
+        { "id": "salt_a",  "name": "Salt A" },
+        { "id": "salt_b",  "name": "Salt B" },
+        { "id": "prod_a",  "name": "Prod A" },
+        { "id": "prod_b",  "name": "Prod B" }
+      ],
+      "machines": [
+        { "id": "m", "name": "Machine" }
+      ],
+      "recipes": [
+        { "id": "smelt_ore", "name": "Smelt Ore", "time": 1.0, "machines": ["m"],
+          "in": [["ore", 1.0]], "out": [["primary", 1.0], ["salt_a", 1.0], ["salt_b", 1.0]] },
+        { "id": "cheap_joint", "name": "Cheap Joint", "time": 1.0, "machines": ["m"],
+          "in": [["raw_x", 1.0]], "out": [["salt_a", 1.0], ["salt_b", 1.0]] },
+        { "id": "ref_a", "name": "Refine A", "time": 1.0, "machines": ["m"],
+          "in": [["salt_a", 1.0], ["acid", 0.1]], "out": [["prod_a", 1.0]] },
+        { "id": "ref_b", "name": "Refine B", "time": 1.0, "machines": ["m"],
+          "in": [["salt_b", 1.0], ["acid", 0.1]], "out": [["prod_b", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = true;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.targets.push_back({"primary", "1", gamedata::RateUnit::PerSecond, 1.0, GeneratorTargetMode::Fixed});
+    req.targets.push_back({"prod_a", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+    req.targets.push_back({"prod_b", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+
+    EXPECT_NEAR(findUsedInputRate(res, "ore"), 1.0, 1e-4);
+    EXPECT_NEAR(findUsedInputRate(res, "raw_x"), 0.0, 1e-6);
+    EXPECT_EQ(findActiveRecipe(res, "cheap_joint"), nullptr);
+
+    double gotA = 0.0, gotB = 0.0;
+    for (const auto& pt : res.produced_targets) {
+        if (pt.resource_id == "prod_a") gotA = pt.rate_per_s;
+        if (pt.resource_id == "prod_b") gotB = pt.rate_per_s;
+    }
+    EXPECT_NEAR(gotA, 1.0, 1e-4);
+    EXPECT_NEAR(gotB, 1.0, 1e-4);
+}
+
+TEST(ProductionGeneratorTest, CoProductAutoPreservesRefiningChainThroughMilp) {
+    // 2-step downstream refining chain with MILP enabled & high node weight (default 4.0):
+    // MILP must keep the refining sub-chain alive rather than stripping it to save 2 nodes.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "coprod_milp_chain_test", "name": "Co-product MILP Chain Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",      "name": "Ore",      "raw": true },
+        { "id": "acid",     "name": "Acid",     "raw": true },
+        { "id": "primary",  "name": "Primary" },
+        { "id": "salt",     "name": "Salt" },
+        { "id": "crude_pd", "name": "Crude Pd" },
+        { "id": "pd_dust",  "name": "Pd Dust" }
+      ],
+      "machines": [
+        { "id": "m", "name": "Machine" }
+      ],
+      "recipes": [
+        { "id": "smelt_ore", "name": "Smelt Ore", "time": 1.0, "machines": ["m"],
+          "in": [["ore", 1.0]], "out": [["primary", 1.0], ["salt", 1.0]] },
+        { "id": "step1", "name": "Salt->Crude", "time": 1.0, "machines": ["m"],
+          "in": [["salt", 1.0], ["acid", 0.1]], "out": [["crude_pd", 1.0]] },
+        { "id": "step2", "name": "Crude->Pd", "time": 1.0, "machines": ["m"],
+          "in": [["crude_pd", 1.0]], "out": [["pd_dust", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = true;
+    req.enable_milp = true;
+    req.milp_node_weight = 4.0;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.targets.push_back({"primary", "1", gamedata::RateUnit::PerSecond, 1.0, GeneratorTargetMode::Fixed});
+    req.targets.push_back({"pd_dust", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    assertWysiwygAndLayout(res);
+
+    EXPECT_NE(findActiveRecipe(res, "step1"), nullptr);
+    EXPECT_NE(findActiveRecipe(res, "step2"), nullptr);
+    EXPECT_NEAR(findUsedInputRate(res, "ore"), 1.0, 1e-4);
+
+    double gotPd = 0.0;
+    for (const auto& pt : res.produced_targets) {
+        if (pt.resource_id == "pd_dust") gotPd = pt.rate_per_s;
+    }
+    EXPECT_NEAR(gotPd, 1.0, 1e-4);
+}
+
+TEST(ProductionGeneratorTest, InputCappedAutoOnlyTargetsMaximizeOutputsCleanly) {
+    // Zero Fixed targets + finite capped ore (<= 10/s) + two Auto targets.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "coprod_auto_only_test", "name": "Auto-Only Capped Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",    "name": "Ore",    "raw": true },
+        { "id": "prod_a", "name": "Prod A" },
+        { "id": "prod_b", "name": "Prod B" }
+      ],
+      "machines": [
+        { "id": "m", "name": "Machine" }
+      ],
+      "recipes": [
+        { "id": "crush", "name": "Crush Ore", "time": 1.0, "machines": ["m"],
+          "in": [["ore", 2.0]], "out": [["prod_a", 1.0], ["prod_b", 2.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    // 1. Finite input cap -> maximizes outputs cleanly
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = false;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.inputs.push_back({"ore", true, false, "10", gamedata::RateUnit::PerSecond, 10.0});
+        req.targets.push_back({"prod_a", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+        req.targets.push_back({"prod_b", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+
+        EXPECT_TRUE(hasValidGeneratorTargetsAndAnchors(req));
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        assertWysiwygAndLayout(res);
+
+        EXPECT_NEAR(findUsedInputRate(res, "ore"), 10.0, 1e-4);
+        double gotA = 0.0, gotB = 0.0;
+        for (const auto& pt : res.produced_targets) {
+            EXPECT_TRUE(pt.is_coproduct);
+            if (pt.resource_id == "prod_a") gotA = pt.rate_per_s;
+            if (pt.resource_id == "prod_b") gotB = pt.rate_per_s;
+        }
+        EXPECT_NEAR(gotA, 5.0, 1e-3);
+        EXPECT_NEAR(gotB, 10.0, 1e-3);
+    }
+
+    // 2. Auto-only with NO finite input cap -> InvalidRequest
+    {
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.targets.push_back({"prod_a", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+        EXPECT_FALSE(hasValidGeneratorTargetsAndAnchors(req));
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        EXPECT_EQ(res.status, GeneratorStatus::InvalidRequest);
     }
 }
 

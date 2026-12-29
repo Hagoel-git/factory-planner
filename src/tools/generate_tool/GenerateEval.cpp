@@ -419,6 +419,31 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
     size_t skippedCount = 0;
     size_t improvedCount = 0;
     size_t regressedCount = 0;
+    size_t totalNodes = 0;
+    size_t totalTinyNodes = 0;
+    size_t fallbackToLpCount = 0;
+    double sumPruneMs = 0.0;
+    double sumEvalMs = 0.0;
+    double sumLpMs = 0.0;
+    double sumMilpMs = 0.0;
+    double sumSynthMs = 0.0;
+
+    size_t matchedBaselineCount = 0;
+    size_t curMatchedNodes = 0;
+    size_t baseMatchedNodes = 0;
+    size_t curMatchedTiny = 0;
+    size_t baseMatchedTiny = 0;
+    size_t curMatchedFallback = 0;
+    size_t baseMatchedFallback = 0;
+    double curMatchedLpMs = 0.0;
+    double baseMatchedLpMs = 0.0;
+    double curMatchedMilpMs = 0.0;
+    double baseMatchedMilpMs = 0.0;
+    double curMatchedEvalMs = 0.0;
+    double baseMatchedEvalMs = 0.0;
+    double curMatchedSynthMs = 0.0;
+    double baseMatchedSynthMs = 0.0;
+    bool hasStageTimingsInBaseline = false;
 
     if (!args.json_output) {
         out << "Eval Suite: " << pathToUtf8(suitePath);
@@ -552,6 +577,10 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
         for (const auto& ui : genRes.used_inputs) {
             usedInputsMap[ui.resource_id] = ui.rate_per_s;
         }
+        std::map<std::string, double> producedTargetsMap;
+        for (const auto& pt : genRes.produced_targets) {
+            producedTargetsMap[pt.resource_id] = pt.rate_per_s;
+        }
 
         // Track listed input utilization (for Strict / ready-input respect axis)
         size_t listedEnabledTotal = 0;
@@ -641,6 +670,16 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
                     }
                 }
             }
+            if (assertions.contains("min_target_rates") && assertions["min_target_rates"].is_object()) {
+                for (auto it = assertions["min_target_rates"].begin(); it != assertions["min_target_rates"].end(); ++it) {
+                    const std::string rid = pkg->resolveResourceId(it.key());
+                    const double minRate = it.value().get<double>();
+                    const double got = producedTargetsMap.count(rid) ? producedTargetsMap[rid] : 0.0;
+                    if (got + 1e-6 < minRate) {
+                        failures.push_back("target " + rid + "=" + formatDouble(got, 4) + " < " + formatDouble(minRate, 4));
+                    }
+                }
+            }
             if (assertions.contains("must_use_inputs") && assertions["must_use_inputs"].is_array()) {
                 for (const auto& item : assertions["must_use_inputs"]) {
                     const std::string rid = pkg->resolveResourceId(item.get<std::string>());
@@ -665,12 +704,42 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
         if (passed) ++passedCount;
         else ++failedCount;
 
+        totalNodes += genRes.active_recipes.size();
+        totalTinyNodes += tinyNodes;
+        const bool isFallbackToLp = (genRes.stats.milp_status == GeneratorMilpStatus::FallbackToLp);
+        if (isFallbackToLp) ++fallbackToLpCount;
+        sumPruneMs += genRes.stats.prune_time_ms;
+        sumEvalMs += genRes.stats.eval_time_ms;
+        sumLpMs += genRes.stats.lp_time_ms;
+        sumMilpMs += genRes.stats.milp_time_ms;
+        sumSynthMs += genRes.stats.synthesize_time_ms;
+
         // Baseline comparison
         std::string dPowerStr = "-";
         std::string dRawStr = "-";
         std::string dBuiltStr = "-";
         if (auto bit = baselineById.find(scId); bit != baselineById.end() && !bit->second.value("skipped", false)) {
             const json& b = bit->second;
+            ++matchedBaselineCount;
+            curMatchedNodes += genRes.active_recipes.size();
+            baseMatchedNodes += b.value("active_recipes", static_cast<size_t>(0));
+            curMatchedTiny += tinyNodes;
+            baseMatchedTiny += b.value("tiny_nodes_lt_1e3", static_cast<size_t>(0));
+            curMatchedFallback += isFallbackToLp ? 1 : 0;
+            baseMatchedFallback += (b.value("milp_status", std::string{}) == "FALLBACK_TO_LP") ? 1 : 0;
+
+            if (b.contains("lp_time_ms") && b["lp_time_ms"].is_number()) {
+                hasStageTimingsInBaseline = true;
+                curMatchedLpMs += genRes.stats.lp_time_ms;
+                baseMatchedLpMs += b.value("lp_time_ms", 0.0);
+                curMatchedMilpMs += genRes.stats.milp_time_ms;
+                baseMatchedMilpMs += b.value("milp_time_ms", 0.0);
+                curMatchedEvalMs += genRes.stats.eval_time_ms;
+                baseMatchedEvalMs += b.value("eval_time_ms", 0.0);
+                curMatchedSynthMs += genRes.stats.synthesize_time_ms;
+                baseMatchedSynthMs += b.value("synthesize_time_ms", 0.0);
+            }
+
             const double bPower = b.value("power", 0.0);
             const double bRaw = b.value("primary_raw_rate", 0.0);
             const bool baseHasPrimary = b.value("has_primary_inputs", hasPrimaryInputs);
@@ -714,8 +783,15 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
             {"excess_count", genRes.excess_byproducts.size()},
             {"wysiwyg_verified", genRes.wysiwyg_verified},
             {"wysiwyg_max_rel_error", genRes.wysiwyg_max_rel_error},
+            {"prune_time_ms", genRes.stats.prune_time_ms},
+            {"eval_time_ms", genRes.stats.eval_time_ms},
+            {"lp_time_ms", genRes.stats.lp_time_ms},
+            {"milp_time_ms", genRes.stats.milp_time_ms},
+            {"synthesize_time_ms", genRes.stats.synthesize_time_ms},
+            {"layout_time_ms", genRes.stats.layout_time_ms},
             {"total_time_ms", genRes.stats.total_time_ms},
             {"tier_histogram", tierHist},
+            {"produced_targets", producedTargetsMap},
             {"used_inputs", usedInputsMap},
             {"excess_byproducts", excessMap},
             {"metrics", metricsToJson(*pkg, genRes.total_metrics)},
@@ -766,9 +842,31 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
         {"skipped", skippedCount},
         {"improved_vs_baseline", improvedCount},
         {"regressed_vs_baseline", regressedCount},
+        {"total_nodes", totalNodes},
+        {"tiny_nodes_lt_1e3", totalTinyNodes},
+        {"fallback_to_lp", fallbackToLpCount},
+        {"stage_time_ms", {
+            {"prune", sumPruneMs},
+            {"eval", sumEvalMs},
+            {"lp", sumLpMs},
+            {"milp", sumMilpMs},
+            {"synth", sumSynthMs}
+        }},
         {"wall_time_ms", totalWallMs},
         {"scenarios", reportScenarios}
     };
+    if (matchedBaselineCount > 0) {
+        fullReport["baseline_deltas"] = {
+            {"matched_scenarios", matchedBaselineCount},
+            {"total_nodes_delta", static_cast<int64_t>(curMatchedNodes) - static_cast<int64_t>(baseMatchedNodes)},
+            {"tiny_nodes_delta", static_cast<int64_t>(curMatchedTiny) - static_cast<int64_t>(baseMatchedTiny)},
+            {"fallback_to_lp_delta", static_cast<int64_t>(curMatchedFallback) - static_cast<int64_t>(baseMatchedFallback)},
+            {"lp_time_ms_delta", curMatchedLpMs - baseMatchedLpMs},
+            {"milp_time_ms_delta", curMatchedMilpMs - baseMatchedMilpMs},
+            {"eval_time_ms_delta", curMatchedEvalMs - baseMatchedEvalMs},
+            {"synth_time_ms_delta", curMatchedSynthMs - baseMatchedSynthMs}
+        };
+    }
 
     if (!args.out_path.empty()) {
         std::string writeErr;
@@ -781,11 +879,50 @@ int runEvalSuite(const Args& args, std::ostream& out, std::ostream& err) {
     if (args.json_output) {
         out << fullReport.dump(2) << "\n";
     } else {
+        auto formatSignedInt = [](int64_t d) -> std::string {
+            return (d >= 0 ? "+" : "") + std::to_string(d);
+        };
+        auto formatSignedMs = [](double d) -> std::string {
+            std::ostringstream oss;
+            if (d >= 0.0) oss << "+";
+            oss << std::fixed << std::setprecision(1) << d << "ms";
+            return oss.str();
+        };
         out << std::string(baselineById.empty() ? 116 : 144, '-') << "\n";
         out << "Eval Summary: " << passedCount << " passed, " << failedCount << " failed, "
             << skippedCount << " skipped | wall=" << formatDouble(totalWallMs / 1000.0, 2) << " s";
         if (!baselineById.empty()) {
             out << " | vs baseline: " << improvedCount << " improved, " << regressedCount << " regressed";
+        }
+        out << "\n";
+        out << "Totals: total_nodes=" << totalNodes;
+        if (matchedBaselineCount > 0) {
+            out << " (" << formatSignedInt(static_cast<int64_t>(curMatchedNodes) - static_cast<int64_t>(baseMatchedNodes)) << ")";
+        }
+        out << " | tiny_nodes_lt_1e3=" << totalTinyNodes;
+        if (matchedBaselineCount > 0) {
+            out << " (" << formatSignedInt(static_cast<int64_t>(curMatchedTiny) - static_cast<int64_t>(baseMatchedTiny)) << ")";
+        }
+        out << " | FALLBACK_TO_LP=" << fallbackToLpCount;
+        if (matchedBaselineCount > 0) {
+            out << " (" << formatSignedInt(static_cast<int64_t>(curMatchedFallback) - static_cast<int64_t>(baseMatchedFallback)) << ")";
+        }
+        out << "\n";
+        out << "Stage Timings (sum): lp=" << formatDouble(sumLpMs, 1) << "ms";
+        if (hasStageTimingsInBaseline) {
+            out << " (" << formatSignedMs(curMatchedLpMs - baseMatchedLpMs) << ")";
+        }
+        out << " | milp=" << formatDouble(sumMilpMs, 1) << "ms";
+        if (hasStageTimingsInBaseline) {
+            out << " (" << formatSignedMs(curMatchedMilpMs - baseMatchedMilpMs) << ")";
+        }
+        out << " | eval=" << formatDouble(sumEvalMs, 1) << "ms";
+        if (hasStageTimingsInBaseline) {
+            out << " (" << formatSignedMs(curMatchedEvalMs - baseMatchedEvalMs) << ")";
+        }
+        out << " | synth=" << formatDouble(sumSynthMs, 1) << "ms";
+        if (hasStageTimingsInBaseline) {
+            out << " (" << formatSignedMs(curMatchedSynthMs - baseMatchedSynthMs) << ")";
         }
         out << "\n";
         if (!args.out_path.empty()) {
@@ -1027,6 +1164,12 @@ int runFuzzMode(const Args& args, std::ostream& out, std::ostream& err) {
             {"active_recipes", genRes.active_recipes.size()},
             {"total_built_machines", genRes.total_built_machines},
             {"wysiwyg_max_rel_error", genRes.wysiwyg_max_rel_error},
+            {"prune_time_ms", genRes.stats.prune_time_ms},
+            {"eval_time_ms", genRes.stats.eval_time_ms},
+            {"lp_time_ms", genRes.stats.lp_time_ms},
+            {"milp_time_ms", genRes.stats.milp_time_ms},
+            {"synthesize_time_ms", genRes.stats.synthesize_time_ms},
+            {"layout_time_ms", genRes.stats.layout_time_ms},
             {"total_time_ms", genRes.stats.total_time_ms},
             {"violations", violations},
             {"repro_cmd", reproCmd}

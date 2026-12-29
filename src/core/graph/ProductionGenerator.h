@@ -60,11 +60,17 @@ enum class GeneratorByproductPolicy : uint8_t {
     ForbidExcess         // Hard s_i = 0 for all non-target resources (must recycle or sink)
 };
 
+enum class GeneratorTargetMode : uint8_t {
+    Fixed,               // Require exact canonical_rate_per_s (> 0)
+    CoProduct            // Auto-harvest refined co-product without forcing extra primary ore
+};
+
 struct GeneratorTargetSpec {
     std::string resource_id;
     std::string rate_expr;                                      // Optional formula source of truth, e.g. "144*16"
     gamedata::RateUnit rate_unit = gamedata::RateUnit::PerMinute;
-    double canonical_rate_per_s = 0.0;                          // Derived cache (> 0)
+    double canonical_rate_per_s = 0.0;                          // Derived cache (> 0 when Fixed)
+    GeneratorTargetMode mode = GeneratorTargetMode::Fixed;
 };
 
 enum class GeneratorInputPriority : uint8_t {
@@ -298,6 +304,7 @@ struct GeneratorResourceRate {
     std::string resource_id;
     double rate_per_s = 0.0;
     bool is_natural_raw = false;
+    bool is_coproduct = false;
 };
 
 struct GeneratorConeTraceRecipe {
@@ -563,6 +570,11 @@ public:
 // ============================================================================
 // Headless Blacklist, Fix-Action & Free-Placement Helpers (§2.4, §2.6)
 // ============================================================================
+
+// Returns true iff `req` has valid targets and anchors:
+// - at least one target, every Fixed target has a finite positive rate, and
+// - either at least one Fixed target OR at least one enabled finite-capped (> 0) input.
+bool hasValidGeneratorTargetsAndAnchors(const GeneratorRequest& req);
 
 // Inserts (or bumps to most-recent) a blacklist entry and synchronizes ResourceInput entries
 // with `req.inputs` (setting enabled = false). Returns true if newly added or updated.

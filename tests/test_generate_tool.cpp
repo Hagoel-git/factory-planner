@@ -505,3 +505,177 @@ TEST(GenerateToolTest, InputPrioritySuffixesSteerGenerationAndValidateErrors) {
     std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
 }
+
+TEST(GenerateToolTest, EvalSummaryReportsTotalsAndStageTimingDeltas) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "fp_gen_tool_eval_telemetry_test";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const TempDirGuard guard{tmpDir};
+    const auto packPath = tmpDir / "game.json";
+    const auto suitePath = tmpDir / "suite.json";
+    const auto basePath = tmpDir / "base.json";
+    const auto afterPath = tmpDir / "after.json";
+    {
+        std::ofstream ofs(packPath);
+        ofs << R"JSON({
+          "schema_version": 4,
+          "game": { "id": "eval_tel_test", "name": "Eval Telemetry Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resources": [
+            { "id": "ore",  "name": "Ore", "raw": true },
+            { "id": "prod", "name": "Prod" }
+          ],
+          "machines": [
+            { "id": "m1", "name": "M1", "speed": 1.0 }
+          ],
+          "recipes": [
+            { "id": "r1", "name": "R1", "time": 1.0, "machines": ["m1"],
+              "in": [["ore", 1.0]], "out": [["prod", 1.0]] }
+          ]
+        })JSON";
+    }
+    {
+        std::ofstream ofs(suitePath);
+        ofs << R"JSON({
+          "version": 1,
+          "scenarios": [
+            {
+              "id": "sc_one",
+              "pack": ")JSON" << packPath.string() << R"JSON(",
+              "targets": ["prod=1/s"],
+              "assertions": { "expect_status": "SUCCESS" }
+            }
+          ]
+        })JSON";
+    }
+
+    // 1. Baseline run
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--eval", suitePath.string(),
+            "--out", basePath.string()
+        }, out, err);
+        ASSERT_EQ(rc, 0) << err.str() << "\n" << out.str();
+        const std::string text = out.str();
+        EXPECT_NE(text.find("Totals: total_nodes="), std::string::npos);
+        EXPECT_NE(text.find("tiny_nodes_lt_1e3="), std::string::npos);
+        EXPECT_NE(text.find("FALLBACK_TO_LP="), std::string::npos);
+        EXPECT_NE(text.find("Stage Timings (sum): lp="), std::string::npos);
+        EXPECT_NE(text.find("milp="), std::string::npos);
+        EXPECT_NE(text.find("eval="), std::string::npos);
+        EXPECT_NE(text.find("synth="), std::string::npos);
+    }
+
+    // 2. Second run diffed against --baseline (JSON output)
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--eval", suitePath.string(),
+            "--baseline", basePath.string(),
+            "--out", afterPath.string(),
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << err.str() << "\n" << out.str();
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("total_nodes").get<size_t>(), 1u);
+        EXPECT_EQ(j.at("tiny_nodes_lt_1e3").get<size_t>(), 0u);
+        EXPECT_EQ(j.at("fallback_to_lp").get<size_t>(), 0u);
+        ASSERT_TRUE(j.contains("stage_time_ms"));
+        EXPECT_TRUE(j.at("stage_time_ms").contains("lp"));
+        EXPECT_TRUE(j.at("stage_time_ms").contains("milp"));
+        EXPECT_TRUE(j.at("stage_time_ms").contains("eval"));
+        EXPECT_TRUE(j.at("stage_time_ms").contains("synth"));
+        ASSERT_TRUE(j.contains("baseline_deltas"));
+        EXPECT_EQ(j.at("baseline_deltas").at("matched_scenarios").get<size_t>(), 1u);
+        EXPECT_EQ(j.at("baseline_deltas").at("total_nodes_delta").get<int64_t>(), 0);
+        EXPECT_TRUE(j.at("baseline_deltas").contains("lp_time_ms_delta"));
+        EXPECT_TRUE(j.at("baseline_deltas").contains("milp_time_ms_delta"));
+        EXPECT_TRUE(j.at("baseline_deltas").contains("eval_time_ms_delta"));
+        EXPECT_TRUE(j.at("baseline_deltas").contains("synth_time_ms_delta"));
+        ASSERT_EQ(j.at("scenarios").size(), 1u);
+        EXPECT_TRUE(j.at("scenarios").at(0).contains("lp_time_ms"));
+        EXPECT_TRUE(j.at("scenarios").at(0).contains("milp_time_ms"));
+        EXPECT_TRUE(j.at("scenarios").at(0).contains("eval_time_ms"));
+        EXPECT_TRUE(j.at("scenarios").at(0).contains("synthesize_time_ms"));
+    }
+}
+
+TEST(GenerateToolTest, CoProductAutoTargetSyntaxAndValidation) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "fp_gen_tool_coprod_test";
+    std::filesystem::remove_all(tmpDir);
+    std::filesystem::create_directories(tmpDir);
+    const TempDirGuard guard{tmpDir};
+    const auto packPath = tmpDir / "game.json";
+    {
+        std::ofstream ofs(packPath);
+        ofs << R"JSON({
+          "schema_version": 4,
+          "game": { "id": "cli_coprod_test", "name": "CLI Co-product Test" },
+          "units": { "recipe_time": "s", "default_rate": "s" },
+          "resources": [
+            { "id": "ore",     "name": "Ore",     "raw": true },
+            { "id": "acid",    "name": "Acid",    "raw": true },
+            { "id": "primary", "name": "Primary" },
+            { "id": "salt",    "name": "Salt" },
+            { "id": "coprod",  "name": "Co-product" }
+          ],
+          "machines": [
+            { "id": "m", "name": "Machine" }
+          ],
+          "recipes": [
+            { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["m"],
+              "in": [["ore", 1.0]], "out": [["primary", 1.0], ["salt", 1.0]] },
+            { "id": "refine", "name": "Refine", "time": 1.0, "machines": ["m"],
+              "in": [["salt", 1.0], ["acid", 0.2]], "out": [["coprod", 1.0]] }
+          ]
+        })JSON";
+    }
+
+    // 1. JSON mode with primary=1/s + coprod=auto
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", packPath.string(),
+            "--target", "primary=1/s",
+            "--target", "coprod=auto",
+            "--json"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << err.str() << "\n" << out.str();
+        const auto j = nlohmann::json::parse(out.str());
+        bool foundCoProd = false;
+        for (const auto& pt : j.at("produced_targets")) {
+            if (pt.at("resource_id").get<std::string>() == "coprod") {
+                foundCoProd = true;
+                EXPECT_TRUE(pt.at("is_coproduct").get<bool>());
+                EXPECT_NEAR(pt.at("rate_per_s").get<double>(), 1.0, 1e-3);
+            }
+        }
+        EXPECT_TRUE(foundCoProd);
+    }
+
+    // 2. Text mode displays [auto]
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", packPath.string(),
+            "--target", "primary=1/s",
+            "--target", "coprod:auto"
+        }, out, err);
+        ASSERT_EQ(rc, 0) << err.str() << "\n" << out.str();
+        EXPECT_NE(out.str().find("[auto]"), std::string::npos);
+    }
+
+    // 3. Auto-only without finite input cap is rejected cleanly
+    {
+        std::ostringstream out, err;
+        const int rc = generate_tool::runGenerateCli({
+            "--pack", packPath.string(),
+            "--target", "coprod=auto",
+            "--json"
+        }, out, err);
+        EXPECT_NE(rc, 0);
+        const auto j = nlohmann::json::parse(out.str());
+        EXPECT_EQ(j.at("status").get<std::string>(), "INVALID_REQUEST");
+    }
+}

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Curated 76-scenario GTNH-priority Production Generator Eval Suite (37 core incl. PTFE & PolySilicon + 39 tier-by-tier GTNH energy generation scenarios, with Satisfactory, Factorio, and Mindustry cross-game canaries). Run via: generate_tool --eval docs/benchmarks/generator_eval_suite.json --packs-dir build/bin/game_data",
+  "description": "Curated 90-scenario GTNH-priority Production Generator Eval Suite (51 core incl. PTFE, PolySilicon, Rare Earth, Deep Platline, Nitrobenzene, Ilmenite, Tungstate, Naquadah, Waterline, Priority Shifts & Co-product Auto Targets + 39 tier-by-tier GTNH energy generation scenarios, with Satisfactory, Factorio, and Mindustry cross-game canaries). Run via: generate_tool --eval docs/benchmarks/generator_eval_suite.json --packs-dir build/bin/game_data",
   "scenarios": [
     {
       "id": "gtnh_platline_strict_ev_allow",
@@ -1570,6 +1570,364 @@
         "max_ghost_nodes": 0,
         "max_tiny_nodes": 1,
         "must_use_inputs": ["fluid-water"]
+      }
+    },
+    {
+      "id": "gtnh_rare_earth_monazite_iv_samarium",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Monazite Rare Earth line -> Samarium Dust (Strict)",
+      "targets": ["item-gregtech-gt-metaitem-01-2069=0.1/s"],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-5520",
+        "fluid-gregtech-nitricacid",
+        "item-gregtech-gt-metaitem-01-2836",
+        "fluid-water",
+        "fluid-gregtech-chlorine",
+        "item-gregtech-gt-metaitem-01-2817",
+        "fluid-gregtech-acetone",
+        "fluid-gregtech-hydrochloricacid_gt5u",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-gregtech-nitrogen",
+        "fluid-gregtech-sulfuricacid"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv", "show_magic": "false"},
+      "primary_inputs": ["item-gregtech-gt-metaitem-01-5520"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-gregtech-gt-metaitem-01-5520"]
+      }
+    },
+    {
+      "id": "gtnh_rare_earth_samarium_iv_autoraw",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Samarium Ingot (Auto-Raw, no magic/bees)",
+      "targets": ["item-gregtech-gt-metaitem-01-11069=0.1/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv", "show_magic": "false", "allow_bees": "false"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_platline_iv_iridium_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Deep Platline IV: Rarest Metal Residue -> Iridium Ingot (Strict)",
+      "targets": ["item-gregtech-gt-metaitem-01-11084=0.1/s"],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-69",
+        "fluid-gregtech-hydrochloricacid_gt5u",
+        "fluid-gregtech-chlorine",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-water",
+        "item-gregtech-gt-metaitem-01-2026",
+        "item-gregtech-gt-metaitem-01-2817"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-69"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-bartworks-gt-bwmetagenerateddust-69"]
+      }
+    },
+    {
+      "id": "gtnh_platline_luv_osmium_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH Deep Platline LuV: Rarest Metal Residue -> Osmium Ingot (Strict)",
+      "targets": ["item-gregtech-gt-metaitem-01-11083=0.1/s"],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-69",
+        "fluid-gregtech-hydrochloricacid_gt5u",
+        "fluid-gregtech-chlorine",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-water",
+        "item-gregtech-gt-metaitem-01-2026",
+        "item-gregtech-gt-metaitem-01-2817"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "luv"},
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-69"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-bartworks-gt-bwmetagenerateddust-69"]
+      }
+    },
+    {
+      "id": "gtnh_nitrobenzene_iv_standalone",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Standalone Nitrobenzene from Oak Log + Sulfur + Water + Air (Strict, LCR Diluted H2SO4 loop)",
+      "targets": ["fluid-miscutils-nitrobenzene=1000/s"],
+      "inputs": [
+        "item-minecraft-log",
+        "item-gregtech-gt-metaitem-01-2022",
+        "fluid-water",
+        "fluid-gregtech-air"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv", "show_magic": "false"},
+      "blacklist_machines": ["chemical-plant"],
+      "primary_inputs": ["item-minecraft-log"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-minecraft-log"]
+      }
+    },
+    {
+      "id": "gtnh_ilmenite_hv_titanium_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Ilmenite -> Titanium Ingot (7-input Strict HV, guards against TFE->Chloroform->HF detour)",
+      "targets": ["item-gregtech-gt-metaitem-01-11028=0.5/s"],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-2918",
+        "item-gregtech-gt-metaitem-01-2010",
+        "item-gregtech-gt-metaitem-01-2018",
+        "fluid-gregtech-chlorine",
+        "item-gregtech-gt-metaitem-01-2017",
+        "fluid-water",
+        "fluid-oxygen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "primary_inputs": ["item-gregtech-gt-metaitem-01-2918"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-gregtech-gt-metaitem-01-2918"],
+        "max_input_rates": {"item-gregtech-gt-metaitem-01-2918": 3.0}
+      }
+    },
+    {
+      "id": "gtnh_tungstate_iv_tungsten_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Tungstate -> Tungsten Ingot (Strict, raw objective, guards against byproduct-voiding loops)",
+      "targets": ["item-gregtech-gt-metaitem-01-11081=0.5/s"],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-2841",
+        "fluid-water",
+        "fluid-hydrogen",
+        "fluid-gregtech-hydrochloricacid_gt5u",
+        "item-bartworks-gt-bwmetagenerateddust-63",
+        "item-gregtech-gt-metaitem-01-2017",
+        "fluid-gregtech-nitrogen"
+      ],
+      "strict": true,
+      "objective": "raw",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "primary_inputs": ["item-gregtech-gt-metaitem-01-2841"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-gregtech-gt-metaitem-01-2841"],
+        "max_input_rates": {"item-gregtech-gt-metaitem-01-2841": 4.0}
+      }
+    },
+    {
+      "id": "gtnh_hog_umv_autoraw_10s",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH UMV High Octane Gasoline 10/s (Auto-Raw, guards against 0-built Stage 3c skips and ghost nodes)",
+      "targets": ["fluid-gregtech-highoctanegasoline=10/s"],
+      "strict": false,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "umv", "show_magic": "false", "allow_bees": "false"},
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0
+      }
+    },
+    {
+      "id": "gtnh_naquadah_iv_strict",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Naquadah Ore Processing -> Naquadah Dust (Strict, Fluoroantimonic Acid Naqline inputs)",
+      "targets": ["item-gregtech-gt-metaitem-01-2324=0.1/s"],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-10054",
+        "fluid-bartworks-fluoroantimonic-acid",
+        "fluid-bartworks-p-507",
+        "item-gregtech-gt-metaitem-01-2685",
+        "item-gregtech-gt-metaitem-01-2010",
+        "item-gregtech-gt-metaitem-01-2017",
+        "fluid-gregtech-sulfuricacid",
+        "fluid-water",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-gregtech-nitrogen"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv"},
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-10054"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-bartworks-gt-bwmetagenerateddust-10054"]
+      }
+    },
+    {
+      "id": "gtnh_waterline_zpm_grade4",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH ZPM Waterline -> Grade 4 Purified Water (Strict, reagent-free duplicates blacklisted)",
+      "targets": ["fluid-gregtech-grade4purifiedwater=1000/s"],
+      "inputs": [
+        "fluid-water",
+        "item-gregtech-gt-metaitem-03-32233",
+        "fluid-gregtech-ozone",
+        "fluid-gregtech-polyaluminiumchloride",
+        "item-gregtech-gt-metaitem-01-2685",
+        "fluid-gregtech-hydrochloricacid_gt5u"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "zpm"},
+      "blacklist_recipes": ["gt-waterline-0beeeadf0c", "gt-waterline-54a6d1e7da"],
+      "primary_inputs": ["fluid-water"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-water", "fluid-gregtech-ozone"]
+      }
+    },
+    {
+      "id": "gtnh_polysilicon_lv_strict_cobble_abundant",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH LV PolySilicon 0.1/s (Strict Cobblestone:abundant priority shift)",
+      "targets": ["item-gregtech-gt-metaitem-01-2856=0.1/s"],
+      "inputs": ["item-minecraft-cobblestone:abundant"],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "lv"},
+      "primary_inputs": ["item-minecraft-cobblestone"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-minecraft-cobblestone"]
+      }
+    },
+    {
+      "id": "gtnh_benzene_hv_strict_prio_oil",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH HV Benzene 1000/s (Priority shift: Oak Log:precious vs Oil:abundant -> Oil route)",
+      "targets": ["fluid-gregtech-benzene=1000/s"],
+      "inputs": [
+        "item-minecraft-log:precious",
+        "fluid-buildcraft-energy-oil:abundant",
+        "fluid-gregtech-nitrogen",
+        "fluid-hydrogen",
+        "fluid-water"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "hv"},
+      "primary_inputs": ["fluid-buildcraft-energy-oil"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["fluid-buildcraft-energy-oil"]
+      }
+    },
+    {
+      "id": "gtnh_platline_ev_coprod_pd",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH EV Platline Co-product (Auto): fixed Platinum Ingot + auto Palladium Dust without buying extra Pt Metallic Powder",
+      "targets": [
+        "item-gregtech-gt-metaitem-01-11085=0.14/s",
+        "item-gregtech-gt-metaitem-01-2052=auto"
+      ],
+      "inputs": [
+        "item-bartworks-gt-bwmetagenerateddust-47",
+        "fluid-oxygen",
+        "fluid-water",
+        "fluid-hydrogen",
+        "fluid-gregtech-chlorine",
+        "fluid-gregtech-nitrogen",
+        "fluid-bartworks-formic-acid",
+        "item-gregtech-gt-metaitem-01-2010"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "ev"},
+      "blacklist_recipes": ["gt-blastfurnace-e7f8fd4e03"],
+      "primary_inputs": ["item-bartworks-gt-bwmetagenerateddust-47"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "max_input_rates": {"item-bartworks-gt-bwmetagenerateddust-47": 0.25},
+        "min_target_rates": {"item-gregtech-gt-metaitem-01-2052": 0.01}
+      }
+    },
+    {
+      "id": "gtnh_monazite_iv_coprod_sm_gd",
+      "pack": "minecraft/gtnh-2.9.3",
+      "description": "GTNH IV Monazite Rare Earth Co-product (Auto): fixed Samarium Dust + auto Gadolinium Dust",
+      "targets": [
+        "item-gregtech-gt-metaitem-01-2069=0.1/s",
+        "item-gregtech-gt-metaitem-01-2071=auto"
+      ],
+      "inputs": [
+        "item-gregtech-gt-metaitem-01-5520",
+        "fluid-gregtech-nitricacid",
+        "item-gregtech-gt-metaitem-01-2836",
+        "fluid-water",
+        "fluid-gregtech-chlorine",
+        "item-gregtech-gt-metaitem-01-2817",
+        "fluid-gregtech-acetone",
+        "fluid-gregtech-hydrochloricacid_gt5u",
+        "fluid-oxygen",
+        "fluid-hydrogen",
+        "fluid-gregtech-nitrogen",
+        "fluid-gregtech-sulfuricacid"
+      ],
+      "strict": true,
+      "objective": "balanced",
+      "byproduct": "allow",
+      "globals": {"max_unlocked_tier": "iv", "show_magic": "false"},
+      "primary_inputs": ["item-gregtech-gt-metaitem-01-5520"],
+      "assertions": {
+        "expect_status": "SUCCESS",
+        "max_wysiwyg_err": 1e-4,
+        "max_ghost_nodes": 0,
+        "must_use_inputs": ["item-gregtech-gt-metaitem-01-5520"],
+        "min_target_rates": {"item-gregtech-gt-metaitem-01-2071": 0.04}
       }
     }
   ]

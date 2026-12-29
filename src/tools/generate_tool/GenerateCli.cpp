@@ -420,12 +420,29 @@ bool buildGeneratorRequestFromArgs(
         }
     }
 
-    // Targets
+    // Targets: supports <res>=<rate>[/<unit>], <res>=auto, <res>=coproduct, and <res>:auto
     for (const std::string& spec : args.targets) {
         std::string resId, rateStr;
+        bool isCoProd = false;
         if (!splitKeyValue(spec, resId, rateStr)) {
-            err << "Error: invalid --target '" << spec << "' (expected <res>=<rate>[/<unit>])\n";
-            return false;
+            const size_t colon = spec.rfind(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < spec.size()) {
+                const std::string candRes = trimCopy(std::string_view(spec).substr(0, colon));
+                const std::string candMode = toLowerCopy(trimCopy(std::string_view(spec).substr(colon + 1)));
+                if (candMode == "auto" || candMode == "coproduct" || candMode == "co-product") {
+                    resId = candRes;
+                    isCoProd = true;
+                }
+            }
+            if (!isCoProd) {
+                err << "Error: invalid --target '" << spec << "' (expected <res>=<rate>[/<unit>] or <res>=auto)\n";
+                return false;
+            }
+        } else {
+            const std::string modeLower = toLowerCopy(rateStr);
+            if (modeLower == "auto" || modeLower == "coproduct" || modeLower == "co-product") {
+                isCoProd = true;
+            }
         }
         const std::string resolvedId = pkg.resolveResourceId(resId);
         if (pkg.findResource(resolvedId) == nullptr) {
@@ -434,11 +451,16 @@ bool buildGeneratorRequestFromArgs(
         }
         GeneratorTargetSpec tspec;
         tspec.resource_id = resolvedId;
-        std::string parseErr;
-        if (!parseRateSpec(pkg, resolvedId, rateStr,
-                           tspec.rate_expr, tspec.rate_unit, tspec.canonical_rate_per_s, parseErr)) {
-            err << "Error: invalid --target '" << spec << "': " << parseErr << "\n";
-            return false;
+        if (isCoProd) {
+            tspec.mode = GeneratorTargetMode::CoProduct;
+            tspec.canonical_rate_per_s = 0.0;
+        } else {
+            std::string parseErr;
+            if (!parseRateSpec(pkg, resolvedId, rateStr,
+                               tspec.rate_expr, tspec.rate_unit, tspec.canonical_rate_per_s, parseErr)) {
+                err << "Error: invalid --target '" << spec << "': " << parseErr << "\n";
+                return false;
+            }
         }
         req.targets.push_back(std::move(tspec));
     }
@@ -745,7 +767,7 @@ void printHelp(std::ostream& out) {
         << "  generate_tool --fuzz <N> --pack <path/to/game.json> [--seed <S>] [--global <id>=<val>] [--out <report.json>]\n\n"
         << "Single-Run Options:\n"
         << "  --pack <path>                   Path to pack game.json (or directory containing it)\n"
-        << "  --target <res>=<rate>[/<unit>]  Desired output target (repeatable; e.g. iron_plate=60/min)\n"
+        << "  --target <res>=<rate>[/<unit>]|auto  Desired output target (repeatable; 'auto' = co-product)\n"
         << "  --input <res>[:<prio>][=<lim>[/<unit>]]  Input resource (prio: free|abundant|normal|scarce|precious)\n"
         << "  --strict                          Strict listed-only input mode (disable auto raw inputs)\n"
         << "  --objective <mode>                balanced (default) | raw | machines | nodes | byproducts | metric:<id>\n"
@@ -1201,22 +1223,26 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
             {"total_time_ms", genRes.stats.total_time_ms}
         };
 
-        auto rateVecToJson = [&](const std::vector<GeneratorResourceRate>& vec) {
+        auto rateVecToJson = [&](const std::vector<GeneratorResourceRate>& vec, bool includeCoProd) {
             json arr = json::array();
             for (const auto& r : vec) {
-                arr.push_back({
+                json obj = {
                     {"resource_id", r.resource_id},
                     {"rate_per_s", r.rate_per_s},
                     {"display_rate", detail::toDisplayRate(*pkg, r.resource_id, r.rate_per_s, dispUnit)},
                     {"is_natural_raw", r.is_natural_raw}
-                });
+                };
+                if (includeCoProd) {
+                    obj["is_coproduct"] = r.is_coproduct;
+                }
+                arr.push_back(std::move(obj));
             }
             return arr;
         };
 
-        j["produced_targets"] = rateVecToJson(genRes.produced_targets);
-        j["used_inputs"] = rateVecToJson(genRes.used_inputs);
-        j["excess_byproducts"] = rateVecToJson(genRes.excess_byproducts);
+        j["produced_targets"] = rateVecToJson(genRes.produced_targets, true);
+        j["used_inputs"] = rateVecToJson(genRes.used_inputs, false);
+        j["excess_byproducts"] = rateVecToJson(genRes.excess_byproducts, false);
 
         json activeArr = json::array();
         for (const auto& ar : genRes.active_recipes) {
@@ -1339,7 +1365,8 @@ int runGenerateCli(const std::vector<std::string>& argv, std::ostream& out, std:
                 for (const auto& t : genRes.produced_targets) {
                     out << "  " << t.resource_id << ": "
                         << detail::formatDouble(detail::toDisplayRate(*pkg, t.resource_id, t.rate_per_s, dispUnit), 3)
-                        << detail::rateSuffixFor(*pkg, t.resource_id, dispUnit) << "\n";
+                        << detail::rateSuffixFor(*pkg, t.resource_id, dispUnit)
+                        << (t.is_coproduct ? " [auto]" : "") << "\n";
                 }
             }
 

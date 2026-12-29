@@ -1370,4 +1370,82 @@ TEST_F(ApplicationLifecycleTest, GeneratorPanel_PackFilterTristateCycleAndRender
     renderPanelFrames();
 }
 
+TEST_F(ApplicationLifecycleTest, GeneratorPanel_CoProductAutoTargetToggleAndGeneration) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "gen_coprod_ui_test", "name": "Generator Co-product UI Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resources": [
+        { "id": "ore",     "name": "Ore",     "raw": true },
+        { "id": "acid",    "name": "Acid",    "raw": true },
+        { "id": "primary", "name": "Primary" },
+        { "id": "salt",    "name": "Salt" },
+        { "id": "coprod",  "name": "Co-product" }
+      ],
+      "machines": [
+        { "id": "m", "name": "Machine" }
+      ],
+      "recipes": [
+        { "id": "smelt", "name": "Smelt", "time": 1.0, "machines": ["m"],
+          "in": [["ore", 1.0]], "out": [["primary", 1.0], ["salt", 1.0]] },
+        { "id": "refine", "name": "Refine", "time": 1.0, "machines": ["m"],
+          "in": [["salt", 1.0], ["acid", 0.2]], "out": [["coprod", 1.0]] }
+      ]
+    })JSON";
+
+    gamedata::GamePackage pkg;
+    gamedata::LoadReport report;
+    ASSERT_TRUE(gamedata::loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+
+    Application app;
+    auto ed = std::make_unique<FactoryNodeEditor>(pkg, dirA / "gen_coprod_ui.fpp", "GenCoProdUI");
+    FactoryNodeEditor* ptr = ed.get();
+    ptr->setGeneratorAsyncEnabled(false);
+    ptr->setGeneratorAutoRegenerate(true);
+    addEditorDirectly(app, std::move(ed));
+
+    // Auto-only without finite input cap is invalid
+    GeneratorTargetSpec autoOnly;
+    autoOnly.resource_id = "coprod";
+    autoOnly.mode = GeneratorTargetMode::CoProduct;
+    ptr->generatorRequest().targets.push_back(autoOnly);
+    EXPECT_FALSE(hasValidGeneratorTargetsAndAnchors(ptr->generatorRequest()));
+
+    // Adding a Fixed primary target makes it valid and synthesizes a wired co-product sink
+    GeneratorTargetSpec fixedPrim;
+    fixedPrim.resource_id = "primary";
+    fixedPrim.rate_expr = "1";
+    fixedPrim.rate_unit = gamedata::RateUnit::PerSecond;
+    fixedPrim.canonical_rate_per_s = 1.0;
+    fixedPrim.mode = GeneratorTargetMode::Fixed;
+    ptr->generatorRequest().targets.insert(ptr->generatorRequest().targets.begin(), fixedPrim);
+    EXPECT_TRUE(hasValidGeneratorTargetsAndAnchors(ptr->generatorRequest()));
+
+    ptr->triggerGeneratorRegenerate(/*synchronous=*/true);
+    ASSERT_NE(ptr->generatorLastResult(), nullptr);
+    ASSERT_EQ(ptr->generatorLastResult()->status, GeneratorStatus::Success);
+    ASSERT_NE(ptr->generatorLastResult()->preview_graph, nullptr);
+
+    bool foundCoProdSink = false;
+    for (const Node& n : ptr->generatorLastResult()->preview_graph->getNodes()) {
+        if (n.kind == NodeKind::ResourceSink && n.virtual_resource_key == "coprod") {
+            foundCoProdSink = true;
+        }
+    }
+    EXPECT_TRUE(foundCoProdSink);
+
+    // Render Generator panel cleanly with both Fixed and Auto targets
+    for (int f = 0; f < 3; ++f) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(960, 640), ImGuiCond_Always);
+        if (ImGui::Begin("CoProdHost")) {
+            ptr->drawGeneratorPanel();
+        }
+        ImGui::End();
+        ImGui::Render();
+    }
+}
+
 
