@@ -288,7 +288,8 @@ MPSolver::ResultStatus solveGlopWithRetry(
     bool allowRetryOnSpuriousUnbounded,
     int64_t maxTotalMs,
     bool forceFreshBasis,
-    bool* outUsedRelaxedFeasTol) {
+    bool* outUsedRelaxedFeasTol,
+    GlopRetryHint* retryHint) {
     if (outUsedRelaxedFeasTol != nullptr) {
         *outUsedRelaxedFeasTol = false;
     }
@@ -339,83 +340,133 @@ MPSolver::ResultStatus solveGlopWithRetry(
         return true;
     };
 
-    applyBudgetLimit(kInitialTimeLimitMs);
-    MPSolver::ResultStatus status;
-    if (forceFreshBasis) {
-        MPSolverParameters initFresh;
-        initFresh.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
-        status = solver.Solve(initFresh);
-    } else {
-        status = solver.Solve();
-    }
-    if (isTerminalStatus(status)) {
-        return status;
-    }
-    if (isRetryableStatus(status) || status == MPSolver::NOT_SOLVED) {
-        // Bound fresh and unpresolved / primal / unscaled retries under the shared deadline.
-        if (!forceFreshBasis) {
-            if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-            MPSolverParameters freshParams;
-            freshParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
-            status = solver.Solve(freshParams);
-            if (isTerminalStatus(status)) {
-                return status;
-            }
+    // Immutable parameter presets: GLOPInterface ignores INCREMENTALITY_OFF, so retries call
+    // solver.Reset() explicitly to clear GLOP's internal warm-start basis, and use DUAL
+    // (use_dual_simplex = true) to actually differ from GLOP's unset default (primal).
+    MPSolverParameters freshDefaultParams;
+    freshDefaultParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
+
+    MPSolverParameters noPresolveParams;
+    noPresolveParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
+    noPresolveParams.SetIntegerParam(MPSolverParameters::PRESOLVE, MPSolverParameters::PRESOLVE_OFF);
+
+    MPSolverParameters noPresolveDualParams;
+    noPresolveDualParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
+    noPresolveDualParams.SetIntegerParam(MPSolverParameters::PRESOLVE, MPSolverParameters::PRESOLVE_OFF);
+    noPresolveDualParams.SetIntegerParam(MPSolverParameters::LP_ALGORITHM, MPSolverParameters::DUAL);
+
+    MPSolverParameters noScaleParams;
+    noScaleParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
+    noScaleParams.SetIntegerParam(MPSolverParameters::PRESOLVE, MPSolverParameters::PRESOLVE_OFF);
+    noScaleParams.SetIntegerParam(MPSolverParameters::SCALING, MPSolverParameters::SCALING_OFF);
+
+    constexpr int64_t kNoScaleCapMs = 350;
+    MPSolver::ResultStatus status = MPSolver::NOT_SOLVED;
+    bool presolveTimedOut = false;
+    const auto solveFresh = [&](const MPSolverParameters& p, int64_t capMs) -> bool {
+        if (!applyBudgetLimit(capMs)) return false;
+        solver.Reset();
+        status = solver.Solve(p);
+        return true;
+    };
+    const auto verifyNoScale = [&](double tol) -> bool {
+        return solver.VerifySolution(tol, /*log_errors=*/false);
+    };
+
+    const bool preferNoPresolve = (retryHint != nullptr && retryHint->prefer_no_presolve);
+    if (preferNoPresolve) {
+        if (forceFreshBasis) {
+            solver.Reset();
         }
-        MPSolverParameters freshParams;
-        freshParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
-        MPSolverParameters params;
-        params.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
-        params.SetIntegerParam(MPSolverParameters::PRESOLVE, MPSolverParameters::PRESOLVE_OFF);
-        if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-        status = solver.Solve(params);
+        applyBudgetLimit(kInitialTimeLimitMs);
+        status = solver.Solve(noPresolveParams);
+        if (status == MPSolver::OPTIMAL ||
+            (!allowRetryOnSpuriousUnbounded && status == MPSolver::UNBOUNDED)) {
+            return status;
+        }
+        if (!solveFresh(freshDefaultParams, kRetryTimeLimitMs)) return status;
+        presolveTimedOut = (status == MPSolver::NOT_SOLVED);
+        if (status == MPSolver::OPTIMAL) {
+            retryHint->prefer_no_presolve = false;
+            return status;
+        }
         if (isTerminalStatus(status)) {
             return status;
         }
-        params.SetIntegerParam(MPSolverParameters::LP_ALGORITHM, MPSolverParameters::PRIMAL);
-        if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-        status = solver.Solve(params);
-        if (isTerminalStatus(status)) {
-            return status;
-        }
-        MPSolverParameters noScaleParams;
-        noScaleParams.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_OFF);
-        noScaleParams.SetIntegerParam(MPSolverParameters::PRESOLVE, MPSolverParameters::PRESOLVE_OFF);
-        noScaleParams.SetIntegerParam(MPSolverParameters::SCALING, MPSolverParameters::SCALING_OFF);
-        if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-        status = solver.Solve(noScaleParams);
-        if (isTerminalStatus(status)) {
-            return status;
-        }
-        noScaleParams.SetIntegerParam(MPSolverParameters::LP_ALGORITHM, MPSolverParameters::PRIMAL);
-        if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-        status = solver.Solve(noScaleParams);
-        if (isTerminalStatus(status)) {
-            return status;
-        }
-        // Final fallback for giant multi-order-of-magnitude cones where GLOP finds a valid
-        // simplex optimum whose absolute residual |Ax - b| is ~2e-6..1e-5 (relative ~1e-11)
-        // just above GLOP's default 1e-6 absolute solution_feasibility_tolerance.
-        // Defer restoring defaults until the next solveGlopWithRetry() call so OR-Tools
-        // MPSolverInterface::sync_status_ stays valid while callers read solution_value().
         if (isRetryableStatus(status) || status == MPSolver::NOT_SOLVED) {
-            solver.SetSolverSpecificParametersAsString(
-                "preprocessor_zero_tolerance: 1e-14\n"
-                "solution_feasibility_tolerance: 1e-4\n");
-            g_relaxedGlopSolver = &solver;
-            if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-            status = solver.Solve(freshParams);
-            if (status != MPSolver::OPTIMAL) {
-                if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-                status = solver.Solve(params);
+            if (solveFresh(noScaleParams, std::min<int64_t>(kRetryTimeLimitMs, kNoScaleCapMs)) &&
+                status == MPSolver::OPTIMAL) {
+                if (verifyNoScale(1e-4)) {
+                    return status;
+                }
+                status = MPSolver::ABNORMAL;
             }
-            if (status != MPSolver::OPTIMAL) {
-                if (!applyBudgetLimit(kRetryTimeLimitMs)) return status;
-                status = solver.Solve(noScaleParams);
+        }
+    } else {
+        if (forceFreshBasis) {
+            solver.Reset();
+        }
+        applyBudgetLimit(kInitialTimeLimitMs);
+        status = forceFreshBasis ? solver.Solve(freshDefaultParams) : solver.Solve();
+        if (isTerminalStatus(status)) {
+            return status;
+        }
+        presolveTimedOut = (status == MPSolver::NOT_SOLVED);
+        if (isRetryableStatus(status) || status == MPSolver::NOT_SOLVED) {
+            // Try PRESOLVE_OFF (with GLOP scaling ON) first before SCALING_OFF so extreme
+            // dynamic-range cones never accept numerically corrupted unscaled optima.
+            if (solveFresh(noPresolveParams, kRetryTimeLimitMs)) {
+                if (status == MPSolver::OPTIMAL) {
+                    if (retryHint != nullptr) retryHint->prefer_no_presolve = true;
+                    return status;
+                }
+                if (!allowRetryOnSpuriousUnbounded && status == MPSolver::UNBOUNDED) {
+                    return status;
+                }
             }
-            if (status == MPSolver::OPTIMAL && outUsedRelaxedFeasTol != nullptr) {
-                *outUsedRelaxedFeasTol = true;
+            if (solveFresh(noScaleParams, std::min<int64_t>(kRetryTimeLimitMs, kNoScaleCapMs)) &&
+                status == MPSolver::OPTIMAL) {
+                if (verifyNoScale(1e-4)) {
+                    return status;
+                }
+                status = MPSolver::ABNORMAL;
             }
+            if (!forceFreshBasis) {
+                if (!solveFresh(freshDefaultParams, kRetryTimeLimitMs)) return status;
+                presolveTimedOut |= (status == MPSolver::NOT_SOLVED);
+                if (isTerminalStatus(status)) {
+                    return status;
+                }
+            }
+        }
+    }
+
+    // Final fallback for giant multi-order-of-magnitude cones where GLOP finds a valid
+    // simplex optimum whose absolute residual |Ax - b| is ~2e-6..1e-5 (relative ~1e-11)
+    // just above GLOP's default 1e-6 absolute solution_feasibility_tolerance.
+    // Defer restoring defaults until the next solveGlopWithRetry() call so OR-Tools
+    // MPSolverInterface::sync_status_ stays valid while callers read solution_value().
+    // Never mutate retryHint->mode inside this relaxed fallback.
+    if (isRetryableStatus(status) || status == MPSolver::NOT_SOLVED) {
+        solver.SetSolverSpecificParametersAsString(
+            "preprocessor_zero_tolerance: 1e-14\n"
+            "solution_feasibility_tolerance: 1e-4\n");
+        g_relaxedGlopSolver = &solver;
+        solveFresh(noPresolveParams, kRetryTimeLimitMs);
+        if (status != MPSolver::OPTIMAL && !presolveTimedOut) {
+            solveFresh(freshDefaultParams, kRetryTimeLimitMs);
+        }
+        if (status != MPSolver::OPTIMAL) {
+            if (solveFresh(noScaleParams, std::min<int64_t>(kRetryTimeLimitMs, kNoScaleCapMs)) &&
+                status == MPSolver::OPTIMAL && !verifyNoScale(1e-3)) {
+                status = MPSolver::ABNORMAL;
+            }
+        }
+        if (status != MPSolver::OPTIMAL) {
+            solveFresh(noPresolveDualParams, kRetryTimeLimitMs);
+        }
+        if (status == MPSolver::OPTIMAL && outUsedRelaxedFeasTol != nullptr) {
+            *outUsedRelaxedFeasTol = true;
         }
     }
     return status;
@@ -429,7 +480,8 @@ MPSolver::ResultStatus solveMinimizeStage(
     bool allowFeasTolRelaxOnInfeasible,
     int64_t maxTotalMs,
     bool forceFreshBasis,
-    bool* outUsedRelaxedFeasTol) {
+    bool* outUsedRelaxedFeasTol,
+    GlopRetryHint* retryHint) {
     operations_research::MPObjective* obj = solver.MutableObjective();
     obj->Clear();
     double maxAbsCoeff = 0.0;
@@ -454,7 +506,7 @@ MPSolver::ResultStatus solveMinimizeStage(
     obj->SetOptimizationDirection(false);
     const MPSolver::ResultStatus status = solveGlopWithRetry(
         solver, allowFeasTolRelaxOnInfeasible, allNonNegativeBounded, maxTotalMs, forceFreshBasis,
-        outUsedRelaxedFeasTol);
+        outUsedRelaxedFeasTol, retryHint);
     if (status == MPSolver::OPTIMAL) {
         outObjectiveVal = (maxAbsCoeff > 0.0) ? (obj->Value() * maxAbsCoeff) : obj->Value();
     }
@@ -522,9 +574,9 @@ std::vector<MPVariable*> collectZeroVariablesByReducedCost(
             }
         }
     };
+    // Only fix candidate decision vars (xVars): fixing singleton slack uVars/sVars on trace
+    // byproducts turns A'*x' ~ 1e-13..1e-8 into forcing constraints that falsely force x' = 0.
     for (MPVariable* v : xVars) collectZero(v);
-    for (MPVariable* v : uVars) collectZero(v);
-    for (MPVariable* v : sVars) collectZero(v);
     return varsToFix;
 }
 
@@ -594,6 +646,7 @@ StageLockHandle lockMinimizeStage(
     handle.constraint = c;
     handle.objective_val = objectiveVal;
     handle.max_abs_coeff = rowScale;
+    handle.relaxed_rel_tol = relTol;
     return handle;
 }
 
@@ -1000,6 +1053,21 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
     }
     bool hasAnyOrphanRawVar = false;
 
+    // Compute median reference scales for costPars so extreme unused candScale/resScale outliers
+    // cannot crush active tie-break coefficients below GLOP's dual tolerance.
+    std::vector<double> posResPars;
+    posResPars.reserve(numConeRes);
+    for (size_t c = 0; c < numConeRes; ++c) {
+        const double v = resourceNormWeight(coneResources[c]) * resScale[c];
+        if (v > 0.0 && std::isfinite(v)) posResPars.push_back(v);
+    }
+    double refResPars = 1.0;
+    if (!posResPars.empty()) {
+        const size_t mid = posResPars.size() / 2;
+        std::nth_element(posResPars.begin(), posResPars.begin() + static_cast<std::ptrdiff_t>(mid), posResPars.end());
+        refResPars = std::max(1e-30, posResPars[mid]);
+    }
+
     for (size_t c = 0; c < numConeRes; ++c) {
         const uint32_t resIdx = coneResources[c];
         const double wNorm = resourceNormWeight(resIdx);
@@ -1020,16 +1088,18 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
                 costOrphanRaw.u[c] = wNorm * resScale[c];
                 hasAnyOrphanRawVar = true;
             }
-            costPars.u[c] += std::clamp(1e-5 * wNorm, 1e-6, 1e-3) * resScale[c];
+            costPars.u[c] += std::clamp(1e-5 * (wNorm * resScale[c]) / refResPars, 1e-6, 1e-1);
         }
         if (sVars[c] != nullptr && sVars[c]->ub() > 0.0 && !isCoProductTargetRes[resIdx]) {
             costByp.s[c] += wNorm * resScale[c];
-            costPars.s[c] += std::clamp(1e-4 * wNorm, 1e-5, 1e-2) * resScale[c];
+            costPars.s[c] += std::clamp(1e-4 * (wNorm * resScale[c]) / refResPars, 1e-5, 1.0);
         }
     }
 
     const std::string& metricId = req.objective_metric_id;
-    double maxXPars = 1e-12;
+    std::vector<double> rawXPars(numCands, 0.0);
+    std::vector<double> posXPars;
+    posXPars.reserve(numCands);
     candPrefPenalty.assign(numCands, 0.0);
     candMaxPortAmt.assign(numCands, 1.0);
     candMachFactor.assign(numCands, 1.0);
@@ -1038,14 +1108,34 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
         const double prefFactor = cand.is_preferred_machine ? 0.5 : 1.0;
         const double altPenalty = cand.is_alternate ? 0.01 : 0.0;
         candPrefPenalty[k] = 0.05 * prefFactor + altPenalty;
-        maxXPars = std::max(maxXPars, (cand.craft_time_s + candPrefPenalty[k]) * candScale[k]);
+        const double rp = (cand.craft_time_s + candPrefPenalty[k]) * candScale[k];
+        rawXPars[k] = rp;
+        if (rp > 0.0 && std::isfinite(rp)) posXPars.push_back(rp);
         double maxAmt = 1.0;
         for (const auto& [_, amt] : cand.in_amounts) maxAmt = std::max(maxAmt, amt);
         for (const auto& [_, amt] : cand.out_amounts) maxAmt = std::max(maxAmt, amt);
         candMaxPortAmt[k] = maxAmt;
         candMachFactor[k] = cand.craft_time_s * candScale[k];
     }
-    const double invMaxXPars = 1.0 / maxXPars;
+    double refXPars = 1.0;
+    if (!posXPars.empty()) {
+        const size_t mid = posXPars.size() / 2;
+        std::nth_element(posXPars.begin(), posXPars.begin() + static_cast<std::ptrdiff_t>(mid), posXPars.end());
+        refXPars = std::max(1e-30, posXPars[mid]);
+    }
+
+    uint32_t metricIdx = UINT32_MAX;
+    if (!metricId.empty()) {
+        if (auto mit = pkg->metric_index.find(metricId); mit != pkg->metric_index.end()) {
+            metricIdx = static_cast<uint32_t>(mit->second);
+        }
+    }
+    uint32_t balancedPowerMetricIdx = UINT32_MAX;
+    if (balancedPowerMetricId.has_value()) {
+        if (auto pit = pkg->metric_index.find(*balancedPowerMetricId); pit != pkg->metric_index.end()) {
+            balancedPowerMetricIdx = static_cast<uint32_t>(pit->second);
+        }
+    }
 
     for (size_t k = 0; k < numCands; ++k) {
         const auto& cand = candidates[k];
@@ -1092,14 +1182,14 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
             }
         }
 
-        if (!metricId.empty()) {
-            auto mit = cand.metric_per_craft.find(metricId);
+        if (metricIdx != UINT32_MAX) {
+            auto mit = cand.metric_per_craft.find(metricIdx);
             if (mit != cand.metric_per_craft.end() && mit->second > 0.0) {
                 costMetric.x[k] += mit->second * candScale[k];
             }
         }
-        if (balancedPowerMetricId.has_value()) {
-            auto pit = cand.metric_per_craft.find(*balancedPowerMetricId);
+        if (balancedPowerMetricIdx != UINT32_MAX) {
+            auto pit = cand.metric_per_craft.find(balancedPowerMetricIdx);
             if (pit != cand.metric_per_craft.end() && pit->second > 0.0) {
                 costPower.x[k] += pit->second * candScale[k];
             }
@@ -1115,7 +1205,9 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
             }
         }
 
-        costPars.x[k] += ((cand.craft_time_s + candPrefPenalty[k]) * candScale[k]) * invMaxXPars;
+        if (rawXPars[k] > 0.0 && std::isfinite(rawXPars[k])) {
+            costPars.x[k] += std::clamp(rawXPars[k] / refXPars, 1e-5, 1e4);
+        }
     }
 
     // When a pack models power exclusively as a rate_invariant resource (e.g. GTNH
@@ -1222,7 +1314,10 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
         if (!orphanTerms.empty()) {
             double orphanMaxCoeff = 1.0;
             const MPSolver::ResultStatus st0 =
-                solveMinimizeStage(*solver, orphanTerms, orphanMinObj, &orphanMaxCoeff);
+                solveMinimizeStage(*solver, orphanTerms, orphanMinObj, &orphanMaxCoeff,
+                                   /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/0,
+                                   /*forceFreshBasis=*/false, /*outUsedRelaxedFeasTol=*/nullptr,
+                                   &glopRetryHint);
             if (st0 == MPSolver::INFEASIBLE) {
                 stage1Status = static_cast<int>(MPSolver::INFEASIBLE);
             } else if (st0 == MPSolver::OPTIMAL) {
@@ -1299,7 +1394,9 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
             bObj->SetCoefficient(sVars[c], 1.0);
             bObj->SetOptimizationDirection(true);
             const MPSolver::ResultStatus bSt = solveGlopWithRetry(
-                *solver, /*allowFeasTolRelaxOnInfeasible=*/false, /*allNonNegativeBounded=*/false);
+                *solver, /*allowFeasTolRelaxOnInfeasible=*/false, /*allNonNegativeBounded=*/false,
+                /*maxTotalMs=*/0, /*forceFreshBasis=*/false, /*outUsedRelaxedFeasTol=*/nullptr,
+                &glopRetryHint);
             const bool isBounded =
                 (bSt == MPSolver::OPTIMAL && std::isfinite(bObj->Value()) && bObj->Value() <= 1e-7);
             sVars[c]->SetBounds(0.0, kInf);
@@ -1337,7 +1434,9 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
         }
         mObj->SetOptimizationDirection(true);
         const MPSolver::ResultStatus maxSt = solveGlopWithRetry(
-            *solver, /*allowFeasTolRelaxOnInfeasible=*/false, /*allNonNegativeBounded=*/false);
+            *solver, /*allowFeasTolRelaxOnInfeasible=*/false, /*allNonNegativeBounded=*/false,
+            /*maxTotalMs=*/0, /*forceFreshBasis=*/false, /*outUsedRelaxedFeasTol=*/nullptr,
+            &glopRetryHint);
         if (maxSt == MPSolver::INFEASIBLE) {
             stage1Status = static_cast<int>(MPSolver::INFEASIBLE);
             return;
@@ -1396,14 +1495,16 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
                 const double val = v->solution_value();
                 return (std::isfinite(val) && val > kScaledZeroEps) ? val : 0.0;
             };
-            auto evalCurrentSolution = [&](double& outRaw, double& outMach, double& outPwr, double* outRawAnchor = nullptr) {
+            auto evalCurrentSolution = [&](double& outRaw, double& outMach, double& outPwr,
+                                           double* outRawAnchor = nullptr,
+                                           std::unordered_set<uint32_t>* outRecs = nullptr) {
                 std::vector<double> xCal(numCands, 0.0);
                 std::vector<double> uCal(numConeRes, 0.0);
                 std::vector<double> sCal(numConeRes, 0.0);
                 for (size_t k = 0; k < numCands; ++k) {
                     xCal[k] = readCalVal(xVars[k]);
-                    if (xCal[k] > kScaledZeroEps) {
-                        calActiveRecs.insert(candidates[k].recipe_idx);
+                    if (outRecs != nullptr && xCal[k] > kScaledZeroEps) {
+                        outRecs->insert(candidates[k].recipe_idx);
                     }
                 }
                 for (size_t c = 0; c < numConeRes; ++c) {
@@ -1419,38 +1520,40 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
             };
             auto addTempUpperRow = [&](const LinearCost& lc, double ub) -> MPConstraint* {
                 double maxAbs = 0.0;
+                bool allNonNeg = true;
                 for (size_t k = 0; k < numCands; ++k) {
                     if (xVars[k] != nullptr && xVars[k]->ub() > 0.0 && std::isfinite(lc.x[k]) && lc.x[k] != 0.0) {
                         maxAbs = std::max(maxAbs, std::abs(lc.x[k]));
+                        if (lc.x[k] < 0.0 || xVars[k]->lb() < 0.0) allNonNeg = false;
                     }
                 }
                 for (size_t c = 0; c < numConeRes; ++c) {
                     if (uVars[c] != nullptr && uVars[c]->ub() > 0.0 && std::isfinite(lc.u[c]) && lc.u[c] != 0.0) {
                         maxAbs = std::max(maxAbs, std::abs(lc.u[c]));
+                        if (lc.u[c] < 0.0 || uVars[c]->lb() < 0.0) allNonNeg = false;
                     }
                     if (sVars[c] != nullptr && sVars[c]->ub() > 0.0 && std::isfinite(lc.s[c]) && lc.s[c] != 0.0) {
                         maxAbs = std::max(maxAbs, std::abs(lc.s[c]));
+                        if (lc.s[c] < 0.0 || sVars[c]->lb() < 0.0) allNonNeg = false;
                     }
                 }
-                const double scale = std::max(1e-30, maxAbs);
-                const double scaledUb = std::isfinite(ub) ? (ub / scale) : kInf;
+                if (maxAbs <= 0.0 || !std::isfinite(ub)) return nullptr;
+                const bool useUbAnchor = (allNonNeg && ub > 1e-12);
+                const double scale = useUbAnchor ? ub : std::max(1e-30, maxAbs);
+                const double scaledUb = useUbAnchor ? 1.0 : (ub / scale);
                 MPConstraint* row = solver->MakeRowConstraint(-kInf, scaledUb);
                 constexpr double kMinScaledCoeff = 1e-12;
-                for (size_t k = 0; k < numCands; ++k) {
-                    if (xVars[k] != nullptr && xVars[k]->ub() > 0.0 && std::isfinite(lc.x[k]) && lc.x[k] != 0.0) {
-                        const double sc = lc.x[k] / scale;
-                        if (std::abs(sc) > kMinScaledCoeff) row->SetCoefficient(xVars[k], sc);
-                    }
-                }
+                constexpr double kMaxScaledCoeff = 1e6;
+                auto addCoeff = [&](MPVariable* var, double rawCoeff) {
+                    if (var == nullptr || var->ub() <= 0.0 || !std::isfinite(rawCoeff) || rawCoeff == 0.0) return;
+                    double sc = rawCoeff / scale;
+                    if (useUbAnchor && sc > kMaxScaledCoeff) sc = kMaxScaledCoeff;
+                    if (std::abs(sc) > kMinScaledCoeff) row->SetCoefficient(var, sc);
+                };
+                for (size_t k = 0; k < numCands; ++k) addCoeff(xVars[k], lc.x[k]);
                 for (size_t c = 0; c < numConeRes; ++c) {
-                    if (uVars[c] != nullptr && uVars[c]->ub() > 0.0 && std::isfinite(lc.u[c]) && lc.u[c] != 0.0) {
-                        const double sc = lc.u[c] / scale;
-                        if (std::abs(sc) > kMinScaledCoeff) row->SetCoefficient(uVars[c], sc);
-                    }
-                    if (sVars[c] != nullptr && sVars[c]->ub() > 0.0 && std::isfinite(lc.s[c]) && lc.s[c] != 0.0) {
-                        const double sc = lc.s[c] / scale;
-                        if (std::abs(sc) > kMinScaledCoeff) row->SetCoefficient(sVars[c], sc);
-                    }
+                    addCoeff(uVars[c], lc.u[c]);
+                    addCoeff(sVars[c], lc.s[c]);
                 }
                 return row;
             };
@@ -1460,7 +1563,10 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
             // Probe 1a: Pure min-machine baseline -> exact mStar (immune to outlier recipe craft times)
             const LpTerms pureMachTerms = bindLinearCost(costMach, xVars, uVars, sVars);
             double calMachObj = 0.0;
-            const MPSolver::ResultStatus stCalMach = solveMinimizeStage(*solver, pureMachTerms, calMachObj);
+            const MPSolver::ResultStatus stCalMach = solveMinimizeStage(
+                *solver, pureMachTerms, calMachObj, nullptr,
+                /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/0,
+                /*forceFreshBasis=*/false, /*outUsedRelaxedFeasTol=*/nullptr, &glopRetryHint);
             if (stCalMach == MPSolver::INFEASIBLE) {
                 stage1Status = static_cast<int>(MPSolver::INFEASIBLE);
             } else {
@@ -1468,8 +1574,9 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
                 double rAtMStar = 0.0;
                 double rAnchorAtMStar = 0.0;
                 double pAtMStar = 0.0;
+                std::unordered_set<uint32_t> probe1Recs;
                 if (stCalMach == MPSolver::OPTIMAL) {
-                    evalCurrentSolution(rAtMStar, mStar, pAtMStar, &rAnchorAtMStar);
+                    evalCurrentSolution(rAtMStar, mStar, pAtMStar, &rAnchorAtMStar, &probe1Recs);
 
                     // Probe 1b: Optional lexicographic tie-break of costRaw on the min-machine face.
                     // Run with a fresh basis and tight wall-clock cap so degenerate giant cones fall
@@ -1481,15 +1588,27 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
                         if (solveMinimizeStage(
                                 *solver, pureRawTerms, tbRawObj, nullptr,
                                 /*allowFeasTolRelaxOnInfeasible=*/false,
-                                /*maxTotalMs=*/1500,
-                                /*forceFreshBasis=*/true) == MPSolver::OPTIMAL) {
-                            double mCheck = 0.0;
-                            evalCurrentSolution(rAtMStar, mCheck, pAtMStar, &rAnchorAtMStar);
+                                /*maxTotalMs=*/500,
+                                /*forceFreshBasis=*/true,
+                                /*outUsedRelaxedFeasTol=*/nullptr,
+                                &glopRetryHint) == MPSolver::OPTIMAL) {
+                            double rTmp = 0.0, mCheck = 0.0, pTmp = 0.0, rAnchorTmp = 0.0;
+                            std::unordered_set<uint32_t> probe1bRecs;
+                            evalCurrentSolution(rTmp, mCheck, pTmp, &rAnchorTmp, &probe1bRecs);
+                            if (mCheck <= mStar * (1.0 + 1e-3) + 1e-6) {
+                                rAtMStar = rTmp;
+                                pAtMStar = pTmp;
+                                rAnchorAtMStar = rAnchorTmp;
+                                probe1Recs = std::move(probe1bRecs);
+                            }
                         }
-                        lockMachRow->Clear();
-                        lockMachRow->SetBounds(-kInf, kInf);
+                        if (lockMachRow != nullptr) {
+                            lockMachRow->Clear();
+                            lockMachRow->SetBounds(-kInf, kInf);
+                        }
                     }
                 }
+                calActiveRecs = std::move(probe1Recs);
 
                 // Probe 2: Bounded min-power baseline (prevents 1e6 L/s water or 1000-machine 0-EU exploits)
                 double pStar = pAtMStar;
@@ -1515,10 +1634,25 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
                     const LpTerms purePwrTerms = bindLinearCost(cappedProbePower, xVars, uVars, sVars);
                     double calPwrObj = 0.0;
                     const MPSolver::ResultStatus stCalPwr = solveMinimizeStage(
-                        *solver, purePwrTerms, calPwrObj, nullptr, /*allowFeasTolRelaxOnInfeasible=*/true);
+                        *solver, purePwrTerms, calPwrObj, nullptr,
+                        /*allowFeasTolRelaxOnInfeasible=*/true, /*maxTotalMs=*/0,
+                        /*forceFreshBasis=*/false, /*outUsedRelaxedFeasTol=*/nullptr, &glopRetryHint);
                     if (stCalPwr == MPSolver::OPTIMAL) {
-                        double mTmp = 0.0;
-                        evalCurrentSolution(rAtPStar, mTmp, pStar, &rAnchorAtPStar);
+                        double rTmp = 0.0, mTmp = 0.0, pTmp = 0.0, rAnchorTmp = 0.0;
+                        std::unordered_set<uint32_t> probe2Recs;
+                        evalCurrentSolution(rTmp, mTmp, pTmp, &rAnchorTmp, &probe2Recs);
+                        const bool withinRaw = (rAtMStar <= 1e-12 || rTmp <= 2.05 * rAtMStar + 1e-5);
+                        const bool withinMach = (mStar <= 1e-12 || mTmp <= 10.5 * mStar + 1e-5);
+                        if (withinRaw && withinMach) {
+                            rAtPStar = rTmp;
+                            rAnchorAtPStar = rAnchorTmp;
+                            const bool improvedPwr = (pTmp < pAtMStar * (1.0 - 1e-4));
+                            const bool anchoredRef = (rAnchorAtMStar <= 1e-12 && rAnchorAtPStar > 1e-12);
+                            pStar = pTmp;
+                            if (improvedPwr || anchoredRef) {
+                                calActiveRecs.insert(probe2Recs.begin(), probe2Recs.end());
+                            }
+                        }
                     }
 
                     if (guardRawRow != nullptr) {
@@ -1672,7 +1806,7 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
             return solveMinimizeStage(
                 *solver, baseTerms, outObj, outMaxCoeff,
                 /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/0, /*forceFreshBasis=*/false,
-                outRelaxed);
+                outRelaxed, &glopRetryHint);
         }
         LinearCost harvestCost = baseCost;
         for (size_t c = 0; c < numConeRes; ++c) {
@@ -1684,7 +1818,7 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
         return solveMinimizeStage(
             *solver, harvestTerms, outObj, outMaxCoeff,
             /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/0, /*forceFreshBasis=*/false,
-            outRelaxed);
+            outRelaxed, &glopRetryHint);
     };
 
     if (stage1Status != static_cast<int>(MPSolver::INFEASIBLE)) {
@@ -1701,7 +1835,8 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
                 /*allowFeasTolRelaxOnInfeasible=*/false,
                 /*maxTotalMs=*/0,
                 /*forceFreshBasis=*/false,
-                &stage1UsedRelaxedFeasTol);
+                &stage1UsedRelaxedFeasTol,
+                &glopRetryHint);
         }
         if (st1 == MPSolver::INFEASIBLE && lockFixedTargetExcessZero) {
             lockFixedTargetExcessZero = false;
@@ -1719,7 +1854,8 @@ void GenerateContext::buildAndSolveStageD1(bool reuseBalancedCal) {
                     /*allowFeasTolRelaxOnInfeasible=*/false,
                     /*maxTotalMs=*/0,
                     /*forceFreshBasis=*/false,
-                    &stage1UsedRelaxedFeasTol);
+                    &stage1UsedRelaxedFeasTol,
+                    &glopRetryHint);
             }
         }
         stage1Status = static_cast<int>(st1);
@@ -2336,7 +2472,7 @@ void GenerateContext::eliminateStrictUngroundedCycles() {
             return solveMinimizeStage(
                 *solver, activeTerms, stage1Obj, &stage1MaxCoeff,
                 /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/0, /*forceFreshBasis=*/false,
-                &stage1UsedRelaxedFeasTol);
+                &stage1UsedRelaxedFeasTol, &glopRetryHint);
         };
         auto rollbackBan = [&](const std::vector<uint32_t>& recsToBan,
                                const std::vector<size_t>& bannedCands) {
@@ -2376,7 +2512,7 @@ void GenerateContext::eliminateStrictUngroundedCycles() {
             st1 = solveMinimizeStage(
                 *solver, activeTerms, stage1Obj, &stage1MaxCoeff,
                 /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/0, /*forceFreshBasis=*/false,
-                &stage1UsedRelaxedFeasTol);
+                &stage1UsedRelaxedFeasTol, &glopRetryHint);
             stage1Status = static_cast<int>(st1);
             break;
         }
@@ -2410,6 +2546,7 @@ StageFlow GenerateContext::runStageD1AndEnrichment() {
         widenTier + 1 < maxWidenTiers && fwdUnreachedTargets == 0) {
         accumLpMs += absl::ToDoubleMilliseconds(absl::Now() - tLpStart);
         hasCachedBalancedCal = false;
+        glopRetryHint = {};
         for (uint32_t blockedR : evalBlockedRecipesThisTier) {
             if (!excludedLargeConeRecipes[blockedR]) {
                 excludedLargeConeRecipes[blockedR] = 1;
@@ -2758,7 +2895,9 @@ StageFlow GenerateContext::runStageD1AndEnrichment() {
                     }
                 }
             }
-            accumPruneMs += absl::ToDoubleMilliseconds(absl::Now() - tEnrichPruneStart);
+            const double enrichPruneMs = absl::ToDoubleMilliseconds(absl::Now() - tEnrichPruneStart);
+            accumPruneMs += enrichPruneMs;
+            accumLpMs -= enrichPruneMs;
             result.stats.prune_time_ms = accumPruneMs;
             totalEnrichAdded += newRecycleRecipes.size();
 
@@ -2766,7 +2905,9 @@ StageFlow GenerateContext::runStageD1AndEnrichment() {
             const size_t prevCandCount = candidates.size();
             const absl::Time tEnrichEvalStart = absl::Now();
             evaluateRecipesBatch(newRecycleRecipes);
-            accumEvalMs += absl::ToDoubleMilliseconds(absl::Now() - tEnrichEvalStart);
+            const double enrichEvalMs = absl::ToDoubleMilliseconds(absl::Now() - tEnrichEvalStart);
+            accumEvalMs += enrichEvalMs;
+            accumLpMs -= enrichEvalMs;
             result.stats.eval_time_ms = accumEvalMs;
             result.stats.final_cone_recipes = finalConeRecipes.size();
             result.stats.evaluated_candidates = candidates.size();
@@ -2814,7 +2955,7 @@ StageFlow GenerateContext::runStageD1AndEnrichment() {
         result.error_message =
             "Auto (co-product) targets are unbounded by the specified input caps; "
             "add a Fixed target or cap the upstream input.";
-        result.stats.lp_time_ms = accumLpMs + absl::ToDoubleMilliseconds(absl::Now() - tLpStart);
+        result.stats.lp_time_ms = std::max(0.0, accumLpMs + absl::ToDoubleMilliseconds(absl::Now() - tLpStart));
         finalizeTiming();
         return StageFlow::ReturnEarly;
     }
@@ -2826,17 +2967,32 @@ StageFlow GenerateContext::runStageD1AndEnrichment() {
     if (hasCoProductTargets && fixedTargetCount > 0 && !isStrictByproductStage1 &&
         stage1Status == static_cast<int>(MPSolver::OPTIMAL) && !coProductHarvestLocked) {
         const size_t numConeRes = coneResources.size();
-        coProductFloorScaled.assign(numConeRes, 0.0);
-        for (size_t c = 0; c < numConeRes; ++c) {
-            if (!isCoProductTargetRes[coneResources[c]] || lpModel->sVars[c] == nullptr) continue;
-            const double sv = lpModel->sVars[c]->solution_value();
-            if (std::isfinite(sv) && sv > kScaledZeroEps) {
-                coProductFloorScaled[c] = sv * (1.0 - 1e-6);
+        const size_t numCands = candidates.size();
+        std::vector<double> preX(numCands, 0.0), preU(numConeRes, 0.0), preS(numConeRes, 0.0);
+        for (size_t k = 0; k < numCands; ++k) {
+            if (lpModel->xVars[k] != nullptr) {
+                const double xv = lpModel->xVars[k]->solution_value();
+                if (std::isfinite(xv) && xv > 0.0) preX[k] = xv;
             }
         }
         for (size_t c = 0; c < numConeRes; ++c) {
-            if (coProductFloorScaled[c] > 0.0 && lpModel->sVars[c] != nullptr) {
-                lpModel->sVars[c]->SetLB(coProductFloorScaled[c]);
+            if (lpModel->uVars[c] != nullptr) {
+                const double uv = lpModel->uVars[c]->solution_value();
+                if (std::isfinite(uv) && uv > 0.0) preU[c] = uv;
+            }
+            if (lpModel->sVars[c] != nullptr) {
+                const double sv = lpModel->sVars[c]->solution_value();
+                if (std::isfinite(sv) && sv > 0.0) preS[c] = sv;
+            }
+        }
+        preLockStage1Primary = relaxedPrimaryCost().evaluate(preX, preU, preS);
+        coProductFloorScaled.assign(numConeRes, 0.0);
+        for (size_t c = 0; c < numConeRes; ++c) {
+            if (!isCoProductTargetRes[coneResources[c]] || lpModel->sVars[c] == nullptr) continue;
+            const double sv = preS[c];
+            if (std::isfinite(sv) && sv > kScaledZeroEps) {
+                coProductFloorScaled[c] = sv * (1.0 - 1e-6);
+                lpModel->sVars[c]->SetLB(sv * (1.0 - 1e-9));
             }
         }
         coProductHarvestLocked = true;
@@ -2845,7 +3001,8 @@ StageFlow GenerateContext::runStageD1AndEnrichment() {
             /*allowFeasTolRelaxOnInfeasible=*/false,
             /*maxTotalMs=*/0,
             /*forceFreshBasis=*/false,
-            &stage1UsedRelaxedFeasTol));
+            &stage1UsedRelaxedFeasTol,
+            &glopRetryHint));
     }
 
     return StageFlow::Proceed;
@@ -3208,7 +3365,7 @@ bool GenerateContext::runStageD23AndInfeasibility() {
             result.infeasibility.diagnostics.push_back(std::move(diag));
         }
 
-        result.stats.lp_time_ms = accumLpMs + absl::ToDoubleMilliseconds(absl::Now() - tLpStart);
+        result.stats.lp_time_ms = std::max(0.0, accumLpMs + absl::ToDoubleMilliseconds(absl::Now() - tLpStart));
         finalizeTiming();
         return false;
     }
@@ -3223,7 +3380,7 @@ bool GenerateContext::runStageD23AndInfeasibility() {
                 << " costPowerMax=" << costPower.maxAbsCoeff();
         result.status = GeneratorStatus::Error;
         result.error_message = "GLOP LP Stage 1 failed with status " + std::to_string(static_cast<int>(st1)) + ".";
-        result.stats.lp_time_ms = accumLpMs + absl::ToDoubleMilliseconds(absl::Now() - tLpStart);
+        result.stats.lp_time_ms = std::max(0.0, accumLpMs + absl::ToDoubleMilliseconds(absl::Now() - tLpStart));
         finalizeTiming();
         return false;
     }
@@ -3416,28 +3573,32 @@ bool GenerateContext::runStageD23AndInfeasibility() {
             }
         }
 
+        auto isStageRetryStatus = [](MPSolver::ResultStatus st) {
+            return st == MPSolver::ABNORMAL || st == MPSolver::INFEASIBLE ||
+                   st == MPSolver::FEASIBLE || st == MPSolver::NOT_SOLVED;
+        };
         double stage2MaxCoeff = 1.0;
         const bool preferFreshBasisAfterS1 = (s1ZeroVars.size() > (numCands / 2));
         MPSolver::ResultStatus st2 = solveMinimizeStage(
             *solver, activeStage2Terms, stage2Obj, &stage2MaxCoeff,
             /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/1500,
             /*forceFreshBasis=*/preferFreshBasisAfterS1,
-            &stage2UsedRelaxedFeasTol);
-        if ((st2 == MPSolver::ABNORMAL || st2 == MPSolver::INFEASIBLE || st2 == MPSolver::FEASIBLE) &&
-            lock1.constraint != nullptr) {
+            &stage2UsedRelaxedFeasTol, &glopRetryHint);
+        if (isStageRetryStatus(st2) &&
+            (lock1.constraint != nullptr || !lock1.fixed_zero_vars.empty())) {
             lock1.relax(1e-5, 1e-9);
             st2 = solveMinimizeStage(
                 *solver, activeStage2Terms, stage2Obj, &stage2MaxCoeff,
                 /*allowFeasTolRelaxOnInfeasible=*/true, /*maxTotalMs=*/1000, /*forceFreshBasis=*/true,
-                &stage2UsedRelaxedFeasTol);
+                &stage2UsedRelaxedFeasTol, &glopRetryHint);
         }
-        if ((st2 == MPSolver::ABNORMAL || st2 == MPSolver::INFEASIBLE || st2 == MPSolver::FEASIBLE) &&
-            lock1.constraint != nullptr) {
+        if (isStageRetryStatus(st2) &&
+            (lock1.constraint != nullptr || !lock1.fixed_zero_vars.empty())) {
             lock1.relax(1e-4, 1e-7);
             st2 = solveMinimizeStage(
                 *solver, activeStage2Terms, stage2Obj, &stage2MaxCoeff,
                 /*allowFeasTolRelaxOnInfeasible=*/true, /*maxTotalMs=*/1000, /*forceFreshBasis=*/true,
-                &stage2UsedRelaxedFeasTol);
+                &stage2UsedRelaxedFeasTol, &glopRetryHint);
         }
         if (st2 == MPSolver::OPTIMAL) {
             const double s2Res = stage2UsedRelaxedFeasTol ? evalVarSnapshotResidual() : 0.0;
@@ -3457,9 +3618,16 @@ bool GenerateContext::runStageD23AndInfeasibility() {
                              << "); keeping prior snapshot.";
             }
             if (acceptS2Snap && !stage2UsedRelaxedFeasTol) {
+                double evalStage2OnSnap = 0.0;
+                for (const auto& [var, coeff] : activeStage2Terms) {
+                    if (var != nullptr && std::isfinite(coeff) && coeff != 0.0) {
+                        evalStage2OnSnap += coeff * cleanScaledVal(var);
+                    }
+                }
+                const double stage2LockObj = std::max(stage2Obj, evalStage2OnSnap);
                 const std::vector<MPVariable*> s2ZeroVars = collectZeroVariablesByReducedCost(
                     xVars, uVars, sVars, std::max(1.0, std::abs(solver->Objective().Value())), 1e-9);
-                lock2 = lockMinimizeStage(*solver, activeStage2Terms, stage2Obj);
+                lock2 = lockMinimizeStage(*solver, activeStage2Terms, stage2LockObj);
                 lock2.fixed_zero_vars = applyZeroVariableFixes(s2ZeroVars);
             }
         } else {
@@ -3478,33 +3646,70 @@ bool GenerateContext::runStageD23AndInfeasibility() {
         return false;
     }
 
-    // Run continuous LP Stage 3 (parsimony & tie-break) as baseline / MILP warm-start hint
+    // Run continuous LP Stage 3 (parsimony & tie-break) as baseline / MILP warm-start hint.
+    // Re-anchor Stage 3 x-weights to the active Stage 1/2 scale so extreme unused candScale
+    // outliers cannot crush tie-break coefficients below GLOP's dual tolerance.
+    double activeRefXPars = 0.0;
+    for (size_t k = 0; k < numCands; ++k) {
+        if (xScaledSol[k] > kScaledZeroEps) {
+            const double rp = (candidates[k].craft_time_s + candPrefPenalty[k]) * candScale[k];
+            if (rp > activeRefXPars && std::isfinite(rp)) activeRefXPars = rp;
+        }
+    }
+    LpTerms stage3ParsTerms;
+    const LpTerms* activeParsTerms = &termsPars;
+    if (activeRefXPars > 1e-30 && std::isfinite(activeRefXPars)) {
+        stage3ParsTerms.reserve(termsPars.size());
+        for (size_t k = 0; k < numCands; ++k) {
+            if (xVars[k] == nullptr) continue;
+            const double rp = (candidates[k].craft_time_s + candPrefPenalty[k]) * candScale[k];
+            if (rp > 0.0 && std::isfinite(rp)) {
+                stage3ParsTerms.emplace_back(xVars[k], std::clamp(rp / activeRefXPars, 1e-5, 1e4));
+            }
+        }
+        for (size_t c = 0; c < numConeRes; ++c) {
+            if (uVars[c] != nullptr && costPars.u[c] != 0.0 && std::isfinite(costPars.u[c])) {
+                stage3ParsTerms.emplace_back(uVars[c], costPars.u[c]);
+            }
+            if (sVars[c] != nullptr && costPars.s[c] != 0.0 && std::isfinite(costPars.s[c])) {
+                stage3ParsTerms.emplace_back(sVars[c], costPars.s[c]);
+            }
+        }
+        activeParsTerms = &stage3ParsTerms;
+    }
+
+    auto isStage3RetryStatus = [](MPSolver::ResultStatus st) {
+        return st == MPSolver::ABNORMAL || st == MPSolver::INFEASIBLE ||
+               st == MPSolver::FEASIBLE || st == MPSolver::NOT_SOLVED;
+    };
     double stage3Obj = 0.0;
     bool stage3UsedRelaxedFeasTol = false;
     MPSolver::ResultStatus st3 = solveMinimizeStage(
-        *solver, termsPars, stage3Obj, nullptr,
+        *solver, *activeParsTerms, stage3Obj, nullptr,
         /*allowFeasTolRelaxOnInfeasible=*/false, /*maxTotalMs=*/1500,
         /*forceFreshBasis=*/false,
-        &stage3UsedRelaxedFeasTol);
-    if ((st3 == MPSolver::ABNORMAL || st3 == MPSolver::INFEASIBLE || st3 == MPSolver::FEASIBLE) &&
+        &stage3UsedRelaxedFeasTol, &glopRetryHint);
+    if (isStage3RetryStatus(st3) &&
         (lock1.constraint != nullptr || lock2.constraint != nullptr ||
          !lock1.fixed_zero_vars.empty() || !lock2.fixed_zero_vars.empty())) {
-        lock1.relax(1e-5, 1e-9);
+        const double s3Lock1Rel2 = std::max(1e-5, std::min(1e-4, lock1.relaxed_rel_tol * 5.0));
+        const double s3Lock1Abs2 = (s3Lock1Rel2 > 1e-5) ? 1e-8 : 1e-9;
+        lock1.relax(s3Lock1Rel2, s3Lock1Abs2);
         lock2.relax(1e-5, 1e-9);
         st3 = solveMinimizeStage(
-            *solver, termsPars, stage3Obj, nullptr,
+            *solver, *activeParsTerms, stage3Obj, nullptr,
             /*allowFeasTolRelaxOnInfeasible=*/true, /*maxTotalMs=*/1000, /*forceFreshBasis=*/true,
-            &stage3UsedRelaxedFeasTol);
+            &stage3UsedRelaxedFeasTol, &glopRetryHint);
     }
-    if ((st3 == MPSolver::ABNORMAL || st3 == MPSolver::INFEASIBLE || st3 == MPSolver::FEASIBLE) &&
+    if (isStage3RetryStatus(st3) &&
         (lock1.constraint != nullptr || lock2.constraint != nullptr ||
          !lock1.fixed_zero_vars.empty() || !lock2.fixed_zero_vars.empty())) {
         lock1.relax(1e-4, 1e-7);
         lock2.relax(1e-4, 1e-7);
         st3 = solveMinimizeStage(
-            *solver, termsPars, stage3Obj, nullptr,
+            *solver, *activeParsTerms, stage3Obj, nullptr,
             /*allowFeasTolRelaxOnInfeasible=*/true, /*maxTotalMs=*/1000, /*forceFreshBasis=*/true,
-            &stage3UsedRelaxedFeasTol);
+            &stage3UsedRelaxedFeasTol, &glopRetryHint);
     }
     if (st3 == MPSolver::OPTIMAL) {
         const double s3Res = stage3UsedRelaxedFeasTol ? evalVarSnapshotResidual() : 0.0;
@@ -3523,7 +3728,7 @@ bool GenerateContext::runStageD23AndInfeasibility() {
     }
 
     const absl::Time tLpEnd = absl::Now();
-    result.stats.lp_time_ms = accumLpMs + absl::ToDoubleMilliseconds(tLpEnd - tLpStart);
+    result.stats.lp_time_ms = std::max(0.0, accumLpMs + absl::ToDoubleMilliseconds(tLpEnd - tLpStart));
 
     // Pure-LP reference value for the primary objective (used for overhead telemetry)
     lpBasePrimaryObj = isStrictByproductStage1

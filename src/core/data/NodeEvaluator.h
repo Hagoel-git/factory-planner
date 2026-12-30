@@ -96,6 +96,63 @@ NodeEval evaluateNode(
     bool linearMetricsOnly = false,
     bool collectPostSolveCache = true);
 
+struct FastEvaluatedPort {
+    const std::string* slot_key = nullptr;
+    uint32_t res_idx = 0;
+    bool is_input = true;
+    bool is_extra = false;
+    double amount_per_craft = 0.0;
+};
+
+struct FastEvaluatedMetric {
+    uint32_t metric_idx = UINT32_MAX;
+    MetricFormKind form = MetricFormKind::PerMachine;
+    double coeff = 0.0;
+};
+
+// Reusable caller-owned scratch buffers for zero-allocation Stage C evaluation.
+// Thread-safe as long as each thread owns its own NodeEvalScratch instance; GamePackage stays immutable.
+struct NodeEvalScratch {
+    expr::EvalEnv env;
+    const expr::EvalEnv* bound_base = nullptr;
+    std::vector<expr::FastVal> param_fast;       // sized pkg.parameters.size()
+    std::vector<uint32_t> param_fast_gen;        // sized pkg.parameters.size()
+    uint32_t param_gen = 0;
+    std::vector<uint32_t> failed_param_gen;      // sized pkg.parameters.size()
+    uint32_t failed_gen = 0;
+    std::vector<expr::EvalValue> boxed_param_storage; // only for rare Slots params
+    std::vector<expr::FastVal> let_fast;         // sized >= max profile let count
+    expr::EvalValue eval_boxed_tmp;
+    std::string eval_err_tmp;
+    std::unordered_set<std::string> warned_globals;
+    std::unordered_map<std::string, ParamValue> fallback_params_tmp;
+
+    // Output of the most recent evaluateNodeFast() call:
+    EvalStatus status = EvalStatus::OK;
+    std::string first_error_msg;                 // Populated ONLY on BLOCKED/ERROR
+    double craft_time_s = 0.0;
+    bool has_boxed_param = false;
+    std::vector<uint8_t> param_visible;          // aligned with profile.params
+    std::vector<FastEvaluatedPort> active_ports;
+    std::vector<FastEvaluatedMetric> linear_metrics;
+
+    // Fallback storage used ONLY if pkg.base_eval_env.pack_index == nullptr
+    NodeEval fallback_eval;
+    bool used_fallback = false;
+};
+
+// Zero-allocation equivalent of evaluateNode(..., collectUi=false, linearMetricsOnly=true,
+// collectPostSolveCache=false) using pre-indexed Stage 9 PackEvalIndex and caller-owned scratch.
+// Falls back transparently to evaluateNode() for hand-built test packages without pack_index.
+void evaluateNodeFast(
+    const GamePackage& pkg,
+    const Machine& machine,
+    const Recipe& recipe,
+    const Profile& profile,
+    std::span<const std::pair<uint32_t, expr::FastVal>> paramOverrides,
+    const ResolvedGlobals& globals,
+    NodeEvalScratch& scratch);
+
 // Convenience overload that resolves default project globals (`storedGlobals = {}`).
 NodeEval evaluateNode(
     const GamePackage& pkg,

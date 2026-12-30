@@ -3,6 +3,7 @@
 
 #include "core/expr/ExprCompiler.h"
 #include "core/expr/ExprDiagnostic.h"
+#include "core/expr/ExprEvaluator.h"
 
 #include <absl/log/log.h>
 
@@ -1811,6 +1812,456 @@ void PackageLoader::runStage9() {
             env.object_tables[tbl.id] = tbl.object_values;
         }
     }
+
+    // Build immutable PackEvalIndex & bind dense AST/entity slots for zero-alloc Stage C evaluation.
+    auto packIdx = std::make_shared<expr::PackEvalIndex>();
+
+    auto indexAttrMap = [&](const std::string& kindKey,
+                            std::unordered_map<std::string, int32_t>& outIdxMap,
+                            std::vector<expr::FastVal>& outDefaults) {
+        auto kit = m_pkg.attributes.find(kindKey);
+        if (kit == m_pkg.attributes.end()) return;
+        outDefaults.reserve(kit->second.size());
+        for (const auto& [ak, decl] : kit->second) {
+            const int32_t id = static_cast<int32_t>(outDefaults.size());
+            outIdxMap[ak] = id;
+            outDefaults.push_back(packIdx->toFastVal(decl.default_value));
+        }
+    };
+
+    indexAttrMap("machine", packIdx->machine_attr_index, packIdx->machine_attr_defaults);
+    indexAttrMap("recipe", packIdx->recipe_attr_index, packIdx->recipe_attr_defaults);
+    indexAttrMap("port", packIdx->port_attr_index, packIdx->port_attr_defaults);
+    indexAttrMap("resource", packIdx->resource_attr_index, packIdx->resource_attr_defaults);
+
+    for (const auto& [ak, ev] : m_pkg.game.attrs) {
+        const int32_t id = static_cast<int32_t>(packIdx->game_attrs.size());
+        packIdx->game_attr_index[ak] = id;
+        packIdx->game_attrs.push_back(packIdx->toFastVal(ev));
+    }
+
+    packIdx->option_sets.reserve(m_pkg.option_sets.size());
+    for (const auto& oset : m_pkg.option_sets) {
+        expr::PackEvalIndex::IndexedOptionSet ios;
+        ios.id = oset.id;
+        ios.option_keys.reserve(oset.options.size());
+        for (size_t oi = 0; oi < oset.options.size(); ++oi) {
+            ios.option_keys.push_back(oset.options[oi].key);
+            ios.key_to_opt_idx[oset.options[oi].key] = static_cast<int32_t>(oi);
+        }
+        ios.num_attrs = oset.attrs.size();
+        ios.attr_defaults.reserve(ios.num_attrs);
+        for (const auto& [ak, adecl] : oset.attrs) {
+            const int32_t aid = static_cast<int32_t>(ios.attr_defaults.size());
+            ios.attr_name_to_idx[ak] = aid;
+            ios.attr_defaults.push_back(packIdx->toFastVal(adecl.default_value));
+        }
+        ios.flat_attrs.resize(oset.options.size() * ios.num_attrs);
+        for (size_t oi = 0; oi < oset.options.size(); ++oi) {
+            const size_t base = oi * ios.num_attrs;
+            for (size_t ai = 0; ai < ios.num_attrs; ++ai) {
+                ios.flat_attrs[base + ai] = ios.attr_defaults[ai];
+            }
+            for (const auto& [ak, aval] : oset.options[oi].attrs) {
+                auto ait = ios.attr_name_to_idx.find(ak);
+                if (ait != ios.attr_name_to_idx.end()) {
+                    ios.flat_attrs[base + static_cast<size_t>(ait->second)] = packIdx->toFastVal(aval);
+                }
+            }
+        }
+        const int32_t setIdx = static_cast<int32_t>(packIdx->option_sets.size());
+        packIdx->option_set_index[ios.id] = setIdx;
+        packIdx->option_sets.push_back(std::move(ios));
+    }
+
+    packIdx->resource_ids.reserve(m_pkg.resources.size());
+    packIdx->resource_tags.reserve(m_pkg.resources.size());
+    packIdx->resource_fast_attrs.reserve(m_pkg.resources.size());
+    for (size_t ri = 0; ri < m_pkg.resources.size(); ++ri) {
+        const auto& res = m_pkg.resources[ri];
+        packIdx->resource_id_index[res.id] = static_cast<int32_t>(ri);
+        packIdx->resource_ids.push_back(res.id);
+        packIdx->resource_tags.push_back(res.tag_set);
+        std::vector<expr::FastVal> rattrs;
+        if (!res.attrs.empty()) {
+            rattrs.reserve(res.attrs.size());
+            for (const auto& [ak, aval] : res.attrs) {
+                auto ait = packIdx->resource_attr_index.find(ak);
+                if (ait != packIdx->resource_attr_index.end() && ait->second < 65535) {
+                    expr::FastVal fv = packIdx->toFastVal(aval);
+                    fv.attr_id = static_cast<uint16_t>(ait->second);
+                    rattrs.push_back(fv);
+                }
+            }
+        }
+        packIdx->resource_fast_attrs.push_back(std::move(rattrs));
+    }
+
+    for (const auto& tbl : m_pkg.tables) {
+        if (tbl.kind == expr::TableKind::Array) {
+            const int32_t tid = static_cast<int32_t>(packIdx->array_tables.size());
+            packIdx->array_table_index[tbl.id] = tid;
+            packIdx->array_tables.push_back(tbl.array_values);
+        } else {
+            const int32_t tid = static_cast<int32_t>(packIdx->object_tables.size());
+            packIdx->object_table_index[tbl.id] = tid;
+            packIdx->object_tables.push_back(tbl.object_values);
+        }
+    }
+
+    for (size_t pi = 0; pi < m_pkg.parameters.size(); ++pi) {
+        packIdx->param_index[m_pkg.parameters[pi].id] = static_cast<int32_t>(pi);
+    }
+    for (size_t gi = 0; gi < m_pkg.globals.size(); ++gi) {
+        packIdx->global_index[m_pkg.globals[gi].id] = static_cast<int32_t>(gi);
+    }
+
+    auto bindCompiled = [&](expr::CompiledExpr& cexpr,
+                            const std::unordered_map<std::string, int32_t>* letIdxMap) {
+        if (cexpr.isValid()) {
+            expr::bindAstSlots(cexpr, *packIdx, letIdxMap);
+        }
+    };
+    auto bindBool = [&](BoolOrExpr& be,
+                        const std::unordered_map<std::string, int32_t>* letIdxMap) {
+        if (be.is_present && !be.is_literal) bindCompiled(be.compiled_expr, letIdxMap);
+    };
+    auto bindScalar = [&](ScalarOrExpr& se,
+                          const std::unordered_map<std::string, int32_t>* letIdxMap) {
+        if (se.is_present && !se.is_literal) bindCompiled(se.compiled_expr, letIdxMap);
+    };
+
+    auto populateParamPreIndex = [&](ParameterDef& pdef) {
+        bindBool(pdef.visible_if, nullptr);
+        bindScalar(pdef.min, nullptr);
+        bindScalar(pdef.max, nullptr);
+        bindScalar(pdef.count, nullptr);
+        bindBool(pdef.allowed_if, nullptr);
+
+        pdef.candidate_res_indices.clear();
+        pdef.candidate_res_indices.reserve(pdef.candidate_resources.size());
+        for (const auto& cr : pdef.candidate_resources) {
+            auto rit = packIdx->resource_id_index.find(cr);
+            pdef.candidate_res_indices.push_back(
+                rit != packIdx->resource_id_index.end() ? rit->second : -1);
+        }
+
+        if (!pdef.option_set.empty()) {
+            auto sit = packIdx->option_set_index.find(pdef.option_set);
+            if (sit != packIdx->option_set_index.end()) {
+                pdef.option_set_idx = sit->second;
+            }
+        }
+        if (pdef.type == ParameterType::Enum && pdef.option_set_idx >= 0) {
+            const auto& os = packIdx->option_sets[static_cast<size_t>(pdef.option_set_idx)];
+            if (pdef.has_default && pdef.default_value.isString()) {
+                auto oit = os.key_to_opt_idx.find(pdef.default_value.asString());
+                if (oit != os.key_to_opt_idx.end()) pdef.default_option_idx = oit->second;
+            }
+        } else if (pdef.type == ParameterType::ResourceChoice) {
+            if (pdef.has_default && pdef.default_value.isString()) {
+                auto rit = packIdx->resource_id_index.find(pdef.default_value.asString());
+                if (rit != packIdx->resource_id_index.end()) pdef.default_resource_idx = rit->second;
+            }
+        }
+
+        // Precompute hidden default values for zero-alloc Step 1 hidden bindings
+        pdef.has_hidden_default = true;
+        switch (pdef.type) {
+            case ParameterType::Number: {
+                const double v = (pdef.has_default && pdef.default_value.isNumber())
+                    ? expr::normalizeZero(pdef.default_value.asNumber())
+                    : 0.0;
+                pdef.hidden_default_param = ParamValue::number(v);
+                pdef.hidden_default_fast = expr::FastVal::number(v);
+                break;
+            }
+            case ParameterType::Int: {
+                const double v = (pdef.has_default && pdef.default_value.isNumber())
+                    ? expr::normalizeZero(std::round(pdef.default_value.asNumber()))
+                    : 0.0;
+                pdef.hidden_default_param = ParamValue::number(v);
+                pdef.hidden_default_fast = expr::FastVal::number(v);
+                break;
+            }
+            case ParameterType::Bool: {
+                const bool v = (pdef.has_default && pdef.default_value.isBool())
+                    ? pdef.default_value.asBool()
+                    : false;
+                pdef.hidden_default_param = ParamValue::boolean(v);
+                pdef.hidden_default_fast = expr::FastVal::boolean(v);
+                break;
+            }
+            case ParameterType::Enum: {
+                int32_t optIdx = -1;
+                if (pdef.has_default) {
+                    if (pdef.default_value.isNull()) {
+                        pdef.hidden_default_param = ParamValue::null();
+                    } else if (pdef.default_value.isString()) {
+                        pdef.hidden_default_param = ParamValue::string(pdef.default_value.asString());
+                        optIdx = pdef.default_option_idx;
+                    } else {
+                        pdef.hidden_default_param = ParamValue::null();
+                    }
+                } else if (pdef.allow_none) {
+                    pdef.hidden_default_param = ParamValue::null();
+                } else if (pdef.option_set_idx >= 0) {
+                    const auto& os = packIdx->option_sets[static_cast<size_t>(pdef.option_set_idx)];
+                    if (!os.option_keys.empty()) {
+                        pdef.hidden_default_param = ParamValue::string(os.option_keys.front());
+                        optIdx = 0;
+                    } else {
+                        pdef.hidden_default_param = ParamValue::null();
+                    }
+                } else {
+                    pdef.hidden_default_param = ParamValue::null();
+                }
+                pdef.hidden_default_fast = expr::FastVal::indexedOption(pdef.option_set_idx, optIdx);
+                break;
+            }
+            case ParameterType::ResourceChoice: {
+                int32_t resIdx = -1;
+                if (pdef.has_default) {
+                    if (pdef.default_value.isNull()) {
+                        pdef.hidden_default_param = ParamValue::null();
+                    } else if (pdef.default_value.isString()) {
+                        pdef.hidden_default_param = ParamValue::string(pdef.default_value.asString());
+                        resIdx = pdef.default_resource_idx;
+                    } else {
+                        pdef.hidden_default_param = ParamValue::null();
+                    }
+                } else if (pdef.allow_none) {
+                    pdef.hidden_default_param = ParamValue::null();
+                } else if (!pdef.candidate_resources.empty()) {
+                    pdef.hidden_default_param = ParamValue::string(pdef.candidate_resources.front());
+                    resIdx = pdef.candidate_res_indices.front();
+                } else {
+                    pdef.hidden_default_param = ParamValue::null();
+                }
+                pdef.hidden_default_fast = expr::FastVal::indexedResource(resIdx);
+                break;
+            }
+            case ParameterType::Slots:
+                pdef.has_hidden_default = false;
+                break;
+        }
+    };
+
+    for (auto& pdef : m_pkg.parameters) {
+        populateParamPreIndex(pdef);
+    }
+    for (auto& gdef : m_pkg.globals) {
+        populateParamPreIndex(gdef);
+    }
+
+    for (auto& mach : m_pkg.machines) {
+        bindBool(mach.visible_if, nullptr);
+        mach.fast_attrs = packIdx->machine_attr_defaults;
+        for (const auto& [ak, aval] : mach.attrs) {
+            auto ait = packIdx->machine_attr_index.find(ak);
+            if (ait != packIdx->machine_attr_index.end()) {
+                mach.fast_attrs[static_cast<size_t>(ait->second)] = packIdx->toFastVal(aval);
+            }
+        }
+    }
+
+    for (auto& prof : m_pkg.profiles) {
+        bindBool(prof.visible_if, nullptr);
+        bindBool(prof.recipe_visible_if, nullptr);
+
+        prof.resolved_param_indices.clear();
+        prof.param_is_port_bound.clear();
+        prof.resolved_param_indices.reserve(prof.params.size());
+        prof.param_is_port_bound.reserve(prof.params.size());
+        for (const auto& pid : prof.params) {
+            auto pit = packIdx->param_index.find(pid);
+            if (pit != packIdx->param_index.end()) {
+                prof.resolved_param_indices.push_back(static_cast<uint32_t>(pit->second));
+                prof.param_is_port_bound.push_back(
+                    (m_pkg.parameters[static_cast<size_t>(pit->second)].type == ParameterType::ResourceChoice &&
+                     m_pkg.parameters[static_cast<size_t>(pit->second)].is_port_bound)
+                        ? 1
+                        : 0);
+            } else {
+                prof.resolved_param_indices.push_back(UINT32_MAX);
+                prof.param_is_port_bound.push_back(0);
+            }
+        }
+
+        std::unordered_map<std::string, int32_t> letIdxMap;
+        prof.ordered_compiled_lets.clear();
+        prof.ordered_compiled_lets.reserve(prof.let_evaluation_order.size());
+        for (size_t li = 0; li < prof.let_evaluation_order.size(); ++li) {
+            const std::string& lname = prof.let_evaluation_order[li];
+            letIdxMap[lname] = static_cast<int32_t>(li);
+            auto lit = prof.compiled_lets.find(lname);
+            prof.ordered_compiled_lets.push_back(lit != prof.compiled_lets.end() ? &lit->second : nullptr);
+        }
+        for (auto& [_, cexpr] : prof.compiled_lets) {
+            bindCompiled(cexpr, &letIdxMap);
+        }
+        for (auto& req : prof.requires_rules) {
+            bindCompiled(req.compiled_expr, &letIdxMap);
+        }
+        bindCompiled(prof.compiled_craft_time, &letIdxMap);
+        bindCompiled(prof.compiled_input_amount, &letIdxMap);
+        bindCompiled(prof.compiled_output_amount, &letIdxMap);
+        bindBool(prof.port_enabled, &letIdxMap);
+        bindBool(prof.input_enabled, &letIdxMap);
+        bindBool(prof.output_enabled, &letIdxMap);
+
+        prof.extra_port_res_idx.clear();
+        prof.extra_port_param_idx.clear();
+        prof.extra_port_res_idx.reserve(prof.extra_ports.size());
+        prof.extra_port_param_idx.reserve(prof.extra_ports.size());
+        for (auto& ep : prof.extra_ports) {
+            bindBool(ep.enabled, &letIdxMap);
+            bindCompiled(ep.compiled_amount, &letIdxMap);
+            bindCompiled(ep.compiled_resource_expr, &letIdxMap);
+            int32_t ridx = -1;
+            if (ep.resource.has_value()) {
+                auto rit = packIdx->resource_id_index.find(*ep.resource);
+                if (rit != packIdx->resource_id_index.end()) ridx = rit->second;
+            }
+            prof.extra_port_res_idx.push_back(ridx);
+            int32_t pidx = -1;
+            if (ep.resource_param.has_value()) {
+                auto pit = packIdx->param_index.find(*ep.resource_param);
+                if (pit != packIdx->param_index.end()) pidx = pit->second;
+            }
+            prof.extra_port_param_idx.push_back(pidx);
+        }
+
+        prof.ordered_metrics.clear();
+        prof.ordered_linear_metrics.clear();
+        prof.ordered_metrics.reserve(prof.metric_order.size());
+        for (const auto& mid : prof.metric_order) {
+            auto mit = prof.metrics.find(mid);
+            if (mit == prof.metrics.end()) continue;
+            auto gmit = m_pkg.metric_index.find(mid);
+            mit->second.metric_idx = (gmit != m_pkg.metric_index.end())
+                ? static_cast<uint32_t>(gmit->second)
+                : UINT32_MAX;
+            bindBool(mit->second.enabled, &letIdxMap);
+            bindCompiled(mit->second.compiled_expr, &letIdxMap);
+            prof.ordered_metrics.push_back(&mit->second);
+            if (mit->second.form == MetricFormKind::PerMachine ||
+                mit->second.form == MetricFormKind::PerCraft) {
+                prof.ordered_linear_metrics.push_back(&mit->second);
+            }
+        }
+        for (auto& ib : prof.icon_badges) {
+            bindBool(ib.visible_if, &letIdxMap);
+        }
+        for (auto& hb : prof.node_view.header_badges) {
+            bindBool(hb.visible_if, &letIdxMap);
+            bindCompiled(hb.compiled_expr, &letIdxMap);
+        }
+        for (auto& row : prof.node_view.rows) {
+            bindBool(row.visible_if, &letIdxMap);
+            bindCompiled(row.compiled_expr, &letIdxMap);
+        }
+    }
+
+    auto populatePortFast = [&](RecipePort& p, bool& outHasResParam) {
+        if (p.res.has_value()) {
+            auto rit = packIdx->resource_id_index.find(*p.res);
+            if (rit != packIdx->resource_id_index.end()) p.resolved_res_idx = rit->second;
+        }
+        if (p.resource_param.has_value()) {
+            outHasResParam = true;
+            auto pit = packIdx->param_index.find(*p.resource_param);
+            if (pit != packIdx->param_index.end()) p.resource_param_idx = pit->second;
+        }
+        p.fast_attrs.clear();
+        if (!p.attrs.empty()) {
+            p.fast_attrs.reserve(p.attrs.size());
+            for (const auto& [ak, aval] : p.attrs) {
+                auto ait = packIdx->port_attr_index.find(ak);
+                if (ait != packIdx->port_attr_index.end() && ait->second < 65535) {
+                    expr::FastVal fv = packIdx->toFastVal(aval);
+                    fv.attr_id = static_cast<uint16_t>(ait->second);
+                    p.fast_attrs.push_back(fv);
+                }
+            }
+        }
+    };
+
+    for (auto& rec : m_pkg.recipes) {
+        bindBool(rec.visible_if, nullptr);
+        rec.has_any_resource_param = false;
+        for (auto& p : rec.in) populatePortFast(p, rec.has_any_resource_param);
+        for (auto& p : rec.out) populatePortFast(p, rec.has_any_resource_param);
+        rec.fast_attrs.clear();
+        if (!rec.attrs.empty()) {
+            rec.fast_attrs.reserve(rec.attrs.size());
+            for (const auto& [ak, aval] : rec.attrs) {
+                auto ait = packIdx->recipe_attr_index.find(ak);
+                if (ait != packIdx->recipe_attr_index.end() && ait->second < 65535) {
+                    expr::FastVal fv = packIdx->toFastVal(aval);
+                    fv.attr_id = static_cast<uint16_t>(ait->second);
+                    rec.fast_attrs.push_back(fv);
+                }
+            }
+        }
+        for (auto& [profId, crp] : rec.compiled_by_profile) {
+            const Profile* prof = m_pkg.findProfile(profId);
+            std::unordered_map<std::string, int32_t> letIdxMap;
+            const auto& letOrder = crp.has_let_overrides
+                ? crp.let_evaluation_order
+                : (prof != nullptr ? prof->let_evaluation_order : crp.let_evaluation_order);
+            for (size_t li = 0; li < letOrder.size(); ++li) {
+                letIdxMap[letOrder[li]] = static_cast<int32_t>(li);
+            }
+            for (auto& [_, cexpr] : crp.compiled_lets) {
+                bindCompiled(cexpr, &letIdxMap);
+            }
+            for (auto& req : crp.extra_requires) {
+                bindCompiled(req.compiled_expr, &letIdxMap);
+            }
+            if (crp.craft_time_override.has_value()) bindCompiled(*crp.craft_time_override, &letIdxMap);
+            if (crp.input_amount_override.has_value()) bindCompiled(*crp.input_amount_override, &letIdxMap);
+            if (crp.output_amount_override.has_value()) bindCompiled(*crp.output_amount_override, &letIdxMap);
+            bindBool(crp.port_enabled_override, &letIdxMap);
+            bindBool(crp.input_enabled_override, &letIdxMap);
+            bindBool(crp.output_enabled_override, &letIdxMap);
+            for (auto& cp : crp.in_ports) {
+                if (cp.has_resource_expr) bindCompiled(cp.compiled_resource_expr, &letIdxMap);
+                bindBool(cp.compiled_enabled, &letIdxMap);
+                if (cp.has_amount_expr) bindCompiled(cp.compiled_amount_expr, &letIdxMap);
+            }
+            for (auto& cp : crp.out_ports) {
+                if (cp.has_resource_expr) bindCompiled(cp.compiled_resource_expr, &letIdxMap);
+                bindBool(cp.compiled_enabled, &letIdxMap);
+                if (cp.has_amount_expr) bindCompiled(cp.compiled_amount_expr, &letIdxMap);
+            }
+            for (auto& [mid, mentry] : crp.metric_overrides) {
+                auto gmit = m_pkg.metric_index.find(mid);
+                mentry.metric_idx = (gmit != m_pkg.metric_index.end())
+                    ? static_cast<uint32_t>(gmit->second)
+                    : UINT32_MAX;
+                bindBool(mentry.enabled, &letIdxMap);
+                bindCompiled(mentry.compiled_expr, &letIdxMap);
+            }
+        }
+    }
+
+    for (auto& tab : m_pkg.recipe_picker.tabs.custom_tabs) {
+        bindCompiled(tab.compiled_match, nullptr);
+    }
+    for (auto& flt : m_pkg.recipe_picker.filters) {
+        bindCompiled(flt.compiled_match, nullptr);
+    }
+    for (auto& rm : m_pkg.recipe_picker.row_meta) {
+        bindBool(rm.visible_if, nullptr);
+        bindCompiled(rm.compiled_expr, nullptr);
+    }
+    for (auto& srt : m_pkg.recipe_picker.sorts) {
+        bindCompiled(srt.compiled_expr, nullptr);
+    }
+
+    env.pack_index = packIdx.get();
+    env.owned_pack_index = std::move(packIdx);
 }
 
 } // namespace loader_detail

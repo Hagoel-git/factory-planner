@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -201,6 +202,73 @@ struct EvalResult {
 inline double normalizeZero(double v) {
     return (v == 0.0) ? 0.0 : v;
 }
+
+enum class FastValKind : uint8_t {
+    Unset = 0,
+    Number,
+    Bool,
+    IndexedOption,   // opt.set_idx >= 0, opt.opt_idx >= 0 (or -1 if null/unset)
+    IndexedResource, // res_idx >= 0 (or -1 if null/unset)
+    StringPtr,       // non-owning const std::string* (immutable AST / GamePackage)
+    BoxedPtr         // non-owning const EvalValue* (Slots, NumberList, dynamic fallback)
+};
+
+struct FastVal {
+    FastValKind kind = FastValKind::Unset;
+    uint16_t attr_id = 0; // Optional tag used by sparse fast_attrs vectors; keeps FastVal 16 bytes
+    union {
+        double d;
+        bool b;
+        struct {
+            int32_t set_idx;
+            int32_t opt_idx;
+        } opt;
+        int32_t res_idx;
+        const std::string* str_ptr;
+        const EvalValue* eval_ptr;
+    };
+
+    FastVal() noexcept : kind(FastValKind::Unset), attr_id(0), d(0.0) {}
+
+    static FastVal unset() noexcept { return FastVal{}; }
+    static FastVal number(double v) noexcept {
+        FastVal f;
+        f.kind = FastValKind::Number;
+        f.d = (v == 0.0) ? 0.0 : v;
+        return f;
+    }
+    static FastVal boolean(bool v) noexcept {
+        FastVal f;
+        f.kind = FastValKind::Bool;
+        f.b = v;
+        return f;
+    }
+    static FastVal indexedOption(int32_t setIdx, int32_t optIdx) noexcept {
+        FastVal f;
+        f.kind = FastValKind::IndexedOption;
+        f.opt = {setIdx, optIdx};
+        return f;
+    }
+    static FastVal indexedResource(int32_t resIdx) noexcept {
+        FastVal f;
+        f.kind = FastValKind::IndexedResource;
+        f.res_idx = resIdx;
+        return f;
+    }
+    static FastVal stringPtr(const std::string* p) noexcept {
+        FastVal f;
+        f.kind = FastValKind::StringPtr;
+        f.str_ptr = p;
+        return f;
+    }
+    static FastVal boxedPtr(const EvalValue* p) noexcept {
+        FastVal f;
+        f.kind = FastValKind::BoxedPtr;
+        f.eval_ptr = p;
+        return f;
+    }
+};
+static_assert(sizeof(FastVal) == 16, "FastVal must stay compact 16 bytes");
 
 inline constexpr std::array<std::string_view, 11> kReservedRootIdentifiers = {
     "game", "global", "machine", "recipe", "param",

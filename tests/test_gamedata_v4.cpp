@@ -4558,5 +4558,189 @@ TEST(GameDataV4ValidationTest, EvaluateNodeLinearMetricsOnlySkipsValueMetrics) {
     EXPECT_DOUBLE_EQ(linEval.metric_coeffs[0].coeff, 10.0);
 }
 
+TEST(GameDataV4ValidationTest, EvaluateNodeFastMatchesEvaluateNodeBitForBit) {
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "fast_eval_parity", "name": "Fast Eval Parity Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "option_sets": {
+        "tiers": {
+          "attrs": { "t": { "type": "number", "default": 1 }, "mult": { "type": "number", "default": 1 } },
+          "options": [
+            { "key": "lv", "label": "LV", "attrs": { "t": 1, "mult": 1 } },
+            { "key": "mv", "label": "MV", "attrs": { "t": 2, "mult": 4 } },
+            { "key": "hv", "label": "HV", "attrs": { "t": 3, "mult": 16 } }
+          ]
+        },
+        "mods": {
+          "attrs": { "bonus": { "type": "number", "default": 0 } },
+          "options": [
+            { "key": "spd", "label": "Speed", "attrs": { "bonus": 0.2 } }
+          ]
+        }
+      },
+      "globals": {
+        "max_t": { "label": "Max T", "type": "number", "default": 2 },
+        "warn_g": { "label": "Warn G", "type": "number", "min": 10, "default": 10 },
+        "blk_g": { "label": "Blk G", "type": "enum", "option_set": "tiers", "allowed_if": "false" }
+      },
+      "parameters": {
+        "tier": { "label": "Tier", "type": "enum", "option_set": "tiers", "default": "lv", "allowed_if": "option.t <= global.max_t" },
+        "in_slot": { "label": "Input", "type": "resource_choice", "resources": ["a", "b"], "default": "a" },
+        "slots_p": { "label": "Mods", "type": "slots", "option_set": "mods", "count": 2, "allow_empty": true }
+      },
+      "metrics": {
+        "power": { "label": "Power", "aggregate": "sum", "display": ["totals"] },
+        "peak": { "label": "Peak", "aggregate": "sum", "display": ["totals"] }
+      },
+      "profiles": {
+        "p_std": {
+          "params": ["in_slot", "tier"],
+          "let": {
+            "base_p": "10 * param.tier.mult",
+            "scaled_p": "base_p + global.warn_g * 0"
+          },
+          "requires": [{ "expr": "param.tier.t <= recipe.time + 1", "message": "tier too high" }],
+          "craft_time": "recipe.time / param.tier.mult",
+          "extra_ports": [
+            { "id": "coolant", "dir": "in", "resource": "w", "amount": "1", "enabled": "param.tier.t >= 2" }
+          ],
+          "metrics": {
+            "power": { "per_machine": "scaled_p" },
+            "peak": { "enabled": "1 / 0 > 0", "value": "node.machines * scaled_p" }
+          }
+        },
+        "p_slots": {
+          "params": ["slots_p"],
+          "metrics": {
+            "power": { "per_machine": "5 * (1 + sum(param.slots_p.bonus))" }
+          }
+        },
+        "p_blk": {
+          "params": ["tier"],
+          "let": { "x": "if(global.blk_g.t > 0, 1, 0)" },
+          "metrics": { "power": { "per_machine": "x" } }
+        }
+      },
+      "resources": [
+        { "id": "a", "name": "A" },
+        { "id": "b", "name": "B" },
+        { "id": "w", "name": "Water" },
+        { "id": "out", "name": "Out" }
+      ],
+      "machines": [
+        { "id": "m_std", "name": "Std", "profile": "p_std", "categories": ["c"] },
+        { "id": "m_slots", "name": "Slots", "profile": "p_slots", "categories": ["cs"] },
+        { "id": "m_blk", "name": "Blk", "profile": "p_blk", "categories": ["cb"] }
+      ],
+      "recipes": [
+        { "id": "r_plain", "name": "Plain", "category": "c", "time": 1, "in": [["a", 2]], "out": [["out", 1]] },
+        { "id": "r_dyn", "name": "Dyn", "category": "c", "time": 2, "in": [{ "resource_param": "in_slot", "amount": 3 }], "out": [["out", 2]] },
+        { "id": "r_ovr", "name": "Ovr", "category": "c", "time": 1, "in": [["a", 1]], "out": [["out", 1]], "overrides": { "craft_time": "recipe.time * 0.5" } },
+        { "id": "r_slot", "name": "SlotRec", "category": "cs", "time": 1, "in": [["a", 1]], "out": [["out", 1]] },
+        { "id": "r_blk", "name": "BlkRec", "category": "cb", "time": 1, "in": [["a", 1]], "out": [["out", 1]] }
+      ]
+    })JSON";
+
+    GamePackage pkg;
+    LoadReport report;
+    ASSERT_TRUE(loadGamePackageFromMemory(manifest, {}, pkg, report))
+        << (report.errors.empty() ? "" : report.errors.front().formatted);
+    ASSERT_NE(pkg.base_eval_env.pack_index, nullptr);
+
+    const ResolvedGlobals globals = resolveProjectGlobals(pkg, {{"warn_g", ParamValue::number(1.0)}});
+    ASSERT_FALSE(globals.all_ok);
+    const auto* packIdx = pkg.base_eval_env.pack_index;
+    const uint32_t tierParamIdx = static_cast<uint32_t>(packIdx->param_index.at("tier"));
+    const int32_t tierSetIdx = pkg.parameters[tierParamIdx].option_set_idx;
+    const int32_t lvIdx = packIdx->option_sets[static_cast<size_t>(tierSetIdx)].key_to_opt_idx.at("lv");
+    const int32_t mvIdx = packIdx->option_sets[static_cast<size_t>(tierSetIdx)].key_to_opt_idx.at("mv");
+    const int32_t hvIdx = packIdx->option_sets[static_cast<size_t>(tierSetIdx)].key_to_opt_idx.at("hv");
+
+    NodeEvalScratch scratch;
+    auto verifyCase = [&](const std::string& machId,
+                          const std::string& recId,
+                          const std::unordered_map<std::string, ParamValue>& legacyOv,
+                          std::span<const std::pair<uint32_t, expr::FastVal>> fastOv) {
+        const Machine& m = *pkg.findMachine(machId);
+        const Recipe& r = *pkg.findRecipe(recId);
+        const Profile& p = *pkg.findProfile(m.profile);
+        const NodeEval ref = evaluateNode(
+            pkg, m, r, p, legacyOv, globals, {},
+            /*collectUi=*/false, /*linearMetricsOnly=*/true, /*collectPostSolveCache=*/false);
+        evaluateNodeFast(pkg, m, r, p, fastOv, globals, scratch);
+
+        EXPECT_EQ(scratch.status, ref.status) << machId << "/" << recId;
+        if (scratch.used_fallback) {
+            EXPECT_EQ(scratch.fallback_eval.craft_time_s, ref.craft_time_s);
+            EXPECT_EQ(scratch.fallback_eval.ports.size(), ref.ports.size());
+            EXPECT_EQ(scratch.fallback_eval.metric_coeffs.size(), ref.metric_coeffs.size());
+            return;
+        }
+        if (ref.status == EvalStatus::BLOCKED || ref.status == EvalStatus::ERROR) {
+            return;
+        }
+        EXPECT_DOUBLE_EQ(scratch.craft_time_s, ref.craft_time_s) << machId << "/" << recId;
+        ASSERT_EQ(scratch.param_visible.size(), p.params.size());
+        for (size_t pi = 0; pi < p.params.size(); ++pi) {
+            EXPECT_EQ(scratch.param_visible[pi] != 0, ref.param_visible.at(p.params[pi]))
+                << machId << "/" << recId << " param=" << p.params[pi];
+        }
+        size_t refActiveCount = 0;
+        for (const auto& rp : ref.ports) {
+            if (rp.active) ++refActiveCount;
+        }
+        ASSERT_EQ(scratch.active_ports.size(), refActiveCount) << machId << "/" << recId;
+        size_t fi = 0;
+        for (const auto& rp : ref.ports) {
+            if (!rp.active) continue;
+            EXPECT_EQ(*scratch.active_ports[fi].slot_key, rp.slot_key);
+            EXPECT_EQ(pkg.resources[scratch.active_ports[fi].res_idx].id, rp.resource);
+            EXPECT_EQ(scratch.active_ports[fi].is_input, rp.dir != "out");
+            EXPECT_DOUBLE_EQ(scratch.active_ports[fi].amount_per_craft, rp.amount_per_craft);
+            ++fi;
+        }
+        size_t refLinCount = 0;
+        for (const auto& mc : ref.metric_coeffs) {
+            if (mc.enabled && (mc.form == MetricFormKind::PerMachine || mc.form == MetricFormKind::PerCraft)) {
+                ++refLinCount;
+            }
+        }
+        ASSERT_EQ(scratch.linear_metrics.size(), refLinCount) << machId << "/" << recId;
+        size_t mi = 0;
+        for (const auto& mc : ref.metric_coeffs) {
+            if (!mc.enabled || (mc.form != MetricFormKind::PerMachine && mc.form != MetricFormKind::PerCraft)) {
+                continue;
+            }
+            EXPECT_EQ(pkg.metrics[scratch.linear_metrics[mi].metric_idx].id, mc.metric_id);
+            EXPECT_EQ(scratch.linear_metrics[mi].form, mc.form);
+            EXPECT_DOUBLE_EQ(scratch.linear_metrics[mi].coeff, mc.coeff);
+            ++mi;
+        }
+    };
+
+    const std::array<std::pair<uint32_t, expr::FastVal>, 1> ovLv{{{tierParamIdx, expr::FastVal::indexedOption(tierSetIdx, lvIdx)}}};
+    const std::array<std::pair<uint32_t, expr::FastVal>, 1> ovMv{{{tierParamIdx, expr::FastVal::indexedOption(tierSetIdx, mvIdx)}}};
+    const std::array<std::pair<uint32_t, expr::FastVal>, 1> ovHv{{{tierParamIdx, expr::FastVal::indexedOption(tierSetIdx, hvIdx)}}};
+
+    // Reuse the SAME NodeEvalScratch across every case in sequence:
+    verifyCase("m_std", "r_plain", {}, {});
+    verifyCase("m_std", "r_plain", {{"tier", ParamValue::string("mv")}}, ovMv);
+    verifyCase("m_std", "r_plain", {{"tier", ParamValue::string("hv")}}, ovHv); // disallowed -> fallback to lv + WARNING
+    verifyCase("m_std", "r_dyn", {{"tier", ParamValue::string("lv")}}, ovLv);
+    verifyCase("m_std", "r_ovr", {}, {});        // recipe override -> clean fallback
+    verifyCase("m_slots", "r_slot", {}, {});     // Slots param -> clean fallback
+    verifyCase("m_blk", "r_blk", {}, {});        // blocked global propagation
+
+    // Also verify requires blocking on a fresh max_t=3 package
+    const ResolvedGlobals globals3 = resolveProjectGlobals(pkg, {{"max_t", ParamValue::number(3.0)}});
+    const Machine& m = *pkg.findMachine("m_std");
+    const Recipe& r = *pkg.findRecipe("r_plain");
+    const Profile& p = *pkg.findProfile(m.profile);
+    evaluateNodeFast(pkg, m, r, p, ovHv, globals3, scratch);
+    EXPECT_EQ(scratch.status, EvalStatus::BLOCKED);
+    EXPECT_EQ(scratch.first_error_msg, "tier too high");
+}
+
 } // namespace
 } // namespace gamedata

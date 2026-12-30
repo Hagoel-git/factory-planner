@@ -21,6 +21,8 @@
 
 #include "core/data/NodeEvaluator.h"
 #include "ortools/linear_solver/linear_solver.h"
+#include "ortools/linear_solver/linear_solver.pb.h"
+#include "ortools/linear_solver/solve_mp_model.h"
 
 namespace generator_detail {
 
@@ -35,6 +37,8 @@ struct MilpSolverChoice {
     std::unique_ptr<MPSolver> solver;
     std::string backend_name;
     MPSolver::OptimizationProblemType type = MPSolver::HIGHS_MIXED_INTEGER_PROGRAMMING;
+    std::string scip_params;
+    int time_limit_ms = 1000;
 };
 
 enum class MilpModelSize : uint8_t {
@@ -48,7 +52,9 @@ MilpSolverChoice createMilpSolver(
     int timeLimitMs,
     MilpModelSize modelSize,
     double feasTol = 1e-8,
-    bool safeNumerics = false) {
+    bool safeNumerics = false,
+    int maxNodes = -1,
+    int stallNodes = -1) {
     struct CandidateBackend {
         MPSolver::OptimizationProblemType type;
         const char* label;
@@ -65,26 +71,43 @@ MilpSolverChoice createMilpSolver(
         if (!MPSolver::SupportsProblemType(b.type)) {
             continue;
         }
-        auto solver = std::make_unique<MPSolver>(name, b.type);
+        // When SCIP is selected, solveMilpSubset exports a canonicalized MPModelProto and calls
+        // SolveMPModel(), which instantiates SCIP internally. Use lightweight GLOP as the staging
+        // container so we do not pay for a redundant unused SCIPcreate() + plugin load.
+        const MPSolver::OptimizationProblemType containerType =
+            (b.type == MPSolver::SCIP_MIXED_INTEGER_PROGRAMMING &&
+             MPSolver::SupportsProblemType(MPSolver::GLOP_LINEAR_PROGRAMMING))
+                ? MPSolver::GLOP_LINEAR_PROGRAMMING
+                : b.type;
+        auto solver = std::make_unique<MPSolver>(name, containerType);
         if (!solver) {
             continue;
         }
         solver->SuppressOutput();
-        solver->SetTimeLimit(absl::Milliseconds(std::clamp(timeLimitMs, 50, 60000)));
+        const int clampedTimeLimitMs = std::clamp(timeLimitMs, 50, 60000);
+        solver->SetTimeLimit(absl::Milliseconds(clampedTimeLimitMs));
         if (b.type == MPSolver::SCIP_MIXED_INTEGER_PROGRAMMING) {
             // Keep primal feasibility tight (prevents Big-M trickle flow), enforce wall-clock
-            // timing, and on large/narrowed models disable quadratic/uninterruptible presolvers
-            // and heavy sub-SCIP heuristics that can otherwise blow past limits/time.
+            // timing, pin random seed shift, and on large/narrowed models disable quadratic/
+            // uninterruptible presolvers and heavy sub-SCIP heuristics that can blow past time.
             char feasBuf[32];
             char epsBuf[32];
             std::snprintf(feasBuf, sizeof(feasBuf), "%.1e", feasTol);
             std::snprintf(epsBuf, sizeof(epsBuf), "%.1e", std::min(1e-9, feasTol * 0.1));
             std::string scipParams =
-                std::string("timing/clocktype = 2\nnumerics/feastol = ") + feasBuf +
-                "\nnumerics/epsilon = " + epsBuf +
+                std::string("timing/clocktype = 2\nrandomization/randomseedshift = 0\nnumerics/feastol = ") +
+                feasBuf + "\nnumerics/epsilon = " + epsBuf +
                 (safeNumerics
                      ? "\nseparating/maxroundsroot = 0\nseparating/maxrounds = 0\n"
-                     : "\nseparating/maxroundsroot = 3\nseparating/maxrounds = 2\n");
+                     : (modelSize == MilpModelSize::Small
+                            ? "\nseparating/maxroundsroot = 3\nseparating/maxrounds = 2\n"
+                            : "\nseparating/maxroundsroot = 3\nseparating/maxrounds = 0\n"));
+            if (maxNodes > 0) {
+                scipParams += "limits/totalnodes = " + std::to_string(maxNodes) + "\n";
+            }
+            if (stallNodes > 0) {
+                scipParams += "limits/stallnodes = " + std::to_string(stallNodes) + "\n";
+            }
             if (safeNumerics) {
                 scipParams +=
                     "presolving/maxrounds = 2\n"
@@ -140,9 +163,16 @@ MilpSolverChoice createMilpSolver(
                     "heuristics/vbounds/freq = -1\n"
                     "heuristics/feaspump/freq = -1\n";
             }
-            solver->SetSolverSpecificParametersAsString(scipParams);
+            if (!scipParams.empty() && scipParams.back() != '\n') {
+                scipParams.push_back('\n');
+            }
+            if (containerType == MPSolver::SCIP_MIXED_INTEGER_PROGRAMMING) {
+                solver->SetSolverSpecificParametersAsString(scipParams);
+            }
+            return MilpSolverChoice{
+                std::move(solver), b.label, b.type, scipParams, clampedTimeLimitMs};
         }
-        return MilpSolverChoice{std::move(solver), b.label, b.type};
+        return MilpSolverChoice{std::move(solver), b.label, b.type, {}, clampedTimeLimitMs};
     }
     return MilpSolverChoice{nullptr, "LP", MPSolver::GLOP_LINEAR_PROGRAMMING};
 }
@@ -536,6 +566,475 @@ bool GenerateContext::runStage3bMilpAndPolish() {
             }
         }
 
+        const double machRefShared = std::max(1.0, lpBuiltMachines);
+        const double invAvgMachShared = 1.0 / avgMachPerNode;
+        const double primaryScaleShared = std::max(1.0, std::abs(primaryLockVal));
+        const double wPowerMilpShared =
+            (req.objective == GeneratorObjectiveKind::Balanced &&
+             !costPower.empty() && balancedPStar > 1e-12)
+                ? (std::max({1.0, lpEffMachines / avgMachPerNode, std::min(6.0, 0.25 * lambda * lpActiveNodes)}) /
+                   balancedPStar)
+                : 0.0;
+        const double wRawPwrMilpShared =
+            (req.objective == GeneratorObjectiveKind::MinimizeRawInputs && !costPower.empty())
+                ? (0.10 * std::max(1.0, lpEffMachines / avgMachPerNode) / std::max(1.0, lpPowerVal))
+                : 0.0;
+        const double maxMilpPowerTermShared = 1e6 * std::max(1.0, lpBuiltMachines);
+
+        auto evalDiscreteMilpScore = [&](const std::vector<double>& xs,
+                                         const std::vector<double>& us,
+                                         const std::vector<double>& ss,
+                                         bool useIntBuilt,
+                                         double& outBuilt,
+                                         size_t& outNodes) -> double {
+            outBuilt = 0.0;
+            outNodes = 0;
+            double effMach = 0.0;
+            double prefWeighted = 0.0;
+            double nonDispScore = 0.0;
+            double pwrTerm = 0.0;
+            for (size_t k = 0; k < numCands; ++k) {
+                if (xs[k] <= kScaledZeroEps) continue;
+                const double mVal = candMachFactor[k] * xs[k];
+                ++outNodes;
+                outBuilt += std::max(1.0, std::ceil(std::max(0.0, mVal - 1e-5)));
+                effMach += mVal;
+                prefWeighted += candPrefPenalty[k];
+                const double yW = candidates[k].is_disposal
+                    ? 0.55
+                    : (lambda * candidates[k].complexity_weight);
+                const double mW = candidates[k].is_disposal ? (0.1 * invAvgMachShared) : invAvgMachShared;
+                nonDispScore += (yW + 1e-3 * candPrefPenalty[k]) + mVal * mW;
+                if (wPowerMilpShared > 0.0 && costPower.x[k] > 0.0 && std::isfinite(costPower.x[k])) {
+                    pwrTerm += std::min(costPower.x[k] * wPowerMilpShared * xs[k], maxMilpPowerTermShared);
+                } else if (wRawPwrMilpShared > 0.0 && !candidates[k].is_disposal &&
+                           costPower.x[k] > 0.0 && std::isfinite(costPower.x[k])) {
+                    pwrTerm += std::min(costPower.x[k] * wRawPwrMilpShared * xs[k], maxMilpPowerTermShared);
+                }
+            }
+            const double bypVal = costByp.evaluate(xs, us, ss);
+            if (req.objective == GeneratorObjectiveKind::MinimizeNodes) {
+                const double wM = std::clamp(0.05 / machRefShared, 1e-5, 0.01);
+                return static_cast<double>(outNodes) + wM * effMach +
+                       1e-4 * prefWeighted + wBypMilp * bypVal;
+            }
+            if (req.objective == GeneratorObjectiveKind::MinimizeMachines) {
+                if (useIntBuilt) {
+                    const double wM = std::clamp(0.02 / machRefShared, 1e-5, 0.005);
+                    return outBuilt + 0.25 * static_cast<double>(outNodes) +
+                           wM * effMach + 1e-4 * prefWeighted + wBypMilp * bypVal;
+                }
+                return effMach + 1.10 * static_cast<double>(outNodes) +
+                       1e-4 * prefWeighted + wBypMilp * bypVal;
+            }
+            const double primVal = relPrimaryCost.evaluate(xs, us, ss);
+            return nonDispScore + pwrTerm + (1e-3 / primaryScaleShared) * primVal + wBypMilp * bypVal;
+        };
+
+        // Single-GLOP-instance greedy subtree-aware support pruner (used both pre-SCIP to
+        // tighten the warm-start hint/cutoff and post-MILP to collapse redundant parallel nodes
+        // and exclusive multi-node upstream side-chains without rebuilding solvers per trial).
+        auto runFastSupportPruner = [&](std::vector<uint8_t>& activeSupport,
+                                        std::vector<double>& builtCap,
+                                        std::vector<double>& curX,
+                                        std::vector<double>& curU,
+                                        std::vector<double>& curS,
+                                        bool useIntBuilt,
+                                        size_t maxTrials,
+                                        double timeBudgetMs,
+                                        double maxAllowedRelRes) -> bool {
+            const absl::Time tPruneStart = absl::Now();
+            std::vector<size_t> activeKs;
+            std::vector<uint8_t> usedRes(numConeRes, 0);
+            std::vector<uint32_t> activeOutProdCount(numConeRes, 0);
+            std::vector<uint32_t> activeInConsCount(numConeRes, 0);
+            std::vector<std::vector<size_t>> activeProducersOf(numConeRes);
+
+            for (size_t k = 0; k < numCands; ++k) {
+                if (!activeSupport[k]) continue;
+                activeKs.push_back(k);
+                for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
+                    if (amt > kZeroEps) {
+                        const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                        usedRes[c] = 1;
+                        ++activeInConsCount[c];
+                    }
+                }
+                for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+                    if (amt > kZeroEps) {
+                        const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                        usedRes[c] = 1;
+                        if (!candidates[k].is_disposal) {
+                            ++activeOutProdCount[c];
+                            activeProducersOf[c].push_back(k);
+                        }
+                    }
+                }
+            }
+            if (activeKs.empty()) return false;
+            for (size_t c = 0; c < numConeRes; ++c) {
+                if (demandByCone[c] > 0.0 ||
+                    (c < coProductFloorScaled.size() && coProductFloorScaled[c] > 0.0) ||
+                    curU[c] > kScaledZeroEps || curS[c] > kScaledZeroEps) {
+                    usedRes[c] = 1;
+                }
+            }
+
+            std::vector<size_t> usedResList;
+            usedResList.reserve(numConeRes);
+            for (size_t c = 0; c < numConeRes; ++c) {
+                if (usedRes[c]) usedResList.push_back(c);
+            }
+
+            auto trial = createGlopSolver("ProductionGeneratorSupportPrune");
+            if (!trial) return false;
+            std::vector<MPVariable*> tx(numCands, nullptr);
+            for (size_t k : activeKs) {
+                tx[k] = trial->MakeNumVar(0.0, kInf, "tx_" + std::to_string(k));
+            }
+            std::vector<MPVariable*> tu(numConeRes, nullptr);
+            std::vector<MPVariable*> ts(numConeRes, nullptr);
+            for (size_t c : usedResList) {
+                const uint32_t resIdx = coneResources[c];
+                if (hasExternalVar[c]) {
+                    const double ub =
+                        (orphanGuardActive && c < orphanZeroLocked.size() && orphanZeroLocked[c])
+                            ? 0.0
+                            : (inputUnlimited[resIdx] ? kInf : (inputCap[resIdx] / resScale[c]));
+                    tu[c] = trial->MakeNumVar(0.0, ub, "tu_" + std::to_string(c));
+                }
+                const auto [tsLb, tsUb] = sBoundsForSlot(c, /*enforceCoProdFloor=*/true);
+                ts[c] = trial->MakeNumVar(tsLb, tsUb, "ts_" + std::to_string(c));
+            }
+            std::vector<double> pruneRowScale(numConeRes, 1.0);
+            for (size_t c : usedResList) {
+                double rowMax = std::max({
+                    std::abs(demandByCone[c] / resScale[c]),
+                    std::abs(curU[c]),
+                    std::abs(curS[c])
+                });
+                for (const auto& [k, coeff] : rowNetTerms[c]) {
+                    if (tx[k] != nullptr && std::isfinite(coeff)) {
+                        rowMax = std::max(rowMax, std::abs(coeff * curX[k]));
+                    }
+                }
+                if (rowMax > 1e-18 && std::isfinite(rowMax)) {
+                    pruneRowScale[c] = std::clamp(rowMax, 1e-12, 1e12);
+                }
+            }
+            for (size_t c : usedResList) {
+                const double invRowSc = 1.0 / pruneRowScale[c];
+                const double rhs = (demandByCone[c] / resScale[c]) * invRowSc;
+                MPConstraint* row = trial->MakeRowConstraint(rhs, rhs);
+                if (tu[c] != nullptr) row->SetCoefficient(tu[c], invRowSc);
+                for (const auto& [k, coeff] : rowNetTerms[c]) {
+                    if (tx[k] != nullptr) row->SetCoefficient(tx[k], coeff * invRowSc);
+                }
+                row->SetCoefficient(ts[c], -invRowSc);
+            }
+            auto maxPhysicalRelResidual = [&](const std::vector<double>& xs,
+                                              const std::vector<double>& us,
+                                              const std::vector<double>& ss) -> double {
+                double maxRel = 0.0;
+                for (size_t c : usedResList) {
+                    const double rs = resScale[c];
+                    double net = (us[c] - ss[c]) * rs - demandByCone[c];
+                    double gross = std::abs(demandByCone[c]) + (us[c] + ss[c]) * rs;
+                    for (const auto& [k, coeff] : rowNetTerms[c]) {
+                        if (tx[k] != nullptr) {
+                            const double term = coeff * xs[k] * rs;
+                            net += term;
+                            gross += std::abs(term);
+                        }
+                    }
+                    if (gross > kZeroEps) {
+                        const double rel = std::abs(net) / gross;
+                        if (std::isfinite(rel)) maxRel = std::max(maxRel, rel);
+                    }
+                }
+                return maxRel;
+            };
+            const double initPhysRel = maxPhysicalRelResidual(curX, curU, curS);
+            const double maxAllowedPhysRel = std::max(1e-5, initPhysRel * 5.0);
+            for (size_t c : usedResList) {
+                if (extractorsByCone[c].empty()) continue;
+                const uint32_t resIdx = coneResources[c];
+                if (inputUnlimited[resIdx]) continue;
+                bool anyExt = false;
+                double maxCoeff = 1.0;
+                for (size_t k : extractorsByCone[c]) {
+                    if (tx[k] == nullptr) continue;
+                    anyExt = true;
+                    auto it = candidates[k].out_amounts.find(resIdx);
+                    if (it != candidates[k].out_amounts.end()) {
+                        maxCoeff = std::max(maxCoeff, (it->second * candScale[k]) / resScale[c]);
+                    }
+                }
+                if (!anyExt && tu[c] == nullptr) continue;
+                const double invScale = 1.0 / maxCoeff;
+                const double rhs = (inputCap[resIdx] / resScale[c]) * invScale;
+                MPConstraint* capRow = trial->MakeRowConstraint(-kInf, rhs);
+                if (tu[c] != nullptr) capRow->SetCoefficient(tu[c], invScale);
+                for (size_t k : extractorsByCone[c]) {
+                    if (tx[k] == nullptr) continue;
+                    auto it = candidates[k].out_amounts.find(resIdx);
+                    if (it != candidates[k].out_amounts.end() && it->second > kZeroEps) {
+                        capRow->SetCoefficient(tx[k], ((it->second * candScale[k]) / resScale[c]) * invScale);
+                    }
+                }
+            }
+            if (isStrictByproductStage1) {
+                addLinearUpperBoundRow(*trial, costByp, tx, tu, ts, stage1Obj + strictBypTol);
+            }
+            if (useRelaxedBudget) {
+                addLinearUpperBoundRow(*trial, relPrimaryCost, tx, tu, ts, primaryLockVal + primaryBudgetDelta);
+            }
+            if (lockStage2ByproductsAtZeroTau) {
+                addLinearUpperBoundRow(*trial, costByp, tx, tu, ts, unguardedStage2BypVal + stage2BypTol);
+            }
+
+            // Set objective ONCE before the greedy loop so GLOP dual simplex stays warm across SetUB(0.0).
+            LinearCost trialCost = useRelaxedBudget ? relPrimaryCost : costMach;
+            if (req.byproduct_policy == GeneratorByproductPolicy::AllowWithPenalty &&
+                req.objective != GeneratorObjectiveKind::MinimizeByproducts &&
+                !customIncludesByproducts) {
+                trialCost.addScaled(costByp, 1e-3);
+            }
+            const LpTerms tTerms = bindLinearCost(trialCost, tx, tu, ts);
+            if (tTerms.empty()) return false;
+            auto* tObj = trial->MutableObjective();
+            tObj->SetOptimizationDirection(false);
+            for (const auto& [var, coeff] : tTerms) {
+                if (var != nullptr && std::isfinite(coeff) && coeff != 0.0) {
+                    tObj->SetCoefficient(var, coeff);
+                }
+            }
+
+            auto isOutputUnneeded = [&](size_t c, uint32_t decConsC) -> bool {
+                return demandByCone[c] <= 0.0 &&
+                       !(c < coProductFloorScaled.size() && coProductFloorScaled[c] > 0.0) &&
+                       activeInConsCount[c] <= decConsC;
+            };
+            auto isExtAvailForCone = [&](size_t c) -> bool {
+                return hasExternalVar[c] &&
+                       !(orphanGuardActive && c < orphanZeroLocked.size() && orphanZeroLocked[c]);
+            };
+            auto isSeedCandidate = [&](size_t k) -> bool {
+                if (!activeSupport[k] || candidates[k].is_disposal) return false;
+                if (candidates[k].out_amounts.empty()) return false;
+                bool sharesAnyOutput = false;
+                bool allOutputsUnneeded = true;
+                for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+                    if (amt <= kZeroEps) continue;
+                    const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                    const bool unneeded = isOutputUnneeded(c, 0);
+                    if (!unneeded) allOutputsUnneeded = false;
+                    if (activeOutProdCount[c] >= 2 || isExtAvailForCone(c)) {
+                        sharesAnyOutput = true;
+                    }
+                }
+                return sharesAnyOutput || allOutputsUnneeded;
+            };
+
+            auto collectExclusiveDropSubtree = [&](size_t seedK) -> std::vector<size_t> {
+                std::vector<size_t> dropList;
+                std::unordered_set<size_t> dropSet;
+                std::unordered_map<size_t, uint32_t> decCons;
+                std::queue<size_t> q;
+                dropSet.insert(seedK);
+                dropList.push_back(seedK);
+                q.push(seedK);
+                while (!q.empty()) {
+                    const size_t v = q.front();
+                    q.pop();
+                    for (const auto& [resIdx, amt] : candidates[v].in_amounts) {
+                        if (amt <= kZeroEps) continue;
+                        const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                        const uint32_t dc = ++decCons[c];
+                        if (!isOutputUnneeded(c, dc)) continue;
+                        for (size_t u : activeProducersOf[c]) {
+                            if (!activeSupport[u] || dropSet.count(u) > 0) continue;
+                            bool allOutsExclusive = true;
+                            for (const auto& [oResIdx, oAmt] : candidates[u].out_amounts) {
+                                if (oAmt <= kZeroEps) continue;
+                                const size_t oc = static_cast<size_t>(resToConeSlot[oResIdx]);
+                                auto dit = decCons.find(oc);
+                                const uint32_t doc = (dit != decCons.end()) ? dit->second : 0u;
+                                if (!isOutputUnneeded(oc, doc)) {
+                                    allOutsExclusive = false;
+                                    break;
+                                }
+                            }
+                            if (allOutsExclusive && dropSet.insert(u).second) {
+                                dropList.push_back(u);
+                                q.push(u);
+                            }
+                        }
+                    }
+                }
+                return dropList;
+            };
+
+            double curBuilt = 0.0;
+            size_t curNodes = 0;
+            double curScore = evalDiscreteMilpScore(curX, curU, curS, useIntBuilt, curBuilt, curNodes);
+            const bool isDiscreteMin =
+                (req.objective == GeneratorObjectiveKind::MinimizeMachines ||
+                 req.objective == GeneratorObjectiveKind::MinimizeNodes);
+
+            std::vector<double> trialX(numCands, 0.0);
+            std::vector<double> trialU(numConeRes, 0.0);
+            std::vector<double> trialS(numConeRes, 0.0);
+            bool anyChanged = false;
+            size_t trialsUsed = 0;
+
+            for (int pass = 0; pass < 3; ++pass) {
+                std::vector<size_t> seeds;
+                for (size_t k : activeKs) {
+                    if (isSeedCandidate(k)) seeds.push_back(k);
+                }
+                if (seeds.empty()) break;
+
+                std::sort(seeds.begin(), seeds.end(), [&](size_t a, size_t b) {
+                    const double ma = candMachFactor[a] * curX[a];
+                    const double mb = candMachFactor[b] * curX[b];
+                    if (isDiscreteMin) {
+                        if (std::abs(ma - mb) > 1e-9) return ma < mb;
+                        if (std::abs(candidates[a].complexity_weight - candidates[b].complexity_weight) > 1e-9) {
+                            return candidates[a].complexity_weight > candidates[b].complexity_weight;
+                        }
+                    } else {
+                        const double sa = (lambda * candidates[a].complexity_weight) / std::max(1e-6, ma);
+                        const double sb = (lambda * candidates[b].complexity_weight) / std::max(1e-6, mb);
+                        if (std::abs(sa - sb) > 1e-6 * std::max(1.0, std::max(sa, sb))) return sa > sb;
+                    }
+                    return a < b;
+                });
+
+                bool changedThisPass = false;
+                for (size_t seedK : seeds) {
+                    if (trialsUsed >= maxTrials || isCancelled(cancelFlag)) break;
+                    if (absl::ToDoubleMilliseconds(absl::Now() - tPruneStart) > timeBudgetMs) break;
+                    if (!isSeedCandidate(seedK)) continue;
+
+                    const std::vector<size_t> dropList = collectExclusiveDropSubtree(seedK);
+                    bool allActive = !dropList.empty();
+                    for (size_t u : dropList) {
+                        if (!activeSupport[u] || tx[u] == nullptr) {
+                            allActive = false;
+                            break;
+                        }
+                    }
+                    if (!allActive) continue;
+                    ++trialsUsed;
+
+                    for (size_t u : dropList) {
+                        tx[u]->SetUB(0.0);
+                    }
+                    trial->SetTimeLimit(absl::Milliseconds(100));
+                    MPSolver::ResultStatus st = trial->Solve();
+                    if (st == MPSolver::ABNORMAL || st == MPSolver::NOT_SOLVED) {
+                        trial->Reset();
+                        st = trial->Solve();
+                    }
+
+                    bool accepted = false;
+                    if (st == MPSolver::OPTIMAL) {
+                        for (size_t k : activeKs) {
+                            trialX[k] = activeSupport[k] ? cleanScaledVal(tx[k]) : 0.0;
+                        }
+                        for (size_t u : dropList) {
+                            trialX[u] = 0.0;
+                        }
+                        for (size_t c : usedResList) {
+                            trialU[c] = cleanScaledVal(tu[c]);
+                            trialS[c] = cleanScaledVal(ts[c]);
+                        }
+                        bool budgetOk = true;
+                        if (useRelaxedBudget) {
+                            const double primVal = relPrimaryCost.evaluate(trialX, trialU, trialS);
+                            const double lim = (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-6) + 1e-7;
+                            if (!std::isfinite(primVal) || primVal > lim) budgetOk = false;
+                        }
+                        if (budgetOk && isStrictByproductStage1) {
+                            const double bypVal = costByp.evaluate(trialX, trialU, trialS);
+                            const double lim = (stage1Obj + strictBypTol) * (1.0 + 1e-6) + 1e-7;
+                            if (!std::isfinite(bypVal) || bypVal > lim) budgetOk = false;
+                        }
+                        if (budgetOk && lockStage2ByproductsAtZeroTau) {
+                            const double bypVal = costByp.evaluate(trialX, trialU, trialS);
+                            const double lim = (unguardedStage2BypVal + stage2BypTol) * (1.0 + 1e-6) + 1e-7;
+                            if (!std::isfinite(bypVal) || bypVal > lim) budgetOk = false;
+                        }
+                        if (budgetOk &&
+                            (maxMassBalanceRelResidual(trialX, trialU, trialS) > maxAllowedRelRes ||
+                             maxPhysicalRelResidual(trialX, trialU, trialS) > maxAllowedPhysRel)) {
+                            budgetOk = false;
+                        }
+                        if (budgetOk) {
+                            double trialBuilt = 0.0;
+                            size_t trialNodes = 0;
+                            const double trialScore = evalDiscreteMilpScore(
+                                trialX, trialU, trialS, useIntBuilt, trialBuilt, trialNodes);
+                            const bool builtOk =
+                                (req.objective != GeneratorObjectiveKind::MinimizeMachines) ||
+                                (trialBuilt <= curBuilt + 1e-6);
+                            if (trialNodes < curNodes && builtOk && trialScore < curScore - 1e-6) {
+                                accepted = true;
+                                for (size_t k : activeKs) {
+                                    if (!activeSupport[k]) continue;
+                                    const double mVal = candMachFactor[k] * trialX[k];
+                                    const bool nowActive = (trialX[k] > kScaledZeroEps);
+                                    if (!nowActive) {
+                                        activeSupport[k] = 0;
+                                        builtCap[k] = 0.0;
+                                        tx[k]->SetUB(0.0);
+                                        for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
+                                            if (amt > kZeroEps) {
+                                                const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                                                if (activeInConsCount[c] > 0) --activeInConsCount[c];
+                                            }
+                                        }
+                                        if (!candidates[k].is_disposal) {
+                                            for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
+                                                if (amt > kZeroEps) {
+                                                    const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
+                                                    if (activeOutProdCount[c] > 0) --activeOutProdCount[c];
+                                                }
+                                            }
+                                        }
+                                    } else if (std::isfinite(builtCap[k])) {
+                                        builtCap[k] = std::max(1.0, std::ceil(std::max(0.0, mVal - 1e-5)));
+                                    }
+                                    curX[k] = nowActive ? trialX[k] : 0.0;
+                                }
+                                for (size_t c : usedResList) {
+                                    curU[c] = trialU[c];
+                                    curS[c] = trialS[c];
+                                }
+                                curBuilt = trialBuilt;
+                                curNodes = trialNodes;
+                                curScore = trialScore;
+                                changedThisPass = true;
+                                anyChanged = true;
+                            }
+                        }
+                    }
+                    if (!accepted) {
+                        for (size_t u : dropList) {
+                            if (activeSupport[u]) {
+                                tx[u]->SetUB(kInf);
+                            }
+                        }
+                    }
+                }
+                if (!changedThisPass || trialsUsed >= maxTrials ||
+                    absl::ToDoubleMilliseconds(absl::Now() - tPruneStart) > timeBudgetMs) {
+                    break;
+                }
+            }
+            return anyChanged;
+        };
 
         auto solveMilpSubset = [&](const std::vector<uint8_t>& subsetMask,
                                    const std::vector<double>& hintX,
@@ -546,10 +1045,13 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                                    double relativeMipGap,
                                    bool useRcBounds = true,
                                    double feasTol = 1e-8,
-                                   bool safeNumerics = false) -> MilpSolveOutcome {
+                                   bool safeNumerics = false,
+                                   int maxNodes = -1,
+                                   int stallNodes = -1) -> MilpSolveOutcome {
             MilpSolveOutcome out;
             MilpSolverChoice milpChoice =
-                createMilpSolver("ProductionGeneratorMILP", timeLimitMs, modelSize, feasTol, safeNumerics);
+                createMilpSolver("ProductionGeneratorMILP", timeLimitMs, modelSize,
+                                 feasTol, safeNumerics, maxNodes, stallNodes);
             out.backend_name = milpChoice.backend_name;
             if (!milpChoice.solver) {
                 return out;
@@ -776,42 +1278,8 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 }
             }
 
-            // Candidate discrete linking constraints (row-normalized to [-1, 1])
-            for (size_t k = 0; k < numCands; ++k) {
-                if (mx[k] == nullptr) continue;
-                if (useIntegerBuiltVars) {
-                    const double nMaxK = std::max(1.0, nMaxMilp[k]);
-                    MPConstraint* actRow = milp.MakeRowConstraint(-kInf, 0.0);
-                    actRow->SetCoefficient(mn[k], 1.0 / nMaxK);
-                    actRow->SetCoefficient(my[k], -1.0);
-
-                    MPConstraint* floorRow = milp.MakeRowConstraint(0.0, kInf);
-                    floorRow->SetCoefficient(mn[k], 1.0);
-                    floorRow->SetCoefficient(my[k], -1.0);
-
-                    const double mfLocal = candMachFactor[k] * colLocalScale[k];
-                    const double rowNorm = std::max(1.0, mfLocal);
-                    MPConstraint* ceilRow = milp.MakeRowConstraint(0.0, kInf);
-                    ceilRow->SetCoefficient(mn[k], 1.0 / rowNorm);
-                    ceilRow->SetCoefficient(my[k], 1e-6 / rowNorm);
-                    ceilRow->SetCoefficient(mx[k], -mfLocal / rowNorm);
-                } else {
-                    MPConstraint* actRow = milp.MakeRowConstraint(-kInf, 0.0);
-                    if (xUbLocal[k] >= 1e-7 && xUbLocal[k] <= 1e8) {
-                        actRow->SetCoefficient(mx[k], 1.0 / xUbLocal[k]);
-                        actRow->SetCoefficient(my[k], -1.0);
-                    } else if (xUbLocal[k] > 1e8) {
-                        constexpr double kMinActCoeff = 1e-8;
-                        actRow->SetCoefficient(mx[k], kMinActCoeff);
-                        actRow->SetCoefficient(my[k], -std::min(xUbLocal[k] * kMinActCoeff, 1e6));
-                    } else {
-                        constexpr double kMaxActRowScale = 1e7;
-                        const double s = std::min(1.0 / std::max(1e-18, xUbLocal[k]), kMaxActRowScale);
-                        actRow->SetCoefficient(mx[k], s);
-                        actRow->SetCoefficient(my[k], -xUbLocal[k] * s);
-                    }
-                }
-            }
+            // Candidate discrete linking constraints are created AFTER OBBT tightening below
+            // so SCIP's Big-M rows mx[k] / xUbLocal[k] <= my[k] use the tightest lossless bounds.
 
             // Per-recipe variant/tier exclusivity cuts (deterministic set-packing cliques):
             // group candidates by (recipe_idx, sorted ResourceChoice bindings) so distinct
@@ -827,6 +1295,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                     ResChoiceKey rcKey;
                     if (index.m_recipeHasResourceParam[rIdx] ||
                         (mIdx < machineHasExtraResourceParam.size() && machineHasExtraResourceParam[mIdx])) {
+                        materializeCandidateParams(*pkg, candidates[k]);
                         for (const auto& [pid, pval] : candidates[k].params) {
                             const gamedata::ParameterDef* pdef = pkg->findParameter(pid);
                             if (pdef != nullptr && pdef->type == gamedata::ParameterType::ResourceChoice) {
@@ -1198,6 +1667,254 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 }
             }
 
+            // Compute warm-start objective estimate BEFORE OBBT so the optional continuous
+            // cutoff row can tighten bounds safely without ever cutting off the incumbent.
+            double hintObjEst = 0.0;
+            for (size_t k = 0; k < numCands; ++k) {
+                if (mx[k] == nullptr) continue;
+                hintObjEst += mObj->GetCoefficient(mx[k]) * hXLocal[k];
+                hintObjEst += mObj->GetCoefficient(my[k]) * yHintLocal[k];
+                if (mn[k] != nullptr) {
+                    hintObjEst += mObj->GetCoefficient(mn[k]) * nHintLocal[k];
+                }
+            }
+            for (size_t c = 0; c < numConeRes; ++c) {
+                if (mu[c] != nullptr) hintObjEst += mObj->GetCoefficient(mu[c]) * hULocal[c];
+                if (ms[c] != nullptr) hintObjEst += mObj->GetCoefficient(ms[c]) * hSLocal[c];
+            }
+
+            // Exact Subset OBBT (Lossless Big-M Tightening) using a single warm-started GLOP LP
+            // strictly over subsetMask in the local equilibrated coordinate frame.
+            if (useRcBounds) {
+                std::vector<size_t> obbtCands;
+                obbtCands.reserve(subsetCount);
+                for (size_t k = 0; k < numCands; ++k) {
+                    const bool isActiveHint = (hintX[k] > kScaledZeroEps);
+                    if (mx[k] != nullptr && xUbLocal[k] > (isActiveHint ? 10.0 : 25.0)) {
+                        obbtCands.push_back(k);
+                    }
+                }
+                if (!obbtCands.empty()) {
+                    const absl::Time tObbtStart = absl::Now();
+                    const size_t obbtCap = (subsetCount <= 160) ? 64 : 32;
+                    const double obbtEmergencyMs = std::min(400.0, std::max(250.0, timeLimitMs * 0.40));
+                    std::sort(obbtCands.begin(), obbtCands.end(), [&](size_t a, size_t b) {
+                        const bool aa = (hintX[a] > kScaledZeroEps);
+                        const bool ab = (hintX[b] > kScaledZeroEps);
+                        if (aa != ab) return aa > ab;
+                        if (std::abs(xUbLocal[a] - xUbLocal[b]) > 1e-6) return xUbLocal[a] > xUbLocal[b];
+                        return a < b;
+                    });
+
+                    auto obbtLp = createGlopSolver("ProductionGeneratorMilpObbt");
+                    if (obbtLp) {
+                        std::vector<MPVariable*> ox(numCands, nullptr);
+                        std::vector<MPVariable*> ou(numConeRes, nullptr);
+                        std::vector<MPVariable*> os(numConeRes, nullptr);
+                        for (size_t k = 0; k < numCands; ++k) {
+                            if (mx[k] != nullptr) {
+                                ox[k] = obbtLp->MakeNumVar(0.0, xUbLocal[k], "ox_" + std::to_string(k));
+                            }
+                        }
+                        for (size_t c = 0; c < numConeRes; ++c) {
+                            if (!usedConeRes[c]) continue;
+                            if (mu[c] != nullptr) {
+                                ou[c] = obbtLp->MakeNumVar(mu[c]->lb(), mu[c]->ub(), "ou_" + std::to_string(c));
+                            }
+                            if (ms[c] != nullptr) {
+                                os[c] = obbtLp->MakeNumVar(ms[c]->lb(), ms[c]->ub(), "os_" + std::to_string(c));
+                            }
+                        }
+                        for (size_t c = 0; c < numConeRes; ++c) {
+                            if (!usedConeRes[c]) continue;
+                            const double invRow = 1.0 / rowLocalScale[c];
+                            const double rhs = (demandByCone[c] / resScale[c]) * invRow;
+                            MPConstraint* row = obbtLp->MakeRowConstraint(rhs, rhs);
+                            if (ou[c] != nullptr) row->SetCoefficient(ou[c], 1.0);
+                            for (const auto& [k, coeff] : rowNetTerms[c]) {
+                                if (ox[k] != nullptr) {
+                                    const double sc = coeff * (colLocalScale[k] * invRow);
+                                    if (std::abs(sc) >= 1e-11) row->SetCoefficient(ox[k], sc);
+                                }
+                            }
+                            if (os[c] != nullptr) row->SetCoefficient(os[c], -1.0);
+                        }
+                        for (size_t c = 0; c < numConeRes; ++c) {
+                            if (!usedConeRes[c] || extractorsByCone[c].empty()) continue;
+                            const uint32_t resIdx = coneResources[c];
+                            if (inputUnlimited[resIdx]) continue;
+                            bool anyExt = false;
+                            double maxCoeff = std::max(1.0, rowLocalScale[c]);
+                            for (size_t k : extractorsByCone[c]) {
+                                if (ox[k] == nullptr) continue;
+                                anyExt = true;
+                                auto it = candidates[k].out_amounts.find(resIdx);
+                                if (it != candidates[k].out_amounts.end()) {
+                                    maxCoeff = std::max(
+                                        maxCoeff, ((it->second * candScale[k]) / resScale[c]) * colLocalScale[k]);
+                                }
+                            }
+                            if (!anyExt && ou[c] == nullptr) continue;
+                            const double invScale = 1.0 / maxCoeff;
+                            const double rhs = (inputCap[resIdx] / resScale[c]) * invScale * (1.0 + 1e-4);
+                            MPConstraint* capRow = obbtLp->MakeRowConstraint(-kInf, rhs);
+                            if (ou[c] != nullptr) capRow->SetCoefficient(ou[c], invScale * rowLocalScale[c]);
+                            for (size_t k : extractorsByCone[c]) {
+                                if (ox[k] == nullptr) continue;
+                                auto it = candidates[k].out_amounts.find(resIdx);
+                                if (it != candidates[k].out_amounts.end() && it->second > kZeroEps) {
+                                    capRow->SetCoefficient(
+                                        ox[k], (((it->second * candScale[k]) / resScale[c]) * colLocalScale[k]) * invScale);
+                                }
+                            }
+                        }
+                        if (isStrictByproductStage1) {
+                            addLinearUpperBoundRow(
+                                *obbtLp, costByp, ox, ou, os,
+                                (stage1Obj + strictBypTol + extraRelax) * (1.0 + 1e-4) + 1e-7,
+                                &colLocalScale, &rowLocalScale, &rowLocalScale);
+                        }
+                        if (useRelaxedBudget) {
+                            addLinearUpperBoundRow(
+                                *obbtLp, relPrimaryCost, ox, ou, os,
+                                primaryBudgetUb * (1.0 + 1e-4) + 1e-7,
+                                &colLocalScale, &rowLocalScale, &rowLocalScale);
+                        }
+                        if (lockStage2ByproductsAtZeroTau) {
+                            addLinearUpperBoundRow(
+                                *obbtLp, costByp, ox, ou, os,
+                                (unguardedStage2BypVal + stage2BypTol + extraRelax) * (1.0 + 1e-4) + 1e-7,
+                                &colLocalScale, &rowLocalScale, &rowLocalScale);
+                        }
+                        // Continuous objective cutoff row (100% lossless when all obj coeffs >= 0)
+                        if (relaxedPrimaryAllNonNeg && maxLocalRes <= feasTol * 0.9 &&
+                            std::isfinite(hintObjEst) && hintObjEst > 0.0) {
+                            bool allContObjNonNeg = true;
+                            double maxObjC = 0.0;
+                            for (size_t k = 0; k < numCands && allContObjNonNeg; ++k) {
+                                if (ox[k] == nullptr) continue;
+                                const double cVal = mObj->GetCoefficient(mx[k]);
+                                if (cVal < -1e-12 || !std::isfinite(cVal)) allContObjNonNeg = false;
+                                maxObjC = std::max(maxObjC, cVal);
+                                if (mObj->GetCoefficient(my[k]) < -1e-12) allContObjNonNeg = false;
+                                if (mn[k] != nullptr && mObj->GetCoefficient(mn[k]) < -1e-12) allContObjNonNeg = false;
+                            }
+                            for (size_t c = 0; c < numConeRes && allContObjNonNeg; ++c) {
+                                if (ou[c] != nullptr) {
+                                    const double cVal = mObj->GetCoefficient(mu[c]);
+                                    if (cVal < -1e-12 || !std::isfinite(cVal)) allContObjNonNeg = false;
+                                    maxObjC = std::max(maxObjC, cVal);
+                                }
+                                if (os[c] != nullptr) {
+                                    const double cVal = mObj->GetCoefficient(ms[c]);
+                                    if (cVal < -1e-12 || !std::isfinite(cVal)) allContObjNonNeg = false;
+                                    maxObjC = std::max(maxObjC, cVal);
+                                }
+                            }
+                            if (allContObjNonNeg && maxObjC > 0.0) {
+                                const double cutUb = hintObjEst * 1.02 + 1.0;
+                                const double invCut = 1.0 / std::max(cutUb, maxObjC * 1e-6);
+                                MPConstraint* cutRow = obbtLp->MakeRowConstraint(-kInf, cutUb * invCut);
+                                for (size_t k = 0; k < numCands; ++k) {
+                                    if (ox[k] == nullptr) continue;
+                                    const double sc = mObj->GetCoefficient(mx[k]) * invCut;
+                                    if (sc > 1e-10) cutRow->SetCoefficient(ox[k], sc);
+                                }
+                                for (size_t c = 0; c < numConeRes; ++c) {
+                                    if (ou[c] != nullptr) {
+                                        const double sc = mObj->GetCoefficient(mu[c]) * invCut;
+                                        if (sc > 1e-10) cutRow->SetCoefficient(ou[c], sc);
+                                    }
+                                    if (os[c] != nullptr) {
+                                        const double sc = mObj->GetCoefficient(ms[c]) * invCut;
+                                        if (sc > 1e-10) cutRow->SetCoefficient(os[c], sc);
+                                    }
+                                }
+                            }
+                        }
+
+                        auto* obbtObj = obbtLp->MutableObjective();
+                        size_t obbtSolves = 0;
+                        size_t obbtTightened = 0;
+                        for (size_t k : obbtCands) {
+                            if (obbtSolves >= obbtCap || isCancelled(cancelFlag)) break;
+                            if (absl::ToDoubleMilliseconds(absl::Now() - tObbtStart) > obbtEmergencyMs) break;
+                            obbtObj->Clear();
+                            obbtObj->SetOptimizationDirection(true);
+                            obbtObj->SetCoefficient(ox[k], 1.0);
+                            obbtLp->SetTimeLimit(absl::Milliseconds(100));
+                            const MPSolver::ResultStatus ost = obbtLp->Solve();
+                            if (ost == MPSolver::INFEASIBLE || ost == MPSolver::ABNORMAL) {
+                                break;
+                            }
+                            ++obbtSolves;
+                            if (ost == MPSolver::OPTIMAL) {
+                                const double maxLoc = ox[k]->solution_value();
+                                if (std::isfinite(maxLoc) && maxLoc >= 0.0) {
+                                    const double hintLoc =
+                                        std::isfinite(hintX[k]) ? (hintX[k] / colLocalScale[k]) : 0.0;
+                                    const double tightLoc = std::max(hintLoc * 1.05, maxLoc * 1.05 + 1e-5);
+                                    if (tightLoc < xUbLocal[k]) {
+                                        xUbLocal[k] = tightLoc;
+                                        xUbMilp[k] = tightLoc * colLocalScale[k];
+                                        mx[k]->SetUB(xUbLocal[k]);
+                                        hXLocal[k] = std::min(hXLocal[k], xUbLocal[k]);
+                                        nMaxMilp[k] = std::min(
+                                            nMaxMilp[k],
+                                            std::max({1.0, nHintLocal[k],
+                                                      std::ceil(candMachFactor[k] * xUbMilp[k] + 1.0)}));
+                                        if (mn[k] != nullptr) {
+                                            mn[k]->SetUB(nMaxMilp[k]);
+                                        }
+                                        ++obbtTightened;
+                                    }
+                                }
+                            }
+                        }
+                        VLOG(1) << "ProductionGenerator: OBBT tightened " << obbtTightened << "/"
+                                << obbtSolves << " bounds in "
+                                << absl::ToDoubleMilliseconds(absl::Now() - tObbtStart) << "ms";
+                    }
+                }
+            }
+
+            // Candidate discrete linking constraints (row-normalized to [-1, 1]) using OBBT-tightened bounds
+            for (size_t k = 0; k < numCands; ++k) {
+                if (mx[k] == nullptr) continue;
+                if (useIntegerBuiltVars) {
+                    const double nMaxK = std::max(1.0, nMaxMilp[k]);
+                    MPConstraint* actRow = milp.MakeRowConstraint(-kInf, 0.0);
+                    actRow->SetCoefficient(mn[k], 1.0 / nMaxK);
+                    actRow->SetCoefficient(my[k], -1.0);
+
+                    MPConstraint* floorRow = milp.MakeRowConstraint(0.0, kInf);
+                    floorRow->SetCoefficient(mn[k], 1.0);
+                    floorRow->SetCoefficient(my[k], -1.0);
+
+                    const double mfLocal = candMachFactor[k] * colLocalScale[k];
+                    const double rowNorm = std::max(1.0, mfLocal);
+                    MPConstraint* ceilRow = milp.MakeRowConstraint(0.0, kInf);
+                    ceilRow->SetCoefficient(mn[k], 1.0 / rowNorm);
+                    ceilRow->SetCoefficient(my[k], 1e-6 / rowNorm);
+                    ceilRow->SetCoefficient(mx[k], -mfLocal / rowNorm);
+                } else {
+                    MPConstraint* actRow = milp.MakeRowConstraint(-kInf, 0.0);
+                    if (xUbLocal[k] >= 1e-7 && xUbLocal[k] <= 1e8) {
+                        actRow->SetCoefficient(mx[k], 1.0 / xUbLocal[k]);
+                        actRow->SetCoefficient(my[k], -1.0);
+                    } else if (xUbLocal[k] > 1e8) {
+                        constexpr double kMinActCoeff = 1e-8;
+                        actRow->SetCoefficient(mx[k], kMinActCoeff);
+                        actRow->SetCoefficient(my[k], -std::min(xUbLocal[k] * kMinActCoeff, 1e6));
+                    } else {
+                        constexpr double kMaxActRowScale = 1e7;
+                        const double s = std::min(1.0 / std::max(1e-18, xUbLocal[k]), kMaxActRowScale);
+                        actRow->SetCoefficient(mx[k], s);
+                        actRow->SetCoefficient(my[k], -xUbLocal[k] * s);
+                    }
+                }
+            }
+
             // Provide warm-start hint for backends that support it safely (skip HiGHS due to OR-Tools 9.14 bug)
             if (milpChoice.type != MPSolver::HIGHS_MIXED_INTEGER_PROGRAMMING) {
                 const double hintTol = feasTol * 0.9;
@@ -1330,39 +2047,151 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 }
             }
 
-            // Dynamic node-aware MIP gap: cap relative gap so a large objective magnitude
-            // (e.g. 7,000+ machines) cannot swallow an entire unnecessary duplicate node.
+            // Dynamic node-aware MIP gap: keep tight gap on small single-stage solves; on
+            // narrowed/large two-stage models, floor the gap at 0.5% (Stage 1) / 0.3% (Stage 2)
+            // so 200+ node factories do not collapse to 0.04% while medium factories stay below 1 node.
             const double nodeWeightEst =
                 (req.objective == GeneratorObjectiveKind::MinimizeNodes)
                     ? 1.0
                     : (req.objective == GeneratorObjectiveKind::MinimizeMachines
                            ? (useIntegerBuiltVars ? 0.25 : 1.10)
                            : std::max(0.5, lambda));
-            double hintObjEst = 0.0;
-            for (size_t k = 0; k < numCands; ++k) {
-                if (mx[k] == nullptr) continue;
-                hintObjEst += mObj->GetCoefficient(mx[k]) * hXLocal[k];
-                hintObjEst += mObj->GetCoefficient(my[k]) * yHintLocal[k];
-                if (mn[k] != nullptr) {
-                    hintObjEst += mObj->GetCoefficient(mn[k]) * nHintLocal[k];
-                }
+            double effectiveMipGap = 0.0;
+            if (modelSize == MilpModelSize::Small) {
+                effectiveMipGap = std::clamp(
+                    std::min(relativeMipGap, (0.5 * nodeWeightEst) / std::max(1.0, hintObjEst)),
+                    1e-6, 0.5);
+            } else if (req.objective == GeneratorObjectiveKind::MinimizeMachines ||
+                       req.objective == GeneratorObjectiveKind::MinimizeNodes) {
+                effectiveMipGap = std::clamp(
+                    std::min(relativeMipGap, std::max(0.002, (0.5 * nodeWeightEst) / std::max(1.0, hintObjEst))),
+                    1e-5, 0.5);
+            } else {
+                const double gapFloor = (relativeMipGap >= 0.009) ? 0.005 : 0.003;
+                effectiveMipGap = std::clamp(
+                    std::min(relativeMipGap, std::max(gapFloor, (0.5 * nodeWeightEst) / std::max(1.0, hintObjEst))),
+                    1e-5, 0.5);
             }
-            for (size_t c = 0; c < numConeRes; ++c) {
-                if (mu[c] != nullptr) hintObjEst += mObj->GetCoefficient(mu[c]) * hULocal[c];
-                if (ms[c] != nullptr) hintObjEst += mObj->GetCoefficient(ms[c]) * hSLocal[c];
-            }
-            const double effectiveMipGap = std::clamp(
-                std::min(relativeMipGap, (0.5 * nodeWeightEst) / std::max(1.0, hintObjEst)),
-                1e-6, 0.5);
 
-            MPSolverParameters mipParams;
-            mipParams.SetDoubleParam(
-                MPSolverParameters::RELATIVE_MIP_GAP,
-                effectiveMipGap);
-            out.status = milp.Solve(mipParams);
+            bool usedProtoResp = false;
+            operations_research::MPSolutionResponse protoResp;
+            if (milpChoice.type == MPSolver::SCIP_MIXED_INTEGER_PROGRAMMING) {
+                operations_research::MPModelRequest mpReq;
+                mpReq.set_solver_type(
+                    operations_research::MPModelRequest::SCIP_MIXED_INTEGER_PROGRAMMING);
+                mpReq.set_enable_internal_solver_output(false);
+                mpReq.set_solver_time_limit_seconds(
+                    static_cast<double>(milpChoice.time_limit_ms) * 1e-3);
+                std::string protoScipParams = milpChoice.scip_params;
+                if (!protoScipParams.empty() && protoScipParams.back() != '\n') {
+                    protoScipParams.push_back('\n');
+                }
+                char gapBuf[64];
+                std::snprintf(gapBuf, sizeof(gapBuf), "limits/gap = %.12g\n", effectiveMipGap);
+                protoScipParams += gapBuf;
+                mpReq.set_solver_specific_parameters(protoScipParams);
+
+                operations_research::MPModelProto* modelProto = mpReq.mutable_model();
+                milp.ExportModelToProto(modelProto);
+
+                // Canonicalize constraint and hint term orders by ascending variable index so
+                // OR-Tools' internal absl::flat_hash_map<const MPVariable*, double> ASLR hash
+                // randomization never changes the order SCIP receives nonzeros.
+                std::vector<std::pair<int32_t, double>> terms;
+                for (int ci = 0; ci < modelProto->constraint_size(); ++ci) {
+                    auto* ct = modelProto->mutable_constraint(ci);
+                    const int nnz = ct->var_index_size();
+                    if (nnz <= 1 || nnz != ct->coefficient_size()) continue;
+                    terms.clear();
+                    terms.reserve(static_cast<size_t>(nnz));
+                    for (int j = 0; j < nnz; ++j) {
+                        terms.emplace_back(ct->var_index(j), ct->coefficient(j));
+                    }
+                    std::sort(terms.begin(), terms.end(),
+                              [](const auto& a, const auto& b) { return a.first < b.first; });
+                    for (int j = 0; j < nnz; ++j) {
+                        ct->set_var_index(j, terms[static_cast<size_t>(j)].first);
+                        ct->set_coefficient(j, terms[static_cast<size_t>(j)].second);
+                    }
+                }
+                if (modelProto->has_solution_hint()) {
+                    auto* hintProto = modelProto->mutable_solution_hint();
+                    const int hNnz = hintProto->var_index_size();
+                    if (hNnz > 1 && hNnz == hintProto->var_value_size()) {
+                        terms.clear();
+                        terms.reserve(static_cast<size_t>(hNnz));
+                        for (int j = 0; j < hNnz; ++j) {
+                            terms.emplace_back(hintProto->var_index(j), hintProto->var_value(j));
+                        }
+                        std::sort(terms.begin(), terms.end(),
+                                  [](const auto& a, const auto& b) { return a.first < b.first; });
+                        for (int j = 0; j < hNnz; ++j) {
+                            hintProto->set_var_index(j, terms[static_cast<size_t>(j)].first);
+                            hintProto->set_var_value(j, terms[static_cast<size_t>(j)].second);
+                        }
+                    }
+                }
+
+                protoResp = operations_research::SolveMPModel(std::move(mpReq));
+                usedProtoResp = true;
+                switch (protoResp.status()) {
+                    case operations_research::MPSOLVER_OPTIMAL:
+                        out.status = MPSolver::OPTIMAL;
+                        break;
+                    case operations_research::MPSOLVER_FEASIBLE:
+                        out.status = MPSolver::FEASIBLE;
+                        break;
+                    case operations_research::MPSOLVER_INFEASIBLE:
+                        out.status = MPSolver::INFEASIBLE;
+                        break;
+                    case operations_research::MPSOLVER_UNBOUNDED:
+                        out.status = MPSolver::UNBOUNDED;
+                        break;
+                    case operations_research::MPSOLVER_ABNORMAL:
+                        out.status = MPSolver::ABNORMAL;
+                        break;
+                    case operations_research::MPSOLVER_MODEL_INVALID:
+                    case operations_research::MPSOLVER_MODEL_INVALID_SOLUTION_HINT:
+                    case operations_research::MPSOLVER_MODEL_INVALID_SOLVER_PARAMETERS:
+                        out.status = MPSolver::MODEL_INVALID;
+                        break;
+                    default:
+                        out.status = MPSolver::NOT_SOLVED;
+                        break;
+                }
+                VLOG(1) << "ProductionGenerator: MILP solve status=" << static_cast<int>(out.status)
+                        << " bins=" << subsetCount
+                        << " obj=" << (out.status == MPSolver::OPTIMAL || out.status == MPSolver::FEASIBLE
+                                           ? protoResp.objective_value()
+                                           : -1.0)
+                        << " gap=" << effectiveMipGap
+                        << (protoResp.status_str().empty() ? "" : (" info=" + protoResp.status_str()));
+            } else {
+                MPSolverParameters mipParams;
+                mipParams.SetDoubleParam(
+                    MPSolverParameters::RELATIVE_MIP_GAP,
+                    effectiveMipGap);
+                out.status = milp.Solve(mipParams);
+                VLOG(1) << "ProductionGenerator: MILP solve status=" << static_cast<int>(out.status)
+                        << " bins=" << subsetCount << " nodes=" << milp.nodes()
+                        << " obj=" << (out.status == MPSolver::OPTIMAL || out.status == MPSolver::FEASIBLE
+                                           ? milp.Objective().Value()
+                                           : -1.0)
+                        << " gap=" << effectiveMipGap;
+            }
 
             if (out.status == MPSolver::OPTIMAL || out.status == MPSolver::FEASIBLE) {
-                out.obj_value = milp.Objective().Value();
+                auto rawVarVal = [&](const MPVariable* v) -> double {
+                    if (!v) return 0.0;
+                    if (usedProtoResp) {
+                        const int idx = v->index();
+                        return (idx >= 0 && idx < protoResp.variable_value_size())
+                                   ? protoResp.variable_value(idx)
+                                   : 0.0;
+                    }
+                    return v->solution_value();
+                };
+                out.obj_value = usedProtoResp ? protoResp.objective_value() : milp.Objective().Value();
                 out.active_support.assign(numCands, 0);
                 out.trickle_support.assign(numCands, 0);
                 out.built_cap.assign(numCands, 0.0);
@@ -1372,7 +2201,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
 
                 auto unscaleLocalVar = [&](const MPVariable* v, double scale) -> double {
                     if (!v) return 0.0;
-                    const double raw = v->solution_value();
+                    const double raw = rawVarVal(v);
                     if (!std::isfinite(raw) || raw <= 0.0) return 0.0;
                     const double val = raw * scale;
                     return (val <= kScaledZeroEps && raw <= kScaledZeroEps) ? 0.0 : val;
@@ -1380,8 +2209,8 @@ bool GenerateContext::runStage3bMilpAndPolish() {
 
                 for (size_t k = 0; k < numCands; ++k) {
                     if (mx[k] == nullptr) continue;
-                    const double yv = (my[k] != nullptr) ? my[k]->solution_value() : 1.0;
-                    const double rawXv = mx[k]->solution_value();
+                    const double yv = (my[k] != nullptr) ? rawVarVal(my[k]) : 1.0;
+                    const double rawXv = rawVarVal(mx[k]);
                     const double xv = unscaleLocalVar(mx[k], colLocalScale[k]);
                     const double mFromX = candMachFactor[k] * xv;
                     const double flowFromX = (xv * candScale[k]) * candMaxPortAmt[k];
@@ -1393,7 +2222,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                     if (yv >= 0.5 && (mFromX > 1e-6 || flowFromX > 1e-6)) {
                         out.active_support[k] = 1;
                         if (mn[k] != nullptr) {
-                            const double nRounded = std::round(std::max(0.0, mn[k]->solution_value()));
+                            const double nRounded = std::round(std::max(0.0, rawVarVal(mn[k])));
                             out.built_cap[k] = std::max({1.0, nRounded, std::ceil(std::max(0.0, mFromX - 1e-5))});
                         } else {
                             out.built_cap[k] = kInf;
@@ -1436,6 +2265,29 @@ bool GenerateContext::runStage3bMilpAndPolish() {
         const double baseFeasTol = wideScaleCone ? 1e-7 : 1e-8;
         const double initFeasTol = std::clamp(std::max(baseFeasTol, hintRes * 10.0), baseFeasTol, 1e-5);
 
+        // Pre-SCIP LP-guided subtree-aware support pruning: produce a sparser, verified-feasible
+        // warm-start incumbent before SCIP node 0 while leaving survivesX untouched so alternatives
+        // remain available in the MILP.
+        std::vector<double> prunedX = xScaledSol;
+        std::vector<double> prunedU = uScaledSol;
+        std::vector<double> prunedS = sScaledSol;
+        std::vector<uint8_t> prunedSupport = lpSupportMask;
+        std::vector<double> prunedBuiltCap(numCands, kInf);
+        const double maxAllowedPruneRelRes = std::max(1e-6, hintRes * 5.0);
+        if (lpActiveNodes >= 8.0 && !isCancelled(cancelFlag)) {
+            const bool useIntBuiltPre =
+                (req.objective == GeneratorObjectiveKind::MinimizeMachines) && (lpActiveNodes <= 128.0);
+            runFastSupportPruner(
+                prunedSupport, prunedBuiltCap, prunedX, prunedU, prunedS,
+                useIntBuiltPre, /*maxTrials=*/32, /*timeBudgetMs=*/250.0, maxAllowedPruneRelRes);
+            if (maxMassBalanceRelResidual(prunedX, prunedU, prunedS) > maxAllowedPruneRelRes) {
+                prunedX = xScaledSol;
+                prunedU = uScaledSol;
+                prunedS = sScaledSol;
+                prunedSupport = lpSupportMask;
+            }
+        }
+
         if (preSurvivingCount <= kTwoStageMilpThreshold) {
             const auto remSingleMs = [&]() -> int {
                 const int elapsed = static_cast<int>(std::ceil(absl::ToDoubleMilliseconds(absl::Now() - tMilpStart)));
@@ -1449,18 +2301,19 @@ bool GenerateContext::runStage3bMilpAndPolish() {
             double prevFeasTol = initFeasTol;
             bool prevRcBounds = true;
             bool prevSafeNum = false;
+            constexpr int kSingleStageMaxNodes = 4000;
             bestOut = solveMilpSubset(
-                survivesX, xScaledSol, uScaledSol, sScaledSol,
+                survivesX, prunedX, prunedU, prunedS,
                 req.milp_time_limit_ms, singleSize, req.milp_relative_gap,
-                prevRcBounds, prevFeasTol, prevSafeNum);
+                prevRcBounds, prevFeasTol, prevSafeNum, kSingleStageMaxNodes);
             if (needsMilpRetry(bestOut.status) && !isCancelled(cancelFlag) && remSingleMs() >= 100) {
                 const bool safeNum = (bestOut.status == MPSolver::ABNORMAL);
                 prevRcBounds = false;
                 prevSafeNum = safeNum;
                 bestOut = solveMilpSubset(
-                    survivesX, xScaledSol, uScaledSol, sScaledSol,
+                    survivesX, prunedX, prunedU, prunedS,
                     remSingleMs(), singleSize, req.milp_relative_gap,
-                    prevRcBounds, prevFeasTol, prevSafeNum);
+                    prevRcBounds, prevFeasTol, prevSafeNum, kSingleStageMaxNodes);
             }
             if (needsMilpRetry(bestOut.status) && !isCancelled(cancelFlag) && remSingleMs() >= 100 &&
                 (1e-6 > prevFeasTol || !prevSafeNum)) {
@@ -1468,9 +2321,9 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 prevRcBounds = false;
                 prevSafeNum = true;
                 bestOut = solveMilpSubset(
-                    survivesX, xScaledSol, uScaledSol, sScaledSol,
+                    survivesX, prunedX, prunedU, prunedS,
                     remSingleMs(), singleSize, req.milp_relative_gap,
-                    prevRcBounds, prevFeasTol, prevSafeNum);
+                    prevRcBounds, prevFeasTol, prevSafeNum, kSingleStageMaxNodes);
             }
             if (needsMilpRetry(bestOut.status) && !isCancelled(cancelFlag) && remSingleMs() >= 100 &&
                 1e-5 > prevFeasTol) {
@@ -1478,9 +2331,9 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 prevRcBounds = false;
                 prevSafeNum = true;
                 bestOut = solveMilpSubset(
-                    survivesX, xScaledSol, uScaledSol, sScaledSol,
+                    survivesX, prunedX, prunedU, prunedS,
                     remSingleMs(), singleSize, req.milp_relative_gap,
-                    prevRcBounds, prevFeasTol, prevSafeNum);
+                    prevRcBounds, prevFeasTol, prevSafeNum, kSingleStageMaxNodes);
             }
         } else {
             // Precompute per-candidate incidence, normalized primary reduced costs, and best-machine-per-recipe
@@ -2025,6 +2878,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
             // factories (lambda = 4.0) while preventing SCIP from spending > 1 s proving tiny
             // fractional machine tie-breakers after the optimal discrete node set is already found.
             const double twoStageGap = std::max(req.milp_relative_gap, 0.01);
+            const double stage2Gap = std::max(req.milp_relative_gap, 0.005);
             const size_t lpActiveCount = static_cast<size_t>(lpActiveNodes);
             const size_t minAltSlots = (lpActiveCount >= 200)
                 ? 16
@@ -2033,12 +2887,15 @@ bool GenerateContext::runStage3bMilpAndPolish() {
             const size_t stage1MaxBin = std::min<size_t>(
                 std::max<size_t>(360, lpActiveCount),
                 std::max(rawStage1Cap, lpActiveCount + minAltSlots));
+            // Always construct subset1 from the full LP support so 100% of lpSupportMask
+            // (and therefore prunedSupport <= lpSupportMask) is guaranteed inside subset1,
+            // while passing prunedX/prunedU/prunedS as the cleaner warm-start hint.
             const std::vector<uint8_t> subset1 = selectNarrowedMilpSubset(
                 xScaledSol, uScaledSol, sScaledSol, stage1MaxBin, /*topKDirect=*/3, /*topKMultiStep=*/1);
 
             const int stage1BudgetMs = std::min(
                 req.milp_time_limit_ms,
-                std::max(300, (req.milp_time_limit_ms * 60) / 100));
+                std::max(350, (req.milp_time_limit_ms * 70) / 100));
             const auto remStage1Ms = [&]() -> int {
                 const int elapsed = static_cast<int>(std::ceil(absl::ToDoubleMilliseconds(absl::Now() - tMilpStart)));
                 return stage1BudgetMs - elapsed;
@@ -2049,18 +2906,20 @@ bool GenerateContext::runStage3bMilpAndPolish() {
             double prevFeasTol = initFeasTol;
             bool prevRcBounds = true;
             bool prevSafeNum = false;
+            constexpr int kStage1MaxNodes = 1200;
+            constexpr int kStage2MaxNodes = 800;
             MilpSolveOutcome out1 = solveMilpSubset(
-                subset1, xScaledSol, uScaledSol, sScaledSol,
+                subset1, prunedX, prunedU, prunedS,
                 stage1BudgetMs, MilpModelSize::Narrowed, twoStageGap,
-                prevRcBounds, prevFeasTol, prevSafeNum);
+                prevRcBounds, prevFeasTol, prevSafeNum, kStage1MaxNodes);
             if (needsMilpRetry(out1.status) && !isCancelled(cancelFlag) && remStage1Ms() >= 100) {
                 const bool safeNum = (out1.status == MPSolver::ABNORMAL);
                 prevRcBounds = false;
                 prevSafeNum = safeNum;
                 out1 = solveMilpSubset(
-                    subset1, xScaledSol, uScaledSol, sScaledSol,
+                    subset1, prunedX, prunedU, prunedS,
                     remStage1Ms(), MilpModelSize::Narrowed, twoStageGap,
-                    prevRcBounds, prevFeasTol, prevSafeNum);
+                    prevRcBounds, prevFeasTol, prevSafeNum, kStage1MaxNodes);
             }
             if (needsMilpRetry(out1.status) && !isCancelled(cancelFlag) && remStage1Ms() >= 100 &&
                 (1e-6 > prevFeasTol || !prevSafeNum)) {
@@ -2068,9 +2927,9 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 prevRcBounds = false;
                 prevSafeNum = true;
                 out1 = solveMilpSubset(
-                    subset1, xScaledSol, uScaledSol, sScaledSol,
+                    subset1, prunedX, prunedU, prunedS,
                     remStage1Ms(), MilpModelSize::Narrowed, twoStageGap,
-                    prevRcBounds, prevFeasTol, prevSafeNum);
+                    prevRcBounds, prevFeasTol, prevSafeNum, kStage1MaxNodes);
             }
             if (needsMilpRetry(out1.status) && !isCancelled(cancelFlag) && remStage1Ms() >= 100 &&
                 1e-5 > prevFeasTol) {
@@ -2078,20 +2937,21 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 prevRcBounds = false;
                 prevSafeNum = true;
                 out1 = solveMilpSubset(
-                    subset1, xScaledSol, uScaledSol, sScaledSol,
+                    subset1, prunedX, prunedU, prunedS,
                     remStage1Ms(), MilpModelSize::Narrowed, twoStageGap,
-                    prevRcBounds, prevFeasTol, prevSafeNum);
+                    prevRcBounds, prevFeasTol, prevSafeNum, kStage1MaxNodes);
             }
             if (out1.status == MPSolver::NOT_SOLVED && !isCancelled(cancelFlag)) {
                 const int elapsed = static_cast<int>(std::ceil(absl::ToDoubleMilliseconds(absl::Now() - tMilpStart)));
                 const int remTotalMs = req.milp_time_limit_ms - elapsed;
                 if (remTotalMs >= 150) {
+                    prevRcBounds = false;
+                    prevFeasTol = std::max(initFeasTol, 1e-6);
+                    prevSafeNum = true;
                     out1 = solveMilpSubset(
-                        subset1, xScaledSol, uScaledSol, sScaledSol,
+                        subset1, prunedX, prunedU, prunedS,
                         remTotalMs, MilpModelSize::Narrowed, twoStageGap,
-                        /*useRcBounds=*/false,
-                        /*feasTol=*/std::max(initFeasTol, 1e-6),
-                        /*safeNumerics=*/true);
+                        prevRcBounds, prevFeasTol, prevSafeNum, kStage1MaxNodes);
                 }
             }
             const double stage1Ms = absl::ToDoubleMilliseconds(absl::Now() - tMilpStart);
@@ -2109,11 +2969,12 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                 if (worthStage2) {
                     size_t s1ActiveCount = 0;
                     for (uint8_t a : bestOut.active_support) s1ActiveCount += a;
+                    const bool s1Optimal = (bestOut.status == MPSolver::OPTIMAL);
                     const size_t stage2Cap =
-                        (req.objective == GeneratorObjectiveKind::MinimizeMachines) ? 128 : 132;
-                    const size_t rawStage2Cap = (bestOut.status == MPSolver::OPTIMAL)
-                        ? std::clamp<size_t>(s1ActiveCount * 2 + 40, 96, stage2Cap)
-                        : std::clamp<size_t>(s1ActiveCount * 2 + 16, 80, 108);
+                        (req.objective == GeneratorObjectiveKind::MinimizeMachines)
+                            ? 128
+                            : (s1Optimal ? 140 : 120);
+                    const size_t rawStage2Cap = std::clamp<size_t>(s1ActiveCount * 2 + 36, 96, stage2Cap);
                     const size_t s2MinAlt = (s1ActiveCount >= 200)
                         ? 16
                         : std::clamp<size_t>(s1ActiveCount / 8 + 16, 16, 48);
@@ -2122,16 +2983,22 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                         std::max(rawStage2Cap, s1ActiveCount + s2MinAlt));
                     const std::vector<uint8_t> subset2 = selectNarrowedMilpSubset(
                         bestOut.x_scaled, bestOut.u_scaled, bestOut.s_scaled,
-                        stage2MaxBin, /*topKDirect=*/4, /*topKMultiStep=*/2);
+                        stage2MaxBin,
+                        /*topKDirect=*/s1Optimal ? 4 : 3,
+                        /*topKMultiStep=*/s1Optimal ? 2 : 1);
                     size_t newBinaries = 0;
                     for (size_t k = 0; k < numCands; ++k) {
                         if (subset2[k] && !subset1[k]) ++newBinaries;
                     }
                     if (newBinaries > 0) {
-                        const int stage2BudgetMs = std::min(remMs, std::max(200, req.milp_time_limit_ms / 3));
+                        const int stage2BudgetMs = s1Optimal
+                            ? std::min(remMs, std::max(200, req.milp_time_limit_ms / 3))
+                            : remMs;
+                        const double effStage2Gap = s1Optimal ? stage2Gap : twoStageGap;
                         MilpSolveOutcome out2 = solveMilpSubset(
                             subset2, bestOut.x_scaled, bestOut.u_scaled, bestOut.s_scaled,
-                            stage2BudgetMs, MilpModelSize::Narrowed, twoStageGap);
+                            stage2BudgetMs, MilpModelSize::Narrowed, effStage2Gap,
+                            prevRcBounds, prevFeasTol, prevSafeNum, kStage2MaxNodes);
                         if (out2.status == MPSolver::OPTIMAL || out2.status == MPSolver::FEASIBLE) {
                             const double budgetLimit =
                                 (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
@@ -2139,7 +3006,8 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                                 (relPrimaryCost.evaluate(out2.x_scaled, out2.u_scaled, out2.s_scaled) <= budgetLimit);
                             if (out2BudgetOk &&
                                 (out2.obj_value < bestOut.obj_value - 1e-6 ||
-                                 (out2.status == MPSolver::OPTIMAL && bestOut.status != MPSolver::OPTIMAL))) {
+                                 (out2.status == MPSolver::OPTIMAL && bestOut.status != MPSolver::OPTIMAL &&
+                                  out2.obj_value <= bestOut.obj_value + 1e-6))) {
                                 stage1BackupOut = std::move(bestOut);
                                 bestOut = std::move(out2);
                             }
@@ -2171,244 +3039,17 @@ bool GenerateContext::runStage3bMilpAndPolish() {
             std::vector<double> uMilpScaled = bestOut.u_scaled;
             std::vector<double> sMilpScaled = bestOut.s_scaled;
 
-            // Post-MILP Parallel Duplicate Collapse Pass (< 2 ms):
-            // If MIP gap or time-limit termination left redundant parallel candidates producing
-            // the same output resource(s), greedily drop any removable duplicate whose removal
-            // keeps all budget/stage-lock rows feasible and strictly improves the discrete score.
+            // Post-MILP Subtree-Aware Parallel Duplicate Collapse Pass (single reusable GLOP solver):
+            // If MIP gap or time-limit termination left redundant parallel candidates or exclusive
+            // multi-node upstream side-chains, greedily drop them whenever feasibility and objective improve.
             {
-                std::vector<uint32_t> activeOutProdCount(numConeRes, 0);
-                std::vector<uint32_t> activeInConsCount(numConeRes, 0);
-                for (size_t k = 0; k < numCands; ++k) {
-                    if (!activeSupport[k]) continue;
-                    for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
-                        if (amt > kZeroEps) {
-                            ++activeInConsCount[static_cast<size_t>(resToConeSlot[resIdx])];
-                        }
-                    }
-                    if (candidates[k].is_disposal) continue;
-                    for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
-                        if (amt > kZeroEps) {
-                            ++activeOutProdCount[static_cast<size_t>(resToConeSlot[resIdx])];
-                        }
-                    }
-                }
-                auto isRemovableDuplicate = [&](size_t k) -> bool {
-                    if (!activeSupport[k] || candidates[k].is_disposal) return false;
-                    if (candidates[k].out_amounts.empty()) return false;
-                    bool sharesAnyOutput = false;
-                    bool allOutputsDeadEndExcess = true;
-                    for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
-                        if (amt <= kZeroEps) continue;
-                        const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
-                        const bool outputUnneeded =
-                            (demandByCone[c] <= 0.0 &&
-                             !(c < coProductFloorScaled.size() && coProductFloorScaled[c] > 0.0) &&
-                             activeInConsCount[c] == 0);
-                        if (!outputUnneeded) {
-                            allOutputsDeadEndExcess = false;
-                        }
-                        const bool otherProd = (activeOutProdCount[c] >= 2);
-                        const bool extAvail =
-                            hasExternalVar[c] &&
-                            !(orphanGuardActive && c < orphanZeroLocked.size() && orphanZeroLocked[c]);
-                        if (otherProd) {
-                            sharesAnyOutput = true;
-                        } else if (!extAvail && !outputUnneeded) {
-                            return false;
-                        }
-                    }
-                    return sharesAnyOutput || allOutputsDeadEndExcess;
-                };
-
-                std::vector<size_t> dupOrder;
-                for (size_t k = 0; k < numCands; ++k) {
-                    if (isRemovableDuplicate(k)) {
-                        dupOrder.push_back(k);
-                    }
-                }
-                if (!dupOrder.empty()) {
-                    std::sort(dupOrder.begin(), dupOrder.end(), [&](size_t a, size_t b) {
-                        const double ma = candMachFactor[a] * xMilpScaled[a];
-                        const double mb = candMachFactor[b] * xMilpScaled[b];
-                        if (std::abs(ma - mb) > 1e-9) return ma < mb;
-                        return a < b;
-                    });
-
-                    const double machRef = std::max(1.0, lpBuiltMachines);
-                    const double invAvgMach = 1.0 / avgMachPerNode;
-                    const double primaryScale = std::max(1.0, std::abs(primaryLockVal));
-                    auto evalDiscreteScore = [&](const std::vector<double>& xs,
-                                                 const std::vector<double>& us,
-                                                 const std::vector<double>& ss,
-                                                 double& outBuilt,
-                                                 size_t& outNodes) -> double {
-                        outBuilt = 0.0;
-                        outNodes = 0;
-                        double effMach = 0.0;
-                        double prefWeighted = 0.0;
-                        double nonDispScore = 0.0;
-                        for (size_t k = 0; k < numCands; ++k) {
-                            const double mVal = candMachFactor[k] * xs[k];
-                            const double flowVal = (xs[k] * candScale[k]) * candMaxPortAmt[k];
-                            if (mVal <= 1e-6 && flowVal <= 1e-6) continue;
-                            ++outNodes;
-                            outBuilt += std::max(1.0, std::ceil(std::max(0.0, mVal - 1e-5)));
-                            effMach += mVal;
-                            prefWeighted += candPrefPenalty[k];
-                            const double yW = candidates[k].is_disposal
-                                ? 0.55
-                                : (lambda * candidates[k].complexity_weight);
-                            const double mW = candidates[k].is_disposal ? (0.1 * invAvgMach) : invAvgMach;
-                            nonDispScore += (yW + 1e-3 * candPrefPenalty[k]) + mVal * mW;
-                        }
-                        const double bypVal = costByp.evaluate(xs, us, ss);
-                        if (req.objective == GeneratorObjectiveKind::MinimizeNodes) {
-                            const double wM = std::clamp(0.05 / machRef, 1e-5, 0.01);
-                            return static_cast<double>(outNodes) + wM * effMach +
-                                   1e-4 * prefWeighted + wBypMilp * bypVal;
-                        }
-                        if (req.objective == GeneratorObjectiveKind::MinimizeMachines) {
-                            const double wM = std::clamp(0.02 / machRef, 1e-5, 0.005);
-                            return outBuilt + 0.25 * static_cast<double>(outNodes) +
-                                   wM * effMach + 1e-4 * prefWeighted + wBypMilp * bypVal;
-                        }
-                        const double primVal = relPrimaryCost.evaluate(xs, us, ss);
-                        return nonDispScore + (1e-3 / primaryScale) * primVal + wBypMilp * bypVal;
-                    };
-
-                    double curBuilt = 0.0;
-                    size_t curNodes = 0;
-                    double curScore = evalDiscreteScore(
-                        xMilpScaled, uMilpScaled, sMilpScaled, curBuilt, curNodes);
-
-                    size_t trialBudget = 24;
-                    for (size_t dropK : dupOrder) {
-                        if (trialBudget == 0 || isCancelled(cancelFlag)) break;
-                        if (!isRemovableDuplicate(dropK)) continue;
-                        --trialBudget;
-
-                        auto trial = createGlopSolver("ProductionGeneratorCollapse");
-                        std::vector<MPVariable*> tx(numCands, nullptr);
-                        for (size_t k = 0; k < numCands; ++k) {
-                            if (!activeSupport[k] || k == dropK) continue;
-                            tx[k] = trial->MakeNumVar(0.0, kInf, "tx_" + std::to_string(k));
-                        }
-                        std::vector<MPVariable*> tu(numConeRes, nullptr);
-                        std::vector<MPVariable*> ts(numConeRes, nullptr);
-                        for (size_t c = 0; c < numConeRes; ++c) {
-                            const uint32_t resIdx = coneResources[c];
-                            if (hasExternalVar[c]) {
-                                const double ub =
-                                    (orphanGuardActive && c < orphanZeroLocked.size() && orphanZeroLocked[c])
-                                        ? 0.0
-                                        : (inputUnlimited[resIdx] ? kInf : (inputCap[resIdx] / resScale[c]));
-                                tu[c] = trial->MakeNumVar(0.0, ub, "tu_" + std::to_string(c));
-                            }
-                            const auto [tsLb, tsUb] = sBoundsForSlot(c, /*enforceCoProdFloor=*/true);
-                            ts[c] = trial->MakeNumVar(tsLb, tsUb, "ts_" + std::to_string(c));
-                        }
-                        for (size_t c = 0; c < numConeRes; ++c) {
-                            const double rhs = demandByCone[c] / resScale[c];
-                            MPConstraint* row = trial->MakeRowConstraint(rhs, rhs);
-                            if (tu[c] != nullptr) row->SetCoefficient(tu[c], 1.0);
-                            for (const auto& [k, coeff] : rowNetTerms[c]) {
-                                if (tx[k] != nullptr) row->SetCoefficient(tx[k], coeff);
-                            }
-                            row->SetCoefficient(ts[c], -1.0);
-                        }
-                        for (size_t c = 0; c < numConeRes; ++c) {
-                            if (extractorsByCone[c].empty()) continue;
-                            const uint32_t resIdx = coneResources[c];
-                            if (inputUnlimited[resIdx]) continue;
-                            double maxCoeff = 1.0;
-                            for (size_t k : extractorsByCone[c]) {
-                                auto it = candidates[k].out_amounts.find(resIdx);
-                                if (it != candidates[k].out_amounts.end()) {
-                                    maxCoeff = std::max(maxCoeff, (it->second * candScale[k]) / resScale[c]);
-                                }
-                            }
-                            const double invScale = 1.0 / maxCoeff;
-                            const double rhs = (inputCap[resIdx] / resScale[c]) * invScale;
-                            MPConstraint* capRow = trial->MakeRowConstraint(-kInf, rhs);
-                            if (tu[c] != nullptr) capRow->SetCoefficient(tu[c], invScale);
-                            for (size_t k : extractorsByCone[c]) {
-                                if (tx[k] == nullptr) continue;
-                                auto it = candidates[k].out_amounts.find(resIdx);
-                                if (it != candidates[k].out_amounts.end() && it->second > kZeroEps) {
-                                    capRow->SetCoefficient(tx[k], ((it->second * candScale[k]) / resScale[c]) * invScale);
-                                }
-                            }
-                        }
-                        if (isStrictByproductStage1) {
-                            addLinearUpperBoundRow(*trial, costByp, tx, tu, ts, stage1Obj + strictBypTol);
-                        }
-                        if (useRelaxedBudget) {
-                            addLinearUpperBoundRow(
-                                *trial, relPrimaryCost, tx, tu, ts, primaryLockVal + primaryBudgetDelta);
-                        }
-                        if (lockStage2ByproductsAtZeroTau) {
-                            addLinearUpperBoundRow(*trial, costByp, tx, tu, ts, unguardedStage2BypVal + stage2BypTol);
-                        }
-
-                        const LinearCost& trialCost = useRelaxedBudget ? relPrimaryCost : costMach;
-                        const LpTerms tTerms = bindLinearCost(trialCost, tx, tu, ts);
-                        double tObj = 0.0;
-                        if (tTerms.empty() ||
-                            solveMinimizeStage(*trial, tTerms, tObj, nullptr,
-                                               /*allowFeasTolRelaxOnInfeasible=*/true) != MPSolver::OPTIMAL) {
-                            continue;
-                        }
-                        std::vector<double> trialX(numCands, 0.0);
-                        std::vector<double> trialU(numConeRes, 0.0);
-                        std::vector<double> trialS(numConeRes, 0.0);
-                        for (size_t k = 0; k < numCands; ++k) trialX[k] = cleanScaledVal(tx[k]);
-                        for (size_t c = 0; c < numConeRes; ++c) {
-                            trialU[c] = cleanScaledVal(tu[c]);
-                            trialS[c] = cleanScaledVal(ts[c]);
-                        }
-
-                        double trialBuilt = 0.0;
-                        size_t trialNodes = 0;
-                        const double trialScore =
-                            evalDiscreteScore(trialX, trialU, trialS, trialBuilt, trialNodes);
-                        const bool builtOk =
-                            (req.objective != GeneratorObjectiveKind::MinimizeMachines) ||
-                            (trialBuilt <= curBuilt + 1e-6);
-                        if (trialNodes < curNodes && builtOk && trialScore < curScore - 1e-6) {
-                            for (size_t k = 0; k < numCands; ++k) {
-                                const double mVal = candMachFactor[k] * trialX[k];
-                                const double flowVal = (trialX[k] * candScale[k]) * candMaxPortAmt[k];
-                                const bool nowActive = (mVal > 1e-6 || flowVal > 1e-6);
-                                if (activeSupport[k] && !nowActive) {
-                                    activeSupport[k] = 0;
-                                    builtCap[k] = 0.0;
-                                    for (const auto& [resIdx, amt] : candidates[k].in_amounts) {
-                                        if (amt > kZeroEps) {
-                                            const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
-                                            if (activeInConsCount[c] > 0) --activeInConsCount[c];
-                                        }
-                                    }
-                                    if (!candidates[k].is_disposal) {
-                                        for (const auto& [resIdx, amt] : candidates[k].out_amounts) {
-                                            if (amt > kZeroEps) {
-                                                const size_t c = static_cast<size_t>(resToConeSlot[resIdx]);
-                                                if (activeOutProdCount[c] > 0) --activeOutProdCount[c];
-                                            }
-                                        }
-                                    }
-                                } else if (nowActive && std::isfinite(builtCap[k])) {
-                                    builtCap[k] = std::max(1.0, std::ceil(std::max(0.0, mVal - 1e-5)));
-                                }
-                            }
-                            xMilpScaled = std::move(trialX);
-                            uMilpScaled = std::move(trialU);
-                            sMilpScaled = std::move(trialS);
-                            curBuilt = trialBuilt;
-                            curNodes = trialNodes;
-                            curScore = trialScore;
-                        }
-                    }
-                }
+                const bool useIntBuiltPost =
+                    (req.objective == GeneratorObjectiveKind::MinimizeMachines) &&
+                    (bestOut.binary_count <= 128);
+                runFastSupportPruner(
+                    activeSupport, builtCap, xMilpScaled, uMilpScaled, sMilpScaled,
+                    useIntBuiltPost, /*maxTrials=*/48, /*timeBudgetMs=*/250.0,
+                    maxAllowedPruneRelRes);
             }
 
             // Post-MILP Continuous GLOP Polish Pass on fixed discrete support (y*=1, and M_k <= N_k* when integer N_k used).
@@ -2479,20 +3120,67 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                         }
                     }
                 }
+                const double polishPrimaryLockBase = std::max(primaryLockVal, preLockStage1Primary);
                 if (isStrictByproductStage1) {
                     addLinearUpperBoundRow(*polish, costByp, px, pu, ps, stage1Obj + strictBypTol);
                 }
                 if (useRelaxedBudget && enforcePrimaryBudget) {
-                    addLinearUpperBoundRow(*polish, relPrimaryCost, px, pu, ps, primaryLockVal + primaryBudgetDelta);
+                    addLinearUpperBoundRow(*polish, relPrimaryCost, px, pu, ps,
+                                           polishPrimaryLockBase + primaryBudgetDelta);
                 }
                 if (lockStage2ByproductsAtZeroTau) {
                     addLinearUpperBoundRow(*polish, costByp, px, pu, ps, unguardedStage2BypVal + stage2BypTol);
                 }
 
-                // Lexicographic polish stages: exact primary -> byproducts -> fractional parsimony
+                // Regime B top-off: maximize harvested co-products on the active support so
+                // byproduct=allow never spills the 1e-6 MILP feasibility cushion into excess.
+                if (fixedTargetCount == 0 && hasCoProductTargets) {
+                    LinearCost coProdMaxCost;
+                    coProdMaxCost.x.assign(numCands, 0.0);
+                    coProdMaxCost.u.assign(numConeRes, 0.0);
+                    coProdMaxCost.s.assign(numConeRes, 0.0);
+                    bool anyCoProd = false;
+                    for (size_t c = 0; c < numConeRes; ++c) {
+                        const uint32_t resIdx = coneResources[c];
+                        if (isCoProductTargetRes[resIdx] && ps[c] != nullptr) {
+                            coProdMaxCost.s[c] = -resourceNormWeight(resIdx) * resScale[c];
+                            anyCoProd = true;
+                        }
+                    }
+                    if (anyCoProd) {
+                        const LpTerms cpTerms = bindLinearCost(coProdMaxCost, px, pu, ps);
+                        double cpObj = 0.0;
+                        if (!cpTerms.empty() &&
+                            solveMinimizeStage(*polish, cpTerms, cpObj, nullptr,
+                                               /*allowFeasTolRelaxOnInfeasible=*/true) == MPSolver::OPTIMAL) {
+                            for (size_t c = 0; c < numConeRes; ++c) {
+                                const uint32_t resIdx = coneResources[c];
+                                if (!isCoProductTargetRes[resIdx] || ps[c] == nullptr) continue;
+                                const double svPol = ps[c]->solution_value();
+                                if (std::isfinite(svPol) && svPol > kScaledZeroEps) {
+                                    ps[c]->SetLB(std::min(ps[c]->ub(), svPol * (1.0 - 1e-11)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Lexicographic polish stages: exact primary (or Regime A harvest objective) ->
+                // byproducts -> fractional parsimony
+                LinearCost harvestPolishCost;
                 std::vector<const LinearCost*> polishStages;
                 if (useRelaxedBudget) {
-                    polishStages.push_back(&relPrimaryCost);
+                    if (hasCoProductCredits && coProductHarvestLocked && !isStrictByproductStage1) {
+                        harvestPolishCost = relPrimaryCost;
+                        for (size_t c = 0; c < numConeRes && c < coProductGamma.size(); ++c) {
+                            if (coProductGamma[c] > 0.0 && ps[c] != nullptr) {
+                                harvestPolishCost.s[c] -= coProductGamma[c] * resScale[c];
+                            }
+                        }
+                        polishStages.push_back(&harvestPolishCost);
+                    } else {
+                        polishStages.push_back(&relPrimaryCost);
+                    }
                     if (req.byproduct_policy == GeneratorByproductPolicy::AllowWithPenalty &&
                         req.objective != GeneratorObjectiveKind::MinimizeByproducts &&
                         !customIncludesByproducts) {
@@ -2613,8 +3301,9 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                     MPSolver::ResultStatus pst = solveMinimizeStage(
                         *polish, pTerms, pObj, nullptr, /*allowFeasTolRelaxOnInfeasible=*/true,
                         /*maxTotalMs=*/0, /*forceFreshBasis=*/false, &pUsedRelaxed);
-                    if ((pst == MPSolver::ABNORMAL || pst == MPSolver::INFEASIBLE) && !polLocks.empty()) {
-                        for (const auto& lk : polLocks) lk.relax(1e-5, 1e-9);
+                    if ((pst == MPSolver::ABNORMAL || pst == MPSolver::INFEASIBLE ||
+                         pst == MPSolver::FEASIBLE || pst == MPSolver::NOT_SOLVED) && !polLocks.empty()) {
+                        for (auto& lk : polLocks) lk.relax(1e-5, 1e-9);
                         pst = solveMinimizeStage(
                             *polish, pTerms, pObj, nullptr, /*allowFeasTolRelaxOnInfeasible=*/true,
                             /*maxTotalMs=*/0, /*forceFreshBasis=*/false, &pUsedRelaxed);
@@ -2666,7 +3355,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                                        xPolScaled, uPolScaled, sPolScaled)) {
                     const double polPrimary = relPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
                     const double budgetLimit =
-                        (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
+                        (std::max(primaryLockVal, preLockStage1Primary) + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
                     if (polPrimary <= budgetLimit) {
                         polishOk = true;
                     }
@@ -2684,7 +3373,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                                        xPolScaled, uPolScaled, sPolScaled)) {
                     const double polPrimary = relPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
                     const double budgetLimit =
-                        (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
+                        (std::max(primaryLockVal, preLockStage1Primary) + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
                     if (polPrimary <= budgetLimit) {
                         polishOk = true;
                     }
@@ -2706,7 +3395,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                                        xPolScaled, uPolScaled, sPolScaled)) {
                     const double polPrimary = relPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
                     const double budgetLimit =
-                        (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
+                        (std::max(primaryLockVal, preLockStage1Primary) + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
                     if (polPrimary <= budgetLimit) {
                         polishOk = true;
                     }
@@ -2726,7 +3415,7 @@ bool GenerateContext::runStage3bMilpAndPolish() {
                                        /*enforcePrimaryBudget=*/false, xPolScaled, uPolScaled, sPolScaled)) {
                     const double polPrimary = relPrimaryCost.evaluate(xPolScaled, uPolScaled, sPolScaled);
                     const double budgetLimit =
-                        (primaryLockVal + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
+                        (std::max(primaryLockVal, preLockStage1Primary) + primaryBudgetDelta) * (1.0 + 1e-3) + 1e-6;
                     if (polPrimary <= budgetLimit) {
                         polishOk = true;
                     }
@@ -2884,6 +3573,7 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
             outCand.machine_idx = mIdx;
             outCand.machine_id = machId;
             outCand.params = eval.resolved_params;
+            outCand.params_materialized = true;
             for (const auto& [pk, pv] : params) {
                 if (outCand.params.find(pk) == outCand.params.end()) {
                     outCand.params[pk] = pv;
@@ -2935,10 +3625,13 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
 
             for (const auto& mc : eval.metric_coeffs) {
                 if (!mc.enabled) continue;
+                auto gmit = pkg->metric_index.find(mc.metric_id);
+                if (gmit == pkg->metric_index.end()) continue;
+                const uint32_t mIdx = static_cast<uint32_t>(gmit->second);
                 if (mc.form == gamedata::MetricFormKind::PerMachine && std::isfinite(mc.coeff)) {
-                    outCand.metric_per_craft[mc.metric_id] = mc.coeff * outCand.craft_time_s;
+                    outCand.metric_per_craft[mIdx] = mc.coeff * outCand.craft_time_s;
                 } else if (mc.form == gamedata::MetricFormKind::PerCraft && std::isfinite(mc.coeff)) {
-                    outCand.metric_per_craft[mc.metric_id] = mc.coeff;
+                    outCand.metric_per_craft[mIdx] = mc.coeff;
                 }
             }
             return true;
@@ -3089,9 +3782,23 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
             return sum;
         };
 
+        uint32_t rightSizeMetricIdx = UINT32_MAX;
+        if (!rightSizeMetricId.empty()) {
+            if (auto mit = pkg->metric_index.find(rightSizeMetricId); mit != pkg->metric_index.end()) {
+                rightSizeMetricIdx = static_cast<uint32_t>(mit->second);
+            }
+        }
+        std::vector<uint32_t> linearMetricIndicesLocal;
+        linearMetricIndicesLocal.reserve(index.m_linearMetrics.size());
+        for (const auto& lm : index.m_linearMetrics) {
+            if (auto mit = pkg->metric_index.find(lm.metric_id); mit != pkg->metric_index.end()) {
+                linearMetricIndicesLocal.push_back(static_cast<uint32_t>(mit->second));
+            }
+        }
+
         auto metricPerSec = [&](const EvaluatedCandidate& c, double craftsPerS) -> double {
-            if (!rightSizeMetricId.empty()) {
-                auto it = c.metric_per_craft.find(rightSizeMetricId);
+            if (rightSizeMetricIdx != UINT32_MAX) {
+                auto it = c.metric_per_craft.find(rightSizeMetricIdx);
                 if (it != c.metric_per_craft.end() && std::isfinite(it->second)) {
                     return std::max(0.0, it->second) * craftsPerS;
                 }
@@ -3105,8 +3812,8 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
 
         auto totalLinearMetricPerSec = [&](const EvaluatedCandidate& c, double craftsPerS) -> double {
             double sum = 0.0;
-            for (const auto& lm : index.m_linearMetrics) {
-                auto it = c.metric_per_craft.find(lm.metric_id);
+            for (uint32_t lmIdx : linearMetricIndicesLocal) {
+                auto it = c.metric_per_craft.find(lmIdx);
                 if (it != c.metric_per_craft.end() && std::isfinite(it->second)) {
                     sum += std::max(0.0, it->second) * craftsPerS;
                 }
@@ -3164,6 +3871,7 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
 
         for (size_t k = 0; k < numCands; ++k) {
             if (xSol[k] <= 0.0) continue;
+            materializeCandidateParams(*pkg, candidates[k]);
             const EvaluatedCandidate& cur = candidates[k];
             const double curMach = xSol[k] * cur.craft_time_s;
             if (!std::isfinite(curMach) || curMach <= 0.0) continue;
@@ -3192,7 +3900,23 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
             const gamedata::Profile* curProf = pkg->findProfile(pkg->machines[cur.machine_idx].profile);
             const bool curHasAutoEnum =
                 (curProf != nullptr && profAutoEnumParams.find(curProf->id) != profAutoEnumParams.end());
-            if (compatMachines.size() <= 1 && !curHasAutoEnum) continue;
+            bool curHasSecondaryEnum = false;
+            if (curBuilt <= 1.0 + 1e-6 && curMach < 0.25 && curProf != nullptr) {
+                for (const std::string& pid : curProf->params) {
+                    if (req.default_param_overrides.count(pid) > 0) continue;
+                    const gamedata::ParameterDef* pdef = pkg->findParameter(pid);
+                    if (pdef == nullptr || pdef->type != gamedata::ParameterType::Enum ||
+                        pdef->option_set.empty()) {
+                        continue;
+                    }
+                    const gamedata::OptionSet* oset = pkg->findOptionSet(pdef->option_set);
+                    if (oset != nullptr && oset->options.size() > 1) {
+                        curHasSecondaryEnum = true;
+                        break;
+                    }
+                }
+            }
+            if (compatMachines.size() <= 1 && !curHasAutoEnum && !curHasSecondaryEnum) continue;
 
             bool pinToCurMachine = false;
             if (req.preferred_machines_only && !preferredMachineRank.empty()) {
@@ -3419,6 +4143,7 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
                         const std::string& onlyPid = aepIt->second.front().param_id;
                         for (size_t ci : rmit->second) {
                             if (ci == k) continue;
+                            materializeCandidateParams(*pkg, candidates[ci]);
                             if (auto pkIt = candidates[ci].params.find(onlyPid);
                                 pkIt != candidates[ci].params.end() && pkIt->second.isString()) {
                                 seenEnumKeys.insert(pkIt->second.asString());
@@ -3517,6 +4242,133 @@ void GenerateContext::runStage3cRightSizingAndCleanups() {
                 }
                 if (bestAltChangedRateInv && !bestAltRateInvIncreased) {
                     anyRateInvPowerReduced = true;
+                }
+            }
+
+            // Secondary non-tier Enum parameter downsizing (strictly power-neutral or better):
+            // if a single built machine is still severely under-utilized (< 0.25), probe visible
+            // non-auto Enum params on its profile (e.g. hatch_amps=4a -> 2a_single) so throughput
+            // multipliers shrink without altering stoichiometry or increasing power.
+            const double postMach = xSol[k] * candidates[k].craft_time_s;
+            if (postMach > 0.0 && postMach < 0.25 && curBuilt <= 1.0 + 1e-6) {
+                const gamedata::Profile* secProf = pkg->findProfile(pkg->machines[candidates[k].machine_idx].profile);
+                if (secProf != nullptr) {
+                    std::unordered_set<std::string> autoParamIds;
+                    if (auto aepIt = profAutoEnumParams.find(secProf->id); aepIt != profAutoEnumParams.end()) {
+                        for (const auto& aep : aepIt->second) {
+                            autoParamIds.insert(aep.param_id);
+                        }
+                    }
+                    const double secCurMet = enforceMetricCap ? metricPerSec(candidates[k], xSol[k]) : 0.0;
+                    for (const std::string& pid : secProf->params) {
+                        if (req.default_param_overrides.count(pid) > 0 || autoParamIds.count(pid) > 0) {
+                            continue;
+                        }
+                        const gamedata::ParameterDef* pdef = pkg->findParameter(pid);
+                        if (pdef == nullptr || pdef->type != gamedata::ParameterType::Enum ||
+                            pdef->option_set.empty()) {
+                            continue;
+                        }
+                        const gamedata::OptionSet* oset = pkg->findOptionSet(pdef->option_set);
+                        if (oset == nullptr || oset->options.size() <= 1) continue;
+                        auto curKeyIt = candidates[k].params.find(pid);
+                        if (curKeyIt == candidates[k].params.end() || !curKeyIt->second.isString()) continue;
+                        const std::string curKey = curKeyIt->second.asString();
+
+                        std::unordered_map<std::string, gamedata::ParamValue> baseSecParams;
+                        for (const std::string& spid : secProf->params) {
+                            if (auto pit = candidates[k].params.find(spid); pit != candidates[k].params.end()) {
+                                baseSecParams[spid] = pit->second;
+                            }
+                        }
+
+                        double bestSecMach = xSol[k] * candidates[k].craft_time_s;
+                        double bestSecMet = secCurMet;
+                        double bestSecLin = totalLinearMetricPerSec(candidates[k], xSol[k]);
+                        std::optional<EvaluatedCandidate> bestSecCand;
+                        double bestSecX = xSol[k];
+                        bool bestSecRateInvChanged = false;
+                        std::vector<std::pair<size_t, double>> bestSecOmittedExcess;
+
+                        constexpr size_t kMaxSecondaryEnumOptions = 8;
+                        size_t secProbed = 0;
+                        for (const auto& opt : oset->options) {
+                            if (secProbed >= kMaxSecondaryEnumOptions) break;
+                            if (opt.key == curKey) continue;
+                            ++secProbed;
+                            auto trialParams = baseSecParams;
+                            trialParams[pid] = gamedata::ParamValue::string(opt.key);
+                            const gamedata::NodeEval trialEval = gamedata::evaluateNode(
+                                *pkg, candidates[k].machine_id, rec.id, trialParams, globals, {},
+                                /*collectUi=*/false, /*linearMetricsOnly=*/true);
+                            if (trialEval.status == gamedata::EvalStatus::BLOCKED ||
+                                trialEval.status == gamedata::EvalStatus::ERROR) {
+                                continue;
+                            }
+                            if (auto visIt = trialEval.param_visible.find(pid);
+                                visIt != trialEval.param_visible.end() && !visIt->second) {
+                                continue;
+                            }
+                            if (auto rkIt = trialEval.resolved_params.find(pid);
+                                rkIt == trialEval.resolved_params.end() ||
+                                !rkIt->second.isString() ||
+                                rkIt->second.asString() != opt.key) {
+                                continue;
+                            }
+                            EvaluatedCandidate altCand;
+                            if (!buildRightSizeCandidate(
+                                    candidates[k].recipe_idx, candidates[k].machine_idx,
+                                    candidates[k].machine_id, trialParams, trialEval,
+                                    candidates[k].is_preferred_machine, candidates[k].is_alternate,
+                                    altCand)) {
+                                continue;
+                            }
+                            double alpha = 1.0;
+                            bool rateInvChanged = false;
+                            double rateInvDeltaPerCraft = 0.0;
+                            std::vector<std::pair<size_t, double>> omittedExcess;
+                            if (!checkProportionalStoich(
+                                    candidates[k], altCand, xSol[k], alpha, rateInvChanged,
+                                    omittedExcess, /*allowRateInvIncrease=*/false, &rateInvDeltaPerCraft)) {
+                                continue;
+                            }
+                            const double altX = xSol[k] * alpha;
+                            const double altMach = altX * altCand.craft_time_s;
+                            if (!std::isfinite(altMach) || altMach <= 0.0 || altMach > 1.0 + 1e-6) {
+                                continue;
+                            }
+                            const double altMet = enforceMetricCap ? metricPerSec(altCand, altX) : 0.0;
+                            if (enforceMetricCap && altMet > secCurMet * (1.0 + 1e-6) + 1e-9) {
+                                continue;
+                            }
+                            const double altLin = totalLinearMetricPerSec(altCand, altX);
+                            const bool higherUtil = altMach > bestSecMach * (1.0 + 1e-6) + 1e-12;
+                            const bool sameUtil =
+                                std::abs(altMach - bestSecMach) <= 1e-6 * std::max(1.0, bestSecMach);
+                            const bool betterTie =
+                                (enforceMetricCap && altMet < bestSecMet * (1.0 - 1e-6) - 1e-9) ||
+                                (altLin < bestSecLin * (1.0 - 1e-6) - 1e-12);
+                            if (higherUtil || (sameUtil && betterTie)) {
+                                bestSecMach = altMach;
+                                bestSecMet = altMet;
+                                bestSecLin = altLin;
+                                bestSecCand = std::move(altCand);
+                                bestSecX = altX;
+                                bestSecRateInvChanged = rateInvChanged;
+                                bestSecOmittedExcess = std::move(omittedExcess);
+                            }
+                        }
+                        if (bestSecCand.has_value()) {
+                            candidates[k] = std::move(*bestSecCand);
+                            xSol[k] = bestSecX;
+                            for (const auto& [slot, dropRate] : bestSecOmittedExcess) {
+                                sSol[slot] = std::max(0.0, sSol[slot] - dropRate);
+                            }
+                            if (bestSecRateInvChanged) {
+                                anyRateInvPowerReduced = true;
+                            }
+                        }
+                    }
                 }
             }
         }

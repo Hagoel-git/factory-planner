@@ -308,6 +308,69 @@ export LD_LIBRARY_PATH="$(pwd)/external/or-tools/lib:$LD_LIBRARY_PATH"
     - **`factorio@2.1.25` (`N=25`, `seed=42`):** `20 feasible, 5 infeasible, 0 invariant failures | median = 21.9 ms, max = 90.5 ms, wall = 0.77 s`
     - **`satisfactory@1.2.4.0` (`N=25`, `seed=42`):** `21 feasible, 4 infeasible, 0 invariant failures | median = 19.6 ms, max = 827.9 ms, wall = 3.57 s`
 
+### Iteration 8 (Endgame LP Conditioning, Canonical SCIP Determinism, OBBT/Support-Pruning & Zero-Allocation Stage C)
+- **Baseline (`/tmp/eval_iter8_baseline.json`, 96 scenarios):** `94/96` PASS (2 known GTNH 2.9.3 Glass Dust duplication failures), `0` skipped, `1` warning (`gtnh_pwr_uiv_antimatter` Stage 3 GLOP `status 6`), `wall = 129.93 s`, `total_nodes = 1,727`, `tiny_nodes_lt_1e3 = 66`, `ghost = 0`, `FALLBACK_TO_LP = 0`, `FEASIBLE_TIME_LIMIT = 12`; stage sums: `prune = 13,629.4 ms`, `eval = 17,029.6 ms`, `lp = 23,360.8 ms`, `milp = 28,220.9 ms`, `synth = 1,146.3 ms`.
+- **Milestone 1 — Endgame LP Bottlenecks & `uiv_antimatter` Stage 3 Warning (`ProductionGeneratorInternal.h`, `ProductionGeneratorLpInternal.h`, `ProductionGeneratorLp.cpp`, `ProductionGeneratorMilp.cpp`):**
+  - Replaced mutable GLOP retry state with immutable retry presets + `solver.Reset()` and sticky `prefer_no_presolve` only (never sticky `SCALING_OFF`).
+  - Restricted `collectZeroVariablesByReducedCost` to `xVars` only, added Stage-3 active-solution re-anchoring, switched Stage 0b `addTempUpperRow` to `ub`-anchored scaling with Probe 1b/2 verification, eliminated `lp_time_ms` double-counting, and added `NOT_SOLVED` to Stage 2/3 & Polish retry predicates.
+  - Cleared the sole remaining solver warning (`uiv_antimatter` Stage 3 `status 6 -> 0 warnings` across all 96 scenarios) and cut top-4 endgame LP time from `12,129.7 ms -> 5,311.6 ms` (`-56.2%`).
+- **Milestone 2 — MILP Convergence, OBBT, Support-Pruning & Tiny-Node Cleanup (`ProductionGeneratorInternal.h`, `ProductionGeneratorLp.cpp`, `ProductionGeneratorMilp.cpp`):**
+  - Pinned SCIP `randomization/randomseedshift = 0` and added deterministic `limits/totalnodes` (`kSingleStageMaxNodes = 4000`, `kStage1MaxNodes = 1200`, `kStage2MaxNodes = 800`).
+  - Unified Pre-SCIP and Post-MILP pruning onto a single reusable GLOP `runFastSupportPruner` with local row equilibration, true unscaled `maxPhysicalRelResidual`, exclusive upstream subtree drop closure (`collectExclusiveDropSubtree`), and deterministic trial/time caps; kept `subset1` built from full `xScaledSol` while feeding `prunedX` as a cleaner warm-start hint.
+  - Added exact subset OBBT inside `solveMilpSubset` (`64`/`32` cap, `400 ms` emergency fuse), floored `effectiveMipGap` at `0.005`/`0.003` on `Narrowed`/`Large` models, and added compact Stage 2 fallback when Stage 1 did not reach `OPTIMAL`.
+  - Added Regime A `Co-product (Auto)` harvest lock (`1 - 1e-9` GLOP LB reading cached `preS[c]`, `1 - 1e-6` MILP cushion) + Co-Product Harvest Polish stage (eliminating the `1e-4/s` `light-oil` excess residual in `fac_oil_cracking_coprod_regime_a`, `excess = 0`).
+  - Added Stage 3c Secondary Non-Tier `Enum` downsizing (`curHasSecondaryEnum` guard) for power-neutral downsizing of `< 0.25` single built machines (e.g., `hatch_amps=4a -> 2a_single`).
+- **Milestone 3 — Stage C Zero-Allocation Scratch & Pre-Indexed Expression Evaluation (`ExprValue.h`, `ExprAst.h`, `ExprEnv.h`, `ExprEvaluator.{h,cpp}`, `GameDataV4.h`, `GameDataLoader.cpp`, `NodeEvaluator.{h,cpp}`, `ProductionGeneratorInternal.h`, `ProductionGeneratorEval.cpp`, `ProductionGeneratorLp.cpp`, `ProductionGeneratorMilp.cpp`, `ProductionGeneratorSynth.cpp`):**
+  - Introduced 16-byte trivially copyable `FastVal` (`static_assert(sizeof(FastVal) == 16)`), AST `slot_index` / `sub_index` binding, immutable `PackEvalIndex` (shared via `owned_pack_index` on `GamePackage::base_eval_env`), and non-owning fast pointers on `EvalEnv` with `evaluateFast()` (and `evaluate()` delegating to `evaluateFast()`).
+  - Added `ResolvedGlobals::all_ok` (default `false`, populated in `resolveProjectGlobals`), `fast_values`, `status_by_index`, reusable `NodeEvalScratch`, and zero-allocation `evaluateNodeFast()` (transparent fallback for `Slots` / recipe overrides / unindexed envs).
+  - Replaced `metric_per_craft` hash maps with `FlatMetricMap`, added lazy `fast_params` + `materializeCandidateParams`, and added single-param zero-frontier `expandAutoEnumForSeedFast` (plus `isLastAep` skip on multi-param and `needsUi` paths).
+  - Verified zero evaluation drift: `eval_time_ms` dropped **-75.1% (4.0× faster)** vs baseline (`17,029.6 -> 4,239.1 ms`).
+- **Milestone 4 — Canonical SCIP Determinism, Regression Tests & Verification (`ProductionGeneratorMilp.cpp`, `tests/test_production_generator.cpp`, `tests/test_expr.cpp`, `tests/test_gamedata_v4.cpp`):**
+  - Canonicalized SCIP `MPModelProto` constraint and hint `(var_index, coeff)` term ordering by ascending `var_index` before invoking `SolveMPModel()`, using a lightweight `GLOP_LINEAR_PROGRAMMING` staging container so we never pay for a redundant unused `SCIPcreate()` + plugin load.
+  - Applied root-only cuts (`separating/maxroundsroot = 3`, `separating/maxrounds = 0`) on `Narrowed`/`Large` MILPs and gave Stage 2 the full remaining budget when `!s1Optimal`. (Evaluated `separating/maxrounds = 1` as well: it lowered `FTL` to `4` with `milp = 22,145 ms`, but slightly degraded `total_nodes` `1,676 -> 1,686`, `tiny` `51 -> 52`, and `wall = 96.63 s`, so `maxrounds = 0` was kept.)
+  - Added 8 pack-free regression tests: 2 LP recovery tests, 4 MILP/pruner/Stage-3c/Co-Product tests, `ExprFastEvalTest.FastValAndPackEvalIndexMatchLegacyEvalBitForBit`, and `GameDataV4ValidationTest.EvaluateNodeFastMatchesEvaluateNodeBitForBit`.
+- **Final Verification (vs `/tmp/eval_iter8_baseline.json`):**
+  - **Build (`build-release`):** `factory_planner`, `gamedata_tool`, `generate_tool`, `factory_planner_tests` — clean exit `0`, **`0` warnings / `0` errors**.
+  - **`ctest` (`build-release`):** **`758 / 758` PASS** (`100%`, `35.75 s`).
+  - **`--eval` (96 scenarios, `/tmp/eval_iter8_after.json`; identical binary also ran `wall = 96.35 s, FTL = 6` on idle host):**
+
+    | Metric | Baseline | Final | Delta |
+    |---|---|---|---|
+    | Pass / Fail / Skip | `94 / 2 / 0` | `94 / 2 / 0` | `0` (2 known Glass Dust dup) |
+    | Solver warnings | `1` (`uiv_antimatter` Stage 3 `status 6`) | **`0`** | **`-1`** |
+    | Ghost nodes | `0` | **`0`** | `0` |
+    | `FALLBACK_TO_LP` | `0` | **`0`** | `0` |
+    | `FEASIBLE_TIME_LIMIT` | `12` | **`7`** (`6` idle) | **`-5` (`-6` idle)** |
+    | `total_nodes` | `1,727` | **`1,676`** | **`-51`** |
+    | `tiny_nodes_lt_1e3` | `66` | **`51`** | **`-15`** |
+    | Wall time (96 scenarios) | `129.93 s` | **`103.46 s`** (`96.35 s` idle) | **`-26.47 s` (`-33.58 s` idle)** |
+    | `prune_time_ms` (sum) | `13,629.4 ms` | **`11,647.8 ms`** | **`-1,981.6 ms` (`-14.5%`)** |
+    | `eval_time_ms` (sum) | `17,029.6 ms` | **`4,239.1 ms`** | **`-12,790.5 ms` (`-75.1%`)** |
+    | `lp_time_ms` (sum) | `23,360.8 ms` | **`17,400.6 ms`** | **`-5,960.2 ms` (`-25.5%`)** |
+    | `milp_time_ms` (sum) | `28,220.9 ms` | **`23,055.3 ms`** | **`-5,165.7 ms` (`-18.3%`)** |
+    | `synthesize_time_ms` (sum) | `1,146.3 ms` | **`801.4 ms`** | **`-344.9 ms` (`-30.1%`)** |
+
+  - **Top-4 Endgame LP / Eval / MILP Highlights (`Baseline -> Final`):**
+    - `gtnh_pwr_umv_eoh_failed_spacetime`: LP `3,896.6 -> 1,250.5 ms (-67.9%)`, Eval `881.2 -> 186.7 ms (-78.8%)`, `1` node
+    - `gtnh_pwr_umv_dyson_swarm_module`: LP `3,184.2 -> 2,408.4 ms (-24.4%)`, Eval `989.1 -> 272.6 ms (-72.4%)`, MILP `500.6 -> 298.6 ms`, `182 -> 175` nodes
+    - `gtnh_pwr_umv_eoh_power_eu`: LP `2,799.3 -> 409.7 ms (-85.4%)`, Eval `733.4 -> 162.9 ms (-77.8%)`, `1` node
+    - `gtnh_pwr_uiv_antimatter`: LP `2,249.6 -> 1,243.0 ms (-44.7%)`, Eval `1,076.1 -> 244.9 ms (-77.2%)`, MILP `1,260.8 -> 1,090.5 ms`, `239` nodes, **`3,364` built (`-30` vs baseline, `+0.7%` power, `0` warnings)**
+  - **3× Repeatability Check (12 separate-process runs, `0` warnings):**
+    - `gtnh_pwr_uiv_antimatter`: **3/3 bit-for-bit identical** (`239` nodes, `3,364` built, `0` tiny, `218.13B EU/t`, `OPTIMAL`)
+    - `gtnh_stainless_steel_hv`: **3/3 bit-for-bit identical** (`25` nodes [`-8`], `109` built [`-6`], `0` tiny, `39,841.1 EU/t`, `OPTIMAL`)
+    - `gtnh_nitrobenzene_iv_standalone`: **3/3 bit-for-bit identical** (`33` nodes [`-2`], `34` built [`-6` vs baseline], `0` tiny, `28,806.0 EU/t`, `10.773` raw, `FEASIBLE_TIME_LIMIT`)
+    - `gtnh_pwr_ev_benzene_eu`: identical discrete solution **3/3** (`45` nodes, `52` built, `3` tiny, `17` excess, `ev:2,lv:9,mv:25`; `1,182.31–1,182.32 EU/t` [`0.0008%` spread], `3.954407` raw)
+  - **Extended Fuzz Runs (`0` invariant failures across all 110 cases):**
+    - **`gtnh@2.9.3` (`N=60`, `seed=42`, `max_unlocked_tier=iv`):** `47 feasible, 13 infeasible, 0 invariant failures | median = 458.3 ms, max = 2,760.6 ms, wall = 34.67 s` (`-33.8%` wall and `-45.5%` max vs Iter 7's `52.35 s` / `5,065.8 ms`)
+    - **`factorio@2.1.25` (`N=25`, `seed=42`):** `20 feasible, 5 infeasible, 0 invariant failures | median = 32.7 ms, max = 111.1 ms, wall = 0.99 s`
+    - **`satisfactory@1.2.4.0` (`N=25`, `seed=42`):** `21 feasible, 4 infeasible, 0 invariant failures | median = 28.3 ms, max = 838.2 ms, wall = 3.75 s`
+- **Key Learnings:**
+  1. **OR-Tools 9.14 ASLR Non-Determinism:** `MPConstraint::coefficients_` stores terms in `absl::flat_hash_map<const MPVariable*, double>`, whose iteration order varies per process via ASLR heap addresses and hash randomization. Canonicalizing `(var_index, coeff)` in `MPModelProto` and calling `SolveMPModel()` (with a lightweight GLOP staging container) eliminates cross-process solver drift completely.
+  2. **`gtnh_pwr_ev_benzene_eu` Mathematical Bound:** Iter 6's `10`-node line was caused by non-minimal Farkas accidentally banning a legitimate refinery recipe. Under Iter 7/8's minimal-support Farkas, the `11`-node / `0`-tiny route requires `+49.39%` more Oak Logs, so at `simplicity_tolerance = 5%`, `<= 12` nodes is mathematically infeasible; Iter 8 trims it from `52` nodes / `13` tiny to `44–45` nodes / `2–3` tiny.
+  3. **Warm-Start Support vs Candidate Subset:** Building Stage 1's `subset1` from `prunedX` dropped too many viable alternatives (`+30` total nodes across the suite). Keeping `subset1` built from full `xScaledSol` while passing `runFastSupportPruner`'s `prunedX` strictly as the warm-start hint captures the pruning benefits with zero optimality loss.
+  4. **Stage C Hot Path:** Pre-indexed `PackEvalIndex` + 16-byte `FastVal` + reusable `NodeEvalScratch` + `FlatMetricMap` + lazy `fast_params` cuts `eval_time_ms` by ~75–76% (~4× faster) while keeping `evaluate()` bit-for-bit identical.
+
+
 
 
 

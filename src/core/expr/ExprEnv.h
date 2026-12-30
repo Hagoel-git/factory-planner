@@ -5,6 +5,9 @@
 #include "core/expr/ExprValue.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -211,12 +214,100 @@ struct OptionSetEvalData {
     std::unordered_map<std::string, std::unordered_map<std::string, EvalValue>> option_attrs;
 };
 
+struct PackEvalIndex {
+    struct IndexedOptionSet {
+        std::string id;
+        std::vector<std::string> option_keys;
+        std::unordered_map<std::string, int32_t> key_to_opt_idx;
+        size_t num_attrs = 0;
+        std::unordered_map<std::string, int32_t> attr_name_to_idx;
+        std::vector<FastVal> attr_defaults; // size == num_attrs
+        std::vector<FastVal> flat_attrs;    // size == option_keys.size() * num_attrs
+    };
+
+    // Stable storage for any string values referenced by FastVal::stringPtr
+    std::deque<std::string> owned_strings;
+
+    std::unordered_map<std::string, int32_t> game_attr_index;
+    std::vector<FastVal> game_attrs;
+
+    std::unordered_map<std::string, int32_t> machine_attr_index;
+    std::vector<FastVal> machine_attr_defaults;
+
+    std::unordered_map<std::string, int32_t> recipe_attr_index;
+    std::vector<FastVal> recipe_attr_defaults;
+
+    std::unordered_map<std::string, int32_t> port_attr_index;
+    std::vector<FastVal> port_attr_defaults;
+
+    std::unordered_map<std::string, int32_t> resource_attr_index;
+    std::vector<FastVal> resource_attr_defaults;
+
+    std::vector<IndexedOptionSet> option_sets;
+    std::unordered_map<std::string, int32_t> option_set_index;
+
+    std::vector<std::string> resource_ids;
+    std::unordered_map<std::string, int32_t> resource_id_index;
+    std::vector<std::unordered_set<std::string>> resource_tags;
+    std::vector<std::vector<FastVal>> resource_fast_attrs; // sparse attr_id-tagged
+
+    std::vector<std::vector<double>> array_tables;
+    std::unordered_map<std::string, int32_t> array_table_index;
+
+    std::vector<std::unordered_map<std::string, double>> object_tables;
+    std::unordered_map<std::string, int32_t> object_table_index;
+
+    std::unordered_map<std::string, int32_t> param_index;
+    std::unordered_map<std::string, int32_t> global_index;
+
+    const std::string* internString(const std::string& s) {
+        owned_strings.push_back(s);
+        return &owned_strings.back();
+    }
+
+    FastVal toFastVal(const EvalValue& ev) {
+        if (ev.isNumber()) return FastVal::number(ev.asNumber());
+        if (ev.isBool()) return FastVal::boolean(ev.asBool());
+        if (ev.isString()) return FastVal::stringPtr(internString(ev.asString()));
+        if (ev.isOption()) {
+            const auto& ov = ev.asOption();
+            auto sit = option_set_index.find(ov.option_set);
+            int32_t setIdx = (sit != option_set_index.end()) ? sit->second : -1;
+            int32_t optIdx = -1;
+            if (setIdx >= 0 && ov.key.has_value()) {
+                auto oit = option_sets[static_cast<size_t>(setIdx)].key_to_opt_idx.find(*ov.key);
+                if (oit != option_sets[static_cast<size_t>(setIdx)].key_to_opt_idx.end()) {
+                    optIdx = oit->second;
+                }
+            }
+            return FastVal::indexedOption(setIdx, optIdx);
+        }
+        if (ev.isResource()) {
+            const auto& rv = ev.asResource();
+            int32_t resIdx = -1;
+            if (rv.id.has_value()) {
+                auto rit = resource_id_index.find(*rv.id);
+                if (rit != resource_id_index.end()) {
+                    resIdx = rit->second;
+                }
+            }
+            return FastVal::indexedResource(resIdx);
+        }
+        return FastVal::unset();
+    }
+};
+
 struct EvalEnv {
     // Optional non-owning pointer to an immutable pack-level EvalEnv. When set,
     // ExprEvaluator reads pack-level tables (game_ticks_per_second, game_attrs,
     // *_attr_defaults, resources, option_sets, array_tables, object_tables)
     // from *base instead of copying them into per-evaluation EvalEnv instances.
     const EvalEnv* base = nullptr;
+
+    // Immutable pack-level flat index (owned ONLY on GamePackage::base_eval_env;
+    // child EvalEnvs read packEnv().pack_index with zero shared_ptr refcount churn).
+    std::shared_ptr<const PackEvalIndex> owned_pack_index;
+    const PackEvalIndex* pack_index = nullptr;
 
     const EvalEnv& packEnv() const {
         return base != nullptr ? *base : *this;
@@ -248,8 +339,36 @@ struct EvalEnv {
     std::unordered_map<std::string, EvalValue> params;
     std::unordered_map<std::string, EvalValue> lets;
 
+    // Optional flat indexed fast-path buffers (nullptr => fallback to string maps above)
+    const FastVal* globals_fast = nullptr;
+    size_t globals_fast_count = 0;
+
+    const FastVal* params_fast = nullptr;
+    const uint32_t* params_fast_gen = nullptr;
+    uint32_t params_fast_cur_gen = 0;
+    size_t params_fast_count = 0;
+
+    const FastVal* lets_fast = nullptr;
+    size_t lets_fast_count = 0;
+
+    const FastVal* machine_fast_attrs = nullptr;
+    size_t machine_fast_attrs_count = 0;
+    const std::string* machine_id_ptr = nullptr;
+
+    const FastVal* recipe_fast_attrs = nullptr;
+    size_t recipe_fast_attrs_count = 0;
+    const std::string* recipe_id_ptr = nullptr;
+
+    const FastVal* port_fast_attrs = nullptr;
+    size_t port_fast_attrs_count = 0;
+    const std::string* port_dir_ptr = nullptr;
+    int32_t port_base_res_idx = -2; // -2 = fallback to port.base_resource, -1 = null, >=0 = res_idx
+    int32_t port_res_idx = -2;      // -2 = fallback to port.resource, -1 = null, >=0 = res_idx
+
     double craft_time = 1.0;
     std::optional<EvalValue> option_value; // Bound during allowed_if evaluation
+    bool has_fast_option_value = false;
+    FastVal fast_option_value;
     // When true (PanelNodeFilter), missing param.* entries evaluate safely as unset/null
     // instead of returning an unbound-parameter runtime ERROR.
     bool cross_profile_safe_params = false;

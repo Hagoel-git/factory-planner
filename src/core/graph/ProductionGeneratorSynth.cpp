@@ -105,6 +105,7 @@ bool GenerateContext::runStageFSynthesizeAndLayout() {
 
     for (size_t k = 0; k < numCands; ++k) {
         if (xSol[k] <= 0.0) continue;
+        materializeCandidateParams(*pkg, candidates[k]);
         const auto& cand = candidates[k];
         const gamedata::Recipe& rec = pkg->recipes[cand.recipe_idx];
 

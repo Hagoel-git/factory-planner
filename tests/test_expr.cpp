@@ -1300,3 +1300,185 @@ TEST(ExprPanelNodeFilterTest, CrossProfileSafeParamsAndContextRules) {
     EXPECT_TRUE(evalFilter("is_set(param.clock) && param.clock > 150", populatedEnv).value.asBool());
     EXPECT_TRUE(evalFilter("is_set(param.hydrated) && param.hydrated", populatedEnv).value.asBool());
 }
+
+TEST(ExprFastEvalTest, FastValAndPackEvalIndexMatchLegacyEvalBitForBit) {
+    // Build a CompileEnv covering numbers, bools, strings, option sets, resources,
+    // slots, array/object tables, params, globals, and lets.
+    CompileEnv cenv = makeStandardCompileEnv();
+    cenv.context = ExprContext::PreSolveAfterCraftTime;
+    cenv.game_attrs["g_scale"] = AttrType::Number;
+    cenv.resource_attrs["density"] = AttrType::Number;
+    cenv.tables["arr_tbl"] = TableKind::Array;
+    cenv.tables["obj_tbl"] = TableKind::Object;
+    cenv.globals["allow_hv"] = {ExprType::boolean(), false};
+    cenv.let_types["l_num"] = ExprType::number();
+
+    // Build an unindexed legacy EvalEnv and a parallel PackEvalIndex-backed EvalEnv.
+    EvalEnv legacyBase = makeStandardEvalEnv();
+    legacyBase.game_attrs["g_scale"] = EvalValue::number(2.5);
+    legacyBase.resources["iron_ore"] = ResourceEvalData{
+        {"ore", "smeltable"},
+        {{"density", EvalValue::number(7.8)}}
+    };
+    legacyBase.array_tables["arr_tbl"] = {1.0, 2.5, 4.0};
+    legacyBase.object_tables["obj_tbl"] = {{"hv", 128.0}, {"iron_ore", 42.0}};
+
+    auto packIdx = std::make_shared<PackEvalIndex>();
+    packIdx->game_attr_index["g_scale"] = 0;
+    packIdx->game_attrs.push_back(FastVal::number(2.5));
+    packIdx->param_index["voltage_tier"] = 0;
+    packIdx->param_index["clock"] = 1;
+    packIdx->param_index["hydrated"] = 2;
+    packIdx->param_index["prolif"] = 3;
+    packIdx->param_index["modules"] = 4;
+    packIdx->global_index["allow_hv"] = 0;
+
+    // Option set "gt_tiers"
+    {
+        PackEvalIndex::IndexedOptionSet ios;
+        ios.id = "gt_tiers";
+        const auto& srcOs = legacyBase.option_sets.at("gt_tiers");
+        std::vector<std::string> optKeys;
+        for (const auto& [k, _] : srcOs.option_attrs) optKeys.push_back(k);
+        std::sort(optKeys.begin(), optKeys.end());
+        ios.option_keys = optKeys;
+        for (size_t i = 0; i < optKeys.size(); ++i) {
+            ios.key_to_opt_idx[optKeys[i]] = static_cast<int32_t>(i);
+        }
+        std::vector<std::string> attrNames;
+        for (const auto& [ak, _] : srcOs.attr_defaults) attrNames.push_back(ak);
+        std::sort(attrNames.begin(), attrNames.end());
+        ios.num_attrs = attrNames.size();
+        for (size_t ai = 0; ai < attrNames.size(); ++ai) {
+            ios.attr_name_to_idx[attrNames[ai]] = static_cast<int32_t>(ai);
+            ios.attr_defaults.push_back(packIdx->toFastVal(srcOs.attr_defaults.at(attrNames[ai])));
+        }
+        ios.flat_attrs.resize(ios.option_keys.size() * ios.num_attrs);
+        for (size_t oi = 0; oi < ios.option_keys.size(); ++oi) {
+            const size_t base = oi * ios.num_attrs;
+            for (size_t ai = 0; ai < ios.num_attrs; ++ai) ios.flat_attrs[base + ai] = ios.attr_defaults[ai];
+            const auto& oattrs = srcOs.option_attrs.at(ios.option_keys[oi]);
+            for (const auto& [ak, av] : oattrs) {
+                auto ait = ios.attr_name_to_idx.find(ak);
+                if (ait != ios.attr_name_to_idx.end()) {
+                    ios.flat_attrs[base + static_cast<size_t>(ait->second)] = packIdx->toFastVal(av);
+                }
+            }
+        }
+        packIdx->option_set_index["gt_tiers"] = 0;
+        packIdx->option_sets.push_back(std::move(ios));
+    }
+
+    // Resource "iron_ore"
+    packIdx->resource_attr_index["density"] = 0;
+    packIdx->resource_attr_defaults.push_back(FastVal::number(0.0));
+    packIdx->resource_id_index["iron_ore"] = 0;
+    packIdx->resource_ids.push_back("iron_ore");
+    packIdx->resource_tags.push_back({"ore", "smeltable"});
+    {
+        FastVal d = FastVal::number(7.8);
+        d.attr_id = 0;
+        packIdx->resource_fast_attrs.push_back({d});
+    }
+
+    packIdx->array_table_index["arr_tbl"] = 0;
+    packIdx->array_tables.push_back(legacyBase.array_tables["arr_tbl"]);
+    packIdx->object_table_index["obj_tbl"] = 0;
+    packIdx->object_tables.push_back(legacyBase.object_tables["obj_tbl"]);
+
+    EvalEnv fastBase = legacyBase;
+    fastBase.pack_index = packIdx.get();
+    fastBase.owned_pack_index = packIdx;
+
+    std::unordered_map<std::string, int32_t> letIdxMap{{"l_num", 0}};
+    std::vector<FastVal> globalsFast = {FastVal::boolean(true)};
+    std::vector<FastVal> paramsFast = {
+        FastVal::indexedOption(0, packIdx->option_sets[0].key_to_opt_idx.at("hv")),
+        FastVal::number(150.0),
+        FastVal::boolean(false),
+        FastVal::indexedResource(0),
+        FastVal::unset()
+    };
+    std::vector<uint32_t> paramsGen = {1, 1, 1, 1, 0};
+    std::vector<FastVal> letsFast = {FastVal::number(-0.0)};
+
+    EvalEnv legEnv = EvalEnv::withBase(legacyBase);
+    legEnv.globals["allow_hv"] = EvalValue::boolean(true);
+    legEnv.params["voltage_tier"] = EvalValue::option("gt_tiers", "hv");
+    legEnv.params["clock"] = EvalValue::number(150.0);
+    legEnv.params["hydrated"] = EvalValue::boolean(false);
+    legEnv.params["prolif"] = EvalValue::resource("iron_ore");
+    legEnv.params["modules"] = EvalValue::slots("modules", {"speed-module-3", std::nullopt, "speed-module-3"});
+    legEnv.lets["l_num"] = EvalValue::number(-0.0);
+
+    paramsFast[4] = FastVal::boxedPtr(&legEnv.params["modules"]);
+    paramsGen[4] = 1;
+
+    EvalEnv fstEnv = EvalEnv::withBase(fastBase);
+    fstEnv.globals_fast = globalsFast.data();
+    fstEnv.globals_fast_count = globalsFast.size();
+    fstEnv.params_fast = paramsFast.data();
+    fstEnv.params_fast_gen = paramsGen.data();
+    fstEnv.params_fast_cur_gen = 1;
+    fstEnv.params_fast_count = paramsFast.size();
+    fstEnv.lets_fast = letsFast.data();
+    fstEnv.lets_fast_count = letsFast.size();
+    fstEnv.params["modules"] = legEnv.params["modules"];
+
+    auto checkParity = [&](const std::string& src, ExpectedType et) {
+        CompileResult cr = compile(src, cenv, et);
+        ASSERT_TRUE(cr.ok) << src << " failed compile: " << cr.error.message;
+        const EvalResult legRes = evaluate(cr.expr, legEnv);
+        CompiledExpr boundExpr = cr.expr;
+        bindAstSlots(boundExpr, *packIdx, &letIdxMap);
+        FastVal fv;
+        EvalValue boxed;
+        std::string err;
+        const bool ok = evaluateFast(boundExpr, fstEnv, fv, boxed, err);
+        EXPECT_EQ(ok, legRes.ok) << "ok mismatch on: " << src;
+        if (!ok) {
+            EXPECT_EQ(err, legRes.error) << "error mismatch on: " << src;
+            return;
+        }
+        const EvalValue mat = fastValToEvalValue(fv, packIdx.get());
+        EXPECT_EQ(mat, legRes.value) << "value mismatch on: " << src;
+        if (legRes.value.isNumber()) {
+            EXPECT_EQ(std::signbit(mat.asNumber()), std::signbit(legRes.value.asNumber()))
+                << "signbit mismatch on: " << src;
+        }
+    };
+
+    checkParity("l_num", ExpectedType::Number);
+    checkParity("param.clock * game.g_scale + lookup('arr_tbl', 1)", ExpectedType::Number);
+    checkParity("param.voltage_tier.t + lookup('obj_tbl', param.voltage_tier)", ExpectedType::Number);
+    checkParity("param.voltage_tier.key == 'hv' && !param.hydrated", ExpectedType::Bool);
+    checkParity("param.voltage_tier == 'hv'", ExpectedType::Bool);
+    checkParity("param.prolif.id == 'iron_ore' && has_tag(param.prolif, 'ore')", ExpectedType::Bool);
+    checkParity("param.prolif.density + lookup('obj_tbl', param.prolif)", ExpectedType::Number);
+    checkParity("is_set(param.voltage_tier) && is_set(param.prolif) && global.allow_hv", ExpectedType::Bool);
+    checkParity("count(param.modules)", ExpectedType::Number);
+    checkParity("count(param.modules, 'speed-module-3')", ExpectedType::Number);
+    checkParity("sum(param.modules.speed)", ExpectedType::Number);
+    checkParity("1 / 0", ExpectedType::Number);
+
+    // Unset Option & Resource error parity + cross_profile_safe_params
+    paramsFast[0] = FastVal::indexedOption(0, -1);
+    paramsFast[3] = FastVal::indexedResource(-1);
+    legEnv.params["voltage_tier"] = EvalValue::option("gt_tiers", std::nullopt);
+    legEnv.params["prolif"] = EvalValue::resource(std::nullopt);
+    checkParity("param.voltage_tier.t", ExpectedType::Number);
+    checkParity("param.voltage_tier.key", ExpectedType::Any);
+    checkParity("param.prolif.id", ExpectedType::Any);
+    checkParity("param.prolif.density", ExpectedType::Number);
+    checkParity("is_set(param.voltage_tier)", ExpectedType::Bool);
+    checkParity("is_set(param.prolif)", ExpectedType::Bool);
+
+    // cross_profile_safe_params with missing fast param slot (gen mismatch)
+    paramsGen[1] = 0;
+    legEnv.params.erase("clock");
+    legEnv.cross_profile_safe_params = true;
+    fstEnv.cross_profile_safe_params = true;
+    checkParity("param.clock > 100", ExpectedType::Bool);
+    checkParity("param.clock == 0", ExpectedType::Bool);
+    checkParity("param.clock + 1", ExpectedType::Number);
+}

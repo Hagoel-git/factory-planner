@@ -19,19 +19,32 @@ struct StageLockHandle {
     operations_research::MPConstraint* constraint = nullptr;
     double objective_val = 0.0;
     double max_abs_coeff = 1.0;
+    double relaxed_rel_tol = 0.0;
     std::vector<std::pair<operations_research::MPVariable*, double>> fixed_zero_vars;
 
-    void relax(double relTol, double absTol) const {
+    void relaxBoundOnly(double relTol, double absTol) {
         if (constraint != nullptr && max_abs_coeff > 0.0) {
             const double scaledObj = objective_val / max_abs_coeff;
             const double scaledTol = std::max(absTol, relTol * std::abs(scaledObj));
-            constraint->SetUB(scaledObj + scaledTol);
+            const double newUb = scaledObj + scaledTol;
+            if (newUb > constraint->ub()) {
+                constraint->SetUB(newUb);
+            }
         }
+        relaxed_rel_tol = std::max(relaxed_rel_tol, relTol);
+    }
+
+    void unfixZeroVars() const {
         for (const auto& [var, prevUb] : fixed_zero_vars) {
             if (var != nullptr && var->ub() < prevUb) {
                 var->SetUB(prevUb);
             }
         }
+    }
+
+    void relax(double relTol, double absTol) {
+        relaxBoundOnly(relTol, absTol);
+        unfixZeroVars();
     }
 };
 
@@ -53,7 +66,8 @@ operations_research::MPSolver::ResultStatus solveGlopWithRetry(
     bool allowRetryOnSpuriousUnbounded = false,
     int64_t maxTotalMs = 0,
     bool forceFreshBasis = false,
-    bool* outUsedRelaxedFeasTol = nullptr);
+    bool* outUsedRelaxedFeasTol = nullptr,
+    GlopRetryHint* retryHint = nullptr);
 
 operations_research::MPSolver::ResultStatus solveMinimizeStage(
     operations_research::MPSolver& solver,
@@ -63,7 +77,8 @@ operations_research::MPSolver::ResultStatus solveMinimizeStage(
     bool allowFeasTolRelaxOnInfeasible = false,
     int64_t maxTotalMs = 0,
     bool forceFreshBasis = false,
-    bool* outUsedRelaxedFeasTol = nullptr);
+    bool* outUsedRelaxedFeasTol = nullptr,
+    GlopRetryHint* retryHint = nullptr);
 
 LpTerms bindLinearCost(
     const LinearCost& cost,

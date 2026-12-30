@@ -114,6 +114,9 @@ bool propagateReferencedGlobalStatuses(
     std::unordered_set<std::string>& warnedGlobalsOnNode,
     EvalStatus& inOutStatus,
     std::vector<EvalMessage>& inOutMessages) {
+    if (globals.all_ok || cexpr.referenced_globals.empty()) {
+        return true;
+    }
     for (const std::string& gid : cexpr.referenced_globals) {
         auto st_it = globals.status_by_global.find(gid);
         if (st_it == globals.status_by_global.end()) {
@@ -980,6 +983,10 @@ ResolvedGlobals resolveProjectGlobals(
     const std::unordered_map<std::string, ParamValue>& storedGlobals,
     const std::unordered_set<std::string>& invalidRawGlobalIds) {
     ResolvedGlobals result;
+    const expr::PackEvalIndex* packIdx = pkg.base_eval_env.pack_index;
+    result.all_ok = true;
+    result.fast_values.assign(pkg.globals.size(), expr::FastVal::unset());
+    result.status_by_index.assign(pkg.globals.size(), EvalStatus::OK);
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
 
     for (const std::string& gid : pkg.global_eval_order) {
@@ -1005,6 +1012,16 @@ ResolvedGlobals resolveProjectGlobals(
         result.visible[gid] = gres.visible;
         result.param_ui[gid] = std::move(gres.ui);
         result.status_by_global[gid] = gres.status;
+        if (gres.status != EvalStatus::OK) {
+            result.all_ok = false;
+        }
+        if (packIdx != nullptr) {
+            auto git = packIdx->global_index.find(gid);
+            if (git != packIdx->global_index.end() &&
+                static_cast<size_t>(git->second) < result.status_by_index.size()) {
+                result.status_by_index[static_cast<size_t>(git->second)] = gres.status;
+            }
+        }
         if (!gres.messages.empty()) {
             result.messages_by_global[gid] = std::move(gres.messages);
         }
@@ -1012,6 +1029,47 @@ ResolvedGlobals resolveProjectGlobals(
             result.resolved_values[gid] = gres.resolved_param;
             result.eval_values[gid] = gres.eval_value;
             env.globals[gid] = gres.eval_value;
+            if (packIdx != nullptr) {
+                auto git = packIdx->global_index.find(gid);
+                if (git != packIdx->global_index.end() &&
+                    static_cast<size_t>(git->second) < result.fast_values.size()) {
+                    const auto& ev = gres.eval_value;
+                    if (ev.isNumber()) {
+                        result.fast_values[static_cast<size_t>(git->second)] = expr::FastVal::number(ev.asNumber());
+                    } else if (ev.isBool()) {
+                        result.fast_values[static_cast<size_t>(git->second)] = expr::FastVal::boolean(ev.asBool());
+                    } else if (ev.isOption()) {
+                        const auto& ov = ev.asOption();
+                        int32_t setIdx = gdef->option_set_idx;
+                        int32_t optIdx = -1;
+                        if (setIdx >= 0 && ov.key.has_value()) {
+                            auto oit = packIdx->option_sets[static_cast<size_t>(setIdx)].key_to_opt_idx.find(*ov.key);
+                            if (oit != packIdx->option_sets[static_cast<size_t>(setIdx)].key_to_opt_idx.end()) {
+                                optIdx = oit->second;
+                            }
+                        }
+                        result.fast_values[static_cast<size_t>(git->second)] =
+                            expr::FastVal::indexedOption(setIdx, optIdx);
+                    } else if (ev.isResource()) {
+                        const auto& rv = ev.asResource();
+                        int32_t resIdx = -1;
+                        if (rv.id.has_value()) {
+                            auto rit = packIdx->resource_id_index.find(*rv.id);
+                            if (rit != packIdx->resource_id_index.end()) {
+                                resIdx = rit->second;
+                            }
+                        }
+                        result.fast_values[static_cast<size_t>(git->second)] =
+                            expr::FastVal::indexedResource(resIdx);
+                    } else if (ev.isString()) {
+                        result.fast_values[static_cast<size_t>(git->second)] =
+                            expr::FastVal::stringPtr(&result.eval_values[gid].asString());
+                    } else {
+                        result.fast_values[static_cast<size_t>(git->second)] =
+                            expr::FastVal::boxedPtr(&result.eval_values[gid]);
+                    }
+                }
+            }
         }
     }
 
@@ -1211,6 +1269,10 @@ NodeEval evaluateNode(
     expr::EvalEnv env = expr::EvalEnv::withBase(pkg.base_eval_env);
     populateMachineAndRecipeEnv(*machine, *recipe, env);
     env.globals_ptr = &globals.eval_values;
+    if (!globals.fast_values.empty()) {
+        env.globals_fast = globals.fast_values.data();
+        env.globals_fast_count = globals.fast_values.size();
+    }
 
     std::unordered_set<std::string> warnedGlobalsOnNode;
 
@@ -1282,8 +1344,14 @@ NodeEval evaluateNode(
 
     bool step1Failed = false;
     std::unordered_set<std::string> failedParamIds;
-    for (const std::string& pid : profile->params) {
-        const ParameterDef* pdef = pkg.findParameter(pid);
+    const bool usePreIdxParams = (profile->resolved_param_indices.size() == paramCount);
+    for (size_t pi = 0; pi < paramCount; ++pi) {
+        const std::string& pid = profile->params[pi];
+        const ParameterDef* pdef = usePreIdxParams
+            ? (profile->resolved_param_indices[pi] < pkg.parameters.size()
+                   ? &pkg.parameters[profile->resolved_param_indices[pi]]
+                   : nullptr)
+            : pkg.findParameter(pid);
         if (pdef == nullptr) {
             continue;
         }
@@ -1337,8 +1405,15 @@ NodeEval evaluateNode(
         nodeEval.resolved_lets.reserve(letOrder.size());
     }
 
-    for (const std::string& lname : letOrder) {
-        const expr::CompiledExpr& lexpr = compiledLets.at(lname);
+    const bool usePreIdxLets =
+        !crp.has_let_overrides &&
+        profile->ordered_compiled_lets.size() == letOrder.size();
+    for (size_t li = 0; li < letOrder.size(); ++li) {
+        const std::string& lname = letOrder[li];
+        const expr::CompiledExpr& lexpr =
+            (usePreIdxLets && profile->ordered_compiled_lets[li] != nullptr)
+                ? *profile->ordered_compiled_lets[li]
+                : compiledLets.at(lname);
         auto makeLetSrc = [&]() -> std::string {
             return crp.has_let_overrides && recipe->overrides.let.count(lname)
                 ? ("recipes/" + recipe->id + "/overrides/let/" + lname)
@@ -1542,7 +1617,9 @@ NodeEval evaluateNode(
                 continue;
             }
 
-            if (pkg.findResource(resolvedResView) == nullptr) {
+            if (!isDynamicRes && p.resolved_res_idx >= 0) {
+                // Static resource already validated at Stage 9
+            } else if (pkg.findResource(resolvedResView) == nullptr) {
                 env.port.attrs_ptr = nullptr;
                 failRuntimeError(
                     "resolved resource '" + std::string(resolvedResView) + "' missing from loaded data",
@@ -1774,6 +1851,36 @@ NodeEval evaluateNode(
         return true;
     };
 
+    if (linearMetricsOnly && crp.metric_overrides.empty() &&
+        !profile->ordered_metrics.empty()) {
+        for (const ProfileMetricEntry* mp : profile->ordered_linear_metrics) {
+            const ProfileMetricEntry& mentry = *mp;
+            const std::string& mid = mentry.metric_id;
+            auto makeMetricPrefix = [&]() -> std::string {
+                return "profiles/" + profile->id + "/metrics/" + mid;
+            };
+            auto makeMetricEnabledSrc = [&]() -> std::string {
+                return makeMetricPrefix() + "/enabled";
+            };
+            bool mEnabled = true;
+            if (!evalBoolOrExpr(mentry.enabled, true, makeMetricEnabledSrc, mEnabled)) {
+                return nodeEval;
+            }
+            if (!mEnabled) {
+                nodeEval.metric_coeffs.push_back(EvaluatedMetricCoeff{mid, false, mentry.form, 0.0});
+                continue;
+            }
+            double coeff = 0.0;
+            expr::EvalValue cval;
+            if (!evalCompiledExpr(mentry.compiled_expr, makeMetricPrefix, cval)) {
+                return nodeEval;
+            }
+            coeff = expr::normalizeZero(cval.asNumber());
+            nodeEval.metric_coeffs.push_back(EvaluatedMetricCoeff{mid, true, mentry.form, coeff});
+        }
+        return nodeEval;
+    }
+
     for (const std::string& mid : profile->metric_order) {
         const bool isOverridden = (crp.metric_overrides.find(mid) != crp.metric_overrides.end());
         if (!evalOneMetric(mid, isOverridden)) {
@@ -1790,6 +1897,990 @@ NodeEval evaluateNode(
     }
 
     return nodeEval;
+}
+
+void evaluateNodeFast(
+    const GamePackage& pkg,
+    const Machine& machine,
+    const Recipe& recipe,
+    const Profile& profile,
+    std::span<const std::pair<uint32_t, expr::FastVal>> paramOverrides,
+    const ResolvedGlobals& globals,
+    NodeEvalScratch& scratch) {
+    const expr::PackEvalIndex* packIdx = pkg.base_eval_env.pack_index;
+    const size_t paramCount = profile.params.size();
+    const bool hasPreIdxProfile =
+        (packIdx != nullptr) &&
+        (profile.resolved_param_indices.size() == paramCount) &&
+        (profile.param_is_port_bound.size() == paramCount) &&
+        (profile.ordered_compiled_lets.size() == profile.let_evaluation_order.size()) &&
+        (profile.extra_port_res_idx.size() == profile.extra_ports.size()) &&
+        (profile.extra_port_param_idx.size() == profile.extra_ports.size()) &&
+        (globals.fast_values.size() == pkg.globals.size());
+
+    bool needFallback = !hasPreIdxProfile;
+    if (!needFallback && !recipe.compiled_by_profile.empty()) {
+        auto crpIt = recipe.compiled_by_profile.find(profile.id);
+        if (crpIt != recipe.compiled_by_profile.end()) {
+            const auto& crp = crpIt->second;
+            if (crp.has_let_overrides || !crp.extra_requires.empty() ||
+                crp.craft_time_override.has_value() ||
+                crp.input_amount_override.has_value() ||
+                crp.output_amount_override.has_value() ||
+                crp.port_enabled_override.is_present ||
+                crp.input_enabled_override.is_present ||
+                crp.output_enabled_override.is_present ||
+                !crp.metric_overrides.empty()) {
+                needFallback = true;
+            } else {
+                for (const auto& cp : crp.in_ports) {
+                    if (cp.has_resource_expr || cp.compiled_enabled.is_present || cp.has_amount_expr) {
+                        needFallback = true;
+                        break;
+                    }
+                }
+                if (!needFallback) {
+                    for (const auto& cp : crp.out_ports) {
+                        if (cp.has_resource_expr || cp.compiled_enabled.is_present || cp.has_amount_expr) {
+                            needFallback = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!needFallback) {
+        for (size_t pi = 0; pi < paramCount; ++pi) {
+            const uint32_t gpi = profile.resolved_param_indices[pi];
+            if (gpi >= pkg.parameters.size() || pkg.parameters[gpi].type == ParameterType::Slots) {
+                needFallback = true;
+                break;
+            }
+        }
+    }
+    if (!needFallback && !profile.ordered_metrics.empty()) {
+        for (const ProfileMetricEntry* mp : profile.ordered_linear_metrics) {
+            if (mp->metric_idx == UINT32_MAX) {
+                needFallback = true;
+                break;
+            }
+        }
+    }
+
+    auto runFallback = [&]() {
+        scratch.used_fallback = true;
+        scratch.fallback_params_tmp.clear();
+        for (const auto& [pIdx, fv] : paramOverrides) {
+            if (pIdx >= pkg.parameters.size()) continue;
+            const auto& pdef = pkg.parameters[pIdx];
+            switch (fv.kind) {
+                case expr::FastValKind::Number:
+                    scratch.fallback_params_tmp[pdef.id] = ParamValue::number(fv.d);
+                    break;
+                case expr::FastValKind::Bool:
+                    scratch.fallback_params_tmp[pdef.id] = ParamValue::boolean(fv.b);
+                    break;
+                case expr::FastValKind::IndexedOption:
+                    if (packIdx != nullptr && fv.opt.set_idx >= 0 && fv.opt.opt_idx >= 0) {
+                        scratch.fallback_params_tmp[pdef.id] = ParamValue::string(
+                            packIdx->option_sets[static_cast<size_t>(fv.opt.set_idx)]
+                                .option_keys[static_cast<size_t>(fv.opt.opt_idx)]);
+                    } else {
+                        scratch.fallback_params_tmp[pdef.id] = ParamValue::null();
+                    }
+                    break;
+                case expr::FastValKind::IndexedResource:
+                    if (packIdx != nullptr && fv.res_idx >= 0) {
+                        scratch.fallback_params_tmp[pdef.id] = ParamValue::string(
+                            packIdx->resource_ids[static_cast<size_t>(fv.res_idx)]);
+                    } else {
+                        scratch.fallback_params_tmp[pdef.id] = ParamValue::null();
+                    }
+                    break;
+                case expr::FastValKind::StringPtr:
+                    scratch.fallback_params_tmp[pdef.id] =
+                        fv.str_ptr ? ParamValue::string(*fv.str_ptr) : ParamValue::null();
+                    break;
+                default:
+                    scratch.fallback_params_tmp[pdef.id] = ParamValue::null();
+                    break;
+            }
+        }
+        scratch.fallback_eval = evaluateNode(
+            pkg, machine, recipe, profile, scratch.fallback_params_tmp, globals, {},
+            /*collectUi=*/false, /*linearMetricsOnly=*/true, /*collectPostSolveCache=*/false);
+        scratch.status = scratch.fallback_eval.status;
+        scratch.craft_time_s = scratch.fallback_eval.craft_time_s;
+        scratch.first_error_msg.clear();
+        if (!scratch.fallback_eval.messages.empty()) {
+            scratch.first_error_msg = scratch.fallback_eval.messages.front().text;
+        }
+    };
+
+    if (needFallback) {
+        runFallback();
+        return;
+    }
+
+    // Reset reusable scratch state (zero heap allocations after first call)
+    scratch.used_fallback = false;
+    scratch.has_boxed_param = false;
+    scratch.status = EvalStatus::OK;
+    scratch.first_error_msg.clear();
+    scratch.craft_time_s = 0.0;
+    scratch.active_ports.clear();
+    scratch.linear_metrics.clear();
+    if (!globals.all_ok) {
+        scratch.warned_globals.clear();
+    }
+
+    const size_t totalParams = pkg.parameters.size();
+    if (scratch.param_fast.size() < totalParams) {
+        scratch.param_fast.resize(totalParams);
+        scratch.param_fast_gen.assign(totalParams, 0);
+        scratch.failed_param_gen.assign(totalParams, 0);
+    }
+    if (++scratch.param_gen == 0) {
+        std::fill(scratch.param_fast_gen.begin(), scratch.param_fast_gen.end(), 0);
+        scratch.param_gen = 1;
+    }
+    if (++scratch.failed_gen == 0) {
+        std::fill(scratch.failed_param_gen.begin(), scratch.failed_param_gen.end(), 0);
+        scratch.failed_gen = 1;
+    }
+    const uint32_t curParamGen = scratch.param_gen;
+    const uint32_t curFailedGen = scratch.failed_gen;
+
+    const size_t letCount = profile.let_evaluation_order.size();
+    if (scratch.let_fast.size() < letCount) {
+        scratch.let_fast.resize(letCount);
+    }
+    if (scratch.param_visible.size() < paramCount) {
+        scratch.param_visible.resize(paramCount);
+    }
+
+    expr::EvalEnv& env = scratch.env;
+    if (scratch.bound_base != &pkg.base_eval_env) {
+        env = expr::EvalEnv::withBase(pkg.base_eval_env);
+        scratch.bound_base = &pkg.base_eval_env;
+    }
+    env.globals_ptr = &globals.eval_values;
+    env.globals_fast = globals.fast_values.data();
+    env.globals_fast_count = globals.fast_values.size();
+    env.params_fast = scratch.param_fast.data();
+    env.params_fast_gen = scratch.param_fast_gen.data();
+    env.params_fast_cur_gen = curParamGen;
+    env.params_fast_count = totalParams;
+    env.lets_fast = scratch.let_fast.data();
+    env.lets_fast_count = letCount;
+    env.has_fast_option_value = false;
+
+    env.machine_id_ptr = &machine.id;
+    env.machine.speed = machine.speed;
+    env.machine_fast_attrs = machine.fast_attrs.data();
+    env.machine_fast_attrs_count = machine.fast_attrs.size();
+
+    env.recipe_id_ptr = &recipe.id;
+    env.recipe.time = recipe.time_seconds;
+    env.recipe.time_raw = recipe.time_raw;
+    env.recipe.input_items_total = recipe.input_items_total;
+    env.recipe.input_fluids_total = recipe.input_fluids_total;
+    env.recipe.output_items_total = recipe.output_items_total;
+    env.recipe.output_fluids_total = recipe.output_fluids_total;
+    env.recipe_fast_attrs = recipe.fast_attrs.data();
+    env.recipe_fast_attrs_count = recipe.fast_attrs.size();
+
+    env.port_dir_ptr = nullptr;
+    env.port_base_res_idx = -2;
+    env.port_res_idx = -2;
+    env.port_fast_attrs = nullptr;
+    env.port_fast_attrs_count = 0;
+
+    auto setFirstError = [&](EvalStatus sev, std::string_view errMsg, std::string_view src) {
+        upgradeStatus(scratch.status, sev);
+        if (scratch.first_error_msg.empty() && (sev == EvalStatus::ERROR || sev == EvalStatus::BLOCKED)) {
+            if (sev == EvalStatus::ERROR) {
+                scratch.first_error_msg = expr::formatRuntimeError(machine.name, errMsg, src, recipe.id);
+            } else {
+                scratch.first_error_msg.assign(errMsg.data(), errMsg.size());
+            }
+        }
+    };
+
+    auto checkGlobals = [&](const expr::CompiledExpr& cexpr) -> bool {
+        if (globals.all_ok || cexpr.referenced_globals.empty()) {
+            return true;
+        }
+        for (const std::string& gid : cexpr.referenced_globals) {
+            auto stIt = globals.status_by_global.find(gid);
+            if (stIt == globals.status_by_global.end()) continue;
+            const EvalStatus gst = stIt->second;
+            if (gst == EvalStatus::ERROR || gst == EvalStatus::BLOCKED) {
+                upgradeStatus(scratch.status, gst);
+                if (scratch.first_error_msg.empty()) {
+                    auto msgIt = globals.messages_by_global.find(gid);
+                    if (msgIt != globals.messages_by_global.end() && !msgIt->second.empty()) {
+                        scratch.first_error_msg = msgIt->second.front().text;
+                    }
+                }
+                return false;
+            }
+            if (gst == EvalStatus::WARNING && scratch.warned_globals.insert(gid).second) {
+                upgradeStatus(scratch.status, EvalStatus::WARNING);
+            }
+        }
+        return true;
+    };
+
+    auto hasFailedParamFast = [&](const expr::CompiledExpr& cexpr) -> bool {
+        for (const std::string& pid : cexpr.referenced_params) {
+            auto pit = packIdx->param_index.find(pid);
+            if (pit != packIdx->param_index.end() &&
+                scratch.failed_param_gen[static_cast<size_t>(pit->second)] == curFailedGen) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto evalExprFastChecked = [&](const expr::CompiledExpr& cexpr,
+                                   auto&& makeSrc,
+                                   expr::FastVal& outVal) -> bool {
+        if (!checkGlobals(cexpr)) {
+            return false;
+        }
+        if (!expr::evaluateFast(cexpr, env, outVal, scratch.eval_boxed_tmp, scratch.eval_err_tmp)) {
+            setFirstError(EvalStatus::ERROR, scratch.eval_err_tmp, makeSrc());
+            return false;
+        }
+        return true;
+    };
+
+    auto evalBoolOrExprFast = [&](const BoolOrExpr& be,
+                                  bool defaultVal,
+                                  auto&& makeSrc,
+                                  bool& outBool) -> bool {
+        if (!be.is_present) {
+            outBool = defaultVal;
+            return true;
+        }
+        if (be.is_literal) {
+            outBool = be.literal_value;
+            return true;
+        }
+        expr::FastVal fv;
+        if (!evalExprFastChecked(be.compiled_expr, makeSrc, fv)) {
+            return false;
+        }
+        outBool = (fv.kind == expr::FastValKind::Bool) ? fv.b : false;
+        return true;
+    };
+
+    auto bindPortFast = [&](const RecipePort& p) {
+        env.port_dir_ptr = &p.dir;
+        env.port.amount = p.amount;
+        env.port.chance = p.chance;
+        env.port.catalyst = p.catalyst;
+        env.port.index = static_cast<double>(p.index);
+        env.port_base_res_idx = p.resolved_res_idx;
+        env.port_res_idx = -1;
+        env.port_fast_attrs = p.fast_attrs.data();
+        env.port_fast_attrs_count = p.fast_attrs.size();
+    };
+
+    auto clearPortFast = [&]() {
+        env.port_dir_ptr = nullptr;
+        env.port_base_res_idx = -2;
+        env.port_res_idx = -2;
+        env.port_fast_attrs = nullptr;
+        env.port_fast_attrs_count = 0;
+    };
+
+    auto findOverride = [&](uint32_t gpi) -> const expr::FastVal* {
+        for (const auto& [ok, ov] : paramOverrides) {
+            if (ok == gpi) return &ov;
+        }
+        return nullptr;
+    };
+
+    // Check recipe compatibility against profile
+    if (std::find(recipe.compatible_profile_ids.begin(),
+                  recipe.compatible_profile_ids.end(),
+                  profile.id) == recipe.compatible_profile_ids.end()) {
+        setFirstError(
+            EvalStatus::ERROR,
+            "Machine '" + machine.id + "' (profile '" + profile.id +
+                "') cannot run recipe '" + recipe.id + "'",
+            "recipe");
+        return;
+    }
+
+    // Step 1: Resolve profile parameters in exact order (zero heap allocs)
+    bool step1Failed = false;
+    for (size_t pi = 0; pi < paramCount; ++pi) {
+        const uint32_t gpi = profile.resolved_param_indices[pi];
+        const ParameterDef& pdef = pkg.parameters[gpi];
+
+        // Fast O(1) skip for hidden port-bound resource_choice params when recipe has none
+        bool boundPort = false;
+        if (profile.param_is_port_bound[pi]) {
+            if (!recipe.has_any_resource_param) {
+                scratch.param_visible[pi] = 0;
+                scratch.param_fast[gpi] = pdef.hidden_default_fast;
+                scratch.param_fast_gen[gpi] = curParamGen;
+                continue;
+            }
+            const RecipePort* rport = findUniquePortForResourceParam(recipe, pdef.id);
+            if (rport == nullptr) {
+                scratch.param_visible[pi] = 0;
+                scratch.param_fast[gpi] = pdef.hidden_default_fast;
+                scratch.param_fast_gen[gpi] = curParamGen;
+                continue;
+            }
+            bindPortFast(*rport);
+            boundPort = true;
+        }
+
+        // Evaluate visible_if
+        bool visible = true;
+        if (pdef.visible_if.is_present) {
+            if (pdef.visible_if.is_literal) {
+                visible = pdef.visible_if.literal_value;
+            } else {
+                if (!checkGlobals(pdef.visible_if.compiled_expr)) {
+                    if (boundPort) clearPortFast();
+                    scratch.param_visible[pi] = 1;
+                    scratch.failed_param_gen[gpi] = curFailedGen;
+                    step1Failed = true;
+                    continue;
+                }
+                if (step1Failed && hasFailedParamFast(pdef.visible_if.compiled_expr)) {
+                    if (boundPort) clearPortFast();
+                    scratch.param_visible[pi] = 0;
+                    scratch.failed_param_gen[gpi] = curFailedGen;
+                    continue;
+                }
+                expr::FastVal fv;
+                if (!expr::evaluateFast(
+                        pdef.visible_if.compiled_expr, env, fv,
+                        scratch.eval_boxed_tmp, scratch.eval_err_tmp)) {
+                    if (boundPort) clearPortFast();
+                    setFirstError(EvalStatus::ERROR, scratch.eval_err_tmp,
+                                  "parameters/" + pdef.id + "/visible_if");
+                    scratch.param_visible[pi] = 1;
+                    scratch.failed_param_gen[gpi] = curFailedGen;
+                    step1Failed = true;
+                    continue;
+                }
+                visible = (fv.kind == expr::FastValKind::Bool) && fv.b;
+            }
+        }
+
+        scratch.param_visible[pi] = visible ? 1 : 0;
+        if (!visible) {
+            if (boundPort) clearPortFast();
+            scratch.param_fast[gpi] = pdef.hidden_default_fast;
+            scratch.param_fast_gen[gpi] = curParamGen;
+            continue;
+        }
+
+        const expr::FastVal* ovPtr = paramOverrides.empty() ? nullptr : findOverride(gpi);
+        bool paramOk = true;
+        bool deferred = false;
+        expr::FastVal resolvedFv;
+
+        switch (pdef.type) {
+            case ParameterType::Number:
+            case ParameterType::Int: {
+                bool hasMin = pdef.min.is_present;
+                bool hasMax = pdef.max.is_present;
+                double minVal = 0.0;
+                double maxVal = 0.0;
+                auto evalBound = [&](const ScalarOrExpr& b, const char* fld,
+                                     const char* nfMsg, bool& hasB, double& outV) -> bool {
+                    if (!hasB) return true;
+                    if (b.is_literal) {
+                        outV = b.literal_value;
+                        return true;
+                    }
+                    if (!checkGlobals(b.compiled_expr)) return false;
+                    if (step1Failed && hasFailedParamFast(b.compiled_expr)) {
+                        hasB = false;
+                        deferred = true;
+                        return true;
+                    }
+                    expr::FastVal fv;
+                    if (!expr::evaluateFast(
+                            b.compiled_expr, env, fv,
+                            scratch.eval_boxed_tmp, scratch.eval_err_tmp)) {
+                        setFirstError(EvalStatus::ERROR, scratch.eval_err_tmp,
+                                      "parameters/" + pdef.id + "/" + fld);
+                        return false;
+                    }
+                    if (!std::isfinite(fv.d)) {
+                        setFirstError(EvalStatus::ERROR, nfMsg,
+                                      "parameters/" + pdef.id + "/" + fld);
+                        return false;
+                    }
+                    outV = fv.d;
+                    return true;
+                };
+                if (!evalBound(pdef.min, "min", "non-finite min bound", hasMin, minVal) ||
+                    !evalBound(pdef.max, "max", "non-finite max bound", hasMax, maxVal)) {
+                    paramOk = false;
+                    break;
+                }
+                if (pdef.type == ParameterType::Int) {
+                    if (hasMin) minVal = std::ceil(minVal - 1e-9);
+                    if (hasMax) maxVal = std::floor(maxVal + 1e-9);
+                }
+                if (hasMin && hasMax && minVal > maxVal) {
+                    setFirstError(EvalStatus::ERROR, "min > max",
+                                  "parameters/" + pdef.id + "/min");
+                    paramOk = false;
+                    break;
+                }
+                if (deferred) {
+                    paramOk = false;
+                    break;
+                }
+                double defVal = (pdef.has_default && pdef.default_value.isNumber())
+                    ? pdef.default_value.asNumber()
+                    : 0.0;
+                if (pdef.type == ParameterType::Int) defVal = std::round(defVal);
+                double val = defVal;
+                if (ovPtr != nullptr) {
+                    if (ovPtr->kind != expr::FastValKind::Number || !std::isfinite(ovPtr->d)) {
+                        upgradeStatus(scratch.status, EvalStatus::WARNING);
+                        val = defVal;
+                    } else {
+                        val = ovPtr->d;
+                        if (pdef.type == ParameterType::Int) {
+                            const double rounded = std::round(val);
+                            if (std::abs(val - rounded) > 1e-9) {
+                                upgradeStatus(scratch.status, EvalStatus::WARNING);
+                            }
+                            val = rounded;
+                        }
+                        if ((hasMin && val < minVal) || (hasMax && val > maxVal)) {
+                            if (hasMin && val < minVal) val = minVal;
+                            if (hasMax && val > maxVal) val = maxVal;
+                            upgradeStatus(scratch.status, EvalStatus::WARNING);
+                        }
+                    }
+                }
+                if (hasMin && val < minVal) val = minVal;
+                if (hasMax && val > maxVal) val = maxVal;
+                resolvedFv = expr::FastVal::number(val);
+                break;
+            }
+            case ParameterType::Bool: {
+                bool val = (pdef.has_default && pdef.default_value.isBool())
+                    ? pdef.default_value.asBool()
+                    : false;
+                if (ovPtr != nullptr) {
+                    if (ovPtr->kind == expr::FastValKind::Bool) {
+                        val = ovPtr->b;
+                    } else {
+                        upgradeStatus(scratch.status, EvalStatus::WARNING);
+                    }
+                }
+                resolvedFv = expr::FastVal::boolean(val);
+                break;
+            }
+            case ParameterType::Enum: {
+                if (pdef.allowed_if.is_present && !pdef.allowed_if.is_literal &&
+                    step1Failed && hasFailedParamFast(pdef.allowed_if.compiled_expr)) {
+                    paramOk = false;
+                    deferred = true;
+                    break;
+                }
+                const int32_t setIdx = pdef.option_set_idx;
+                const size_t optCount = (setIdx >= 0)
+                    ? packIdx->option_sets[static_cast<size_t>(setIdx)].option_keys.size()
+                    : 0;
+                bool fatalSubExpr = false;
+                bool allowedGlobalsChecked = false;
+                auto isOptAllowed = [&](int32_t optIdx) -> bool {
+                    if (setIdx < 0 || optIdx < 0 || static_cast<size_t>(optIdx) >= optCount) {
+                        return false;
+                    }
+                    if (!pdef.allowed_if.is_present) return true;
+                    if (pdef.allowed_if.is_literal) return pdef.allowed_if.literal_value;
+                    if (!allowedGlobalsChecked) {
+                        allowedGlobalsChecked = true;
+                        if (!checkGlobals(pdef.allowed_if.compiled_expr)) {
+                            fatalSubExpr = true;
+                            return false;
+                        }
+                    }
+                    env.has_fast_option_value = true;
+                    env.fast_option_value = expr::FastVal::indexedOption(setIdx, optIdx);
+                    expr::FastVal fv;
+                    const bool ok = expr::evaluateFast(
+                        pdef.allowed_if.compiled_expr, env, fv,
+                        scratch.eval_boxed_tmp, scratch.eval_err_tmp);
+                    env.has_fast_option_value = false;
+                    if (!ok) {
+                        setFirstError(EvalStatus::ERROR, scratch.eval_err_tmp,
+                                      "parameters/" + pdef.id + "/allowed_if");
+                        fatalSubExpr = true;
+                        return false;
+                    }
+                    return (fv.kind == expr::FastValKind::Bool) && fv.b;
+                };
+
+                bool resolved = false;
+                int32_t chosenOptIdx = -1;
+                bool storedFailed = false;
+                if (ovPtr != nullptr) {
+                    if (ovPtr->kind == expr::FastValKind::Unset) {
+                        if (pdef.allow_none) {
+                            resolved = true;
+                            chosenOptIdx = -1;
+                        } else {
+                            storedFailed = true;
+                        }
+                    } else if (ovPtr->kind == expr::FastValKind::IndexedOption &&
+                               ovPtr->opt.set_idx == setIdx) {
+                        if (ovPtr->opt.opt_idx < 0) {
+                            if (pdef.allow_none) {
+                                resolved = true;
+                                chosenOptIdx = -1;
+                            } else {
+                                storedFailed = true;
+                            }
+                        } else if (isOptAllowed(ovPtr->opt.opt_idx)) {
+                            resolved = true;
+                            chosenOptIdx = ovPtr->opt.opt_idx;
+                        } else if (fatalSubExpr) {
+                            paramOk = false;
+                            break;
+                        } else {
+                            storedFailed = true;
+                        }
+                    } else {
+                        storedFailed = true;
+                    }
+                }
+                if (!resolved && pdef.has_default) {
+                    if (pdef.default_value.isNull() && pdef.allow_none) {
+                        resolved = true;
+                        chosenOptIdx = -1;
+                    } else if (pdef.default_option_idx >= 0) {
+                        if (isOptAllowed(pdef.default_option_idx)) {
+                            resolved = true;
+                            chosenOptIdx = pdef.default_option_idx;
+                        } else if (fatalSubExpr) {
+                            paramOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!resolved && setIdx >= 0) {
+                    for (size_t oi = 0; oi < optCount; ++oi) {
+                        if (isOptAllowed(static_cast<int32_t>(oi))) {
+                            resolved = true;
+                            chosenOptIdx = static_cast<int32_t>(oi);
+                            break;
+                        }
+                        if (fatalSubExpr) {
+                            paramOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!paramOk) break;
+                if (!resolved) {
+                    if (pdef.allow_none) {
+                        chosenOptIdx = -1;
+                    } else {
+                        setFirstError(
+                            EvalStatus::BLOCKED,
+                            "No allowed value for parameter '" +
+                                (pdef.label.empty() ? pdef.id : pdef.label) + "'",
+                            "parameters/" + pdef.id);
+                        paramOk = false;
+                        break;
+                    }
+                }
+                if (storedFailed) {
+                    upgradeStatus(scratch.status, EvalStatus::WARNING);
+                }
+                resolvedFv = expr::FastVal::indexedOption(setIdx, chosenOptIdx);
+                break;
+            }
+            case ParameterType::ResourceChoice: {
+                if (pdef.allowed_if.is_present && !pdef.allowed_if.is_literal &&
+                    step1Failed && hasFailedParamFast(pdef.allowed_if.compiled_expr)) {
+                    paramOk = false;
+                    deferred = true;
+                    break;
+                }
+                bool fatalSubExpr = false;
+                bool allowedGlobalsChecked = false;
+                auto isResAllowed = [&](int32_t resIdx) -> bool {
+                    if (resIdx < 0) return false;
+                    if (!pdef.allowed_if.is_present) return true;
+                    if (pdef.allowed_if.is_literal) return pdef.allowed_if.literal_value;
+                    if (!allowedGlobalsChecked) {
+                        allowedGlobalsChecked = true;
+                        if (!checkGlobals(pdef.allowed_if.compiled_expr)) {
+                            fatalSubExpr = true;
+                            return false;
+                        }
+                    }
+                    env.has_fast_option_value = true;
+                    env.fast_option_value = expr::FastVal::indexedResource(resIdx);
+                    expr::FastVal fv;
+                    const bool ok = expr::evaluateFast(
+                        pdef.allowed_if.compiled_expr, env, fv,
+                        scratch.eval_boxed_tmp, scratch.eval_err_tmp);
+                    env.has_fast_option_value = false;
+                    if (!ok) {
+                        setFirstError(EvalStatus::ERROR, scratch.eval_err_tmp,
+                                      "parameters/" + pdef.id + "/allowed_if");
+                        fatalSubExpr = true;
+                        return false;
+                    }
+                    return (fv.kind == expr::FastValKind::Bool) && fv.b;
+                };
+                auto isCandidateRes = [&](int32_t resIdx) -> bool {
+                    for (int32_t ci : pdef.candidate_res_indices) {
+                        if (ci == resIdx) return true;
+                    }
+                    return false;
+                };
+                bool resolved = false;
+                int32_t chosenResIdx = -1;
+                bool storedFailed = false;
+                if (ovPtr != nullptr) {
+                    if (ovPtr->kind == expr::FastValKind::Unset) {
+                        if (pdef.allow_none) {
+                            resolved = true;
+                        } else {
+                            storedFailed = true;
+                        }
+                    } else if (ovPtr->kind == expr::FastValKind::IndexedResource) {
+                        if (ovPtr->res_idx < 0) {
+                            if (pdef.allow_none) {
+                                resolved = true;
+                            } else {
+                                storedFailed = true;
+                            }
+                        } else if (isCandidateRes(ovPtr->res_idx) && isResAllowed(ovPtr->res_idx)) {
+                            resolved = true;
+                            chosenResIdx = ovPtr->res_idx;
+                        } else if (fatalSubExpr) {
+                            paramOk = false;
+                            break;
+                        } else {
+                            storedFailed = true;
+                        }
+                    } else {
+                        storedFailed = true;
+                    }
+                }
+                if (!resolved && pdef.has_default) {
+                    if (pdef.default_value.isNull() && pdef.allow_none) {
+                        resolved = true;
+                    } else if (pdef.default_resource_idx >= 0 &&
+                               isCandidateRes(pdef.default_resource_idx)) {
+                        if (isResAllowed(pdef.default_resource_idx)) {
+                            resolved = true;
+                            chosenResIdx = pdef.default_resource_idx;
+                        } else if (fatalSubExpr) {
+                            paramOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!resolved) {
+                    for (int32_t candResIdx : pdef.candidate_res_indices) {
+                        if (isResAllowed(candResIdx)) {
+                            resolved = true;
+                            chosenResIdx = candResIdx;
+                            break;
+                        }
+                        if (fatalSubExpr) {
+                            paramOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (!paramOk) break;
+                if (!resolved) {
+                    if (pdef.allow_none) {
+                        chosenResIdx = -1;
+                    } else {
+                        setFirstError(
+                            EvalStatus::BLOCKED,
+                            "No allowed value for parameter '" +
+                                (pdef.label.empty() ? pdef.id : pdef.label) + "'",
+                            "parameters/" + pdef.id);
+                        paramOk = false;
+                        break;
+                    }
+                }
+                if (storedFailed) {
+                    upgradeStatus(scratch.status, EvalStatus::WARNING);
+                }
+                resolvedFv = expr::FastVal::indexedResource(chosenResIdx);
+                break;
+            }
+            case ParameterType::Slots:
+                runFallback();
+                return;
+        }
+
+        if (boundPort) clearPortFast();
+        if (!paramOk) {
+            scratch.failed_param_gen[gpi] = curFailedGen;
+            step1Failed = true;
+            continue;
+        }
+        scratch.param_fast[gpi] = resolvedFv;
+        scratch.param_fast_gen[gpi] = curParamGen;
+    }
+
+    if (step1Failed) {
+        return;
+    }
+
+    // Step 2: Evaluate lets in topological order into flat array
+    for (size_t li = 0; li < letCount; ++li) {
+        const expr::CompiledExpr* lexpr = profile.ordered_compiled_lets[li];
+        if (lexpr == nullptr) continue;
+        if (!evalExprFastChecked(
+                *lexpr,
+                [&]() {
+                    return "profiles/" + profile.id + "/let/" + profile.let_evaluation_order[li];
+                },
+                scratch.let_fast[li])) {
+            return;
+        }
+    }
+
+    // Step 3: Evaluate requires rules in order
+    for (size_t i = 0; i < profile.requires_rules.size(); ++i) {
+        const RequireRule& rrule = profile.requires_rules[i];
+        expr::FastVal rval;
+        if (!evalExprFastChecked(
+                rrule.compiled_expr,
+                [&]() { return "profiles/" + profile.id + "/requires/" + std::to_string(i); },
+                rval)) {
+            return;
+        }
+        if (rval.kind != expr::FastValKind::Bool || !rval.b) {
+            setFirstError(EvalStatus::BLOCKED, rrule.message,
+                          "profiles/" + profile.id + "/requires/" + std::to_string(i));
+            return;
+        }
+    }
+
+    // Step 4: Evaluate craft_time
+    {
+        expr::FastVal ctVal;
+        if (!evalExprFastChecked(
+                profile.compiled_craft_time,
+                [&]() { return "profiles/" + profile.id + "/craft_time"; },
+                ctVal)) {
+            return;
+        }
+        const double ct = ctVal.d;
+        if (!std::isfinite(ct) || ct <= 0.0) {
+            setFirstError(EvalStatus::ERROR, "craft_time must be > 0",
+                          "profiles/" + profile.id + "/craft_time");
+            return;
+        }
+        scratch.craft_time_s = expr::normalizeZero(ct);
+        env.craft_time = scratch.craft_time_s;
+    }
+
+    // Step 5: Evaluate recipe ports (static in/out)
+    auto evalPortGroupFast = [&](const std::vector<RecipePort>& rports, bool isIn) -> bool {
+        const BoolOrExpr* effEnabled = nullptr;
+        if (isIn && profile.input_enabled.is_present) {
+            effEnabled = &profile.input_enabled;
+        } else if (!isIn && profile.output_enabled.is_present) {
+            effEnabled = &profile.output_enabled;
+        } else if (profile.port_enabled.is_present) {
+            effEnabled = &profile.port_enabled;
+        }
+        const bool enabledRefsPortRes =
+            (effEnabled != nullptr && !effEnabled->is_literal &&
+             effEnabled->compiled_expr.references_port_resource);
+        const expr::CompiledExpr& effAmount = isIn
+            ? profile.compiled_input_amount
+            : profile.compiled_output_amount;
+
+        for (size_t i = 0; i < rports.size(); ++i) {
+            const RecipePort& p = rports[i];
+            bindPortFast(p);
+
+            bool portEnabled = true;
+            if (!enabledRefsPortRes && effEnabled != nullptr) {
+                if (!evalBoolOrExprFast(
+                        *effEnabled, true,
+                        [&]() { return "profiles/" + profile.id + (isIn ? "/input_enabled" : "/output_enabled"); },
+                        portEnabled)) {
+                    clearPortFast();
+                    return false;
+                }
+                if (!portEnabled) continue;
+            }
+
+            int32_t resIdx = p.resolved_res_idx;
+            if (p.resource_param_idx >= 0 &&
+                static_cast<size_t>(p.resource_param_idx) < totalParams &&
+                scratch.param_fast_gen[static_cast<size_t>(p.resource_param_idx)] == curParamGen) {
+                const auto& pf = scratch.param_fast[static_cast<size_t>(p.resource_param_idx)];
+                if (pf.kind == expr::FastValKind::IndexedResource && pf.res_idx >= 0) {
+                    resIdx = pf.res_idx;
+                }
+            }
+            if (resIdx < 0) continue;
+            env.port_res_idx = resIdx;
+
+            if (enabledRefsPortRes && effEnabled != nullptr) {
+                if (!evalBoolOrExprFast(
+                        *effEnabled, true,
+                        [&]() { return "profiles/" + profile.id + (isIn ? "/input_enabled" : "/output_enabled"); },
+                        portEnabled)) {
+                    clearPortFast();
+                    return false;
+                }
+                if (!portEnabled) continue;
+            }
+
+            expr::FastVal amtVal;
+            if (!evalExprFastChecked(
+                    effAmount,
+                    [&]() { return "profiles/" + profile.id + (isIn ? "/input_amount" : "/output_amount"); },
+                    amtVal)) {
+                clearPortFast();
+                return false;
+            }
+            const double amt = amtVal.d;
+            if (!std::isfinite(amt) || amt < -1e-9) {
+                clearPortFast();
+                setFirstError(EvalStatus::ERROR, "port amount must be >= 0",
+                              "recipes/" + recipe.id + "/" + p.dir + "/" + std::to_string(i));
+                return false;
+            }
+            if (amt > 1e-9) {
+                scratch.active_ports.push_back(FastEvaluatedPort{
+                    &p.slot_key,
+                    static_cast<uint32_t>(resIdx),
+                    isIn,
+                    /*is_extra=*/false,
+                    expr::normalizeZero(amt)
+                });
+            }
+        }
+        clearPortFast();
+        return true;
+    };
+
+    if (!evalPortGroupFast(recipe.in, true) || !evalPortGroupFast(recipe.out, false)) {
+        return;
+    }
+
+    // Step 6: Evaluate extra_ports
+    for (size_t i = 0; i < profile.extra_ports.size(); ++i) {
+        const ExtraPortDef& ep = profile.extra_ports[i];
+        bool epEnabled = true;
+        if (!evalBoolOrExprFast(
+                ep.enabled, true,
+                [&]() { return "profiles/" + profile.id + "/extra_ports/" + ep.id + "/enabled"; },
+                epEnabled)) {
+            return;
+        }
+        if (!epEnabled) continue;
+
+        int32_t resIdx = profile.extra_port_res_idx[i];
+        if (resIdx < 0) {
+            if (profile.extra_port_param_idx[i] >= 0) {
+                const size_t pi = static_cast<size_t>(profile.extra_port_param_idx[i]);
+                if (pi < totalParams && scratch.param_fast_gen[pi] == curParamGen &&
+                    scratch.param_fast[pi].kind == expr::FastValKind::IndexedResource) {
+                    resIdx = scratch.param_fast[pi].res_idx;
+                }
+            } else if (ep.resource_expr.has_value()) {
+                expr::FastVal rval;
+                if (!evalExprFastChecked(
+                        ep.compiled_resource_expr,
+                        [&]() { return "profiles/" + profile.id + "/extra_ports/" + ep.id + "/resource_expr"; },
+                        rval)) {
+                    return;
+                }
+                if (rval.kind == expr::FastValKind::IndexedResource) {
+                    resIdx = rval.res_idx;
+                } else if (rval.kind == expr::FastValKind::StringPtr && rval.str_ptr != nullptr &&
+                           !rval.str_ptr->empty()) {
+                    auto rit = packIdx->resource_id_index.find(*rval.str_ptr);
+                    if (rit == packIdx->resource_id_index.end()) {
+                        setFirstError(
+                            EvalStatus::ERROR,
+                            "resolved resource '" + *rval.str_ptr + "' missing from loaded data",
+                            "profiles/" + profile.id + "/extra_ports/" + ep.id);
+                        return;
+                    }
+                    resIdx = rit->second;
+                }
+            }
+        }
+        if (resIdx < 0) continue;
+
+        expr::FastVal amtVal;
+        if (!evalExprFastChecked(
+                ep.compiled_amount,
+                [&]() { return "profiles/" + profile.id + "/extra_ports/" + ep.id + "/amount"; },
+                amtVal)) {
+            return;
+        }
+        const double amt = amtVal.d;
+        if (!std::isfinite(amt) || amt < -1e-9) {
+            setFirstError(EvalStatus::ERROR, "extra_port amount must be >= 0",
+                          "profiles/" + profile.id + "/extra_ports/" + ep.id + "/amount");
+            return;
+        }
+        if (amt > 1e-9) {
+            scratch.active_ports.push_back(FastEvaluatedPort{
+                &ep.slot_key,
+                static_cast<uint32_t>(resIdx),
+                (ep.dir != "out"),
+                /*is_extra=*/true,
+                expr::normalizeZero(amt)
+            });
+        }
+    }
+
+    // Step 7: Evaluate ONLY linear metrics (zero hash lookups, zero Value metric visits)
+    for (const ProfileMetricEntry* mp : profile.ordered_linear_metrics) {
+        const ProfileMetricEntry& mentry = *mp;
+        bool mEnabled = true;
+        if (!evalBoolOrExprFast(
+                mentry.enabled, true,
+                [&]() { return "profiles/" + profile.id + "/metrics/" + mentry.metric_id + "/enabled"; },
+                mEnabled)) {
+            return;
+        }
+        if (!mEnabled) continue;
+        expr::FastVal cval;
+        if (!evalExprFastChecked(
+                mentry.compiled_expr,
+                [&]() { return "profiles/" + profile.id + "/metrics/" + mentry.metric_id; },
+                cval)) {
+            return;
+        }
+        scratch.linear_metrics.push_back(FastEvaluatedMetric{
+            mentry.metric_idx,
+            mentry.form,
+            expr::normalizeZero(cval.d)
+        });
+    }
 }
 
 namespace {
@@ -2402,8 +3493,15 @@ std::vector<EvaluatedPort> evaluateNodeExtraPorts(
     }
 
     // Step 2: Evaluate lets
-    for (const std::string& lname : letOrder) {
-        const expr::CompiledExpr& lexpr = compiledLets.at(lname);
+    const bool usePreIdxLets =
+        !crp.has_let_overrides &&
+        profile->ordered_compiled_lets.size() == letOrder.size();
+    for (size_t li = 0; li < letOrder.size(); ++li) {
+        const std::string& lname = letOrder[li];
+        const expr::CompiledExpr& lexpr =
+            (usePreIdxLets && profile->ordered_compiled_lets[li] != nullptr)
+                ? *profile->ordered_compiled_lets[li]
+                : compiledLets.at(lname);
         if (hasFailedReferencedGlobal(lexpr, globals)) {
             return activeExtra;
         }

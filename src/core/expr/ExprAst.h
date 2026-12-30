@@ -4,6 +4,7 @@
 #include "core/expr/ExprValue.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -177,6 +178,8 @@ struct AstNode {
     ResolvedAccessKind access_kind = ResolvedAccessKind::None;
     std::string resolved_key; // Attribute name, param id, global id, or let name
     BuiltinFunc builtin_func = BuiltinFunc::MinScalar;
+    int32_t slot_index = -1; // Dense slot ID bound in Stage 9 (-1 = unindexed fallback)
+    int32_t sub_index = -1;  // Secondary index (e.g. option attr_idx; -1 = unindexed fallback)
 
     AstNode() = default;
     AstNode(const AstNode& other)
@@ -196,7 +199,9 @@ struct AstNode {
           resolved_type(other.resolved_type),
           access_kind(other.access_kind),
           resolved_key(other.resolved_key),
-          builtin_func(other.builtin_func) {
+          builtin_func(other.builtin_func),
+          slot_index(other.slot_index),
+          sub_index(other.sub_index) {
         args.reserve(other.args.size());
         for (const auto& a : other.args) {
             args.push_back(a ? std::make_unique<AstNode>(*a) : nullptr);

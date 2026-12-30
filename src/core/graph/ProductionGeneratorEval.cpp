@@ -4,6 +4,7 @@
 #include <absl/time/time.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -63,8 +64,8 @@ bool isAlternateRecipe(const gamedata::Recipe& r) {
 bool candidateDominates(
     const generator_detail::EvaluatedCandidate& a,
     const generator_detail::EvaluatedCandidate& b,
-    const std::vector<std::string>& objectiveMetrics,
-    const std::vector<LinearMetricInfo>& allLinearMetrics) {
+    const std::vector<uint32_t>& objectiveMetricIndices,
+    const std::vector<uint32_t>& allLinearMetricIndices) {
     if (a.recipe_idx != b.recipe_idx) return false;
     double alpha = 1.0;
     if (!generator_detail::checkProportionalCandidateStoich(a, b, alpha)) return false;
@@ -79,17 +80,17 @@ bool candidateDominates(
                           (a.is_preferred_machine && !b.is_preferred_machine);
 
     auto getNormMetric = [](const generator_detail::EvaluatedCandidate& c,
-                            const std::string& mid,
+                            uint32_t mIdx,
                             double div) -> double {
-        auto it = c.metric_per_craft.find(mid);
+        auto it = c.metric_per_craft.find(mIdx);
         return (it != c.metric_per_craft.end() && std::isfinite(it->second))
             ? (std::max(0.0, it->second) / div)
             : 0.0;
     };
 
-    for (const std::string& mid : objectiveMetrics) {
-        const double valA = getNormMetric(a, mid, alpha);
-        const double valB = getNormMetric(b, mid, 1.0);
+    for (uint32_t mIdx : objectiveMetricIndices) {
+        const double valA = getNormMetric(a, mIdx, alpha);
+        const double valB = getNormMetric(b, mIdx, 1.0);
         const double mTol = 1e-9 * std::max(1.0, std::max(valA, valB));
         if (valA > valB + mTol) {
             return false;
@@ -115,9 +116,9 @@ bool candidateDominates(
     // break ties by preferring lower values across all pack linear metrics (e.g. lower power
     // on a 1-tick overclock plateau), then lower machine_idx, then lower variant_order.
     bool anyMetricBetter = false;
-    for (const auto& lm : allLinearMetrics) {
-        const double valA = getNormMetric(a, lm.metric_id, alpha);
-        const double valB = getNormMetric(b, lm.metric_id, 1.0);
+    for (uint32_t lmIdx : allLinearMetricIndices) {
+        const double valA = getNormMetric(a, lmIdx, alpha);
+        const double valB = getNormMetric(b, lmIdx, 1.0);
         const double mTol = 1e-9 * std::max(1.0, std::max(valA, valB));
         if (valA > valB + mTol) {
             return false;
@@ -169,6 +170,54 @@ std::optional<std::string> findNumericTierAttr(const gamedata::OptionSet& oset) 
 } // namespace
 
 namespace generator_detail {
+
+void materializeCandidateParams(
+    const gamedata::GamePackage& pkg,
+    EvaluatedCandidate& cand) {
+    if (cand.params_materialized) {
+        return;
+    }
+    const expr::PackEvalIndex* packIdx = pkg.base_eval_env.pack_index;
+    cand.params.reserve(cand.fast_params.size());
+    for (const auto& [pIdx, fv] : cand.fast_params) {
+        if (pIdx >= pkg.parameters.size()) continue;
+        const std::string& pid = pkg.parameters[pIdx].id;
+        switch (fv.kind) {
+            case expr::FastValKind::Number:
+                cand.params[pid] = gamedata::ParamValue::number(fv.d);
+                break;
+            case expr::FastValKind::Bool:
+                cand.params[pid] = gamedata::ParamValue::boolean(fv.b);
+                break;
+            case expr::FastValKind::IndexedOption:
+                if (packIdx != nullptr && fv.opt.set_idx >= 0 && fv.opt.opt_idx >= 0) {
+                    cand.params[pid] = gamedata::ParamValue::string(
+                        packIdx->option_sets[static_cast<size_t>(fv.opt.set_idx)]
+                            .option_keys[static_cast<size_t>(fv.opt.opt_idx)]);
+                } else {
+                    cand.params[pid] = gamedata::ParamValue::null();
+                }
+                break;
+            case expr::FastValKind::IndexedResource:
+                if (packIdx != nullptr && fv.res_idx >= 0) {
+                    cand.params[pid] = gamedata::ParamValue::string(
+                        packIdx->resource_ids[static_cast<size_t>(fv.res_idx)]);
+                } else {
+                    cand.params[pid] = gamedata::ParamValue::null();
+                }
+                break;
+            case expr::FastValKind::StringPtr:
+                cand.params[pid] = fv.str_ptr
+                    ? gamedata::ParamValue::string(*fv.str_ptr)
+                    : gamedata::ParamValue::null();
+                break;
+            default:
+                cand.params[pid] = gamedata::ParamValue::null();
+                break;
+        }
+    }
+    cand.params_materialized = true;
+}
 
 bool checkProportionalCandidateStoich(
     const EvaluatedCandidate& a,
@@ -494,6 +543,20 @@ void GenerateContext::initEvalMetadata() {
         objectiveMetrics.push_back(*balancedPowerMetricId);
     }
 
+    objectiveMetricIndices.clear();
+    for (const std::string& mid : objectiveMetrics) {
+        if (auto mit = pkg->metric_index.find(mid); mit != pkg->metric_index.end()) {
+            objectiveMetricIndices.push_back(static_cast<uint32_t>(mit->second));
+        }
+    }
+    allLinearMetricIndices.clear();
+    allLinearMetricIndices.reserve(index.m_linearMetrics.size());
+    for (const auto& lm : index.m_linearMetrics) {
+        if (auto mit = pkg->metric_index.find(lm.metric_id); mit != pkg->metric_index.end()) {
+            allLinearMetricIndices.push_back(static_cast<uint32_t>(mit->second));
+        }
+    }
+
     profAutoEnumParams.clear();
     profHasCondPorts.clear();
     profAutoEnumParams.reserve(pkg->profiles.size());
@@ -506,7 +569,8 @@ void GenerateContext::initEvalMetadata() {
         profHasCondPorts.emplace(prof.id, condPorts);
 
         std::vector<ProfileAutoEnumParam> list;
-        for (const std::string& pid : prof.params) {
+        for (size_t profSlot = 0; profSlot < prof.params.size(); ++profSlot) {
+            const std::string& pid = prof.params[profSlot];
             if (req.default_param_overrides.count(pid) > 0) continue;
             if (req.fixed_default_enum_params.count(pid) > 0) continue;
             const gamedata::ParameterDef* pdef = pkg->findParameter(pid);
@@ -522,10 +586,16 @@ void GenerateContext::initEvalMetadata() {
 
             ProfileAutoEnumParam aep;
             aep.param_id = pid;
+            if (auto pit = pkg->parameter_index.find(pid); pit != pkg->parameter_index.end()) {
+                aep.param_idx = static_cast<uint32_t>(pit->second);
+            }
+            aep.profile_param_slot = static_cast<int32_t>(profSlot);
+            aep.option_set_idx = pdef->option_set_idx;
             aep.pdef = pdef;
             aep.oset = oset;
             aep.tier_cap = matchParamTierCap(*pdef, oset, progressionTierCaps);
             aep.base_probe_keys.reserve(oset->options.size());
+            aep.base_probe_opt_indices.reserve(oset->options.size());
             for (size_t oi = 0; oi < oset->options.size(); ++oi) {
                 const auto& opt = oset->options[oi];
                 if (aep.tier_cap.has_value()) {
@@ -535,6 +605,7 @@ void GenerateContext::initEvalMetadata() {
                     }
                 }
                 aep.base_probe_keys.emplace_back(oi, opt.key);
+                aep.base_probe_opt_indices.emplace_back(oi, static_cast<int32_t>(oi));
             }
             list.push_back(std::move(aep));
         }
@@ -547,6 +618,7 @@ void GenerateContext::initEvalMetadata() {
     machineHasCondPorts.assign(numMach, 0);
     machineNeedsOverrideUi.assign(numMach, 0);
     machineFilteredAutoEnumKeys.clear();
+    machineFilteredAutoEnumOptIndices.clear();
     for (size_t mi = 0; mi < numMach; ++mi) {
         const gamedata::Profile* prof = machineProfilePtr[mi];
         if (prof == nullptr) continue;
@@ -615,15 +687,32 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
                   *pkg, pkg->machines[mIdx], *prof, *aep.pdef, globals, rawKeys)
             : rawKeys;
         std::vector<std::pair<size_t, std::string>> filtered;
+        std::vector<std::pair<size_t, int32_t>> filteredOpts;
         filtered.reserve(kept.size());
+        filteredOpts.reserve(kept.size());
         size_t ki = 0;
         for (const auto& [origIdx, key] : aep.base_probe_keys) {
             if (ki < kept.size() && kept[ki] == key) {
                 filtered.emplace_back(origIdx, key);
+                filteredOpts.emplace_back(origIdx, static_cast<int32_t>(origIdx));
                 ++ki;
             }
         }
+        machineFilteredAutoEnumOptIndices.emplace(cacheKey, std::move(filteredOpts));
         return machineFilteredAutoEnumKeys.emplace(cacheKey, std::move(filtered)).first->second;
+    };
+
+    auto getMachineFilteredProbeOptIndices = [&](uint32_t mIdx,
+                                                 size_t aepIdx,
+                                                 const ProfileAutoEnumParam& aep)
+        -> const std::vector<std::pair<size_t, int32_t>>& {
+        const uint64_t cacheKey = (static_cast<uint64_t>(mIdx) << 32) | static_cast<uint64_t>(aepIdx);
+        if (auto it = machineFilteredAutoEnumOptIndices.find(cacheKey);
+            it != machineFilteredAutoEnumOptIndices.end()) {
+            return it->second;
+        }
+        (void)getMachineFilteredProbeKeys(mIdx, aepIdx, aep);
+        return machineFilteredAutoEnumOptIndices.at(cacheKey);
     };
 
     auto extractCandidate = [&](uint32_t rIdx,
@@ -649,6 +738,7 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
         cand.machine_idx = mIdx;
         cand.machine_id = machId;
         cand.params = eval.resolved_params;
+        cand.params_materialized = true;
         for (const auto& [k, v] : params) {
             if (cand.params.find(k) == cand.params.end()) {
                 cand.params[k] = v;
@@ -723,12 +813,126 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
         // Compute linear metric coefficients per craft/s
         for (const auto& mc : eval.metric_coeffs) {
             if (!mc.enabled) continue;
+            auto gmit = pkg->metric_index.find(mc.metric_id);
+            if (gmit == pkg->metric_index.end()) continue;
+            const uint32_t mIdx = static_cast<uint32_t>(gmit->second);
             if (mc.form == gamedata::MetricFormKind::PerMachine && std::isfinite(mc.coeff)) {
-                cand.metric_per_craft[mc.metric_id] = mc.coeff * cand.craft_time_s;
+                cand.metric_per_craft[mIdx] = mc.coeff * cand.craft_time_s;
             } else if (mc.form == gamedata::MetricFormKind::PerCraft && std::isfinite(mc.coeff)) {
-                cand.metric_per_craft[mc.metric_id] = mc.coeff;
+                cand.metric_per_craft[mIdx] = mc.coeff;
             }
         }
+
+        cand.variant_order = static_cast<uint32_t>(outList.size());
+        outList.push_back(std::move(cand));
+    };
+
+    auto extractCandidateFast = [&](uint32_t rIdx,
+                                    uint32_t mIdx,
+                                    const std::string& machId,
+                                    const gamedata::Profile& prof,
+                                    const gamedata::NodeEvalScratch& scratch,
+                                    bool isPreferred,
+                                    bool isAlt,
+                                    std::vector<EvaluatedCandidate>& outList) {
+        if (scratch.used_fallback) {
+            static const std::unordered_map<std::string, gamedata::ParamValue> kEmptyFallback;
+            extractCandidate(rIdx, mIdx, machId, kEmptyFallback, scratch.fallback_eval,
+                             isPreferred, isAlt, outList);
+            return;
+        }
+        if (scratch.status == gamedata::EvalStatus::BLOCKED ||
+            scratch.status == gamedata::EvalStatus::ERROR ||
+            !std::isfinite(scratch.craft_time_s) ||
+            scratch.craft_time_s <= kZeroEps) {
+            if (!scratch.first_error_msg.empty() && evalBlockMsgs.find(rIdx) == evalBlockMsgs.end()) {
+                evalBlockMsgs[rIdx] = pkg->recipes[rIdx].name + ": " + scratch.first_error_msg;
+            }
+            return;
+        }
+
+        EvaluatedCandidate cand;
+        cand.recipe_idx = rIdx;
+        cand.machine_idx = mIdx;
+        cand.machine_id = machId;
+        cand.craft_time_s = scratch.craft_time_s;
+        cand.is_preferred_machine = isPreferred;
+        cand.is_alternate = isAlt;
+        cand.complexity_weight = pkg->effectiveMachineComplexityWeight(pkg->machines[mIdx]);
+        cand.ports.reserve(scratch.active_ports.size());
+        cand.in_amounts.reserve(scratch.active_ports.size());
+        cand.out_amounts.reserve(scratch.active_ports.size());
+
+        bool hasActiveStaticIn = false;
+        bool hasActiveNonEnergyExtraIn = false;
+        bool hasActiveAnyIn = false;
+        bool hasActiveAnyOut = false;
+        bool hasActiveNonEnergyOut = false;
+
+        for (const auto& ep : scratch.active_ports) {
+            if (!std::isfinite(ep.amount_per_craft) || ep.amount_per_craft <= kZeroEps) {
+                continue;
+            }
+            cand.ports.push_back(EvaluatedCandidate::PortEntry{
+                *ep.slot_key, ep.res_idx, ep.is_input, ep.amount_per_craft
+            });
+            if (ep.is_input) {
+                cand.in_amounts[ep.res_idx] += ep.amount_per_craft;
+                hasActiveAnyIn = true;
+                if (!ep.is_extra) {
+                    hasActiveStaticIn = true;
+                } else if (!index.isRateInvariant(ep.res_idx)) {
+                    hasActiveNonEnergyExtraIn = true;
+                }
+            } else {
+                cand.out_amounts[ep.res_idx] += ep.amount_per_craft;
+                hasActiveAnyOut = true;
+                if (!index.isRateInvariant(ep.res_idx)) {
+                    hasActiveNonEnergyOut = true;
+                }
+            }
+        }
+
+        if (cand.ports.empty()) {
+            return;
+        }
+
+        cand.is_extractor = (!hasActiveStaticIn && !hasActiveNonEnergyExtraIn &&
+                             hasActiveAnyOut && hasActiveNonEnergyOut);
+        cand.is_disposal = (hasActiveAnyIn && !hasActiveAnyOut);
+
+        if (cand.is_extractor && !req.include_extractor_nodes) {
+            return;
+        }
+        if (cand.is_disposal && !req.allow_disposal_sinks) {
+            return;
+        }
+        if (cand.is_disposal && hasCoProductTargets) {
+            for (const auto& [resIdx, amt] : cand.in_amounts) {
+                if (amt > kZeroEps && isFixedTargetRes[resIdx]) {
+                    return;
+                }
+            }
+        }
+
+        cand.metric_per_craft.reserve(scratch.linear_metrics.size());
+        for (const auto& mc : scratch.linear_metrics) {
+            if (mc.metric_idx == UINT32_MAX || !std::isfinite(mc.coeff)) continue;
+            if (mc.form == gamedata::MetricFormKind::PerMachine) {
+                cand.metric_per_craft[mc.metric_idx] = mc.coeff * cand.craft_time_s;
+            } else if (mc.form == gamedata::MetricFormKind::PerCraft) {
+                cand.metric_per_craft[mc.metric_idx] = mc.coeff;
+            }
+        }
+
+        cand.fast_params.reserve(prof.resolved_param_indices.size());
+        for (uint32_t gpi : prof.resolved_param_indices) {
+            if (gpi < scratch.param_fast.size() &&
+                scratch.param_fast_gen[gpi] == scratch.param_gen) {
+                cand.fast_params.emplace_back(gpi, scratch.param_fast[gpi]);
+            }
+        }
+        cand.params_materialized = false;
 
         cand.variant_order = static_cast<uint32_t>(outList.size());
         outList.push_back(std::move(cand));
@@ -742,7 +946,7 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
             bool dominated = false;
             for (size_t j = 0; j < list.size(); ++j) {
                 if (i == j) continue;
-                if (candidateDominates(list[j], list[i], objectiveMetrics, index.m_linearMetrics)) {
+                if (candidateDominates(list[j], list[i], objectiveMetricIndices, allLinearMetricIndices)) {
                     dominated = true;
                     break;
                 }
@@ -752,6 +956,326 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
             }
         }
         list = std::move(kept);
+    };
+
+    gamedata::NodeEvalScratch evalScratch;
+
+    auto expandAutoEnumForSeedFast = [&](uint32_t rIdx,
+                                         uint32_t mIdx,
+                                         const gamedata::Machine& mach,
+                                         const gamedata::Recipe& rec,
+                                         const gamedata::Profile& prof,
+                                         const std::vector<ProfileAutoEnumParam>& aepList,
+                                         bool isPreferred,
+                                         bool isAlt,
+                                         std::vector<EvaluatedCandidate>& outList) {
+        const size_t beforeCount = outList.size();
+        const bool seedUsedFallback = evalScratch.used_fallback;
+        const bool seedOk = (evalScratch.status != gamedata::EvalStatus::BLOCKED &&
+                             evalScratch.status != gamedata::EvalStatus::ERROR);
+
+        // Capture seed visibility & base option indices BEFORE extractCandidateFast/next eval
+        const size_t aepCount = aepList.size();
+        const bool canUseFastLoop =
+            !seedUsedFallback &&
+            (pkg->base_eval_env.pack_index != nullptr) &&
+            std::all_of(aepList.begin(), aepList.end(), [](const ProfileAutoEnumParam& a) {
+                return a.param_idx != UINT32_MAX && a.profile_param_slot >= 0 && a.option_set_idx >= 0;
+            });
+
+        if (!canUseFastLoop) {
+            // Rare fallback for hand-built packs without pack_index or Slots profiles
+            extractCandidateFast(rIdx, mIdx, mach.id, prof, evalScratch, isPreferred, isAlt, outList);
+            return;
+        }
+
+        const bool recipeHasCondPorts =
+            (machineHasCondPorts[mIdx] != 0) ||
+            !boolOrExprIsUnconditionallyTrue(rec.overrides.port_enabled) ||
+            !boolOrExprIsUnconditionallyTrue(rec.overrides.input_enabled) ||
+            !boolOrExprIsUnconditionallyTrue(rec.overrides.output_enabled);
+
+        if (aepCount == 1) {
+            // Single auto-enum param fast path (99.5% of GTNH): ZERO frontier/nextFrontier allocs!
+            const auto& aep = aepList.front();
+            const bool seedVis =
+                (seedOk &&
+                 static_cast<size_t>(aep.profile_param_slot) < evalScratch.param_visible.size())
+                    ? (evalScratch.param_visible[static_cast<size_t>(aep.profile_param_slot)] != 0)
+                    : true;
+            int32_t seedBaseOptIdx = -1;
+            if (seedOk &&
+                aep.param_idx < evalScratch.param_fast.size() &&
+                evalScratch.param_fast_gen[aep.param_idx] == evalScratch.param_gen &&
+                evalScratch.param_fast[aep.param_idx].kind == expr::FastValKind::IndexedOption) {
+                seedBaseOptIdx = evalScratch.param_fast[aep.param_idx].opt.opt_idx;
+            }
+
+            extractCandidateFast(rIdx, mIdx, mach.id, prof, evalScratch, isPreferred, isAlt, outList);
+            if (outList.size() > beforeCount &&
+                (index.m_recipeStaticInputs[rIdx].size() + index.m_recipeStaticOutputs[rIdx].size()) > 32) {
+                return;
+            }
+            if (!seedVis) {
+                return;
+            }
+
+            std::vector<EvaluatedCandidate> machCands;
+            if (outList.size() > beforeCount) {
+                machCands.push_back(std::move(outList.back()));
+                outList.pop_back();
+            }
+
+            const auto& filteredOpts = getMachineFilteredProbeOptIndices(mIdx, 0, aep);
+            size_t startIdx = 0;
+            if (!aep.pdef->has_default && seedBaseOptIdx >= 0) {
+                startIdx = static_cast<size_t>(seedBaseOptIdx) + 1;
+            }
+
+            std::vector<int32_t> probeOptIndices;
+            probeOptIndices.reserve(std::min(
+                filteredOpts.size(), ProductionGenerator::kMaxAutoEnumOptionsPerParam));
+            for (const auto& [origIdx, optIdx] : filteredOpts) {
+                if (origIdx < startIdx) continue;
+                if (optIdx == seedBaseOptIdx) continue;
+                if (probeOptIndices.size() >= ProductionGenerator::kMaxAutoEnumOptionsPerParam) break;
+                probeOptIndices.push_back(optIdx);
+            }
+
+            if (!probeOptIndices.empty()) {
+                double prevTimePerUnit = std::numeric_limits<double>::infinity();
+                if (!machCands.empty()) {
+                    const auto& ref = machCands.back();
+                    double maxOut = 0.0;
+                    for (const auto& [_, amt] : ref.out_amounts) maxOut = std::max(maxOut, amt);
+                    if (maxOut > kZeroEps) {
+                        prevTimePerUnit = ref.craft_time_s / maxOut;
+                    }
+                }
+                size_t plateauStreak = 0;
+                size_t nextFrontierCount = 1;
+
+                std::array<std::pair<uint32_t, expr::FastVal>, 1> ovArr;
+                ovArr[0].first = aep.param_idx;
+
+                for (int32_t optIdx : probeOptIndices) {
+                    if (machCands.size() >= ProductionGenerator::kMaxAutoEnumVariantsPerMachine &&
+                        nextFrontierCount >= ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                        break;
+                    }
+                    if ((++evalCounter & 63u) == 0 && isCancelled(cancelFlag)) {
+                        return;
+                    }
+                    ovArr[0].second = expr::FastVal::indexedOption(aep.option_set_idx, optIdx);
+                    gamedata::evaluateNodeFast(*pkg, mach, rec, prof, ovArr, globals, evalScratch);
+                    if (evalScratch.used_fallback ||
+                        evalScratch.status == gamedata::EvalStatus::BLOCKED ||
+                        evalScratch.status == gamedata::EvalStatus::ERROR) {
+                        continue;
+                    }
+                    if (evalScratch.param_fast_gen[aep.param_idx] != evalScratch.param_gen ||
+                        evalScratch.param_fast[aep.param_idx].kind != expr::FastValKind::IndexedOption ||
+                        evalScratch.param_fast[aep.param_idx].opt.opt_idx != optIdx) {
+                        continue;
+                    }
+
+                    const size_t prevSz = machCands.size();
+                    extractCandidateFast(rIdx, mIdx, mach.id, prof, evalScratch, isPreferred, isAlt, machCands);
+                    if (machCands.size() > prevSz) {
+                        if (nextFrontierCount < ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                            ++nextFrontierCount;
+                        }
+                        if (!recipeHasCondPorts && machCands.size() >= 2) {
+                            const auto& curC = machCands.back();
+                            const auto& prevC = machCands[machCands.size() - 2];
+                            double alpha = 1.0;
+                            double curMaxOut = 0.0;
+                            for (const auto& [_, amt] : curC.out_amounts) curMaxOut = std::max(curMaxOut, amt);
+                            const double curTpu = (curMaxOut > kZeroEps) ? (curC.craft_time_s / curMaxOut) : prevTimePerUnit;
+                            if (checkProportionalCandidateStoich(curC, prevC, alpha) &&
+                                curTpu >= prevTimePerUnit * (1.0 - 1e-6)) {
+                                ++plateauStreak;
+                                if (plateauStreak >= 2) {
+                                    break;
+                                }
+                            } else {
+                                plateauStreak = 0;
+                                prevTimePerUnit = std::min(prevTimePerUnit, curTpu);
+                            }
+                        }
+                    }
+                }
+            }
+
+            pruneParetoCandidates(machCands);
+            for (auto& c : machCands) {
+                c.variant_order = static_cast<uint32_t>(outList.size());
+                outList.push_back(std::move(c));
+            }
+            return;
+        }
+
+        // Multi auto-enum param fast path (e.g. gt_bacterial_vat / gt_coal): compact flat states
+        struct FastSeedState {
+            std::vector<std::pair<uint32_t, expr::FastVal>> overrides;
+            std::vector<uint8_t> aep_visible;
+            std::vector<int32_t> aep_opt_idx;
+        };
+        auto captureState = [&](std::vector<std::pair<uint32_t, expr::FastVal>> ovs) -> FastSeedState {
+            FastSeedState st;
+            st.overrides = std::move(ovs);
+            st.aep_visible.assign(aepCount, 1);
+            st.aep_opt_idx.assign(aepCount, -1);
+            for (size_t i = 0; i < aepCount; ++i) {
+                const auto& a = aepList[i];
+                if (static_cast<size_t>(a.profile_param_slot) < evalScratch.param_visible.size()) {
+                    st.aep_visible[i] = evalScratch.param_visible[static_cast<size_t>(a.profile_param_slot)];
+                }
+                if (a.param_idx < evalScratch.param_fast.size() &&
+                    evalScratch.param_fast_gen[a.param_idx] == evalScratch.param_gen &&
+                    evalScratch.param_fast[a.param_idx].kind == expr::FastValKind::IndexedOption) {
+                    st.aep_opt_idx[i] = evalScratch.param_fast[a.param_idx].opt.opt_idx;
+                }
+            }
+            return st;
+        };
+
+        FastSeedState initialState = captureState({});
+        extractCandidateFast(rIdx, mIdx, mach.id, prof, evalScratch, isPreferred, isAlt, outList);
+        if (outList.size() > beforeCount &&
+            (index.m_recipeStaticInputs[rIdx].size() + index.m_recipeStaticOutputs[rIdx].size()) > 32) {
+            return;
+        }
+
+        std::vector<EvaluatedCandidate> machCands;
+        if (outList.size() > beforeCount) {
+            machCands.push_back(std::move(outList.back()));
+            outList.pop_back();
+        }
+
+        std::vector<FastSeedState> frontier;
+        frontier.push_back(std::move(initialState));
+        std::vector<std::pair<uint32_t, expr::FastVal>> trialOv;
+
+        for (size_t aepIdx = 0; aepIdx < aepCount; ++aepIdx) {
+            const bool isLastAep = (aepIdx + 1 == aepCount);
+            const auto& aep = aepList[aepIdx];
+            const auto& filteredOpts = getMachineFilteredProbeOptIndices(mIdx, aepIdx, aep);
+            std::vector<FastSeedState> nextFrontier;
+            size_t nextFrontierCount = 0;
+            for (const auto& state : frontier) {
+                if (!state.aep_visible[aepIdx]) {
+                    if (!isLastAep) nextFrontier.push_back(state);
+                    ++nextFrontierCount;
+                    continue;
+                }
+                const int32_t baseOptIdx = state.aep_opt_idx[aepIdx];
+                size_t startIdx = 0;
+                if (!aep.pdef->has_default && baseOptIdx >= 0) {
+                    startIdx = static_cast<size_t>(baseOptIdx) + 1;
+                }
+                std::vector<int32_t> probeOptIndices;
+                probeOptIndices.reserve(std::min(
+                    filteredOpts.size(), ProductionGenerator::kMaxAutoEnumOptionsPerParam));
+                for (const auto& [origIdx, optIdx] : filteredOpts) {
+                    if (origIdx < startIdx) continue;
+                    if (optIdx == baseOptIdx) continue;
+                    if (probeOptIndices.size() >= ProductionGenerator::kMaxAutoEnumOptionsPerParam) break;
+                    probeOptIndices.push_back(optIdx);
+                }
+
+                if (!isLastAep) nextFrontier.push_back(state);
+                ++nextFrontierCount;
+                if (probeOptIndices.empty()) continue;
+
+                double prevTimePerUnit = std::numeric_limits<double>::infinity();
+                if (!machCands.empty()) {
+                    const auto& ref = machCands.back();
+                    double maxOut = 0.0;
+                    for (const auto& [_, amt] : ref.out_amounts) maxOut = std::max(maxOut, amt);
+                    if (maxOut > kZeroEps) {
+                        prevTimePerUnit = ref.craft_time_s / maxOut;
+                    }
+                }
+                size_t plateauStreak = 0;
+
+                trialOv = state.overrides;
+                size_t ovSlot = trialOv.size();
+                bool foundExisting = false;
+                for (size_t oi = 0; oi < trialOv.size(); ++oi) {
+                    if (trialOv[oi].first == aep.param_idx) {
+                        ovSlot = oi;
+                        foundExisting = true;
+                        break;
+                    }
+                }
+                if (!foundExisting) {
+                    trialOv.emplace_back(aep.param_idx, expr::FastVal::unset());
+                }
+
+                for (int32_t optIdx : probeOptIndices) {
+                    if (machCands.size() >= ProductionGenerator::kMaxAutoEnumVariantsPerMachine &&
+                        nextFrontierCount >= ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                        break;
+                    }
+                    if ((++evalCounter & 63u) == 0 && isCancelled(cancelFlag)) {
+                        return;
+                    }
+                    trialOv[ovSlot].second = expr::FastVal::indexedOption(aep.option_set_idx, optIdx);
+                    gamedata::evaluateNodeFast(*pkg, mach, rec, prof, trialOv, globals, evalScratch);
+                    if (evalScratch.used_fallback ||
+                        evalScratch.status == gamedata::EvalStatus::BLOCKED ||
+                        evalScratch.status == gamedata::EvalStatus::ERROR) {
+                        continue;
+                    }
+                    if (evalScratch.param_fast_gen[aep.param_idx] != evalScratch.param_gen ||
+                        evalScratch.param_fast[aep.param_idx].kind != expr::FastValKind::IndexedOption ||
+                        evalScratch.param_fast[aep.param_idx].opt.opt_idx != optIdx) {
+                        continue;
+                    }
+                    const size_t prevSz = machCands.size();
+                    extractCandidateFast(rIdx, mIdx, mach.id, prof, evalScratch, isPreferred, isAlt, machCands);
+                    if (machCands.size() > prevSz) {
+                        if (nextFrontierCount < ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                            if (!isLastAep) {
+                                nextFrontier.push_back(captureState(trialOv));
+                            }
+                            ++nextFrontierCount;
+                        }
+                        if (!recipeHasCondPorts && machCands.size() >= 2) {
+                            const auto& curC = machCands.back();
+                            const auto& prevC = machCands[machCands.size() - 2];
+                            double alpha = 1.0;
+                            double curMaxOut = 0.0;
+                            for (const auto& [_, amt] : curC.out_amounts) curMaxOut = std::max(curMaxOut, amt);
+                            const double curTpu = (curMaxOut > kZeroEps) ? (curC.craft_time_s / curMaxOut) : prevTimePerUnit;
+                            if (checkProportionalCandidateStoich(curC, prevC, alpha) &&
+                                curTpu >= prevTimePerUnit * (1.0 - 1e-6)) {
+                                ++plateauStreak;
+                                if (plateauStreak >= 2) {
+                                    break;
+                                }
+                            } else {
+                                plateauStreak = 0;
+                                prevTimePerUnit = std::min(prevTimePerUnit, curTpu);
+                            }
+                        }
+                    }
+                }
+            }
+            pruneParetoCandidates(machCands);
+            if (!isLastAep) {
+                if (nextFrontier.size() > ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                    nextFrontier.resize(ProductionGenerator::kMaxAutoEnumVariantsPerMachine);
+                }
+                frontier = std::move(nextFrontier);
+            }
+        }
+
+        for (auto& c : machCands) {
+            c.variant_order = static_cast<uint32_t>(outList.size());
+            outList.push_back(std::move(c));
+        }
     };
 
     auto expandAutoEnumForSeed = [&](uint32_t rIdx,
@@ -794,13 +1318,16 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
         }
 
         for (size_t aepIdx = 0; aepIdx < aepList->size(); ++aepIdx) {
+            const bool isLastAep = (aepIdx + 1 == aepList->size());
             const auto& aep = (*aepList)[aepIdx];
             const auto& filteredKeys = getMachineFilteredProbeKeys(mIdx, aepIdx, aep);
             std::vector<SeedState> nextFrontier;
+            size_t nextFrontierCount = 0;
             for (const auto& state : frontier) {
                 auto visIt = state.param_visible.find(aep.param_id);
                 if (visIt != state.param_visible.end() && !visIt->second) {
-                    nextFrontier.push_back(state);
+                    if (!isLastAep) nextFrontier.push_back(state);
+                    ++nextFrontierCount;
                     continue;
                 }
                 std::string baseKey;
@@ -827,7 +1354,8 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
                     probeKeys.push_back(key);
                 }
 
-                nextFrontier.push_back(state);
+                if (!isLastAep) nextFrontier.push_back(state);
+                ++nextFrontierCount;
                 if (probeKeys.empty()) continue;
 
                 // Track plateau on speed-per-unit-output to skip redundant higher tiers on 1-tick caps
@@ -842,15 +1370,15 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
                 }
                 size_t plateauStreak = 0;
 
+                auto trialParams = state.explicit_params;
                 for (std::string_view optKey : probeKeys) {
                     if (machCands.size() >= ProductionGenerator::kMaxAutoEnumVariantsPerMachine &&
-                        nextFrontier.size() >= ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                        nextFrontierCount >= ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
                         break;
                     }
                     if ((++evalCounter & 63u) == 0 && isCancelled(cancelFlag)) {
                         return;
                     }
-                    auto trialParams = state.explicit_params;
                     trialParams[aep.param_id] = gamedata::ParamValue::string(std::string(optKey));
 
                     const gamedata::NodeEval trialEval = gamedata::evaluateNode(
@@ -870,12 +1398,15 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
                     const size_t prevSz = machCands.size();
                     extractCandidate(rIdx, mIdx, mach.id, trialParams, trialEval, isPreferred, isAlt, machCands);
                     if (machCands.size() > prevSz) {
-                        if (nextFrontier.size() < ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
-                            nextFrontier.push_back(SeedState{
-                                std::move(trialParams),
-                                trialEval.resolved_params,
-                                trialEval.param_visible
-                            });
+                        if (nextFrontierCount < ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                            if (!isLastAep) {
+                                nextFrontier.push_back(SeedState{
+                                    trialParams,
+                                    trialEval.resolved_params,
+                                    trialEval.param_visible
+                                });
+                            }
+                            ++nextFrontierCount;
                         }
                         if (!recipeHasCondPorts && machCands.size() >= 2) {
                             const auto& curC = machCands.back();
@@ -900,10 +1431,12 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
             }
 
             pruneParetoCandidates(machCands);
-            if (nextFrontier.size() > ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
-                nextFrontier.resize(ProductionGenerator::kMaxAutoEnumVariantsPerMachine);
+            if (!isLastAep) {
+                if (nextFrontier.size() > ProductionGenerator::kMaxAutoEnumVariantsPerMachine) {
+                    nextFrontier.resize(ProductionGenerator::kMaxAutoEnumVariantsPerMachine);
+                }
+                frontier = std::move(nextFrontier);
             }
-            frontier = std::move(nextFrontier);
         }
 
         for (auto& c : machCands) {
@@ -992,18 +1525,21 @@ void GenerateContext::evaluateRecipesBatch(const std::vector<uint32_t>& batch) {
             const bool needsUi = (machineNeedsOverrideUi[mIdx] != 0) || hasResourceChoice;
 
             if (!needsUi) {
-                const gamedata::NodeEval fastEval = (prof != nullptr)
-                    ? gamedata::evaluateNode(
-                          *pkg, mach, rec, *prof, kEmptyParams, globals, {},
-                          /*collectUi=*/false, /*linearMetricsOnly=*/true, /*collectPostSolveCache=*/false)
-                    : gamedata::evaluateNode(
-                          *pkg, machId, rec.id, kEmptyParams, globals, {},
-                          /*collectUi=*/false, /*linearMetricsOnly=*/true, /*collectPostSolveCache=*/false);
                 const size_t beforeMach = recipeCands.size();
-                if (hasAutoEnum) {
-                    expandAutoEnumForSeed(rIdx, mIdx, mach, prof, aepList, kEmptyParams, fastEval,
-                                          isPreferred, isAlt, recipeCands);
+                if (prof != nullptr) {
+                    static constexpr std::span<const std::pair<uint32_t, expr::FastVal>> kEmptyOv;
+                    gamedata::evaluateNodeFast(*pkg, mach, rec, *prof, kEmptyOv, globals, evalScratch);
+                    if (hasAutoEnum) {
+                        expandAutoEnumForSeedFast(rIdx, mIdx, mach, rec, *prof, *aepList,
+                                                  isPreferred, isAlt, recipeCands);
+                    } else {
+                        extractCandidateFast(rIdx, mIdx, machId, *prof, evalScratch,
+                                             isPreferred, isAlt, recipeCands);
+                    }
                 } else {
+                    const gamedata::NodeEval fastEval = gamedata::evaluateNode(
+                        *pkg, machId, rec.id, kEmptyParams, globals, {},
+                        /*collectUi=*/false, /*linearMetricsOnly=*/true, /*collectPostSolveCache=*/false);
                     extractCandidate(rIdx, mIdx, machId, kEmptyParams, fastEval, isPreferred, isAlt, recipeCands);
                 }
                 if (recipeCands.size() > beforeMach) ++baseMachineCandSlots;

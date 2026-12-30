@@ -417,6 +417,15 @@ struct ParameterDef {
     bool is_port_bound = false;
     bool uses_port_in_static = false;
 
+    // Stage 9 pre-indexed lookup caches (immutable after loadGamePackage)
+    int32_t option_set_idx = -1;
+    int32_t default_option_idx = -1;
+    int32_t default_resource_idx = -1;
+    expr::FastVal hidden_default_fast;
+    ParamValue hidden_default_param;
+    bool has_hidden_default = false;
+    std::vector<int32_t> candidate_res_indices; // aligned with candidate_resources
+
     std::string notes;
 };
 
@@ -516,6 +525,7 @@ struct ExtraPortDef {
 
 struct ProfileMetricEntry {
     std::string metric_id;
+    uint32_t metric_idx = UINT32_MAX; // Stage 9 index into GamePackage::metrics
     BoolOrExpr enabled;
     MetricFormKind form = MetricFormKind::PerMachine;
     std::string expr_src;
@@ -649,6 +659,15 @@ struct Profile {
     // Generator hint (optional, inherited via extends). Scales discrete node penalty in Balanced MILP.
     double complexity_weight = 1.0;
 
+    // Stage 9 pre-indexed lookup caches (immutable after loadGamePackage)
+    std::vector<uint32_t> resolved_param_indices;                    // aligned with params
+    std::vector<uint8_t> param_is_port_bound;                        // aligned with params
+    std::vector<const expr::CompiledExpr*> ordered_compiled_lets;    // aligned with let_evaluation_order
+    std::vector<const ProfileMetricEntry*> ordered_metrics;          // aligned with metric_order
+    std::vector<const ProfileMetricEntry*> ordered_linear_metrics;   // PerMachine / PerCraft only
+    std::vector<int32_t> extra_port_res_idx;                         // aligned with extra_ports (-1 if dynamic)
+    std::vector<int32_t> extra_port_param_idx;                       // index in pkg.parameters (-1 if none)
+
     // UI extensions (ADD-3, inherited/replaced via extends)
     std::optional<std::string> icon_param;
     std::vector<IconBadgeDef> icon_badges;
@@ -689,6 +708,9 @@ struct Machine {
     // Optional per-machine override of Profile::complexity_weight (nullopt = inherit from profile).
     std::optional<double> complexity_weight;
 
+    // Stage 9 dense machine attribute table indexed by PackEvalIndex::machine_attr_index
+    std::vector<expr::FastVal> fast_attrs;
+
     // Optional per-machine overrides of Profile::icon_param / Profile::icon_badges.
     // When *_overridden is true and the optional/vector is empty, explicitly disables the inherited setting.
     bool icon_param_overridden = false;
@@ -716,6 +738,11 @@ struct RecipePort {
     BoolOrExpr enabled_override;
     std::optional<std::string> amount_expr_override;
     std::string notes;
+
+    // Stage 9 pre-indexed fields (immutable after loadGamePackage)
+    int32_t resolved_res_idx = -1;
+    int32_t resource_param_idx = -1;
+    std::vector<expr::FastVal> fast_attrs; // sparse attr_id-tagged
 };
 
 struct SetupItem {
@@ -796,6 +823,10 @@ struct Recipe {
 
     // Compiled overrides and port formulas per unique compatible profile
     std::unordered_map<std::string, CompiledRecipeProfile> compiled_by_profile;
+
+    // Stage 9 pre-indexed fields (immutable after loadGamePackage)
+    bool has_any_resource_param = false;
+    std::vector<expr::FastVal> fast_attrs; // sparse attr_id-tagged
 
     std::string notes;
 };
@@ -1616,6 +1647,13 @@ struct ResolvedGlobals {
     std::unordered_map<std::string, EvaluatedParamUi> param_ui;
     std::unordered_map<std::string, EvalStatus> status_by_global;
     std::unordered_map<std::string, std::vector<EvalMessage>> messages_by_global;
+
+    // Stage 9 fast indexed mirrors (aligned with GamePackage::globals).
+    // Defaults to false so manually constructed ResolvedGlobals without resolveProjectGlobals()
+    // always check status_by_global safely.
+    bool all_ok = false;
+    std::vector<expr::FastVal> fast_values;
+    std::vector<EvalStatus> status_by_index;
 };
 
 // Cached picker-only visibility bitmasks for machines and recipes driven by game.* / global.*

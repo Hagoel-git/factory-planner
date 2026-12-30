@@ -7264,3 +7264,448 @@ TEST(ProductionGeneratorTest, WideDynamicRangeStage2AndMilpScalingAvoidWarningsA
     EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
     EXPECT_NEAR(findUsedInputRate(res, "fuel"), 10.0, 1e-2);
 }
+
+TEST(ProductionGeneratorTest, TraceByproductAndExtremeParsimonyOutlierSolveCleanlyThroughStage3) {
+    // Regression test for Milestone 1:
+    // - High-throughput target (energy = 1e10, rate_invariant) with a 1e-11 trace dust byproduct
+    //   (ensures reduced-cost fixing never fixes singleton sVars and creates forcing constraints).
+    // - Two equal-raw/equal-power variants of the same recipe (preferred faster vs slower) plus an
+    //   unused 1e11 s outlier recipe (ensures costPars median/active normalization never underflows).
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "trace_pars_outlier_test", "name": "Trace Byproduct & Parsimony Outlier Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Items" },
+        "fluid": { "label": "Fluids", "display_unit": "L" },
+        "power": { "label": "Power",  "display_unit": "W", "rate_invariant": true }
+      },
+      "resources": [
+        { "id": "fuel",       "name": "Fuel",       "kind": "fluid", "raw": true },
+        { "id": "fish",       "name": "Fish",       "kind": "item",  "raw": true },
+        { "id": "trace_dust", "name": "Trace Dust", "kind": "item" },
+        { "id": "energy",     "name": "Energy",     "kind": "power" }
+      ],
+      "machines": [
+        { "id": "gen_slow", "name": "Slow Gen" },
+        { "id": "gen_fast", "name": "Fast Gen" },
+        { "id": "outlier_m", "name": "Outlier Machine" }
+      ],
+      "recipes": [
+        { "id": "burn_main", "name": "Burn Main", "time": 2.0, "machines": ["gen_slow", "gen_fast"],
+          "in": [["fuel", 1.0]],
+          "out": [["energy", 1e9], ["trace_dust", 1e-11]] },
+        { "id": "slow_outlier", "name": "Slow Outlier", "time": 1e11, "machines": ["outlier_m"],
+          "in": [["fish", 1.0]],
+          "out": [["fuel", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    const std::vector<std::string> preferredMachines = {"gen_fast"};
+    req.inputs.push_back({"fuel", true, true, "", gamedata::RateUnit::PerSecond, 0.0});
+    req.inputs.push_back({"fish", true, true, "", gamedata::RateUnit::PerSecond, 0.0});
+    req.targets.push_back({"energy", "", gamedata::RateUnit::PerSecond, 1e10});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals, preferredMachines);
+    ASSERT_EQ(res.status, GeneratorStatus::Success) << res.error_message;
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
+    EXPECT_NEAR(findUsedInputRate(res, "fuel"), 10.0, 1e-2);
+    EXPECT_NEAR(findUsedInputRate(res, "fish"), 0.0, 1e-6);
+    const auto* burnNode = findActiveRecipe(res, "burn_main");
+    ASSERT_NE(burnNode, nullptr);
+    EXPECT_EQ(burnNode->machine_id, "gen_fast");
+    for (const auto& ar : res.active_recipes) {
+        EXPECT_GT(ar.machine_count, 1e-5) << "Ghost node found: " << ar.recipe_id;
+    }
+}
+
+TEST(ProductionGeneratorTest, WideRatioMultiStageLocksRecoverOptimalWithoutDegradingPrimary) {
+    // Regression test for Milestone 1:
+    // Multi-order-of-magnitude Balanced factory (1e9 power/fluid ratio, competing recycling
+    // branches with trace byproducts, Stage 2 byproduct tie-break + Stage 3 parsimony tie-break)
+    // exercising monotonic StageLockHandle relaxation and NOT_SOLVED retry guards.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "wide_multistage_lock_test", "name": "Wide Multi-Stage Lock Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Items" },
+        "fluid": { "label": "Fluids", "display_unit": "L" },
+        "power": { "label": "Power",  "display_unit": "W", "rate_invariant": true }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum" }
+      },
+      "profiles": {
+        "fast_p": { "craft_time": "recipe.time * 0.5", "metrics": { "power": { "per_machine": 100.0 } } },
+        "slow_p": { "craft_time": "recipe.time * 1.0", "metrics": { "power": { "per_machine": 100.0 } } }
+      },
+      "resources": [
+        { "id": "feed",       "name": "Feed",       "kind": "fluid", "raw": true },
+        { "id": "byp_a",      "name": "Byp A",      "kind": "fluid" },
+        { "id": "byp_b",      "name": "Byp B",      "kind": "item" },
+        { "id": "trace",      "name": "Trace",      "kind": "item" },
+        { "id": "energy_out", "name": "Energy Out", "kind": "power" }
+      ],
+      "machines": [
+        { "id": "core_fast", "name": "Core Fast", "profile": "fast_p" },
+        { "id": "core_slow", "name": "Core Slow", "profile": "slow_p" },
+        { "id": "recyc",     "name": "Recycler" }
+      ],
+      "recipes": [
+        { "id": "main_a", "name": "Main A", "time": 2.0, "machines": ["core_fast", "core_slow"],
+          "in": [["feed", 2.0]],
+          "out": [["energy_out", 1e9], ["byp_a", 10.0], ["trace", 1e-10]] },
+        { "id": "main_b", "name": "Main B", "time": 2.0, "machines": ["core_slow"],
+          "in": [["feed", 2.0]],
+          "out": [["energy_out", 1e9], ["byp_b", 10.0], ["trace", 1e-10]] },
+        { "id": "rec_a", "name": "Recycle A", "time": 1.0, "machines": ["recyc"],
+          "in": [["byp_a", 10.0]],
+          "out": [["feed", 1.0]] },
+        { "id": "rec_b", "name": "Recycle B", "time": 1.0, "machines": ["recyc"],
+          "in": [["byp_b", 10.0]],
+          "out": [["feed", 0.5]] },
+        { "id": "rec_a_lossy", "name": "Recycle A Lossy", "time": 1.0, "machines": ["recyc"],
+          "in": [["byp_a", 10.0]],
+          "out": [["feed", 0.9]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = false;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    const std::vector<std::string> preferredMachines = {"core_fast"};
+    req.inputs.push_back({"feed", true, true, "", gamedata::RateUnit::PerSecond, 0.0});
+    req.targets.push_back({"energy_out", "", gamedata::RateUnit::PerSecond, 1e10});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals, preferredMachines);
+    ASSERT_EQ(res.status, GeneratorStatus::Success) << res.error_message;
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_LE(res.wysiwyg_max_rel_error, 1e-4);
+    EXPECT_NE(res.stats.milp_status, GeneratorMilpStatus::FallbackToLp);
+    // Net optimal feed for 1e10 energy is 10 * (2.0 - 1.0) = 10.0/s via main_a + rec_a
+    EXPECT_NEAR(findUsedInputRate(res, "feed"), 10.0, 1e-2);
+    const auto* mainA = findActiveRecipe(res, "main_a");
+    ASSERT_NE(mainA, nullptr);
+    EXPECT_EQ(mainA->machine_id, "core_fast");
+    EXPECT_NE(findActiveRecipe(res, "rec_a"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "main_b"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "rec_a_lossy"), nullptr);
+    for (const auto& ar : res.active_recipes) {
+        EXPECT_GT(ar.machine_count, 1e-5) << "Ghost node found: " << ar.recipe_id;
+    }
+}
+
+TEST(ProductionGeneratorTest, ObbtAndDeterministicMilpConvergeIdenticallyAcrossRepeatedRuns) {
+    // Multi-route, multi-tier synthetic factory with fractional-machine side branches and
+    // competing recipe chains exercising OBBT Big-M tightening and deterministic SCIP limits.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "obbt_det_milp_test", "name": "OBBT Det MILP Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": {
+        "item":  { "label": "Items" },
+        "fluid": { "label": "Fluids", "display_unit": "L" }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum" }
+      },
+      "profiles": {
+        "fast_p": { "craft_time": "recipe.time * 0.25", "metrics": { "power": { "per_machine": 120.0 } } },
+        "std_p":  { "craft_time": "recipe.time * 1.0",  "metrics": { "power": { "per_machine": 40.0 } } }
+      },
+      "resources": [
+        { "id": "ore_a",  "name": "Ore A",  "kind": "item",  "raw": true },
+        { "id": "ore_b",  "name": "Ore B",  "kind": "item",  "raw": true },
+        { "id": "mid_1",  "name": "Mid 1",  "kind": "item" },
+        { "id": "mid_2",  "name": "Mid 2",  "kind": "item" },
+        { "id": "mid_3",  "name": "Mid 3",  "kind": "item" },
+        { "id": "byp",    "name": "Byp",    "kind": "fluid" },
+        { "id": "target", "name": "Target", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "m_fast", "name": "Fast", "profile": "fast_p" },
+        { "id": "m_std",  "name": "Std",  "profile": "std_p" }
+      ],
+      "recipes": [
+        { "id": "r_direct", "name": "Direct", "time": 2.0, "machines": ["m_fast", "m_std"],
+          "in": [["ore_a", 1.015]], "out": [["target", 1.0]] },
+        { "id": "r_m1", "name": "M1", "time": 1.0, "machines": ["m_fast", "m_std"],
+          "in": [["ore_a", 1.0]], "out": [["mid_1", 1.0], ["byp", 0.5]] },
+        { "id": "r_m2", "name": "M2", "time": 1.0, "machines": ["m_std"],
+          "in": [["mid_1", 1.0]], "out": [["mid_2", 1.0]] },
+        { "id": "r_m3", "name": "M3", "time": 1.0, "machines": ["m_std"],
+          "in": [["mid_2", 1.0]], "out": [["target", 1.0]] },
+        { "id": "r_alt_b1", "name": "Alt B1", "time": 1.0, "machines": ["m_fast", "m_std"],
+          "in": [["ore_b", 0.99]], "out": [["mid_3", 1.0]] },
+        { "id": "r_alt_b2", "name": "Alt B2", "time": 1.0, "machines": ["m_std"],
+          "in": [["mid_3", 1.0], ["byp", 0.1]], "out": [["target", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = true;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+    req.targets.push_back({"target", "", gamedata::RateUnit::PerSecond, 2.0});
+
+    const auto r0 = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(r0.status, GeneratorStatus::Success) << r0.error_message;
+    EXPECT_TRUE(r0.wysiwyg_verified);
+    EXPECT_EQ(r0.stats.milp_status, GeneratorMilpStatus::Optimal);
+    for (const auto& ar : r0.active_recipes) {
+        EXPECT_GT(ar.machine_count, 1e-6) << "Ghost node found: " << ar.recipe_id;
+    }
+
+    for (int run = 0; run < 2; ++run) {
+        const auto rk = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(rk.status, GeneratorStatus::Success) << rk.error_message;
+        EXPECT_EQ(rk.stats.milp_status, GeneratorMilpStatus::Optimal);
+        ASSERT_EQ(rk.active_recipes.size(), r0.active_recipes.size());
+        for (size_t i = 0; i < r0.active_recipes.size(); ++i) {
+            EXPECT_EQ(rk.active_recipes[i].recipe_id, r0.active_recipes[i].recipe_id);
+            EXPECT_EQ(rk.active_recipes[i].machine_id, r0.active_recipes[i].machine_id);
+            EXPECT_DOUBLE_EQ(rk.active_recipes[i].machine_count, r0.active_recipes[i].machine_count);
+            EXPECT_DOUBLE_EQ(rk.active_recipes[i].crafts_per_s, r0.active_recipes[i].crafts_per_s);
+        }
+        EXPECT_EQ(rk.total_metrics.size(), r0.total_metrics.size());
+        for (size_t m = 0; m < r0.total_metrics.size(); ++m) {
+            EXPECT_EQ(rk.total_metrics[m].metric_id, r0.total_metrics[m].metric_id);
+            EXPECT_DOUBLE_EQ(rk.total_metrics[m].value, r0.total_metrics[m].value);
+        }
+    }
+}
+
+TEST(ProductionGeneratorTest, SubtreeAwareSupportPruningEliminatesRedundantSideChain) {
+    // Primary 1-step route uses 2% more raw (within default 5% simplicity_tolerance) than a
+    // 3-step side-chain whose internal nodes each have single producer/consumer counts.
+    // The subtree-aware pruner / MILP must drop the entire 3-step chain cleanly.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "subtree_prune_test", "name": "Subtree Prune Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": { "item": { "label": "Items" } },
+      "metrics": { "power": { "label": "Power", "unit": "W", "aggregate": "sum" } },
+      "profiles": {
+        "p": { "craft_time": "recipe.time", "metrics": { "power": { "per_machine": 10.0 } } }
+      },
+      "resources": [
+        { "id": "raw",    "name": "Raw",    "kind": "item", "raw": true },
+        { "id": "mid1",   "name": "Mid 1",  "kind": "item" },
+        { "id": "mid2",   "name": "Mid 2",  "kind": "item" },
+        { "id": "target", "name": "Target", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "asm", "name": "Assembler", "profile": "p" }
+      ],
+      "recipes": [
+        { "id": "direct", "name": "Direct", "time": 1.0, "machines": ["asm"],
+          "in": [["raw", 1.02]], "out": [["target", 1.0]] },
+        { "id": "chain1", "name": "Chain 1", "time": 1.0, "machines": ["asm"],
+          "in": [["raw", 1.0]], "out": [["mid1", 1.0]] },
+        { "id": "chain2", "name": "Chain 2", "time": 1.0, "machines": ["asm"],
+          "in": [["mid1", 1.0]], "out": [["mid2", 1.0]] },
+        { "id": "chain3", "name": "Chain 3", "time": 1.0, "machines": ["asm"],
+          "in": [["mid2", 1.0]], "out": [["target", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    GeneratorRequest req;
+    req.auto_raw_inputs = true;
+    req.objective = GeneratorObjectiveKind::Balanced;
+    req.simplicity_tolerance = 0.05;
+    req.targets.push_back({"target", "", gamedata::RateUnit::PerSecond, 1.0});
+
+    const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+    ASSERT_EQ(res.status, GeneratorStatus::Success) << res.error_message;
+    EXPECT_TRUE(res.wysiwyg_verified);
+    EXPECT_EQ(res.active_recipes.size(), 1u);
+    EXPECT_NE(findActiveRecipe(res, "direct"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "chain1"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "chain2"), nullptr);
+    EXPECT_EQ(findActiveRecipe(res, "chain3"), nullptr);
+    for (const auto& ar : res.active_recipes) {
+        EXPECT_GT(ar.machine_count, 1e-6);
+    }
+}
+
+TEST(ProductionGeneratorTest, Stage3cSecondaryEnumDownsizesUnderUtilizedSingleMachine) {
+    // Profile has a non-tier Enum parameter `speed_mode`: "fast" (4x speed default) vs
+    // "normal" (1x speed) with identical energy per craft (per_craft constant).
+    // Stage 3c must downsize an under-utilized single machine power-neutrally to "normal",
+    // while honoring explicit default_param_overrides["speed_mode"] = "fast".
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "sec_enum_stage3c_test", "name": "Sec Enum Stage3c Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": { "item": { "label": "Items" } },
+      "option_sets": {
+        "speed_modes": {
+          "attrs": { "mult": { "type": "number", "default": 1 } },
+          "options": [
+            { "key": "normal", "label": "Normal", "attrs": { "mult": 1 } },
+            { "key": "fast",   "label": "Fast",   "attrs": { "mult": 4 } }
+          ]
+        }
+      },
+      "parameters": {
+        "speed_mode": {
+          "label": "Speed Mode",
+          "type": "enum",
+          "option_set": "speed_modes",
+          "default": "fast"
+        }
+      },
+      "metrics": {
+        "power": { "label": "Power", "unit": "W", "aggregate": "sum" }
+      },
+      "profiles": {
+        "multi_p": {
+          "params": ["speed_mode"],
+          "craft_time": "recipe.time / param.speed_mode.mult",
+          "metrics": {
+            "power": { "per_craft": 100.0 }
+          }
+        }
+      },
+      "resources": [
+        { "id": "raw",    "name": "Raw",    "kind": "item", "raw": true },
+        { "id": "target", "name": "Target", "kind": "item" }
+      ],
+      "machines": [
+        { "id": "multi_m", "name": "Multi Machine", "profile": "multi_p" }
+      ],
+      "recipes": [
+        { "id": "make_t", "name": "Make Target", "time": 1.0, "machines": ["multi_m"],
+          "in": [["raw", 1.0]], "out": [["target", 1.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    auto findMetricTotal = [](const GeneratorResult& res, std::string_view metricId) -> double {
+        for (const auto& mt : res.total_metrics) {
+            if (mt.metric_id == metricId) return mt.value;
+        }
+        return -1.0;
+    };
+
+    // Default: "fast" gives 0.0005 machines; Stage 3c downsizes power-neutrally to "normal" (0.002).
+    GeneratorRequest reqAuto;
+    reqAuto.auto_raw_inputs = true;
+    reqAuto.objective = GeneratorObjectiveKind::Balanced;
+    reqAuto.targets.push_back({"target", "", gamedata::RateUnit::PerSecond, 0.002});
+    const auto resAuto = ProductionGenerator::generate(pkg, reqAuto, index, globals);
+    ASSERT_EQ(resAuto.status, GeneratorStatus::Success) << resAuto.error_message;
+    EXPECT_TRUE(resAuto.wysiwyg_verified);
+    const auto* nodeAuto = findActiveRecipe(resAuto, "make_t");
+    ASSERT_NE(nodeAuto, nullptr);
+    ASSERT_NE(resAuto.preview_graph, nullptr);
+    const auto* evalAuto = resAuto.preview_graph->getNodeEval(nodeAuto->graph_node_id);
+    ASSERT_NE(evalAuto, nullptr);
+    ASSERT_TRUE(evalAuto->resolved_params.count("speed_mode") > 0);
+    EXPECT_EQ(evalAuto->resolved_params.at("speed_mode").asString(), "normal");
+    EXPECT_NEAR(nodeAuto->machine_count, 0.002, 1e-6);
+    EXPECT_NEAR(findMetricTotal(resAuto, "power"), 0.2, 1e-5);
+
+    // Explicit override: user locks speed_mode = "fast", Stage 3c must preserve it.
+    GeneratorRequest reqLocked = reqAuto;
+    reqLocked.default_param_overrides["speed_mode"] = gamedata::ParamValue::string("fast");
+    const auto resLocked = ProductionGenerator::generate(pkg, reqLocked, index, globals);
+    ASSERT_EQ(resLocked.status, GeneratorStatus::Success) << resLocked.error_message;
+    const auto* nodeLocked = findActiveRecipe(resLocked, "make_t");
+    ASSERT_NE(nodeLocked, nullptr);
+    ASSERT_NE(resLocked.preview_graph, nullptr);
+    const auto* evalLocked = resLocked.preview_graph->getNodeEval(nodeLocked->graph_node_id);
+    ASSERT_NE(evalLocked, nullptr);
+    ASSERT_TRUE(evalLocked->resolved_params.count("speed_mode") > 0);
+    EXPECT_EQ(evalLocked->resolved_params.at("speed_mode").asString(), "fast");
+    EXPECT_NEAR(nodeLocked->machine_count, 0.0005, 1e-6);
+    EXPECT_NEAR(findMetricTotal(resLocked, "power"), 0.2, 1e-5);
+}
+
+TEST(ProductionGeneratorTest, RegimeACoProductPolishEliminatesIntermediateResidual) {
+    // Regime A oil-cracking-style graph: Fixed target `heavy_prod` + CoProduct `gas_coprod`.
+    // Cracking `mid_oil + water -> gas_coprod` has positive raw/machine cost, which previously
+    // slammed `gas_coprod` onto its 1e-6 relaxed floor and spilled a ~1e-4/s `mid_oil` residual.
+    const std::string manifest = R"JSON({
+      "schema_version": 4,
+      "game": { "id": "regime_a_polish_test", "name": "Regime A Polish Test" },
+      "units": { "recipe_time": "s", "default_rate": "s" },
+      "resource_kinds": { "fluid": { "label": "Fluids", "display_unit": "L" } },
+      "metrics": { "power": { "label": "Power", "unit": "MW", "aggregate": "sum" } },
+      "profiles": {
+        "ref_p": { "craft_time": "recipe.time", "metrics": { "power": { "per_machine": 1.0 } } }
+      },
+      "resources": [
+        { "id": "crude",      "name": "Crude",      "kind": "fluid", "raw": true },
+        { "id": "water",      "name": "Water",      "kind": "fluid", "raw": true },
+        { "id": "mid_oil",    "name": "Mid Oil",    "kind": "fluid" },
+        { "id": "heavy_prod", "name": "Heavy Prod", "kind": "fluid" },
+        { "id": "gas_coprod", "name": "Gas Coprod", "kind": "fluid" }
+      ],
+      "machines": [
+        { "id": "refinery", "name": "Refinery", "profile": "ref_p" }
+      ],
+      "recipes": [
+        { "id": "distill", "name": "Distill", "time": 1.0, "machines": ["refinery"],
+          "in": [["crude", 10.0]],
+          "out": [["heavy_prod", 2.0], ["mid_oil", 4.0], ["gas_coprod", 4.0]] },
+        { "id": "crack", "name": "Crack", "time": 1.0, "machines": ["refinery"],
+          "in": [["mid_oil", 4.0], ["water", 2.0]],
+          "out": [["gas_coprod", 6.0]] }
+      ]
+    })JSON";
+
+    auto pkg = loadPackageFromJson(manifest);
+    const auto globals = gamedata::resolveProjectGlobals(*pkg);
+    const auto index = CatalogIncidenceIndex::build(*pkg, globals);
+
+    for (double tau : {0.05, 0.0}) {
+        SCOPED_TRACE(testing::Message() << "tau=" << tau);
+        GeneratorRequest req;
+        req.auto_raw_inputs = true;
+        req.objective = GeneratorObjectiveKind::Balanced;
+        req.byproduct_policy = GeneratorByproductPolicy::AllowWithPenalty;
+        req.simplicity_tolerance = tau;
+        req.targets.push_back({"heavy_prod", "", gamedata::RateUnit::PerSecond, 20.0, GeneratorTargetMode::Fixed});
+        req.targets.push_back({"gas_coprod", "", gamedata::RateUnit::PerSecond, 0.0, GeneratorTargetMode::CoProduct});
+
+        const auto res = ProductionGenerator::generate(pkg, req, index, globals);
+        ASSERT_EQ(res.status, GeneratorStatus::Success) << res.error_message;
+        EXPECT_TRUE(res.wysiwyg_verified);
+        EXPECT_LE(res.wysiwyg_max_rel_error, 1e-6);
+        EXPECT_NEAR(findExcessRate(res, "mid_oil"), 0.0, 1e-8);
+        double gotGas = 0.0;
+        for (const auto& pt : res.produced_targets) {
+            if (pt.resource_id == "gas_coprod") gotGas = pt.rate_per_s;
+        }
+        EXPECT_NEAR(gotGas, 100.0, 1e-4);
+        EXPECT_NE(findActiveRecipe(res, "crack"), nullptr);
+    }
+}

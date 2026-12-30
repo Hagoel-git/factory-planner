@@ -186,11 +186,15 @@ struct FlatResAmountMap {
     }
 };
 
+using FlatMetricMap = FlatResAmountMap;
+
 struct EvaluatedCandidate {
     uint32_t recipe_idx = 0;
     uint32_t machine_idx = 0;
     std::string machine_id;
     std::unordered_map<std::string, gamedata::ParamValue> params;
+    std::vector<std::pair<uint32_t, expr::FastVal>> fast_params;
+    bool params_materialized = false;
     double craft_time_s = 0.0;
 
     FlatResAmountMap in_amounts;
@@ -204,7 +208,7 @@ struct EvaluatedCandidate {
     };
     std::vector<PortEntry> ports;
 
-    std::unordered_map<std::string, double> metric_per_craft;
+    FlatMetricMap metric_per_craft;
 
     bool is_extractor = false;
     bool is_disposal = false;
@@ -229,11 +233,19 @@ struct ParamTierCap {
 
 struct ProfileAutoEnumParam {
     std::string param_id;
+    uint32_t param_idx = UINT32_MAX;
+    int32_t profile_param_slot = -1;
+    int32_t option_set_idx = -1;
     const gamedata::ParameterDef* pdef = nullptr;
     const gamedata::OptionSet* oset = nullptr;
     std::optional<ParamTierCap> tier_cap;
     std::vector<std::pair<size_t, std::string>> base_probe_keys; // (original option index, key) passing tier_cap
+    std::vector<std::pair<size_t, int32_t>> base_probe_opt_indices; // aligned (origIdx, optIdx)
 };
+
+void materializeCandidateParams(
+    const gamedata::GamePackage& pkg,
+    EvaluatedCandidate& cand);
 
 struct MachineExtraInMeta {
     bool has_extra_ports = false;
@@ -289,6 +301,10 @@ bool isAutoTierEnumParamWithCaps(
     const gamedata::GamePackage& pkg,
     const gamedata::ParameterDef& pdef,
     const std::vector<ProgressionTierCap>& caps);
+
+struct GlopRetryHint {
+    bool prefer_no_presolve = false;
+};
 
 // Shared orchestrator context matching PackageLoader / FactoryNodeEditorInternal patterns.
 struct GenerateContext {
@@ -357,12 +373,15 @@ struct GenerateContext {
     std::vector<ProgressionTierCap> progressionTierCaps;
     std::optional<std::string> balancedPowerMetricId;
     std::vector<std::string> objectiveMetrics;
+    std::vector<uint32_t> objectiveMetricIndices;
+    std::vector<uint32_t> allLinearMetricIndices;
     std::unordered_map<std::string, std::vector<ProfileAutoEnumParam>> profAutoEnumParams;
     std::unordered_map<std::string, bool> profHasCondPorts;
     std::vector<const std::vector<ProfileAutoEnumParam>*> machineAutoEnumPtr;
     std::vector<uint8_t> machineHasCondPorts;
     std::vector<uint8_t> machineNeedsOverrideUi;
     std::unordered_map<uint64_t, std::vector<std::pair<size_t, std::string>>> machineFilteredAutoEnumKeys;
+    std::unordered_map<uint64_t, std::vector<std::pair<size_t, int32_t>>> machineFilteredAutoEnumOptIndices;
 
     // Stage B persistent state across widening tiers
     std::vector<uint8_t> inBackRes;
@@ -412,6 +431,7 @@ struct GenerateContext {
     bool hasCoProductCredits = false;
     bool lockFixedTargetExcessZero = false;
     bool coProductHarvestLocked = false;
+    double preLockStage1Primary = 0.0;
     bool autoOnlyFailedUnbounded = false;
 
     LinearCost costRaw;
@@ -460,6 +480,7 @@ struct GenerateContext {
     std::vector<double> sScaledSol;
 
     std::unique_ptr<LpActiveModel> lpModel;
+    GlopRetryHint glopRetryHint;
 
     // Stage 3b/3c -> Stage F physical rates
     std::vector<double> xSol;
